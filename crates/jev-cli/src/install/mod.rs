@@ -1473,7 +1473,6 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         }
     }
 
-    let hook_cmd = format!("{quoted_bin} hook");
     let hook_targets = match &scope {
         InstallScope::Global => global_hook_targets(&home),
         InstallScope::Project(proj) => project_hook_targets(proj),
@@ -1481,6 +1480,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
     let mut hook_mutations = Vec::new();
     for (hp, flavor, default_mode) in hook_targets {
         ensure_safe_file_target(&hp)?;
+        let hook_cmd = format!("{quoted_bin} hook --platform {}", flavor.platform_arg());
         let owned_hook = find_owned_hook(existing_manifest.as_ref(), &hp, flavor);
         let hm = plan_hook_upsert(&hp, flavor, default_mode, &hook_cmd, owned_hook).map_err(
             |msg| {
@@ -2979,6 +2979,11 @@ mod tests {
 
     #[test]
     fn hook_flavor_events_match_contracts() {
+        assert_eq!(HookFlavor::Antigravity.platform_arg(), "antigravity");
+        assert_eq!(HookFlavor::Claude.platform_arg(), "claude");
+        assert_eq!(HookFlavor::Codex.platform_arg(), "codex");
+        assert_eq!(HookFlavor::DevinGlobal.platform_arg(), "devin");
+        assert_eq!(HookFlavor::DevinProjectV1.platform_arg(), "devin");
         assert_eq!(
             HookFlavor::Antigravity.events(),
             &["SessionStart", "PreInvocation", "PostToolUse"]

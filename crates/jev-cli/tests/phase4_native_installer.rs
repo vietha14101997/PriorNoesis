@@ -387,7 +387,7 @@ fn p4_08_dry_run_unmanaged_skill_backup_and_unrelated_hook() {
         .filter_map(|h| h["command"].as_str().map(|s| s.to_string()))
         .collect();
     assert!(cmds.contains(&"python3 /tmp/my_anchor.py".to_string()));
-    assert!(cmds.iter().any(|c| c.ends_with(" hook")));
+    assert!(cmds.iter().any(|c| c.ends_with(" hook --platform claude")));
 }
 
 #[test]
@@ -1309,8 +1309,8 @@ fn p4_safety_exact_hook_ownership_and_duplicate_json_guards() {
     let bin_exe = env.bin.join(expected_exe_name());
     fs::write(&bin_exe, fs::read(jev_bin()).unwrap()).unwrap();
     make_executable_if_unix(&bin_exe);
-    let quoted_exe = format!("'{}' hook", bin_exe.display());
-    let unquoted_exe = format!("{} hook", bin_exe.display());
+    let quoted_exe = format!("'{}' hook --platform claude", bin_exe.display());
+    let unquoted_exe = format!("{} hook --platform claude", bin_exe.display());
     let identical_cmd = if bin_exe.to_string_lossy().contains(' ') {
         quoted_exe
     } else {

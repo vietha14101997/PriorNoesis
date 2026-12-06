@@ -55,7 +55,7 @@ enum Commands {
     /// Working memory Anchor Capsule & bloat meter (`/anchor`)
     Anchor(anchor_cmd::AnchorArgs),
     /// Internal lifecycle hook handler (stdin JSON, always exits 0)
-    Hook,
+    Hook(HookArgs),
     /// Migrate v1.3.x data to v2.0 SQLite or roll back safely
     Migrate(migrate::MigrateArgs),
     /// Bounded structural Locate & Expand pipeline
@@ -66,6 +66,12 @@ enum Commands {
     Uninstall(install::UninstallArgs),
     /// Inspect or configure private JEV API credentials locally (zero network calls)
     Key(key_cmd::KeyArgs),
+}
+
+#[derive(Args)]
+struct HookArgs {
+    #[arg(long, help = "Declared host platform provenance from generated hook command")]
+    platform: Option<String>,
 }
 
 #[derive(Args)]
@@ -205,7 +211,7 @@ fn run(cli: Cli) -> ExitCode {
         Commands::Policy(args) => cmd_policy(args, offline_flag),
         Commands::Memory(args) => dispatch_memory(args, offline_flag, key_file, provider, base_url, timeout),
         Commands::Anchor(args) => dispatch_anchor(args, offline_flag, key_file, provider, base_url, timeout),
-        Commands::Hook => cmd_hook(),
+        Commands::Hook(a) => cmd_hook(a),
         Commands::Migrate(args) => migrate::handle_migrate(args),
         Commands::Locate(args) => locate_cmd::handle_locate(
             args,
@@ -366,8 +372,24 @@ fn dispatch_batch(
     emit_offline_blocked("batch")
 }
 
-fn cmd_hook() -> ExitCode {
+fn cmd_hook(args: HookArgs) -> ExitCode {
     use std::io::Read;
+    let validated_platform = if let Some(ref raw) = args.platform {
+        let low = raw.trim().to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "antigravity" | "claude" | "codex" | "devin" | "cli"
+        ) {
+            Some(low)
+        } else {
+            // Fail closed without invoking fallback env inference on invalid explicit hook provenance
+            println!("{{}}");
+            return ExitCode::Ok;
+        }
+    } else {
+        None
+    };
+
     let mut raw_stdin = String::new();
     if std::io::stdin().read_to_string(&mut raw_stdin).is_err() {
         println!("{{}}");
@@ -376,7 +398,13 @@ fn cmd_hook() -> ExitCode {
     let storage = jev_storage::StorageManager::new(None);
     let resolver = jev_graph::UnifiedSymbolResolver::new();
     let mut out = std::io::stdout().lock();
-    let _ = jev_hooks::dispatch_hook_to_writer(&raw_stdin, &storage, &resolver, &mut out);
+    let _ = jev_hooks::dispatch_hook_to_writer_with_platform(
+        &raw_stdin,
+        &storage,
+        &resolver,
+        validated_platform.as_deref(),
+        &mut out,
+    );
     ExitCode::Ok
 }
 

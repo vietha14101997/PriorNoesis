@@ -37,6 +37,23 @@ enum NativeEnvSession {
     Malformed(&'static str),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PayloadField {
+    Absent,
+    ExplicitEmpty,
+    Valid(String),
+    Malformed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PayloadSession {
+    Absent,
+    ExplicitEmptyOrDefault,
+    Valid(String),
+    Malformed(&'static str),
+    Conflict(&'static str),
+}
+
 fn env_clean(var: &str) -> Option<String> {
     let v = std::env::var(var).ok()?;
     clean_scope_token(Some(&v))
@@ -48,10 +65,15 @@ fn env_nonempty(var: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn parse_native_session_token(var: &str) -> NativeToken {
-    let Ok(raw) = std::env::var(var) else {
-        return NativeToken::Absent;
-    };
+fn parse_strict_platform_token(raw: &str) -> Option<Platform> {
+    let low = raw.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "antigravity" | "claude" | "codex" | "devin" | "cli" => Some(Platform::parse_lossy(&low)),
+        _ => None,
+    }
+}
+
+fn parse_strict_session_str(raw: &str) -> NativeToken {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return NativeToken::Absent;
@@ -71,6 +93,68 @@ fn parse_native_session_token(var: &str) -> NativeToken {
         return NativeToken::Malformed;
     }
     NativeToken::Valid(trimmed.to_string())
+}
+
+fn parse_native_session_token(var: &str) -> NativeToken {
+    let Ok(raw) = std::env::var(var) else {
+        return NativeToken::Absent;
+    };
+    parse_strict_session_str(&raw)
+}
+
+fn parse_payload_field(opt: Option<&Value>) -> PayloadField {
+    match opt {
+        None => PayloadField::Absent,
+        Some(Value::Null) => PayloadField::ExplicitEmpty,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                PayloadField::ExplicitEmpty
+            } else {
+                match parse_strict_session_str(trimmed) {
+                    NativeToken::Valid(v) => PayloadField::Valid(v),
+                    NativeToken::Absent => PayloadField::ExplicitEmpty,
+                    NativeToken::Malformed => PayloadField::Malformed,
+                }
+            }
+        }
+        Some(_) => PayloadField::Malformed,
+    }
+}
+
+fn parse_hook_payload_session(payload: &Value) -> PayloadSession {
+    let Some(map) = payload.as_object() else {
+        return PayloadSession::Malformed("invalid:hook_payload");
+    };
+    let conv = parse_payload_field(map.get("conversationId"));
+    let sess = parse_payload_field(map.get("session_id"));
+    match (conv, sess) {
+        (PayloadField::Malformed, _) | (_, PayloadField::Malformed) => {
+            PayloadSession::Malformed("invalid:hook_payload_session")
+        }
+        (PayloadField::Valid(c), PayloadField::Valid(s)) if c != s => {
+            PayloadSession::Conflict("conflict:payload")
+        }
+        (PayloadField::Valid(c), _) => PayloadSession::Valid(c),
+        (_, PayloadField::Valid(s)) => PayloadSession::Valid(s),
+        (PayloadField::ExplicitEmpty, _) | (_, PayloadField::ExplicitEmpty) => {
+            PayloadSession::ExplicitEmptyOrDefault
+        }
+        (PayloadField::Absent, PayloadField::Absent) => PayloadSession::Absent,
+    }
+}
+
+fn platform_has_native_shell_session(platform: Platform) -> bool {
+    matches!(
+        platform,
+        Platform::Codex | Platform::Antigravity | Platform::Devin
+    )
+}
+
+fn native_session_env_platform_conflict(target: Platform) -> bool {
+    (target != Platform::Codex && env_nonempty("CODEX_THREAD_ID"))
+        || (target != Platform::Antigravity && env_nonempty("ANTIGRAVITY_CONVERSATION_ID"))
+        || (target != Platform::Devin && env_nonempty("DEVIN_SESSION_ID"))
 }
 
 /// Detect active host platform while avoiding stale inherited `CLAUDECODE` shadowing Codex/Devin/Antigravity.
@@ -189,87 +273,134 @@ pub fn resolve_session_identity_with_mode(
                 || map.contains_key("conversationId")
                 || map.contains_key("workspacePaths")
         });
-    let has_explicit_or_env_platform =
-        explicit_platform.and_then(|s| (!s.trim().is_empty()).then_some(())).is_some()
-            || env_nonempty("JEV_PLATFORM");
+    let is_std_hook_payload = payload.and_then(|v| v.as_object()).is_some_and(|map| {
+        !is_agy_payload && (map.contains_key("hook_event_name") || map.contains_key("session_id"))
+    });
 
-    let platform = if explicit_platform.is_some() {
-        detect_active_platform(explicit_platform)
+    let mut session_id: Option<String> = None;
+    let mut session_source = "none".to_string();
+    let mut identity_conflict = false;
+    let mut platform_from_explicit = false;
+    let mut platform_from_env = false;
+
+    let explicit_platform_raw = explicit_platform.map(str::trim).filter(|s| !s.is_empty());
+    let env_platform_raw = std::env::var("JEV_PLATFORM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let platform = if let Some(raw) = explicit_platform_raw {
+        platform_from_explicit = true;
+        if let Some(p) = parse_strict_platform_token(raw) {
+            p
+        } else {
+            identity_conflict = true;
+            session_source = "invalid:explicit_platform".to_string();
+            Platform::Cli
+        }
+    } else if let Some(ref env_raw) = env_platform_raw {
+        platform_from_env = true;
+        if let Some(p) = parse_strict_platform_token(env_raw) {
+            p
+        } else {
+            identity_conflict = true;
+            session_source = "invalid:env_jev_platform".to_string();
+            Platform::Cli
+        }
     } else if is_agy_payload {
         Platform::Antigravity
     } else {
         detect_active_platform(None)
     };
 
-    let mut session_id: Option<String> = None;
-    let mut session_source = "none".to_string();
-    let mut identity_conflict = false;
+    if !identity_conflict && (platform_from_explicit || platform_from_env) {
+        if (is_agy_payload && platform != Platform::Antigravity)
+            || (is_std_hook_payload && platform == Platform::Antigravity)
+        {
+            identity_conflict = true;
+            session_source = "conflict:platform_vs_payload_schema".to_string();
+        }
+    }
 
-    if !has_explicit_or_env_platform && !is_agy_payload && has_nested_host_conflict() {
+    if !identity_conflict
+        && !(platform_from_explicit || platform_from_env)
+        && !is_agy_payload
+        && has_nested_host_conflict()
+    {
         identity_conflict = true;
         session_source = "conflict:nested_host_env".to_string();
-    } else {
+    }
+
+    if !identity_conflict
+        && mode == ResolveMode::Cli
+        && !platform_from_explicit
+        && platform_from_env
+        && explicit_session.is_none()
+        && native_session_env_platform_conflict(platform)
+    {
+        identity_conflict = true;
+        session_source = "conflict:env_platform_vs_native_host".to_string();
+    }
+
+    if !identity_conflict {
         match mode {
             ResolveMode::HookPayload => {
                 if let Some(exp_raw) = explicit_session {
-                    if let Some(cand) = clean_scope_token(Some(exp_raw)) {
-                        let payload_cand = payload.and_then(|v| v.as_object()).and_then(|map| {
-                            clean_scope_token(map.get("conversationId").and_then(|v| v.as_str()))
-                                .or_else(|| {
-                                    clean_scope_token(map.get("session_id").and_then(|v| v.as_str()))
-                                })
-                        });
-                        if let Some(ps) = payload_cand {
-                            if ps != cand {
-                                identity_conflict = true;
-                                session_source = "conflict:explicit_vs_payload".to_string();
+                    match parse_strict_session_str(exp_raw) {
+                        NativeToken::Valid(cand) => {
+                            if let Some(p_val) = payload {
+                                match parse_hook_payload_session(p_val) {
+                                    PayloadSession::Conflict(src) | PayloadSession::Malformed(src) => {
+                                        identity_conflict = true;
+                                        session_source = src.to_string();
+                                    }
+                                    PayloadSession::Valid(ps) if ps != cand => {
+                                        identity_conflict = true;
+                                        session_source = "conflict:explicit_vs_payload".to_string();
+                                    }
+                                    PayloadSession::Valid(_)
+                                    | PayloadSession::Absent
+                                    | PayloadSession::ExplicitEmptyOrDefault => {
+                                        session_id = Some(cand);
+                                        session_source = "explicit".to_string();
+                                    }
+                                }
                             } else {
                                 session_id = Some(cand);
                                 session_source = "explicit".to_string();
                             }
-                        } else {
-                            session_id = Some(cand);
-                            session_source = "explicit".to_string();
                         }
-                    } else {
-                        identity_conflict = true;
-                        session_source = "invalid:explicit_session".to_string();
-                    }
-                } else if let Some(Value::Object(map)) = payload {
-                    let conv_raw = map.get("conversationId").and_then(|v| v.as_str());
-                    let sess_raw = map.get("session_id").and_then(|v| v.as_str());
-                    let conv_clean = clean_scope_token(conv_raw);
-                    let sess_clean = clean_scope_token(sess_raw);
-                    match (conv_clean, sess_clean) {
-                        (Some(c), Some(s)) if c != s => {
+                        NativeToken::Absent | NativeToken::Malformed => {
                             identity_conflict = true;
-                            session_source = "conflict:payload".to_string();
+                            session_source = "invalid:explicit_session".to_string();
                         }
-                        (Some(c), _) => {
-                            session_id = Some(c);
-                            session_source = "hook_payload".to_string();
-                        }
-                        (None, Some(s)) => {
+                    }
+                } else if let Some(p_val) = payload {
+                    match parse_hook_payload_session(p_val) {
+                        PayloadSession::Valid(s) => {
                             session_id = Some(s);
                             session_source = "hook_payload".to_string();
                         }
-                        (None, None) => {
-                            if map.contains_key("conversationId") || map.contains_key("session_id") {
-                                // Explicit empty / "default" / null key in hook payload must fail closed cleanly.
-                                session_id = None;
-                                session_source = "none".to_string();
-                            } else {
-                                match native_env_session_for_platform(platform) {
-                                    NativeEnvSession::Valid(ns, src) => {
-                                        session_id = Some(ns);
-                                        session_source = src.to_string();
-                                    }
-                                    NativeEnvSession::Malformed(src) => {
-                                        identity_conflict = true;
-                                        session_source = src.to_string();
-                                    }
-                                    NativeEnvSession::Absent => {}
+                        PayloadSession::Conflict(src) | PayloadSession::Malformed(src) => {
+                            identity_conflict = true;
+                            session_source = src.to_string();
+                        }
+                        PayloadSession::ExplicitEmptyOrDefault => {
+                            // Explicit empty / "default" / null key in hook payload must fail closed cleanly.
+                            session_id = None;
+                            session_source = "none".to_string();
+                        }
+                        PayloadSession::Absent => {
+                            match native_env_session_for_platform(platform) {
+                                NativeEnvSession::Valid(ns, src) => {
+                                    session_id = Some(ns);
+                                    session_source = src.to_string();
                                 }
+                                NativeEnvSession::Malformed(src) => {
+                                    identity_conflict = true;
+                                    session_source = src.to_string();
+                                }
+                                NativeEnvSession::Absent => {}
                             }
                         }
                     }
@@ -289,57 +420,72 @@ pub fn resolve_session_identity_with_mode(
             }
             ResolveMode::Cli => {
                 if let Some(exp_raw) = explicit_session {
-                    if let Some(cand) = clean_scope_token(Some(exp_raw)) {
-                        session_id = Some(cand);
-                        session_source = "explicit".to_string();
-                    } else {
-                        identity_conflict = true;
-                        session_source = "invalid:explicit_session".to_string();
+                    match parse_strict_session_str(exp_raw) {
+                        NativeToken::Valid(cand) => {
+                            session_id = Some(cand);
+                            session_source = "explicit".to_string();
+                        }
+                        NativeToken::Absent | NativeToken::Malformed => {
+                            identity_conflict = true;
+                            session_source = "invalid:explicit_session".to_string();
+                        }
                     }
                 } else if env_nonempty("JEV_SESSION_ID") {
-                    if let Some(jev_sid) = env_clean("JEV_SESSION_ID") {
-                        match native_env_session_for_platform(platform) {
-                            NativeEnvSession::Valid(nat_sid, src) if nat_sid == jev_sid => {
-                                session_id = Some(nat_sid);
-                                session_source = src.to_string();
-                            }
-                            NativeEnvSession::Valid(_, _) => {
-                                identity_conflict = true;
-                                session_source = "conflict:jev_env_vs_native".to_string();
-                            }
-                            NativeEnvSession::Malformed(src) => {
-                                identity_conflict = true;
-                                session_source = src.to_string();
-                            }
-                            NativeEnvSession::Absent => {
-                                session_id = Some(jev_sid);
-                                session_source = "env:JEV_SESSION_ID".to_string();
+                    match parse_native_session_token("JEV_SESSION_ID") {
+                        NativeToken::Valid(jev_sid) => {
+                            match native_env_session_for_platform(platform) {
+                                NativeEnvSession::Valid(nat_sid, src) if nat_sid == jev_sid => {
+                                    session_id = Some(nat_sid);
+                                    session_source = src.to_string();
+                                }
+                                NativeEnvSession::Valid(_, _) => {
+                                    identity_conflict = true;
+                                    session_source = "conflict:jev_env_vs_native".to_string();
+                                }
+                                NativeEnvSession::Malformed(src) => {
+                                    identity_conflict = true;
+                                    session_source = src.to_string();
+                                }
+                                NativeEnvSession::Absent => {
+                                    if platform_has_native_shell_session(platform) {
+                                        identity_conflict = true;
+                                        session_source =
+                                            "conflict:stale_jev_env_without_native".to_string();
+                                    } else {
+                                        session_id = Some(jev_sid);
+                                        session_source = "env:JEV_SESSION_ID".to_string();
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        identity_conflict = true;
-                        session_source = "invalid:env_jev_session_id".to_string();
+                        NativeToken::Absent | NativeToken::Malformed => {
+                            identity_conflict = true;
+                            session_source = "invalid:env_jev_session_id".to_string();
+                        }
                     }
-                } else if let Some(Value::Object(map)) = payload {
-                    let raw_payload_sid = map
-                        .get("conversationId")
-                        .or_else(|| map.get("session_id"))
-                        .and_then(|v| v.as_str());
-                    if let Some(cand) = clean_scope_token(raw_payload_sid) {
-                        match native_env_session_for_platform(platform) {
-                            NativeEnvSession::Valid(nat_sid, _) if nat_sid != cand => {
-                                identity_conflict = true;
-                                session_source = "conflict:payload_vs_native".to_string();
-                            }
-                            NativeEnvSession::Malformed(src) => {
-                                identity_conflict = true;
-                                session_source = src.to_string();
-                            }
-                            _ => {
-                                session_id = Some(cand);
-                                session_source = "hook_payload".to_string();
+                } else if let Some(p_val) = payload {
+                    match parse_hook_payload_session(p_val) {
+                        PayloadSession::Valid(cand) => {
+                            match native_env_session_for_platform(platform) {
+                                NativeEnvSession::Valid(nat_sid, _) if nat_sid != cand => {
+                                    identity_conflict = true;
+                                    session_source = "conflict:payload_vs_native".to_string();
+                                }
+                                NativeEnvSession::Malformed(src) => {
+                                    identity_conflict = true;
+                                    session_source = src.to_string();
+                                }
+                                _ => {
+                                    session_id = Some(cand);
+                                    session_source = "hook_payload".to_string();
+                                }
                             }
                         }
+                        PayloadSession::Conflict(src) | PayloadSession::Malformed(src) => {
+                            identity_conflict = true;
+                            session_source = src.to_string();
+                        }
+                        PayloadSession::ExplicitEmptyOrDefault | PayloadSession::Absent => {}
                     }
                 }
 

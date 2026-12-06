@@ -21,6 +21,12 @@ pub struct AdaptiveMeterState {
     pub baseline_transcript_bytes: u64,
     #[serde(default)]
     pub baseline_initialized: bool,
+    #[serde(default)]
+    pub transcript_generation: u64,
+    #[serde(default)]
+    pub compact_pending_completion_epoch: Option<i64>,
+    #[serde(default)]
+    pub post_compact_activity_observed: bool,
     pub last_seen_transcript_bytes: u64,
     pub handled_checkpoints: Vec<String>,
     pub provider_usage_tokens: Option<i64>,

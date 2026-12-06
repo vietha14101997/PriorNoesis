@@ -9,8 +9,8 @@ use jev_anchor::store::{
     PersistOptions, StoredCapsuleRecord,
 };
 use jev_anchor::transcript::{
-    observe_live_transcript, scan_antigravity_transcript, transcript_delta_bytes,
-    transcript_delta_tokens_checked, TranscriptObservation, TranscriptParserKind,
+    evaluate_generic_transcript_measurement, observe_live_transcript, scan_antigravity_transcript,
+    TranscriptAvailability, TranscriptMeasurementState, TranscriptObservation, TranscriptParserKind,
 };
 use jev_anchor::{AnchorError, MAX_EVICTED_ITEM_CHARS, SOFT_BLOAT_TOKEN_BUDGET};
 use jev_core::git::{git_snapshot, GitSnapshot};
@@ -1019,47 +1019,85 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     ident.session_id.as_deref(),
                 )
             };
-            let (compact_mode, metric_source, provider_usage, growth_bytes, t_toks) =
-                match t_obs.parser {
-                    TranscriptParserKind::AntigravityJsonl => {
-                        let tp = t_obs.path.as_deref().unwrap_or("");
-                        let sc = scan_antigravity_transcript(Path::new(tp), &mut meter);
-                        let toks = ((sc.post_compact_growth_bytes as f64) / 4.0).round() as i64;
+            let (
+                compact_mode,
+                metric_source,
+                transcript_availability,
+                measurement_state,
+                provider_usage,
+                growth_bytes,
+                t_toks,
+            ) = match t_obs.parser {
+                TranscriptParserKind::AntigravityJsonl => {
+                    let tp = t_obs.path.as_deref().unwrap_or("");
+                    let sc = scan_antigravity_transcript(Path::new(tp), &mut meter);
+                    if sc.availability != TranscriptAvailability::ContentReadable {
                         (
                             sc.compact_detection_mode,
                             sc.metric_source,
+                            sc.availability.as_str(),
+                            TranscriptMeasurementState::Unavailable.as_str(),
+                            meter.provider_usage_tokens,
+                            0,
+                            0,
+                        )
+                    } else {
+                        let toks = ((sc.post_compact_growth_bytes as f64) / 4.0).round() as i64;
+                        let m_state = if sc.post_compact_growth_bytes == 0 {
+                            TranscriptMeasurementState::KnownZeroGrowth
+                        } else {
+                            TranscriptMeasurementState::EstimatedNonzeroGrowth {
+                                growth_bytes: sc.post_compact_growth_bytes,
+                                est_tokens: toks,
+                            }
+                        };
+                        (
+                            sc.compact_detection_mode,
+                            sc.metric_source,
+                            sc.availability.as_str(),
+                            m_state.as_str(),
                             sc.provider_usage_tokens,
                             sc.post_compact_growth_bytes,
                             toks,
                         )
                     }
-                    TranscriptParserKind::GenericAppendOnlyBytes => {
-                        let tp = t_obs.path.as_deref();
-                        let growth =
-                            transcript_delta_bytes(&meter, tp, t_obs.inode, t_obs.bytes);
-                        let toks =
-                            transcript_delta_tokens_checked(&meter, tp, t_obs.inode, t_obs.bytes);
-                        let cmode = if meter.lifecycle_tracked {
-                            "lifecycle_hooks"
-                        } else {
-                            "heuristic"
-                        };
-                        (
-                            cmode,
-                            "transcript_byte_estimate",
-                            meter.provider_usage_tokens,
-                            growth,
-                            toks,
-                        )
-                    }
-                    TranscriptParserKind::Unavailable => (
-                        "unavailable",
-                        "unavailable",
+                }
+                TranscriptParserKind::GenericAppendOnlyBytes => {
+                    let (m_state, growth, toks) =
+                        evaluate_generic_transcript_measurement(&meter, &t_obs);
+                    let cmode = if meter.lifecycle_tracked {
+                        "lifecycle_hooks"
+                    } else {
+                        "heuristic"
+                    };
+                    let msrc = match m_state {
+                        TranscriptMeasurementState::BaselineUnknown => "baseline_unknown",
+                        TranscriptMeasurementState::Unavailable => "unavailable",
+                        TranscriptMeasurementState::KnownZeroGrowth
+                        | TranscriptMeasurementState::EstimatedNonzeroGrowth { .. } => {
+                            "transcript_byte_estimate"
+                        }
+                    };
+                    (
+                        cmode,
+                        msrc,
+                        t_obs.availability.as_str(),
+                        m_state.as_str(),
                         meter.provider_usage_tokens,
-                        0,
-                        0,
-                    ),
-                };
+                        growth,
+                        toks,
+                    )
+                }
+                TranscriptParserKind::Unavailable => (
+                    "unavailable",
+                    "unavailable",
+                    t_obs.availability.as_str(),
+                    TranscriptMeasurementState::Unavailable.as_str(),
+                    meter.provider_usage_tokens,
+                    0,
+                    0,
+                ),
+            };
 
             let acc = meter.accumulated_tool_tokens.max(t_toks);
             let state_db_available = lookup_outcome != "UNAVAILABLE_OR_UNREADABLE";
@@ -1108,6 +1146,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 "anchor_age_min": age_min,
                 "compact_detection_mode": compact_mode,
                 "metric_source": metric_source,
+                "transcript_availability": transcript_availability,
+                "measurement_state": measurement_state,
                 "provider_usage_tokens": provider_usage,
                 "post_compact_transcript_growth_bytes": growth_bytes,
                 "post_compact_transcript_growth_est_tokens": t_toks,

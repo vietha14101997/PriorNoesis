@@ -13,8 +13,8 @@ use jev_anchor::store::{
     update_meter_atomic, update_shadow_observations_atomic, AnchorLookupResult,
 };
 use jev_anchor::transcript::{
-    anchor_meter_to_observation, measure_transcript_for_meter, observe_live_transcript,
-    TranscriptObservation, TranscriptParserKind,
+    anchor_meter_to_observation, measure_transcript_for_meter_detailed, observe_live_transcript,
+    TranscriptMeasureReport, TranscriptObservation, TranscriptParserKind,
 };
 use jev_anchor::{NUDGE_COOLDOWN_SECONDS, SINGLE_TOOL_FLOOD_TOKENS};
 use jev_core::git::{find_nearest_git_root, git_snapshot};
@@ -102,6 +102,7 @@ pub struct ShadowCommitOp {
 pub enum MeterCommitOp {
     ResetAfterInject {
         expected_compact_epoch: i64,
+        expected_transcript_generation: u64,
         expected_accumulated_tokens: i64,
         expected_tool_calls: i64,
         transcript_path: Option<String>,
@@ -112,6 +113,7 @@ pub enum MeterCommitOp {
     },
     ApplyPreNudge {
         expected_compact_epoch: i64,
+        expected_transcript_generation: u64,
         transcript_path: Option<String>,
         last_transcript_nudge_tokens: i64,
         last_nudge_tokens: i64,
@@ -165,7 +167,22 @@ pub fn dispatch_hook_to_writer<W: Write>(
     resolver: &dyn AnchorResolver,
     writer: &mut W,
 ) -> HookEmitOutcome {
-    let prepared = prepare_hook_response_with_resolver(raw_stdin, storage, resolver);
+    dispatch_hook_to_writer_with_platform(raw_stdin, storage, resolver, None, writer)
+}
+
+pub fn dispatch_hook_to_writer_with_platform<W: Write>(
+    raw_stdin: &str,
+    storage: &StorageManager,
+    resolver: &dyn AnchorResolver,
+    explicit_platform: Option<&str>,
+    writer: &mut W,
+) -> HookEmitOutcome {
+    let prepared = prepare_hook_response_with_platform(
+        raw_stdin,
+        storage,
+        resolver,
+        explicit_platform,
+    );
     if let Err(e) = writeln!(writer, "{}", prepared.stdout_json) {
         return HookEmitOutcome::WriteFailed(e.to_string());
     }
@@ -341,13 +358,39 @@ fn peek_agy_pending(
     out
 }
 
-fn resolve_workspace_root_from_hint(hint: Option<&str>) -> PathBuf {
+fn resolve_workspace_root_from_hint_for_platform(
+    hint: Option<&str>,
+    explicit_platform: Option<&str>,
+) -> PathBuf {
+    let host_env_dir = match explicit_platform.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("devin") => std::env::var("DEVIN_PROJECT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Some("claude") => std::env::var("CLAUDE_PROJECT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Some("codex") => std::env::var("CODEX_PROJECT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty()),
+        Some("antigravity") | Some("cli") => None,
+        _ => std::env::var("DEVIN_PROJECT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CLAUDE_PROJECT_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("CODEX_PROJECT_DIR")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            }),
+    };
     let raw = hint
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("DEVIN_PROJECT_DIR").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| std::env::var("CLAUDE_PROJECT_DIR").ok().filter(|s| !s.trim().is_empty()))
-        .or_else(|| std::env::var("CODEX_PROJECT_DIR").ok().filter(|s| !s.trim().is_empty()))
+        .or(host_env_dir)
         .unwrap_or_else(|| ".".to_string());
     let p = jev_core::paths::expand_tilde(&raw);
     let mut canon = std::fs::canonicalize(&p).unwrap_or(p);
@@ -361,13 +404,22 @@ fn resolve_workspace_root_from_hint(hint: Option<&str>) -> PathBuf {
 
 pub fn prepare_hook_response(raw_stdin: &str, storage: &StorageManager) -> HookPreparedOutput {
     let resolver = LegacyV1Resolver::new();
-    prepare_hook_response_with_resolver(raw_stdin, storage, &resolver)
+    prepare_hook_response_with_platform(raw_stdin, storage, &resolver, None)
 }
 
 pub fn prepare_hook_response_with_resolver(
     raw_stdin: &str,
     storage: &StorageManager,
     resolver: &dyn AnchorResolver,
+) -> HookPreparedOutput {
+    prepare_hook_response_with_platform(raw_stdin, storage, resolver, None)
+}
+
+pub fn prepare_hook_response_with_platform(
+    raw_stdin: &str,
+    storage: &StorageManager,
+    resolver: &dyn AnchorResolver,
+    explicit_platform: Option<&str>,
 ) -> HookPreparedOutput {
     if raw_stdin.trim().is_empty() {
         return HookPreparedOutput {
@@ -388,7 +440,11 @@ pub fn prepare_hook_response_with_resolver(
         };
     }
 
-    let host = detect_hook_host(&payload);
+    let host = match explicit_platform.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("antigravity") => HookHost::Antigravity,
+        Some("claude" | "codex" | "devin" | "cli") => HookHost::StandardHook,
+        _ => detect_hook_host(&payload),
+    };
     let event_name = payload
         .get("hookEventName")
         .or_else(|| payload.get("hook_event_name"))
@@ -407,12 +463,12 @@ pub fn prepare_hook_response_with_resolver(
                 .and_then(|a| a.first())
                 .and_then(|v| v.as_str())
         });
-    let root = resolve_workspace_root_from_hint(ws_hint);
+    let root = resolve_workspace_root_from_hint_for_platform(ws_hint, explicit_platform);
     let ident = resolve_session_identity_with_mode(
         None,
         None,
         None,
-        None,
+        explicit_platform,
         Some(&payload),
         Some(&root),
         ResolveMode::HookPayload,
@@ -524,57 +580,91 @@ pub fn prepare_hook_response_with_resolver(
         if let (Some(ref sid), Some(ref sc), Some(ref sk)) =
             (&anchor_session_id, &session_scope, &scope_key)
         {
-            let dedup_win = if norm_type == NormalizedEventType::CompactAfter {
-                5.0
-            } else {
-                0.0
-            };
             let meter_res = update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
                 m.lifecycle_tracked = true;
-                let ep = m.bump_compact_epoch(now, dedup_win);
-                m.reset_epoch_counters();
-                m.provider_usage_tokens = None;
-                anchor_meter_to_observation(m, &t_obs);
-                ep
+                if norm_type == NormalizedEventType::CompactBefore {
+                    let ep = m.bump_compact_epoch(now, 0.0);
+                    m.reset_epoch_counters();
+                    m.provider_usage_tokens = None;
+                    m.compact_pending_completion_epoch = Some(ep);
+                    m.post_compact_activity_observed = false;
+                    anchor_meter_to_observation(m, &t_obs);
+                    (ep, true)
+                } else {
+                    let prev_ep = m.compact_epoch;
+                    let ep = m.bump_compact_epoch(now, 5.0);
+                    if ep > prev_ep {
+                        m.reset_epoch_counters();
+                        m.provider_usage_tokens = None;
+                        m.compact_pending_completion_epoch = None;
+                        m.post_compact_activity_observed = false;
+                        anchor_meter_to_observation(m, &t_obs);
+                        (ep, true)
+                    } else if m.compact_pending_completion_epoch == Some(ep)
+                        && !m.post_compact_activity_observed
+                    {
+                        // Legitimate completion of an immediately preceding PreCompact without resetting new activity
+                        m.compact_pending_completion_epoch = None;
+                        m.provider_usage_tokens = None;
+                        anchor_meter_to_observation(m, &t_obs);
+                        (ep, true)
+                    } else {
+                        // Duplicate/delayed CompactAfter within same epoch must NOT erase genuine growth or re-anchor baseline.
+                        if m.compact_pending_completion_epoch == Some(ep) {
+                            m.compact_pending_completion_epoch = None;
+                        }
+                        (ep, false)
+                    }
+                }
             });
-            let new_epoch = meter_res.map(|(ep, _)| ep).unwrap_or(0);
-            if let Some(ref lk) = lookup {
-                match lk {
-                    AnchorLookupResult::FoundEligible { ref record, .. } => {
-                        if let Ok(ref sdb) = state_db_res {
-                            let _ = mark_capsule_needs_reinject(
-                                sdb,
-                                &record.scope_key,
-                                record.revision,
-                                &record.save_nonce,
-                                new_epoch,
-                            );
+            let (new_epoch, should_rearm_reinject) = meter_res.map(|(v, _)| v).unwrap_or((0, false));
+            if should_rearm_reinject {
+                if let Some(ref lk) = lookup {
+                    match lk {
+                        AnchorLookupResult::FoundEligible { ref record, .. } => {
+                            if let Ok(ref sdb) = state_db_res {
+                                let _ = mark_capsule_needs_reinject(
+                                    sdb,
+                                    &record.scope_key,
+                                    record.revision,
+                                    &record.save_nonce,
+                                    new_epoch,
+                                );
+                            }
                         }
-                    }
-                    AnchorLookupResult::ConfirmedAbsent => {
-                        if shadow_state
-                            .as_ref()
-                            .is_some_and(|sh| has_shadow_state_for_scope(sh, Some(&snap), sc))
-                        {
-                            let _ = mark_shadow_needs_reinject_atomic(&mut cache_db, sk, new_epoch);
+                        AnchorLookupResult::ConfirmedAbsent => {
+                            if shadow_state
+                                .as_ref()
+                                .is_some_and(|sh| has_shadow_state_for_scope(sh, Some(&snap), sc))
+                            {
+                                let _ = mark_shadow_needs_reinject_atomic(
+                                    &mut cache_db,
+                                    sk,
+                                    new_epoch,
+                                );
+                            }
                         }
-                    }
-                    AnchorLookupResult::Ineligible {
-                        expired_record: Some(ref exp),
-                        ..
-                    } => {
-                        if shadow_state.as_ref().is_some_and(|sh| {
-                            sh.shadow_updated_at > exp.saved_at
-                                && has_shadow_state_for_scope(sh, Some(&snap), sc)
-                        }) {
-                            let _ = mark_shadow_needs_reinject_atomic(&mut cache_db, sk, new_epoch);
+                        AnchorLookupResult::Ineligible {
+                            expired_record: Some(ref exp),
+                            ..
+                        } => {
+                            if shadow_state.as_ref().is_some_and(|sh| {
+                                sh.shadow_updated_at > exp.saved_at
+                                    && has_shadow_state_for_scope(sh, Some(&snap), sc)
+                            }) {
+                                let _ = mark_shadow_needs_reinject_atomic(
+                                    &mut cache_db,
+                                    sk,
+                                    new_epoch,
+                                );
+                            }
                         }
+                        AnchorLookupResult::UnavailableOrUnreadable { .. }
+                        | AnchorLookupResult::Ambiguous { .. }
+                        | AnchorLookupResult::Ineligible {
+                            expired_record: None, ..
+                        } => {}
                     }
-                    AnchorLookupResult::UnavailableOrUnreadable { .. }
-                    | AnchorLookupResult::Ambiguous { .. }
-                    | AnchorLookupResult::Ineligible {
-                        expired_record: None, ..
-                    } => {}
                 }
             }
         }
@@ -632,22 +722,33 @@ pub fn prepare_hook_response_with_resolver(
                 }
             }
 
-            let ((new_compact_event, shrunk_after_compact, t_toks), meter) =
-                update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
-                    if t_obs.parser != TranscriptParserKind::Unavailable
-                        || m.transcript_path.is_some()
-                        || host == HookHost::StandardHook
-                    {
-                        m.lifecycle_tracked = true;
-                    }
-                    let (nce, shrunk, _growth_bytes, toks) = measure_transcript_for_meter(m, &t_obs);
-                    if nce || shrunk {
-                        m.bump_compact_epoch(now, 5.0);
+            let (
+                (new_compact_event, shrunk_after_compact, t_toks, transcript_usable),
+                meter,
+            ) = update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
+                if t_obs.parser != TranscriptParserKind::Unavailable
+                    || m.transcript_path.is_some()
+                    || host == HookHost::StandardHook
+                {
+                    m.lifecycle_tracked = true;
+                }
+                let rep: TranscriptMeasureReport = measure_transcript_for_meter_detailed(m, &t_obs);
+                let nce = rep.new_compact_detected;
+                let shrunk = rep.shrunk_after_compact;
+                if nce || shrunk {
+                    let prev_ep = m.compact_epoch;
+                    let ep = m.bump_compact_epoch(now, 5.0);
+                    if ep > prev_ep || shrunk {
                         m.reset_epoch_counters();
+                        m.compact_pending_completion_epoch = None;
+                        m.post_compact_activity_observed = false;
                     }
-                    (nce, shrunk, toks)
-                })
-                .unwrap_or_else(|_| ((false, false, 0), Default::default()));
+                } else if rep.growth_bytes > 0 {
+                    m.post_compact_activity_observed = true;
+                }
+                (nce, shrunk, rep.est_tokens, rep.measurement_usable)
+            })
+            .unwrap_or_else(|_| ((false, false, 0, false), Default::default()));
 
             cur_compact_epoch = Some(meter.compact_epoch);
             let mut injected_capsule = false;
@@ -709,6 +810,7 @@ pub fn prepare_hook_response_with_resolver(
                         }
                         meter_commit = Some(MeterCommitOp::ResetAfterInject {
                             expected_compact_epoch: meter.compact_epoch,
+                            expected_transcript_generation: meter.transcript_generation,
                             expected_accumulated_tokens: meter.accumulated_tool_tokens,
                             expected_tool_calls: meter.tool_calls,
                             transcript_path: t_obs.path.clone(),
@@ -792,6 +894,7 @@ pub fn prepare_hook_response_with_resolver(
                     });
                     meter_commit = Some(MeterCommitOp::ResetAfterInject {
                         expected_compact_epoch: meter.compact_epoch,
+                        expected_transcript_generation: meter.transcript_generation,
                         expected_accumulated_tokens: meter.accumulated_tool_tokens,
                         expected_tool_calls: meter.tool_calls,
                         transcript_path: t_obs.path.clone(),
@@ -823,7 +926,7 @@ pub fn prepare_hook_response_with_resolver(
                 match evaluate_pre_invocation_nudge(
                     &mut meter_preview,
                     t_toks,
-                    t_obs.parser != TranscriptParserKind::Unavailable,
+                    transcript_usable,
                     now,
                 )
                 {
@@ -855,6 +958,7 @@ pub fn prepare_hook_response_with_resolver(
                         });
                         meter_commit = Some(MeterCommitOp::ApplyPreNudge {
                             expected_compact_epoch: meter.compact_epoch,
+                            expected_transcript_generation: meter.transcript_generation,
                             transcript_path: t_obs.path.clone(),
                             last_transcript_nudge_tokens: meter_preview.last_transcript_nudge_tokens,
                             last_nudge_tokens: meter_preview.last_nudge_tokens,
@@ -879,6 +983,7 @@ pub fn prepare_hook_response_with_resolver(
                         });
                         meter_commit = Some(MeterCommitOp::ApplyPreNudge {
                             expected_compact_epoch: meter.compact_epoch,
+                            expected_transcript_generation: meter.transcript_generation,
                             transcript_path: t_obs.path.clone(),
                             last_transcript_nudge_tokens: meter_preview.last_transcript_nudge_tokens,
                             last_nudge_tokens: meter_preview.last_nudge_tokens,
@@ -981,6 +1086,7 @@ pub fn prepare_hook_response_with_resolver(
             ) = update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
                 m.accumulated_tool_tokens += est_toks;
                 m.tool_calls += 1;
+                m.post_compact_activity_observed = true;
                 let acc_now = m.accumulated_tool_tokens;
                 let fw = matches!(
                     low_tool.as_str(),
@@ -1296,6 +1402,7 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
                     match mc {
                         MeterCommitOp::ResetAfterInject {
                             expected_compact_epoch,
+                            expected_transcript_generation,
                             expected_accumulated_tokens,
                             expected_tool_calls,
                             transcript_path,
@@ -1304,42 +1411,53 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
                             transcript_read_offset,
                             is_antigravity_jsonl,
                         } if meter.compact_epoch == *expected_compact_epoch => {
-                            if let Some(ref tp) = transcript_path {
-                                let path_changed = meter.transcript_path.as_deref() != Some(tp.as_str());
-                                let ino_changed = meter.transcript_ino != 0
-                                    && *transcript_inode != 0
-                                    && meter.transcript_ino != *transcript_inode;
-                                if path_changed || ino_changed || !meter.baseline_initialized {
-                                    meter.transcript_path = Some(tp.clone());
-                                    meter.transcript_ino = *transcript_inode;
-                                    meter.baseline_transcript_bytes = *transcript_bytes;
-                                    meter.last_seen_transcript_bytes = *transcript_bytes;
-                                    meter.baseline_initialized = true;
-                                } else {
-                                    meter.baseline_transcript_bytes =
-                                        meter.baseline_transcript_bytes.max(*transcript_bytes);
-                                    meter.last_seen_transcript_bytes =
-                                        meter.last_seen_transcript_bytes.max(*transcript_bytes);
-                                    meter.baseline_initialized = true;
-                                    if meter.transcript_ino == 0 {
+                            let same_generation =
+                                meter.transcript_generation == *expected_transcript_generation;
+                            let same_or_unset_path =
+                                match (&meter.transcript_path, transcript_path) {
+                                    (Some(cur), Some(exp)) => cur == exp,
+                                    (Some(_), None) => false,
+                                    _ => true,
+                                };
+                            let same_or_unset_ino = meter.transcript_ino == 0
+                                || *transcript_inode == 0
+                                || meter.transcript_ino == *transcript_inode;
+                            if same_generation && same_or_unset_path && same_or_unset_ino {
+                                if let Some(ref tp) = transcript_path {
+                                    if !meter.baseline_initialized || meter.transcript_path.is_none() {
+                                        meter.transcript_path = Some(tp.clone());
                                         meter.transcript_ino = *transcript_inode;
+                                        meter.baseline_transcript_bytes = *transcript_bytes;
+                                        meter.last_seen_transcript_bytes = *transcript_bytes;
+                                        meter.baseline_initialized = true;
+                                    } else {
+                                        meter.baseline_transcript_bytes =
+                                            meter.baseline_transcript_bytes.max(*transcript_bytes);
+                                        meter.last_seen_transcript_bytes =
+                                            meter.last_seen_transcript_bytes.max(*transcript_bytes);
+                                        meter.baseline_initialized = true;
+                                        if meter.transcript_ino == 0 {
+                                            meter.transcript_ino = *transcript_inode;
+                                        }
                                     }
                                 }
+                                if *is_antigravity_jsonl {
+                                    meter.epoch_start_offset =
+                                        meter.epoch_start_offset.max(*transcript_read_offset);
+                                }
+                                let rem_acc = meter
+                                    .accumulated_tool_tokens
+                                    .saturating_sub(*expected_accumulated_tokens);
+                                let rem_calls =
+                                    meter.tool_calls.saturating_sub(*expected_tool_calls);
+                                meter.reset_epoch_counters();
+                                meter.accumulated_tool_tokens = rem_acc;
+                                meter.tool_calls = rem_calls;
                             }
-                            if *is_antigravity_jsonl {
-                                meter.epoch_start_offset =
-                                    meter.epoch_start_offset.max(*transcript_read_offset);
-                            }
-                            let rem_acc = meter
-                                .accumulated_tool_tokens
-                                .saturating_sub(*expected_accumulated_tokens);
-                            let rem_calls = meter.tool_calls.saturating_sub(*expected_tool_calls);
-                            meter.reset_epoch_counters();
-                            meter.accumulated_tool_tokens = rem_acc;
-                            meter.tool_calls = rem_calls;
                         }
                         MeterCommitOp::ApplyPreNudge {
                             expected_compact_epoch,
+                            expected_transcript_generation,
                             transcript_path,
                             last_transcript_nudge_tokens,
                             last_nudge_tokens,
@@ -1347,7 +1465,9 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
                             last_nudge_ts,
                             high_water_warned_at_tokens,
                             accumulated_tool_tokens,
-                        } if meter.compact_epoch == *expected_compact_epoch => {
+                        } if meter.compact_epoch == *expected_compact_epoch
+                            && meter.transcript_generation == *expected_transcript_generation =>
+                        {
                             if let Some(ref tp) = transcript_path {
                                 if meter.transcript_path.is_none() {
                                     meter.transcript_path = Some(tp.clone());

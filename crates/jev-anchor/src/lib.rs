@@ -32,10 +32,12 @@ pub use store::{
     StoredCapsuleRecord, UnreadableCapsuleEntry,
 };
 pub use transcript::{
-    anchor_meter_to_observation, detect_live_transcript_bytes, measure_transcript_for_meter,
-    observe_live_transcript, scan_antigravity_transcript, select_transcript_parser,
-    transcript_delta_bytes, transcript_delta_tokens, transcript_delta_tokens_checked,
-    TranscriptObservation, TranscriptParserKind, TranscriptScanResult,
+    anchor_meter_to_observation, detect_live_transcript_bytes,
+    evaluate_generic_transcript_measurement, measure_transcript_for_meter,
+    measure_transcript_for_meter_detailed, observe_live_transcript, scan_antigravity_transcript,
+    select_transcript_parser, transcript_delta_bytes, transcript_delta_tokens,
+    transcript_delta_tokens_checked, TranscriptAvailability, TranscriptMeasureReport,
+    TranscriptMeasurementState, TranscriptObservation, TranscriptParserKind, TranscriptScanResult,
 };
 
 use thiserror::Error;

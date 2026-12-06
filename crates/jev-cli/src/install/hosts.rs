@@ -26,6 +26,15 @@ impl HookFlavor {
         }
     }
 
+    pub fn platform_arg(self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::DevinGlobal | Self::DevinProjectV1 => "devin",
+        }
+    }
+
     pub fn events(self) -> &'static [&'static str] {
         match self {
             Self::Antigravity => &["SessionStart", "PreInvocation", "PostToolUse"],

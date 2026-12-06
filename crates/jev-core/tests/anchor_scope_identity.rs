@@ -344,3 +344,210 @@ fn malformed_native_and_nested_host_envs_fail_closed() {
 
     clear_session_env();
 }
+
+#[test]
+fn r1_four_resolver_edge_cases_fail_closed_without_breaking_explicit_handoff() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_session_env();
+
+    // 1. Explicit hook session MUST NOT mask conflicting dual payload keys (`conversationId` vs `session_id`)
+    let dual_conflict = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "conv-a",
+        "session_id": "sess-b",
+    });
+    let r1 = resolve_session_identity_with_mode(
+        Some("conv-a"),
+        None,
+        None,
+        None,
+        Some(&dual_conflict),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(r1.identity_conflict);
+    assert!(r1.session_id.is_none());
+    assert_eq!(r1.session_source, "conflict:payload");
+
+    // Explicit hook session also rejects non-string/malformed dual key alongside valid key
+    let dual_malformed = json!({
+        "hook_event_name": "SessionStart",
+        "conversationId": "../bad",
+        "session_id": "sess-ok",
+    });
+    let r1b = resolve_session_identity_with_mode(
+        Some("sess-ok"),
+        None,
+        None,
+        Some("codex"),
+        Some(&dual_malformed),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(r1b.identity_conflict);
+    assert!(r1b.session_id.is_none());
+
+    // 2. Invalid payload alongside valid ambient hints MUST fail closed (never fall back to CODEX_THREAD_ID or JEV_SESSION_ID)
+    std::env::set_var("CODEX_THREAD_ID", "codex-ambient-1");
+    std::env::set_var("JEV_SESSION_ID", "codex-ambient-1");
+    for bad_payload in [
+        json!({"hook_event_name": "SessionStart", "session_id": "../bad"}),
+        json!({"hook_event_name": "SessionStart", "session_id": "null"}),
+        json!({"hook_event_name": "SessionStart", "session_id": 12345}),
+        json!([1, 2, 3]),
+    ] {
+        let r2 = resolve_session_identity_with_mode(
+            None,
+            None,
+            None,
+            Some("codex"),
+            Some(&bad_payload),
+            None,
+            ResolveMode::HookPayload,
+        );
+        assert!(r2.identity_conflict, "expected conflict for {bad_payload}");
+        assert!(r2.session_id.is_none());
+    }
+    clear_session_env();
+
+    // 3. Platform inconsistent with invocation provenance vs ambient override resistance
+    // 3a. Invalid explicit or env platform fails closed
+    let r3_bad_exp = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("bogus-host"),
+        None,
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(r3_bad_exp.identity_conflict);
+    assert!(r3_bad_exp.session_id.is_none());
+    assert_eq!(r3_bad_exp.session_source, "invalid:explicit_platform");
+
+    std::env::set_var("JEV_PLATFORM", "not-a-host");
+    let r3_bad_env = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        ResolveMode::Cli,
+    );
+    assert!(r3_bad_env.identity_conflict);
+    assert_eq!(r3_bad_env.session_source, "invalid:env_jev_platform");
+    std::env::remove_var("JEV_PLATFORM");
+
+    // 3b. Generated hook `--platform codex` rejects Antigravity-schema payload
+    let agy_payload = json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "agy-conv-1",
+        "workspacePaths": ["/repo"],
+    });
+    let r3_schema_mismatch = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("codex"),
+        Some(&agy_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(r3_schema_mismatch.identity_conflict);
+    assert!(r3_schema_mismatch.session_id.is_none());
+    assert_eq!(
+        r3_schema_mismatch.session_source,
+        "conflict:platform_vs_payload_schema"
+    );
+
+    // 3c. Ambient JEV_PLATFORM=claude alongside active CODEX_THREAD_ID in automatic CLI fails closed
+    std::env::set_var("JEV_PLATFORM", "claude");
+    std::env::set_var("CODEX_THREAD_ID", "codex-live-1");
+    let r3_env_native =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(r3_env_native.identity_conflict);
+    assert!(r3_env_native.session_id.is_none());
+    assert_eq!(
+        r3_env_native.session_source,
+        "conflict:env_platform_vs_native_host"
+    );
+
+    // 3d. Generated hook `--platform codex` overrides stale ambient other-host hints
+    std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/claude_proj");
+    std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "agy-stale-9");
+    let codex_hook_payload = json!({
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "session_id": "codex-live-1",
+    });
+    let r3_override = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("codex"),
+        Some(&codex_hook_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(!r3_override.identity_conflict);
+    assert_eq!(r3_override.platform, Platform::Codex);
+    assert_eq!(r3_override.session_id.as_deref(), Some("codex-live-1"));
+    clear_session_env();
+
+    // 4. Stale JEV_SESSION_ID without valid native identity fails closed on native-session hosts,
+    //    while deliberate explicit `--session` & `--platform` handoff behavior remains available.
+    std::env::set_var("CODEX_SANDBOX", "seatbelt");
+    std::env::set_var("JEV_SESSION_ID", "stale-codex-sess");
+    let r4_stale =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(r4_stale.identity_conflict);
+    assert!(r4_stale.session_id.is_none());
+    assert_eq!(
+        r4_stale.session_source,
+        "conflict:stale_jev_env_without_native"
+    );
+
+    // Malformed JEV_SESSION_ID also fails closed on Cli/Claude
+    std::env::remove_var("CODEX_SANDBOX");
+    std::env::set_var("JEV_SESSION_ID", "../escape");
+    let r4_bad =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(r4_bad.identity_conflict);
+    assert_eq!(r4_bad.session_source, "invalid:env_jev_session_id");
+
+    // Deliberate explicit `--session` + `--platform` succeeds even when stale env exists
+    let r4_explicit = resolve_session_identity_with_mode(
+        Some("deliberate-target-1"),
+        None,
+        None,
+        Some("codex"),
+        None,
+        None,
+        ResolveMode::Cli,
+    );
+    assert!(!r4_explicit.identity_conflict);
+    assert_eq!(r4_explicit.platform, Platform::Codex);
+    assert_eq!(
+        r4_explicit.session_id.as_deref(),
+        Some("deliberate-target-1")
+    );
+    assert_eq!(r4_explicit.session_source, "explicit");
+
+    // Intentional Claude/Cli JEV_SESSION_ID still works
+    std::env::set_var("JEV_SESSION_ID", "claude-env-1");
+    let r4_claude = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("claude"),
+        None,
+        None,
+        ResolveMode::Cli,
+    );
+    assert!(!r4_claude.identity_conflict);
+    assert_eq!(r4_claude.session_id.as_deref(), Some("claude-env-1"));
+    assert_eq!(r4_claude.session_source, "env:JEV_SESSION_ID");
+
+    clear_session_env();
+}
