@@ -147,7 +147,7 @@ fn parse_hook_payload_session(payload: &Value) -> PayloadSession {
 fn platform_has_native_shell_session(platform: Platform) -> bool {
     matches!(
         platform,
-        Platform::Codex | Platform::Antigravity | Platform::Devin
+        Platform::Codex | Platform::Antigravity | Platform::Devin | Platform::Claude
     )
 }
 
@@ -155,6 +155,7 @@ fn native_session_env_platform_conflict(target: Platform) -> bool {
     (target != Platform::Codex && env_nonempty("CODEX_THREAD_ID"))
         || (target != Platform::Antigravity && env_nonempty("ANTIGRAVITY_CONVERSATION_ID"))
         || (target != Platform::Devin && env_nonempty("DEVIN_SESSION_ID"))
+        || (target != Platform::Claude && env_nonempty("CLAUDE_CODE_SESSION_ID"))
 }
 
 /// Detect active host platform while avoiding stale inherited `CLAUDECODE` shadowing Codex/Devin/Antigravity.
@@ -190,7 +191,10 @@ pub fn detect_active_platform(explicit_host: Option<&str>) -> Platform {
     {
         return Platform::Antigravity;
     }
-    if env_nonempty("CLAUDE_PROJECT_DIR") || env_nonempty("CLAUDECODE") {
+    if env_nonempty("CLAUDE_CODE_SESSION_ID")
+        || env_nonempty("CLAUDE_PROJECT_DIR")
+        || env_nonempty("CLAUDECODE")
+    {
         return Platform::Claude;
     }
     Platform::Cli
@@ -206,7 +210,8 @@ fn has_nested_host_conflict() -> bool {
         || env_nonempty("GEMINI_CLI")
         || std::env::vars().any(|(k, v)| k.starts_with("ANTIGRAVITY_") && !v.trim().is_empty());
     // Bare `CLAUDECODE` is excluded because nested shells/IDEs commonly inherit stale `CLAUDECODE=1`.
-    let has_claude_active = env_nonempty("CLAUDE_PROJECT_DIR");
+    let has_claude_active =
+        env_nonempty("CLAUDE_PROJECT_DIR") || env_nonempty("CLAUDE_CODE_SESSION_ID");
 
     let count = usize::from(has_devin)
         + usize::from(has_codex)
@@ -232,7 +237,12 @@ fn native_env_session_for_platform(platform: Platform) -> NativeEnvSession {
             NativeToken::Malformed => NativeEnvSession::Malformed("invalid:native_codex"),
             NativeToken::Absent => NativeEnvSession::Absent,
         },
-        Platform::Claude | Platform::Cli => NativeEnvSession::Absent,
+        Platform::Claude => match parse_native_session_token("CLAUDE_CODE_SESSION_ID") {
+            NativeToken::Valid(s) => NativeEnvSession::Valid(s, "native:claude"),
+            NativeToken::Malformed => NativeEnvSession::Malformed("invalid:native_claude"),
+            NativeToken::Absent => NativeEnvSession::Absent,
+        },
+        Platform::Cli => NativeEnvSession::Absent,
     }
 }
 
@@ -377,10 +387,20 @@ pub fn resolve_session_identity_with_mode(
                     }
                 } else if let Some(p_val) = payload {
                     match parse_hook_payload_session(p_val) {
-                        PayloadSession::Valid(s) => {
-                            session_id = Some(s);
-                            session_source = "hook_payload".to_string();
-                        }
+                        PayloadSession::Valid(s) => match native_env_session_for_platform(platform) {
+                            NativeEnvSession::Valid(nat_sid, _) if nat_sid != s => {
+                                identity_conflict = true;
+                                session_source = "conflict:payload_vs_native".to_string();
+                            }
+                            NativeEnvSession::Malformed(src) => {
+                                identity_conflict = true;
+                                session_source = src.to_string();
+                            }
+                            _ => {
+                                session_id = Some(s);
+                                session_source = "hook_payload".to_string();
+                            }
+                        },
                         PayloadSession::Conflict(src) | PayloadSession::Malformed(src) => {
                             identity_conflict = true;
                             session_source = src.to_string();

@@ -19,6 +19,8 @@ fn clear_session_env() {
         "JEV_ANCHOR_TASK_ID",
         "JEV_ANCHOR_AGENT_ROLE",
         "CLAUDECODE",
+        "CLAUDE_CODE_REMOTE_SESSION_ID",
+        "CLAUDE_CODE_SESSION_ID",
         "CLAUDE_PROJECT_DIR",
         "CODEX_PROJECT_DIR",
         "CODEX_SANDBOX",
@@ -534,10 +536,152 @@ fn r1_four_resolver_edge_cases_fail_closed_without_breaking_explicit_handoff() {
     );
     assert_eq!(r4_explicit.session_source, "explicit");
 
-    // Intentional Claude/Cli JEV_SESSION_ID still works
-    std::env::set_var("JEV_SESSION_ID", "claude-env-1");
-    let r4_claude = resolve_session_identity_with_mode(
+    // Intentional Cli JEV_SESSION_ID still works
+    std::env::set_var("JEV_SESSION_ID", "cli-env-1");
+    let r4_cli = resolve_session_identity_with_mode(
         None,
+        None,
+        None,
+        Some("cli"),
+        None,
+        None,
+        ResolveMode::Cli,
+    );
+    assert!(!r4_cli.identity_conflict);
+    assert_eq!(r4_cli.session_id.as_deref(), Some("cli-env-1"));
+    assert_eq!(r4_cli.session_source, "env:JEV_SESSION_ID");
+
+    clear_session_env();
+}
+
+#[test]
+fn claude_native_session_id_binding_conflicts_and_isolation() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_session_env();
+
+    // 1. Valid CLAUDE_CODE_SESSION_ID automatically binds Platform::Claude (`native:claude`)
+    std::env::set_var("CLAUDECODE", "1");
+    std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/claude-proj");
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "00000000-0000-4000-8000-000000c1a001");
+    let c_ok =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert_eq!(c_ok.platform, Platform::Claude);
+    assert_eq!(
+        c_ok.session_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000c1a001")
+    );
+    assert_eq!(c_ok.session_source, "native:claude");
+    assert!(!c_ok.identity_conflict);
+
+    // Works even with CLAUDE_CODE_SESSION_ID alone
+    std::env::remove_var("CLAUDECODE");
+    std::env::remove_var("CLAUDE_PROJECT_DIR");
+    let c_only =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert_eq!(c_only.platform, Platform::Claude);
+    assert_eq!(c_only.session_source, "native:claude");
+    assert!(!c_only.identity_conflict);
+
+    // Explicit platform mismatch must NEVER bleed CLAUDE_CODE_SESSION_ID
+    let cross_codex = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("codex"),
+        None,
+        None,
+        ResolveMode::Cli,
+    );
+    assert_eq!(cross_codex.platform, Platform::Codex);
+    assert!(cross_codex.session_id.is_none());
+    assert!(!cross_codex.identity_conflict);
+
+    // Conflicting JEV_SESSION_ID fails closed; matching agrees
+    std::env::set_var("JEV_SESSION_ID", "other-session");
+    let c_jev_conf =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(c_jev_conf.identity_conflict);
+    assert_eq!(c_jev_conf.session_source, "conflict:jev_env_vs_native");
+
+    std::env::set_var("JEV_SESSION_ID", "00000000-0000-4000-8000-000000c1a001");
+    let c_jev_match =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(!c_jev_match.identity_conflict);
+    assert_eq!(
+        c_jev_match.session_id.as_deref(),
+        Some("00000000-0000-4000-8000-000000c1a001")
+    );
+    std::env::remove_var("JEV_SESSION_ID");
+
+    // Nested host conflict with Codex / Antigravity / Devin fails closed (never blind Claude priority)
+    std::env::set_var("CODEX_THREAD_ID", "codex-1");
+    let n_codex =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(n_codex.identity_conflict);
+    assert_eq!(n_codex.session_source, "conflict:nested_host_env");
+    std::env::remove_var("CODEX_THREAD_ID");
+
+    std::env::set_var("ANTIGRAVITY_CONVERSATION_ID", "agy-1");
+    let n_agy =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(n_agy.identity_conflict);
+    assert_eq!(n_agy.session_source, "conflict:nested_host_env");
+    std::env::remove_var("ANTIGRAVITY_CONVERSATION_ID");
+
+    // Malformed CLAUDE_CODE_SESSION_ID fails closed
+    for bad in ["default", "NULL", "../escape", "bad/slash", "has space"] {
+        std::env::set_var("CLAUDE_CODE_SESSION_ID", bad);
+        let r_bad = resolve_session_identity_with_mode(
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ResolveMode::Cli,
+        );
+        assert!(r_bad.identity_conflict, "expected conflict for {bad}");
+        assert!(r_bad.session_id.is_none());
+        assert_eq!(r_bad.session_source, "invalid:native_claude");
+    }
+    clear_session_env();
+
+    // 2. CLAUDE_CODE_REMOTE_SESSION_ID alone MUST NOT be accepted as local conversation identity
+    std::env::set_var("CLAUDE_CODE_REMOTE_SESSION_ID", "remote-session-99");
+    let r_remote_only =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert_eq!(r_remote_only.platform, Platform::Cli);
+    assert!(r_remote_only.session_id.is_none());
+    assert!(!r_remote_only.identity_conflict);
+
+    std::env::set_var("CLAUDECODE", "1");
+    let r_remote_claude =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert_eq!(r_remote_claude.platform, Platform::Claude);
+    assert!(r_remote_claude.session_id.is_none());
+    assert!(!r_remote_claude.identity_conflict);
+    clear_session_env();
+
+    // 3. Stale JEV_SESSION_ID without CLAUDE_CODE_SESSION_ID fails closed on Claude,
+    //    while absent both remains cleanly unbound and explicit `--session` works
+    std::env::set_var("CLAUDE_PROJECT_DIR", "/tmp/claude-proj");
+    let unbound =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert_eq!(unbound.platform, Platform::Claude);
+    assert!(unbound.session_id.is_none());
+    assert!(!unbound.identity_conflict);
+
+    std::env::set_var("JEV_SESSION_ID", "stale-claude-env");
+    let stale_jev =
+        resolve_session_identity_with_mode(None, None, None, None, None, None, ResolveMode::Cli);
+    assert!(stale_jev.identity_conflict);
+    assert_eq!(
+        stale_jev.session_source,
+        "conflict:stale_jev_env_without_native"
+    );
+
+    let explicit_claude = resolve_session_identity_with_mode(
+        Some("manual-claude-handoff"),
         None,
         None,
         Some("claude"),
@@ -545,9 +689,80 @@ fn r1_four_resolver_edge_cases_fail_closed_without_breaking_explicit_handoff() {
         None,
         ResolveMode::Cli,
     );
-    assert!(!r4_claude.identity_conflict);
-    assert_eq!(r4_claude.session_id.as_deref(), Some("claude-env-1"));
-    assert_eq!(r4_claude.session_source, "env:JEV_SESSION_ID");
+    assert!(!explicit_claude.identity_conflict);
+    assert_eq!(explicit_claude.platform, Platform::Claude);
+    assert_eq!(
+        explicit_claude.session_id.as_deref(),
+        Some("manual-claude-handoff")
+    );
+    clear_session_env();
+
+    // 4. HookPayload mode cross-checks CLAUDE_CODE_SESSION_ID when present
+    let hook_payload = json!({
+        "hook_event_name": "SessionStart",
+        "source": "compact",
+        "session_id": "claude-hook-1",
+    });
+    // Absent CLAUDE_CODE_SESSION_ID + valid payload binds hook_payload cleanly
+    let hp_absent = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("claude"),
+        Some(&hook_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(!hp_absent.identity_conflict);
+    assert_eq!(hp_absent.platform, Platform::Claude);
+    assert_eq!(hp_absent.session_id.as_deref(), Some("claude-hook-1"));
+    assert_eq!(hp_absent.session_source, "hook_payload");
+
+    // Matching CLAUDE_CODE_SESSION_ID succeeds cleanly (even with stale CODEX_THREAD_ID ambient)
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "claude-hook-1");
+    std::env::set_var("CODEX_THREAD_ID", "stale-codex-99");
+    let hp_match = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("claude"),
+        Some(&hook_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(!hp_match.identity_conflict);
+    assert_eq!(hp_match.platform, Platform::Claude);
+    assert_eq!(hp_match.session_id.as_deref(), Some("claude-hook-1"));
+
+    // Conflicting CLAUDE_CODE_SESSION_ID vs payload session_id fails closed
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "different-claude-2");
+    let hp_conf = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("claude"),
+        Some(&hook_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(hp_conf.identity_conflict);
+    assert!(hp_conf.session_id.is_none());
+    assert_eq!(hp_conf.session_source, "conflict:payload_vs_native");
+
+    // Malformed CLAUDE_CODE_SESSION_ID in hook fails closed even if payload valid
+    std::env::set_var("CLAUDE_CODE_SESSION_ID", "../escape");
+    let hp_bad_nat = resolve_session_identity_with_mode(
+        None,
+        None,
+        None,
+        Some("claude"),
+        Some(&hook_payload),
+        None,
+        ResolveMode::HookPayload,
+    );
+    assert!(hp_bad_nat.identity_conflict);
+    assert!(hp_bad_nat.session_id.is_none());
+    assert_eq!(hp_bad_nat.session_source, "invalid:native_claude");
 
     clear_session_env();
 }
