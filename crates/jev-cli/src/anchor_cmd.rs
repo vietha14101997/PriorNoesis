@@ -629,16 +629,14 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     );
                     if as_json {
                         let stored_render_version = record.render_version;
-                        let mut sanitized_record = record.clone();
-                        sanitized_record.rendered_markdown = safe_md.clone();
-                        sanitized_record.render_version = CURRENT_RENDER_VERSION;
-                        if legacy_unresolved {
-                            // Do not fabricate provenance fields or expose raw legacy markdown/nonces via nested JSON.
-                            sanitized_record.session_id = None;
-                            sanitized_record.task_id = None;
-                            sanitized_record.role = None;
-                            sanitized_record.save_nonce = String::new();
-                        }
+                        let record_val = if legacy_unresolved {
+                            legacy_show_record_json(&record, &safe_md, stored_render_version)
+                        } else {
+                            let mut sanitized_record = record.clone();
+                            sanitized_record.rendered_markdown = safe_md.clone();
+                            sanitized_record.render_version = CURRENT_RENDER_VERSION;
+                            serde_json::to_value(&sanitized_record).unwrap_or_default()
+                        };
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&json!({
@@ -652,13 +650,14 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                 "checkpoint_id": record.checkpoint_id_or_key(),
                                 "scope_kind": record.scope_kind.as_str(),
                                 "snapshot_knowledge": record.snapshot_knowledge,
+                                "audit_knowledge": record.audit_knowledge,
                                 "historical_head_full_sha": record
                                     .snapshot_knowledge
                                     .head_full_sha_known
                                     .then_some(record.git_snapshot.head_full_sha.as_str()),
                                 "drift": drift,
                                 "rendered_markdown": safe_md,
-                                "record": sanitized_record,
+                                "record": record_val,
                             }))
                             .unwrap_or_default()
                         );
@@ -735,9 +734,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                                     "branch": r.branch,
                                     "task_id": if is_leg { None } else { r.task_id.as_deref() },
                                     "role": if is_leg { None } else { r.role.as_deref() },
-                                    "target_platform": r.target_platform.map(|p| p.as_str()),
-                                    "target_session_id": r.target_session_id,
-                                    "claimed_from": r.claimed_from,
+                                    "target_platform": if is_leg { None } else { r.target_platform.map(|p| p.as_str()) },
+                                    "target_session_id": if is_leg { None } else { r.target_session_id.as_deref() },
+                                    "claimed_from": if is_leg { None } else { r.claimed_from.as_deref() },
                                     "revision": r.revision,
                                     "save_nonce": handoff_nonce,
                                     "expired": !r.is_fresh_at(now),
@@ -1279,6 +1278,64 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             }
         }
     }
+}
+
+fn legacy_show_record_json(
+    record: &StoredCapsuleRecord,
+    safe_md: &str,
+    stored_render_version: i64,
+) -> serde_json::Value {
+    let sk = record.snapshot_knowledge;
+    let ak = record.audit_knowledge;
+    let snap = &record.git_snapshot;
+    let aud = &record.jev_audit;
+    json!({
+        "scope_key": &record.scope_key,
+        "checkpoint_id": (!record.checkpoint_id.trim().is_empty()).then_some(record.checkpoint_id.as_str()),
+        "scope_kind": record.scope_kind.as_str(),
+        "platform": "unverified",
+        "repo_root": (!record.repo_root.trim().is_empty()).then_some(record.repo_root.as_str()),
+        "worktree_id": (!record.worktree_id.trim().is_empty()).then_some(record.worktree_id.as_str()),
+        "branch": sk.branch_known.then_some(record.branch.as_deref()).flatten(),
+        "task_id": serde_json::Value::Null,
+        "session_id": serde_json::Value::Null,
+        "role": serde_json::Value::Null,
+        "target_platform": serde_json::Value::Null,
+        "target_session_id": serde_json::Value::Null,
+        "claimed_from": serde_json::Value::Null,
+        "save_nonce": serde_json::Value::Null,
+        "handoff": false,
+        "needs_reinject": false,
+        "revision": record.revision,
+        "reinject_epoch": record.reinject_epoch,
+        "stored_render_version": stored_render_version,
+        "render_version": CURRENT_RENDER_VERSION,
+        "source_kind": &record.source_kind,
+        "capsule": &record.capsule,
+        "rendered_markdown": safe_md,
+        "git_snapshot": {
+            "repo_root": sk.repo_root_known.then_some(snap.repo_root.as_str()),
+            "state_key": sk.state_key_known.then_some(snap.state_key.as_str()),
+            "branch": sk.branch_known.then_some(snap.branch.as_str()),
+            "head_sha": sk.head_sha_known.then_some(snap.head_sha.as_str()),
+            "head_full_sha": sk.head_full_sha_known.then_some(snap.head_full_sha.as_str()),
+            "dirty_count": sk.dirty_count_known.then_some(snap.dirty_count),
+            "sub_repos": sk.sub_repos_known.then_some(&snap.sub_repos),
+            "is_direct_git": sk.is_direct_git_known.then_some(snap.is_direct_git),
+        },
+        "jev_audit": {
+            "status": ak.status_known.then_some(aud.status.as_str()),
+            "ok": ak.ok_known.then_some(aud.ok),
+            "verified": ak.verified_known.then_some(aud.verified),
+            "failures": ak.failures_known.then_some(&aud.failures),
+            "scores": ak.scores_known.then_some(&aud.scores),
+            "cost_usd": ak.cost_usd_known.then_some(aud.cost_usd),
+        },
+        "injected_sessions": &record.injected_sessions,
+        "saved_at": record.saved_at,
+        "snapshot_knowledge": sk,
+        "audit_knowledge": ak,
+    })
 }
 
 fn print_saved_receipt(rec: &StoredCapsuleRecord, compact: bool) {

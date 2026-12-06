@@ -3103,7 +3103,7 @@ fn d7_end_to_end_v1_3_3_migration_show_list_isolation_claim_and_hook_refusal() {
     assert!(!hook_out.stdout_json.contains("Authoritative Working Memory"));
     scrub_host_env();
 
-    // 2) Claim must refuse LegacyUnresolved source.
+    // 2) Claim must refuse LegacyUnresolved source specifically as Unauthorized (NOT generation-argument mismatch).
     let claim_out = cli_cmd(&iso)
         .args([
             "--offline",
@@ -3118,10 +3118,15 @@ fn d7_end_to_end_v1_3_3_migration_show_list_isolation_claim_and_hook_refusal() {
             "dest-sess",
             "--source-revision",
             "3",
+            "--source-nonce",
+            "0123456789abcdef0123456789abcdef",
         ])
         .output()
         .unwrap();
     assert!(!claim_out.status.success());
+    let claim_err = String::from_utf8_lossy(&claim_out.stderr);
+    assert!(claim_err.contains("\"error_code\":\"ACCESS_DENIED\""), "got: {claim_err}");
+    assert!(claim_err.contains("scope=legacy_unresolved"), "got: {claim_err}");
 
     // 3) `list` without `--include-legacy` hides all legacy rows and reports zero unreadable rows.
     let list_plain = cli_cmd(&iso)

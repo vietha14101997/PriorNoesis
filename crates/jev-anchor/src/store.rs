@@ -1,6 +1,6 @@
 use crate::capsule::{
     audit_capsule, render_capsule_markdown_with_knowledge, validate_and_render_capsule,
-    verify_pins_with_resolver, AnchorCapsule, AuditResult, RenderProvenance,
+    verify_pins_with_resolver, AnchorCapsule, AuditFieldKnowledge, AuditResult, RenderProvenance,
     SnapshotFieldKnowledge, CURRENT_RENDER_VERSION,
 };
 use crate::meter::AdaptiveMeterState;
@@ -89,6 +89,8 @@ pub struct StoredCapsuleRecord {
     pub reinject_epoch: i64,
     #[serde(default)]
     pub snapshot_knowledge: SnapshotFieldKnowledge,
+    #[serde(default)]
+    pub audit_knowledge: AuditFieldKnowledge,
 }
 
 fn default_legacy_scope_kind() -> AnchorScopeKind {
@@ -360,14 +362,21 @@ pub fn decode_git_snapshot_compat(
         }
     };
 
-    let repo_root = opt_str("repo_root")?.unwrap_or_else(|| fallback_repo_root.to_string());
-    let state_key = opt_str("state_key")?.unwrap_or_else(|| {
-        if !fallback_state_key.is_empty() {
-            fallback_state_key.to_string()
-        } else {
-            scope_key.to_string()
-        }
-    });
+    let (repo_root, repo_root_known) = match opt_str("repo_root")? {
+        Some(r) if !r.trim().is_empty() => (r, true),
+        Some(_) | None => (fallback_repo_root.to_string(), false),
+    };
+    let (state_key, state_key_known) = match opt_str("state_key")? {
+        Some(sk) if !sk.trim().is_empty() => (sk, true),
+        Some(_) | None => (
+            if !fallback_state_key.is_empty() {
+                fallback_state_key.to_string()
+            } else {
+                scope_key.to_string()
+            },
+            false,
+        ),
+    };
     let (branch, branch_known) = match opt_str("branch")? {
         Some(b) if !b.trim().is_empty() => (b, true),
         _ => (String::new(), false),
@@ -398,22 +407,31 @@ pub fn decode_git_snapshot_compat(
             }
         },
     };
-    let is_direct_git = match obj.get("is_direct_git") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
+    let (is_direct_git, is_direct_git_known) = match obj.get("is_direct_git") {
+        None | Some(Value::Null) => (false, false),
+        Some(Value::Bool(b)) => (*b, true),
         Some(other) => {
             return Err(AnchorLoadError::Decode(format!(
                 "invalid git_snapshot_json.is_direct_git for '{scope_key}': expected bool, got {other}"
             )))
         }
     };
-    let sub_repos: Vec<SubRepoSnapshot> = match obj.get("sub_repos") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
-            AnchorLoadError::Decode(format!(
-                "invalid git_snapshot_json.sub_repos for '{scope_key}': {e}"
-            ))
-        })?,
+    let (sub_repos, sub_repos_known): (Vec<SubRepoSnapshot>, bool) = match obj.get("sub_repos") {
+        None | Some(Value::Null) => (Vec::new(), false),
+        Some(Value::Array(_)) => {
+            let parsed = serde_json::from_value::<Vec<SubRepoSnapshot>>(obj["sub_repos"].clone())
+                .map_err(|e| {
+                    AnchorLoadError::Decode(format!(
+                        "invalid git_snapshot_json.sub_repos for '{scope_key}': {e}"
+                    ))
+                })?;
+            (parsed, true)
+        }
+        Some(other) => {
+            return Err(AnchorLoadError::Decode(format!(
+                "invalid git_snapshot_json.sub_repos for '{scope_key}': expected array, got {other}"
+            )))
+        }
     };
 
     Ok((
@@ -428,10 +446,148 @@ pub fn decode_git_snapshot_compat(
             is_direct_git,
         },
         SnapshotFieldKnowledge {
+            repo_root_known,
+            state_key_known,
             branch_known,
             head_sha_known,
             head_full_sha_known,
             dirty_count_known,
+            is_direct_git_known,
+            sub_repos_known,
+        },
+    ))
+}
+
+/// Separate compatibility decoder for `jev_audit_json` so missing historical fields remain
+/// explicitly unknown without manufacturing `ok: true` or failing legacy rows, while keeping strict
+/// native decoding isolated (`scope_kind != LegacyUnresolved`).
+pub fn decode_audit_compat(
+    raw_json: &str,
+    scope_kind: AnchorScopeKind,
+    scope_key: &str,
+) -> Result<(AuditResult, AuditFieldKnowledge), AnchorLoadError> {
+    let trimmed = raw_json.trim();
+    if scope_kind != AnchorScopeKind::LegacyUnresolved {
+        if trimmed.is_empty() || trimmed == "{}" {
+            return Ok((
+                AuditResult::unknown_placeholder(),
+                AuditFieldKnowledge::all_unknown(),
+            ));
+        }
+        let parsed: AuditResult = serde_json::from_str(trimmed).map_err(|e| {
+            AnchorLoadError::Decode(format!("invalid jev_audit_json for '{scope_key}': {e}"))
+        })?;
+        return Ok((parsed, AuditFieldKnowledge::default()));
+    }
+
+    if trimmed.is_empty() {
+        return Ok((
+            AuditResult::unknown_placeholder(),
+            AuditFieldKnowledge::all_unknown(),
+        ));
+    }
+    let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+        AnchorLoadError::Decode(format!("invalid jev_audit_json for '{scope_key}': {e}"))
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        AnchorLoadError::Decode(format!(
+            "invalid jev_audit_json for '{scope_key}': expected JSON object"
+        ))
+    })?;
+
+    let (status, status_known) = match obj.get("status") {
+        None | Some(Value::Null) => ("unknown".to_string(), false),
+        Some(Value::String(s)) if !s.trim().is_empty() => (s.clone(), true),
+        Some(Value::String(_)) => ("unknown".to_string(), false),
+        Some(other) => {
+            return Err(AnchorLoadError::Decode(format!(
+                "invalid jev_audit_json.status for '{scope_key}': expected string, got {other}"
+            )))
+        }
+    };
+    let (ok, ok_known) = match obj.get("ok") {
+        None | Some(Value::Null) => (false, false),
+        Some(Value::Bool(b)) => (*b, true),
+        Some(other) => {
+            return Err(AnchorLoadError::Decode(format!(
+                "invalid jev_audit_json.ok for '{scope_key}': expected bool, got {other}"
+            )))
+        }
+    };
+    let (verified, verified_known) = match obj.get("verified") {
+        None | Some(Value::Null) => (false, false),
+        Some(Value::Bool(b)) => (*b, true),
+        Some(other) => {
+            return Err(AnchorLoadError::Decode(format!(
+                "invalid jev_audit_json.verified for '{scope_key}': expected bool, got {other}"
+            )))
+        }
+    };
+    let (failures, failures_known): (Vec<String>, bool) = match obj.get("failures") {
+        None | Some(Value::Null) => (Vec::new(), false),
+        Some(Value::Array(_)) => {
+            let parsed =
+                serde_json::from_value::<Vec<String>>(obj["failures"].clone()).map_err(|e| {
+                    AnchorLoadError::Decode(format!(
+                        "invalid jev_audit_json.failures for '{scope_key}': {e}"
+                    ))
+                })?;
+            (parsed, true)
+        }
+        Some(other) => {
+            return Err(AnchorLoadError::Decode(format!(
+                "invalid jev_audit_json.failures for '{scope_key}': expected array, got {other}"
+            )))
+        }
+    };
+    let (scores, scores_known): (std::collections::BTreeMap<String, Option<f64>>, bool) =
+        match obj.get("scores") {
+            None | Some(Value::Null) => (Default::default(), false),
+            Some(Value::Object(_)) => {
+                let parsed = serde_json::from_value::<
+                    std::collections::BTreeMap<String, Option<f64>>,
+                >(obj["scores"].clone())
+                .map_err(|e| {
+                    AnchorLoadError::Decode(format!(
+                        "invalid jev_audit_json.scores for '{scope_key}': {e}"
+                    ))
+                })?;
+                (parsed, true)
+            }
+            Some(other) => {
+                return Err(AnchorLoadError::Decode(format!(
+                    "invalid jev_audit_json.scores for '{scope_key}': expected object, got {other}"
+                )))
+            }
+        };
+    let (cost_usd, cost_usd_known) = match obj.get("cost_usd") {
+        None | Some(Value::Null) => (0.0, false),
+        Some(v) => match v.as_f64().filter(|c| c.is_finite()) {
+            Some(c) => (c, true),
+            None => {
+                return Err(AnchorLoadError::Decode(format!(
+                    "invalid jev_audit_json.cost_usd for '{scope_key}': expected finite number"
+                )))
+            }
+        },
+    };
+
+    Ok((
+        AuditResult {
+            status,
+            ok,
+            verified,
+            failures,
+            scores,
+            cost_usd,
+        },
+        AuditFieldKnowledge {
+            status_known,
+            ok_known,
+            verified_known,
+            failures_known,
+            scores_known,
+            cost_usd_known,
         },
     ))
 }
@@ -496,14 +652,8 @@ fn decode_raw_capsule_row(raw: RawCapsuleRow) -> Result<StoredCapsuleRecord, Anc
         &raw.worktree_id,
         &raw.scope_key,
     )?;
-    let jev_audit: AuditResult = serde_json::from_str(&raw.jev_audit_json).unwrap_or(AuditResult {
-        status: "unknown".to_string(),
-        ok: true,
-        verified: false,
-        failures: Vec::new(),
-        scores: Default::default(),
-        cost_usd: 0.0,
-    });
+    let (jev_audit, audit_knowledge) =
+        decode_audit_compat(&raw.jev_audit_json, scope_kind, &raw.scope_key)?;
     let injected_sessions: Vec<String> = if raw.injected_sessions_json.trim().is_empty() {
         Vec::new()
     } else {
@@ -549,6 +699,7 @@ fn decode_raw_capsule_row(raw: RawCapsuleRow) -> Result<StoredCapsuleRecord, Anc
         render_version: raw.render_version,
         reinject_epoch: raw.reinject_epoch,
         snapshot_knowledge,
+        audit_knowledge,
     })
 }
 
@@ -1967,6 +2118,7 @@ pub fn persist_validated_capsule_v2(
         render_version: CURRENT_RENDER_VERSION,
         reinject_epoch: 0,
         snapshot_knowledge: SnapshotFieldKnowledge::default(),
+        audit_knowledge: AuditFieldKnowledge::default(),
     };
     save_capsule_atomic(&mut sdb, &mut rec, &scope, false)?;
 
@@ -2809,6 +2961,7 @@ pub fn claim_capsule_into_scope_v2(
                 render_version: CURRENT_RENDER_VERSION,
                 reinject_epoch: 0,
                 snapshot_knowledge: source.snapshot_knowledge,
+                audit_knowledge: source.audit_knowledge,
             };
             (rec, ClaimOutcome::Replaced)
         }
@@ -2848,6 +3001,7 @@ pub fn claim_capsule_into_scope_v2(
                 render_version: CURRENT_RENDER_VERSION,
                 reinject_epoch: 0,
                 snapshot_knowledge: source.snapshot_knowledge,
+                audit_knowledge: source.audit_knowledge,
             };
             (rec, ClaimOutcome::Created)
         }
@@ -3321,10 +3475,14 @@ mod tests {
         assert_eq!(empty_snap.repo_root, "/fallback");
         assert_eq!(empty_snap.state_key, "fallback_sk");
         assert_eq!(empty_snap.branch, "");
+        assert!(!empty_know.repo_root_known);
+        assert!(!empty_know.state_key_known);
         assert!(!empty_know.branch_known);
         assert!(!empty_know.head_sha_known);
         assert!(!empty_know.head_full_sha_known);
         assert!(!empty_know.dirty_count_known);
+        assert!(!empty_know.is_direct_git_known);
+        assert!(!empty_know.sub_repos_known);
 
         // Wrong field type in legacy JSON rejects loudly instead of silently coalescing
         assert!(matches!(
@@ -3334,6 +3492,127 @@ mod tests {
                 "/fallback",
                 "fallback_sk",
                 "anchor_bad",
+            ),
+            Err(AnchorLoadError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn d7_r2b_decode_git_snapshot_compat_multi_repo_sub_repos_and_malformed() {
+        // Grounded in v1.3.3 jev-suite-installer/scripts/anchor.py:259-276 multi-workspace writer
+        let v1_multi = serde_json::json!({
+            "repo_root": "/tmp/ws_multi",
+            "state_key": "/tmp/ws_multi::__multi_workspace__",
+            "branch": "workspace[alpha:main, beta:feat/auth]",
+            "head_sha": "alpha@a1b2c3d, beta@9f8e7d6",
+            "dirty_count": 3,
+            "sub_repos": [
+                {"name": "alpha", "branch": "main", "head_sha": "a1b2c3d", "dirty_count": 1},
+                {"name": "beta", "branch": "feat/auth", "head_sha": "9f8e7d6", "dirty_count": 2}
+            ],
+            "is_direct_git": false
+        })
+        .to_string();
+
+        let (snap, know) = decode_git_snapshot_compat(
+            &v1_multi,
+            AnchorScopeKind::LegacyUnresolved,
+            "/fallback",
+            "fallback_sk",
+            "anchor_multi_01",
+        )
+        .unwrap();
+        assert_eq!(snap.repo_root, "/tmp/ws_multi");
+        assert_eq!(snap.state_key, "/tmp/ws_multi::__multi_workspace__");
+        assert_eq!(snap.branch, "workspace[alpha:main, beta:feat/auth]");
+        assert_eq!(snap.head_sha, "alpha@a1b2c3d, beta@9f8e7d6");
+        assert_eq!(snap.head_full_sha, "");
+        assert_eq!(snap.dirty_count, 3);
+        assert!(!snap.is_direct_git);
+        assert_eq!(snap.sub_repos.len(), 2);
+        assert_eq!(snap.sub_repos[0].name, "alpha");
+        assert_eq!(snap.sub_repos[0].branch, "main");
+        assert_eq!(snap.sub_repos[0].head_sha, "a1b2c3d");
+        assert_eq!(snap.sub_repos[0].dirty_count, 1);
+        assert_eq!(snap.sub_repos[1].name, "beta");
+        assert_eq!(snap.sub_repos[1].branch, "feat/auth");
+        assert_eq!(snap.sub_repos[1].head_sha, "9f8e7d6");
+        assert_eq!(snap.sub_repos[1].dirty_count, 2);
+
+        assert!(know.repo_root_known);
+        assert!(know.state_key_known);
+        assert!(know.branch_known);
+        assert!(know.head_sha_known);
+        assert!(!know.head_full_sha_known);
+        assert!(know.dirty_count_known);
+        assert!(know.is_direct_git_known);
+        assert!(know.sub_repos_known);
+
+        // Strict native decoding rejects the v1.3.3 multi-repo fixture missing `head_full_sha`.
+        assert!(matches!(
+            decode_git_snapshot_compat(
+                &v1_multi,
+                AnchorScopeKind::SessionPrivate,
+                "/fallback",
+                "fallback_sk",
+                "native_multi",
+            ),
+            Err(AnchorLoadError::Decode(_))
+        ));
+
+        // Malformed sub_repos fails loudly instead of silently returning []
+        assert!(matches!(
+            decode_git_snapshot_compat(
+                r#"{"sub_repos": "not-an-array"}"#,
+                AnchorScopeKind::LegacyUnresolved,
+                "/fallback",
+                "fallback_sk",
+                "anchor_bad_sr",
+            ),
+            Err(AnchorLoadError::Decode(_))
+        ));
+        assert!(matches!(
+            decode_git_snapshot_compat(
+                r#"{"sub_repos": [{"name": "alpha", "dirty_count": "bad"}]}"#,
+                AnchorScopeKind::LegacyUnresolved,
+                "/fallback",
+                "fallback_sk",
+                "anchor_bad_sr_elem",
+            ),
+            Err(AnchorLoadError::Decode(_))
+        ));
+    }
+
+    #[test]
+    fn d7_r2c_decode_audit_compat_and_unknown_snapshot_topology() {
+        // v1.3.3 partial jev_audit omits failures, scores, cost_usd.
+        let v1_audit = r#"{"status": "PASS", "ok": true, "verified": true}"#;
+        let (a1, ak1) =
+            decode_audit_compat(v1_audit, AnchorScopeKind::LegacyUnresolved, "leg_a1").unwrap();
+        assert_eq!(a1.status, "PASS");
+        assert!(a1.ok);
+        assert!(a1.verified);
+        assert!(ak1.status_known);
+        assert!(ak1.ok_known);
+        assert!(ak1.verified_known);
+        assert!(!ak1.failures_known);
+        assert!(!ak1.scores_known);
+        assert!(!ak1.cost_usd_known);
+
+        // Empty legacy `{}` must NOT fabricate `ok: true`.
+        let (a_empty, ak_empty) =
+            decode_audit_compat("{}", AnchorScopeKind::LegacyUnresolved, "leg_empty").unwrap();
+        assert_eq!(a_empty.status, "unknown");
+        assert!(!a_empty.ok);
+        assert!(!a_empty.verified);
+        assert_eq!(ak_empty, AuditFieldKnowledge::all_unknown());
+
+        // Malformed legacy audit fails decode instead of coercing to defaults.
+        assert!(matches!(
+            decode_audit_compat(
+                r#"{"ok": "yes"}"#,
+                AnchorScopeKind::LegacyUnresolved,
+                "leg_bad"
             ),
             Err(AnchorLoadError::Decode(_))
         ));

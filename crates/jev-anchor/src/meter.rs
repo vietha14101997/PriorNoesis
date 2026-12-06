@@ -120,7 +120,7 @@ pub fn evaluate_pre_invocation_nudge(
             let pct = ((usage as f64 / win as f64) * 100.0).round() as i64;
             return NudgeDecision::HighWater {
                 text: format!(
-                    "[Anchor Meter — High Context ~{}k/{}k tokens ({pct}%)] Approaching auto-compact ceiling. Advisory only (does not grant write authorization). Checkpointing writes outside the repo to durable state.sqlite + cache.sqlite: if permitted, consider `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` at a safe boundary to preserve working memory.",
+                    "[Anchor Meter — High Context ~{}k/{}k tokens ({pct}%)] Approaching auto-compact ceiling. Advisory only (does not grant write authorization). Checkpointing writes outside the repo to durable state.sqlite + cache.sqlite: if permitted and useful unresolved working memory remains, consider `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` at a safe boundary to preserve working memory.",
                     usage / 1000,
                     win / 1000
                 ),
@@ -198,11 +198,11 @@ pub fn evaluate_pre_invocation_nudge(
 pub fn format_anchor_meter_nudge(usage_prefix: &str, is_first: bool) -> String {
     if is_first {
         format!(
-            "[Anchor Meter] {usage_prefix} Advisory only (does not grant write authorization); checkpointing writes outside the repo to durable `state.sqlite` + `cache.sqlite`: if permitted, consider `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` at a safe boundary, then `/compact`."
+            "[Anchor Meter] {usage_prefix} Advisory only (does not grant write authorization); checkpointing writes outside the repo to durable `state.sqlite` + `cache.sqlite`: if permitted and useful unresolved working memory remains, consider `jev anchor quick-save --compact --repo . --goal \"...\" --pin \"...\" --next \"...\"` at a safe boundary, then `/compact`."
         )
     } else {
         format!(
-            "[Anchor Meter] {usage_prefix} Advisory only (does not grant write authorization); consider `jev anchor quick-save --compact` at a safe boundary, then `/compact`."
+            "[Anchor Meter] {usage_prefix} Advisory only (does not grant write authorization); if useful unresolved working memory remains, consider `jev anchor quick-save --compact` at a safe boundary, then `/compact`."
         )
     }
 }

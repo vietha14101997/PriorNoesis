@@ -211,18 +211,22 @@ pub fn open_contained_regular_file_nofollow(
         use std::os::unix::ffi::OsStrExt;
         use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
+        #[cfg(target_os = "macos")]
+        const DIR_TRAVERSE_FLAGS: libc::c_int =
+            libc::O_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        #[cfg(target_os = "linux")]
+        const DIR_TRAVERSE_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        const DIR_TRAVERSE_FLAGS: libc::c_int =
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
+
         let abs_root = if repo_root.is_absolute() {
             repo_root.to_path_buf()
         } else {
             std::env::current_dir()?.join(repo_root)
         };
         let slash = CString::new("/").expect("static slash");
-        let root_raw = unsafe {
-            libc::open(
-                slash.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
+        let root_raw = unsafe { libc::open(slash.as_ptr(), DIR_TRAVERSE_FLAGS) };
         if root_raw < 0 {
             return Err(StorageError::Io(std::io::Error::last_os_error()));
         }
@@ -245,7 +249,7 @@ pub fn open_contained_regular_file_nofollow(
                         libc::openat(
                             cur_fd.as_raw_fd(),
                             seg_c.as_ptr(),
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            DIR_TRAVERSE_FLAGS | libc::O_NOFOLLOW,
                         )
                     };
                     if next_raw >= 0 {
@@ -264,10 +268,7 @@ pub fn open_contained_regular_file_nofollow(
                             libc::openat(
                                 cur_fd.as_raw_fd(),
                                 priv_c.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
+                                DIR_TRAVERSE_FLAGS | libc::O_NOFOLLOW,
                             )
                         };
                         if priv_raw < 0 {
@@ -278,10 +279,7 @@ pub fn open_contained_regular_file_nofollow(
                             libc::openat(
                                 priv_fd.as_raw_fd(),
                                 seg_c.as_ptr(),
-                                libc::O_RDONLY
-                                    | libc::O_DIRECTORY
-                                    | libc::O_NOFOLLOW
-                                    | libc::O_CLOEXEC,
+                                DIR_TRAVERSE_FLAGS | libc::O_NOFOLLOW,
                             )
                         };
                         if target_raw < 0 {
@@ -310,7 +308,7 @@ pub fn open_contained_regular_file_nofollow(
                 libc::openat(
                     cur_fd.as_raw_fd(),
                     seg_c.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    DIR_TRAVERSE_FLAGS | libc::O_NOFOLLOW,
                 )
             };
             if next_raw < 0 {
@@ -413,6 +411,78 @@ mod tests {
         assert!(matches!(
             open_contained_regular_file_nofollow(&repo, "../outside/secret.py"),
             Err(StorageError::UnsafePath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_contained_open_traverses_search_only_ancestor_while_preserving_nofollow() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct ChmodRestore(PathBuf);
+        impl Drop for ChmodRestore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let xonly = tmp.path().join("xonly");
+        let repo = xonly.join("repo");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(repo.join("src/ok.py"), b"def ok(): return 7\n").unwrap();
+        std::fs::write(outside.join("secret.py"), b"TOP_SECRET=1\n").unwrap();
+
+        let _restore = ChmodRestore(xonly.clone());
+        std::fs::set_permissions(&xonly, std::fs::Permissions::from_mode(0o111)).unwrap();
+
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(
+                std::fs::read_dir(&xonly).is_err(),
+                "0111 ancestor directory must deny listing to non-root user"
+            );
+        }
+
+        let mut f = open_contained_regular_file_nofollow(&repo, "src/ok.py").unwrap();
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"def ok(): return 7\n");
+
+        // 1. Ancestor symlink in repo_root itself still fails with UnsafePath.
+        let sym_xonly = tmp.path().join("sym_xonly");
+        std::os::unix::fs::symlink(&xonly, &sym_xonly).unwrap();
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&sym_xonly.join("repo"), "src/ok.py"),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // 2. Parent symlink directory inside repo still fails with UnsafePath.
+        std::os::unix::fs::symlink(&outside, repo.join("src/linkdir")).unwrap();
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&repo, "src/linkdir/secret.py"),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // 3. Leaf symlink inside repo still fails with UnsafePath.
+        std::os::unix::fs::symlink(outside.join("secret.py"), repo.join("src/leaf_link.py"))
+            .unwrap();
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&repo, "src/leaf_link.py"),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // 4. Parent traversal fails with UnsafePath.
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&repo, "../outside/secret.py"),
+            Err(StorageError::UnsafePath(_))
+        ));
+
+        // 5. Directory passed as leaf fails cleanly (Io/EISDIR or UnsafePath) without opening.
+        assert!(matches!(
+            open_contained_regular_file_nofollow(&repo, "src"),
+            Err(StorageError::UnsafePath(_) | StorageError::Io(_))
         ));
     }
 }

@@ -23,21 +23,94 @@ static PIN_LINE_RE: LazyLock<Regex> =
 static PIN_SYM_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"::([A-Za-z_][A-Za-z0-9_.]*)").expect("valid regex"));
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFieldKnowledge {
+    #[serde(default = "default_true")]
+    pub repo_root_known: bool,
+    #[serde(default = "default_true")]
+    pub state_key_known: bool,
     pub branch_known: bool,
     pub head_sha_known: bool,
     pub head_full_sha_known: bool,
     pub dirty_count_known: bool,
+    #[serde(default = "default_true")]
+    pub is_direct_git_known: bool,
+    #[serde(default = "default_true")]
+    pub sub_repos_known: bool,
 }
 
 impl Default for SnapshotFieldKnowledge {
     fn default() -> Self {
         Self {
+            repo_root_known: true,
+            state_key_known: true,
             branch_known: true,
             head_sha_known: true,
             head_full_sha_known: true,
             dirty_count_known: true,
+            is_direct_git_known: true,
+            sub_repos_known: true,
+        }
+    }
+}
+
+impl SnapshotFieldKnowledge {
+    pub fn all_unknown() -> Self {
+        Self {
+            repo_root_known: false,
+            state_key_known: false,
+            branch_known: false,
+            head_sha_known: false,
+            head_full_sha_known: false,
+            dirty_count_known: false,
+            is_direct_git_known: false,
+            sub_repos_known: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditFieldKnowledge {
+    #[serde(default = "default_true")]
+    pub status_known: bool,
+    #[serde(default = "default_true")]
+    pub ok_known: bool,
+    #[serde(default = "default_true")]
+    pub verified_known: bool,
+    #[serde(default = "default_true")]
+    pub failures_known: bool,
+    #[serde(default = "default_true")]
+    pub scores_known: bool,
+    #[serde(default = "default_true")]
+    pub cost_usd_known: bool,
+}
+
+impl Default for AuditFieldKnowledge {
+    fn default() -> Self {
+        Self {
+            status_known: true,
+            ok_known: true,
+            verified_known: true,
+            failures_known: true,
+            scores_known: true,
+            cost_usd_known: true,
+        }
+    }
+}
+
+impl AuditFieldKnowledge {
+    pub fn all_unknown() -> Self {
+        Self {
+            status_known: false,
+            ok_known: false,
+            verified_known: false,
+            failures_known: false,
+            scores_known: false,
+            cost_usd_known: false,
         }
     }
 }
@@ -77,6 +150,19 @@ pub struct AuditResult {
     pub scores: BTreeMap<String, Option<f64>>,
     #[serde(default)]
     pub cost_usd: f64,
+}
+
+impl AuditResult {
+    pub fn unknown_placeholder() -> Self {
+        Self {
+            status: "unknown".to_string(),
+            ok: false,
+            verified: false,
+            failures: Vec::new(),
+            scores: BTreeMap::new(),
+            cost_usd: 0.0,
+        }
+    }
 }
 
 fn clean_str_list(
@@ -810,12 +896,7 @@ mod tests {
             sub_repos: Vec::new(),
             is_direct_git: false,
         };
-        let unknown = SnapshotFieldKnowledge {
-            branch_known: false,
-            head_sha_known: false,
-            head_full_sha_known: false,
-            dirty_count_known: false,
-        };
+        let unknown = SnapshotFieldKnowledge::all_unknown();
         let md = render_capsule_markdown_with_knowledge(&cap, &saved_snap, unknown, None);
         assert!(md.contains("Git: `unknown` @ `unknown` (dirty=unknown)"), "got:\n{md}");
         assert!(!md.contains("uncommitted"));
