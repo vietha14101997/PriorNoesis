@@ -925,8 +925,15 @@ fn migrate_from_v1_dry_run_is_strictly_non_mutating_across_absent_v3_v5_and_wal_
     let j_abs: serde_json::Value = serde_json::from_slice(&out_abs.stdout).unwrap();
     assert_eq!(j_abs["ok"], true);
     assert_eq!(j_abs["backup_dir"], serde_json::Value::Null);
-    assert_eq!(j_abs["summary"]["forecast_exact"], true);
+    assert_eq!(j_abs["summary"]["forecast_exact"], false);
+    assert_eq!(j_abs["summary"]["migration_success_guaranteed"], false);
+    assert_eq!(j_abs["summary"]["forecast_kind"], "conditional_source_scan_plan");
+    assert_eq!(j_abs["summary"]["source_field_validation_ok"], true);
+    assert_eq!(j_abs["summary"]["source_records_with_invalid_fields"], 0);
+    assert_eq!(j_abs["summary"]["anchors_unavailable"], serde_json::Value::Null);
+    assert_eq!(j_abs["summary"]["anchors_unverified_count"], 1);
     assert_eq!(j_abs["summary"]["existing_state_status"], "absent");
+    assert_eq!(j_abs["summary"]["existing_state_consistency"], "absent");
     assert_eq!(j_abs["summary"]["existing_schema_version"], serde_json::Value::Null);
     assert_eq!(j_abs["summary"]["schema_upgrade_needed"], true);
     assert_eq!(j_abs["summary"]["shards_migrated"], 2);
@@ -978,8 +985,14 @@ fn migrate_from_v1_dry_run_is_strictly_non_mutating_across_absent_v3_v5_and_wal_
         .unwrap();
     assert!(out_v3.status.success(), "{}", String::from_utf8_lossy(&out_v3.stderr));
     let j_v3: serde_json::Value = serde_json::from_slice(&out_v3.stdout).unwrap();
-    assert_eq!(j_v3["summary"]["forecast_exact"], true);
+    assert_eq!(j_v3["summary"]["forecast_exact"], false);
+    assert_eq!(j_v3["summary"]["migration_success_guaranteed"], false);
+    assert_eq!(j_v3["summary"]["forecast_kind"], "conditional_source_scan_plan");
+    assert_eq!(j_v3["summary"]["source_field_validation_ok"], true);
+    assert_eq!(j_v3["summary"]["anchors_unavailable"], serde_json::Value::Null);
+    assert_eq!(j_v3["summary"]["anchors_unverified_count"], 1);
     assert_eq!(j_v3["summary"]["existing_state_status"], "inspected_readonly");
+    assert_eq!(j_v3["summary"]["existing_state_consistency"], "quiescent_immutable_best_effort");
     assert_eq!(j_v3["summary"]["existing_schema_version"], 3);
     assert_eq!(j_v3["summary"]["schema_upgrade_needed"], true);
     assert_eq!(j_v3["summary"]["preview_access_mode"], "wal_quiescent_immutable_readonly");
@@ -1076,4 +1089,129 @@ fn migrate_from_v1_dry_run_is_strictly_non_mutating_across_absent_v3_v5_and_wal_
     assert_eq!(j_rep["summary"]["capsules_skipped"], 1);
     assert_eq!(fs::read_to_string(mapped_mem_dir.join("shards.jsonl")).unwrap(), shard_txt);
     assert_eq!(fs::read_to_string(v1_anc.join("anchor_dry_001.json")).unwrap(), anc_txt);
+}
+
+#[test]
+fn migrate_from_v1_dry_run_flags_invalid_fields_and_decode_errors_without_exact_forecast() {
+    use rusqlite::Connection;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cache_dir = tmp.path().join("cache");
+    let v1_mem = tmp.path().join("v1_mem_warn");
+    let v1_anc = tmp.path().join("v1_anc_warn");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(v1_mem.join("repo_unmapped_warn")).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    fs::write(
+        v1_mem.join("repo_unmapped_warn").join("shards.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "id": "mem_bad_fields_001",
+                "kind": "NOT_A_KIND",
+                "scope": "not_a_scope",
+                "statement": "bad field metadata",
+                "anchors": "not_an_array"
+            })
+        ),
+    )
+    .unwrap();
+    fs::write(
+        v1_anc.join("anchor_bad_fields.json"),
+        serde_json::to_string_pretty(&json!({
+            "capsule": "not_an_object",
+            "revision": "not_an_int"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+
+    // Case A: invalid record fields are explicitly flagged and NEVER reported as forecast_exact=true.
+    let absent_data = tmp.path().join("absent_data_warn");
+    let out_warn = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &absent_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_warn.status.success(), "{}", String::from_utf8_lossy(&out_warn.stderr));
+    let j_warn: serde_json::Value = serde_json::from_slice(&out_warn.stdout).unwrap();
+    assert_eq!(j_warn["ok"], true);
+    assert_eq!(j_warn["summary"]["forecast_exact"], false);
+    assert_eq!(j_warn["summary"]["migration_success_guaranteed"], false);
+    assert_eq!(
+        j_warn["summary"]["forecast_kind"],
+        "conditional_source_scan_plan_with_field_warnings"
+    );
+    assert_eq!(j_warn["summary"]["source_field_validation_ok"], false);
+    assert_eq!(j_warn["summary"]["source_records_with_invalid_fields"], 2);
+    assert_eq!(j_warn["summary"]["anchors_unavailable"], serde_json::Value::Null);
+    assert_eq!(j_warn["summary"]["shards_migrated"], 1);
+    assert_eq!(j_warn["summary"]["capsules_migrated"], 1);
+    assert!(!absent_data.exists());
+
+    // Case B: v5 DB containing BLOB store_key must fail closed as PREVIEW_EXISTING_STATE_UNAVAILABLE (never known empty!).
+    let bad_data = tmp.path().join("blob_data");
+    jev_core::paths::ensure_private_dir(&bad_data).unwrap();
+    let bad_db = bad_data.join("state.sqlite");
+    {
+        let c = Connection::open(&bad_db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key BLOB NOT NULL);
+             INSERT INTO memory_shards (id, store_key) VALUES ('s_blob', X'DEADBEEF');
+             CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+             PRAGMA user_version = 5;",
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&bad_db, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let db_bytes_before = fs::read(&bad_db).unwrap();
+    let out_bad_db = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &bad_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_bad_db.status.success());
+    let j_bad: serde_json::Value = serde_json::from_slice(&out_bad_db.stderr).unwrap();
+    assert_eq!(j_bad["ok"], false);
+    assert_eq!(j_bad["error_code"], "PREVIEW_EXISTING_STATE_UNAVAILABLE");
+    assert_eq!(j_bad["summary"]["forecast_exact"], false);
+    assert_eq!(j_bad["summary"]["existing_state_status"], "unavailable");
+    assert_eq!(j_bad["summary"]["existing_state_reason"], "malformed_database");
+    assert_eq!(j_bad["summary"]["shards_migrated"], serde_json::Value::Null);
+    assert_eq!(j_bad["summary"]["capsules_migrated"], serde_json::Value::Null);
+    assert_eq!(fs::read(&bad_db).unwrap(), db_bytes_before);
 }

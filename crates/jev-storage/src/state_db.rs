@@ -1,6 +1,6 @@
 use crate::{LockWaitBudget, StorageError};
 use jev_core::now_unix_secs;
-use rusqlite::{backup::Backup, params, Connection, InterruptHandle, OpenFlags};
+use rusqlite::{backup::Backup, params, Connection, InterruptHandle, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::Path;
@@ -495,6 +495,7 @@ impl StateDb {
 pub struct MigrationPreviewSnapshot {
     pub schema_version: i64,
     pub access_mode: &'static str,
+    pub snapshot_consistency: &'static str,
     pub existing_shards: std::collections::HashMap<String, String>,
     pub existing_capsules: std::collections::HashSet<String>,
 }
@@ -529,6 +530,7 @@ pub enum ReadOnlyUnavailableReason {
     BusyTimeout,
     QueryWorkBudgetExceeded,
     SqliteOpenFailed,
+    UnsupportedPlatform,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -1337,6 +1339,15 @@ fn map_preview_sqlite_err(
     budget_ms: u64,
     is_wal_mode: bool,
 ) -> MigrationPreviewState {
+    match &err {
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::FromSqlConversionFailure(..)
+        | rusqlite::Error::InvalidColumnIndex(..)
+        | rusqlite::Error::InvalidColumnName(..) => {
+            return preview_unavail(ReadOnlyUnavailableReason::MalformedDatabase, err.to_string());
+        }
+        _ => {}
+    }
     match map_sqlite_open_err(err, budget_ms, is_wal_mode) {
         ReadOnlyStateOpen::Unavailable { reason, detail } => MigrationPreviewState::Unavailable { reason, detail },
         ReadOnlyStateOpen::Absent => MigrationPreviewState::Absent,
@@ -1363,6 +1374,18 @@ fn encode_sqlite_uri_path(abs_path: &Path) -> Result<String, String> {
 
 #[cfg(unix)]
 fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> MigrationPreviewState {
+    inspect_migration_preview_with_hook(path, budget, || {})
+}
+
+#[cfg(unix)]
+fn inspect_migration_preview_with_hook<F>(
+    path: &Path,
+    budget: LockWaitBudget,
+    mut between_queries_hook: F,
+) -> MigrationPreviewState
+where
+    F: FnMut(),
+{
     use std::collections::{HashMap, HashSet};
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -1507,10 +1530,8 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
         }
 
         let mut used_immutable = false;
-        let mut pre_wal_sz: Option<i64> = None;
-        let mut pre_shm_sz: Option<i64> = None;
 
-        let access_mode = if header_is_wal {
+        let (access_mode, snapshot_consistency) = if header_is_wal {
             let wal_sz = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-wal", "state_db-wal") {
                 Ok(v) => v,
                 Err((r, m)) => return preview_unavail(r, m),
@@ -1519,22 +1540,44 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
                 Ok(v) => v,
                 Err((r, m)) => return preview_unavail(r, m),
             };
-            pre_wal_sz = wal_sz;
-            pre_shm_sz = shm_sz;
 
-            if wal_sz.unwrap_or(0) == 0 {
-                used_immutable = true;
-                "wal_quiescent_immutable_readonly"
-            } else if shm_sz.is_some() {
-                "wal_coordinated_snapshot_readonly"
-            } else {
-                return preview_unavail(
-                    ReadOnlyUnavailableReason::WalRecoveryRequiresWriter,
-                    format!(
-                        "uncheckpointed non-empty -wal ({} bytes) without -shm requires writer recovery",
-                        wal_sz.unwrap_or(0)
-                    ),
-                );
+            match (wal_sz, shm_sz) {
+                (None, None) => {
+                    // Quiescent-state assumption: no WAL/SHM sidecars exist before open, so `immutable=1`
+                    // avoids creating `-wal`/`-shm` or mutating `dir_mtime` on closed WAL files.
+                    // Subsequent stat/header/sidecar verification is a best-effort concurrency detector,
+                    // NOT proof of universal immunity against concurrent filesystem changes.
+                    used_immutable = true;
+                    ("wal_quiescent_immutable_readonly", "quiescent_immutable_best_effort")
+                }
+                (Some(_), Some(s)) if s > 0 => (
+                    // Active/coordinated WAL+SHM: normal SQLite read coordination may update ephemeral
+                    // reader slot metadata inside existing `-shm` without persistently mutating DB/`-wal`.
+                    "wal_coordinated_snapshot_readonly",
+                    "sqlite_read_transaction_snapshot",
+                ),
+                (Some(w), None) => {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::WalRecoveryRequiresWriter,
+                        format!(
+                            "WAL sidecar present ({w} bytes) without -shm requires writer recovery or quiescence"
+                        ),
+                    );
+                }
+                (None, Some(s)) => {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::WalRecoveryRequiresWriter,
+                        format!(
+                            "orphan -shm sidecar ({s} bytes) without -wal requires writer recovery or quiescence"
+                        ),
+                    );
+                }
+                (Some(_), Some(_)) => {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::WalRecoveryRequiresWriter,
+                        "0-byte uninitialized -shm requires writer recovery",
+                    );
+                }
             }
         } else {
             // Rollback-journal database: inspect `<db>-journal` via O_NOFOLLOW before SQLite open.
@@ -1583,11 +1626,11 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
                     );
                 }
             }
-            "rollback_journal_readonly"
+            ("rollback_journal_readonly", "sqlite_read_transaction_snapshot")
         };
 
         let budget_ms = budget.millis();
-        let conn = if used_immutable {
+        let mut conn = if used_immutable {
             let enc = match encode_sqlite_uri_path(&abs_path) {
                 Ok(s) => s,
                 Err(msg) => return preview_unavail(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg),
@@ -1649,125 +1692,143 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
             return map_preview_sqlite_err(e, budget_ms, header_is_wal);
         }
 
-        let encoding: String = match conn.query_row("PRAGMA encoding", [], |r| r.get(0)) {
-            Ok(v) => v,
-            Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+        let (user_ver, existing_shards, existing_capsules) = {
+            // Single explicit enclosing read transaction (`BEGIN DEFERRED`, auto-rolled back on drop)
+            // anchored immediately by a schema read so all metadata/table queries observe one coherent snapshot.
+            let tx = match conn.transaction_with_behavior(TransactionBehavior::Deferred) {
+                Ok(t) => t,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            if let Err(e) = tx.query_row("SELECT COUNT(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0)) {
+                return map_preview_sqlite_err(e, budget_ms, header_is_wal);
+            }
+
+            let encoding: String = match tx.query_row("PRAGMA encoding", [], |r| r.get(0)) {
+                Ok(v) => v,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            if !encoding.eq_ignore_ascii_case("UTF-8") {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsupportedEncoding,
+                    format!("PRAGMA encoding = '{encoding}' != 'UTF-8'"),
+                );
+            }
+
+            let user_ver: i64 = match tx.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+                Ok(v) => v,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            if !matches!(user_ver, 1..=5) {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsupportedSchema,
+                    format!("PRAGMA user_version = {user_ver} not in supported range 1..=5"),
+                );
+            }
+
+            // Verify minimal required tables and columns exist without forcing schema migration.
+            let mut shards_cols = HashSet::new();
+            {
+                let mut st = match tx.prepare("PRAGMA table_info(memory_shards)") {
+                    Ok(s) => s,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
+                    Ok(m) => m,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                for row in mapped {
+                    match row {
+                        Ok(col) => {
+                            shards_cols.insert(col);
+                        }
+                        Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                    }
+                }
+            }
+            if !shards_cols.contains("id") || !shards_cols.contains("store_key") {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsupportedSchema,
+                    "table 'memory_shards' missing required preview columns (id, store_key)",
+                );
+            }
+
+            let mut cap_cols = HashSet::new();
+            {
+                let mut st = match tx.prepare("PRAGMA table_info(anchor_capsules)") {
+                    Ok(s) => s,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
+                    Ok(m) => m,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                for row in mapped {
+                    match row {
+                        Ok(col) => {
+                            cap_cols.insert(col);
+                        }
+                        Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                    }
+                }
+            }
+            if !cap_cols.contains("scope_key") {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsupportedSchema,
+                    "table 'anchor_capsules' missing required preview column (scope_key)",
+                );
+            }
+
+            let mut existing_shards = HashMap::new();
+            {
+                let mut st = match tx.prepare("SELECT id, store_key FROM memory_shards") {
+                    Ok(s) => s,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                let mapped = match st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                    Ok(m) => m,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                for row in mapped {
+                    match row {
+                        Ok((id, sk)) => {
+                            existing_shards.insert(id, sk);
+                        }
+                        Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                    }
+                }
+            }
+
+            between_queries_hook();
+
+            let mut existing_capsules = HashSet::new();
+            {
+                let mut st = match tx.prepare("SELECT scope_key FROM anchor_capsules") {
+                    Ok(s) => s,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                let mapped = match st.query_map([], |r| r.get::<_, String>(0)) {
+                    Ok(m) => m,
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                };
+                for row in mapped {
+                    match row {
+                        Ok(skey) => {
+                            existing_capsules.insert(skey);
+                        }
+                        Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                    }
+                }
+            }
+
+            (user_ver, existing_shards, existing_capsules)
         };
-        if !encoding.eq_ignore_ascii_case("UTF-8") {
-            return preview_unavail(
-                ReadOnlyUnavailableReason::UnsupportedEncoding,
-                format!("PRAGMA encoding = '{encoding}' != 'UTF-8'"),
-            );
-        }
-
-        let user_ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
-            Ok(v) => v,
-            Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-        };
-        if !matches!(user_ver, 1..=5) {
-            return preview_unavail(
-                ReadOnlyUnavailableReason::UnsupportedSchema,
-                format!("PRAGMA user_version = {user_ver} not in supported range 1..=5"),
-            );
-        }
-
-        // Verify minimal required tables and columns exist without forcing schema migration.
-        let mut shards_cols = HashSet::new();
-        {
-            let mut st = match conn.prepare("PRAGMA table_info(memory_shards)") {
-                Ok(s) => s,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
-                Ok(m) => m,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            for row in mapped {
-                match row {
-                    Ok(col) => {
-                        shards_cols.insert(col);
-                    }
-                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-                }
-            }
-        }
-        if !shards_cols.contains("id") || !shards_cols.contains("store_key") {
-            return preview_unavail(
-                ReadOnlyUnavailableReason::UnsupportedSchema,
-                "table 'memory_shards' missing required preview columns (id, store_key)",
-            );
-        }
-
-        let mut cap_cols = HashSet::new();
-        {
-            let mut st = match conn.prepare("PRAGMA table_info(anchor_capsules)") {
-                Ok(s) => s,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
-                Ok(m) => m,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            for row in mapped {
-                match row {
-                    Ok(col) => {
-                        cap_cols.insert(col);
-                    }
-                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-                }
-            }
-        }
-        if !cap_cols.contains("scope_key") {
-            return preview_unavail(
-                ReadOnlyUnavailableReason::UnsupportedSchema,
-                "table 'anchor_capsules' missing required preview column (scope_key)",
-            );
-        }
-
-        let mut existing_shards = HashMap::new();
-        {
-            let mut st = match conn.prepare("SELECT id, store_key FROM memory_shards") {
-                Ok(s) => s,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            let mapped = match st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-                Ok(m) => m,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            for row in mapped {
-                match row {
-                    Ok((id, sk)) => {
-                        existing_shards.insert(id, sk);
-                    }
-                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-                }
-            }
-        }
-
-        let mut existing_capsules = HashSet::new();
-        {
-            let mut st = match conn.prepare("SELECT scope_key FROM anchor_capsules") {
-                Ok(s) => s,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            let mapped = match st.query_map([], |r| r.get::<_, String>(0)) {
-                Ok(m) => m,
-                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-            };
-            for row in mapped {
-                match row {
-                    Ok(skey) => {
-                        existing_capsules.insert(skey);
-                    }
-                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
-                }
-            }
-        }
 
         drop(conn);
 
         if used_immutable {
-            // Post-read check: ensure no concurrent writer mutated the closed DB or wrote WAL frames while immutable=1 read it.
+            // Best-effort quiescent stability check: verifies no concurrent writer modified file metadata,
+            // header bytes (e.g., SQLite change counter), or created `-wal`/`-shm` sidecars during the
+            // immutable=1 read. This is NOT universal immunity from concurrent filesystem races.
             let post_raw = unsafe {
                 libc::openat(
                     parent_fd.as_raw_fd(),
@@ -1789,6 +1850,22 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
                     format!("post-read fstat failed: {}", std::io::Error::last_os_error()),
                 );
             }
+            let mut post_hdr = [0u8; 100];
+            let mut post_file = std::fs::File::from(post_fd);
+            let mut post_filled = 0usize;
+            while post_filled < 100 {
+                match post_file.read(&mut post_hdr[post_filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => post_filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return preview_unavail(
+                            ReadOnlyUnavailableReason::MalformedDatabase,
+                            format!("failed reading post-preview SQLite header: {e}"),
+                        );
+                    }
+                }
+            }
             let wal_after = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-wal", "state_db-wal") {
                 Ok(v) => v,
                 Err((r, m)) => return preview_unavail(r, m),
@@ -1802,7 +1879,8 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
                 || post_st.st_size != pre_st.st_size
                 || post_st.st_mtime != pre_st.st_mtime
                 || post_st.st_mtime_nsec != pre_st.st_mtime_nsec;
-            if main_changed || wal_after != pre_wal_sz || shm_after != pre_shm_sz {
+            let header_changed = post_filled < 100 || post_hdr != hdr;
+            if main_changed || header_changed || wal_after.is_some() || shm_after.is_some() {
                 continue;
             }
         }
@@ -1810,6 +1888,7 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
         return MigrationPreviewState::Inspected(MigrationPreviewSnapshot {
             schema_version: user_ver,
             access_mode,
+            snapshot_consistency,
             existing_shards,
             existing_capsules,
         });
@@ -1817,71 +1896,16 @@ fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> Migrat
 
     preview_unavail(
         ReadOnlyUnavailableReason::BusyTimeout,
-        "state_db mutated concurrently during quiescent migration preview read",
+        "state_db changed concurrently during quiescent immutable preview read",
     )
 }
 
 #[cfg(not(unix))]
-fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> MigrationPreviewState {
-    if !path.exists() {
-        return MigrationPreviewState::Absent;
+fn inspect_migration_preview_impl(_path: &Path, _budget: LockWaitBudget) -> MigrationPreviewState {
+    MigrationPreviewState::Unavailable {
+        reason: ReadOnlyUnavailableReason::UnsupportedPlatform,
+        detail: "non-mutating coherent read-only migration preview inspection is unsupported on non-Unix platforms".to_string(),
     }
-    let conn = match Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) {
-        Ok(c) => c,
-        Err(e) => {
-            return MigrationPreviewState::Unavailable {
-                reason: ReadOnlyUnavailableReason::SqliteOpenFailed,
-                detail: e.to_string(),
-            }
-        }
-    };
-    let _ = conn.busy_timeout(Duration::from_millis(budget.millis()));
-    if let Err(e) = conn.execute_batch("PRAGMA query_only = ON;") {
-        return MigrationPreviewState::Unavailable {
-            reason: ReadOnlyUnavailableReason::SqliteOpenFailed,
-            detail: e.to_string(),
-        };
-    }
-    let user_ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
-        Ok(v) => v,
-        Err(e) => {
-            return MigrationPreviewState::Unavailable {
-                reason: ReadOnlyUnavailableReason::UnsupportedSchema,
-                detail: e.to_string(),
-            }
-        }
-    };
-    if !matches!(user_ver, 1..=5) {
-        return MigrationPreviewState::Unavailable {
-            reason: ReadOnlyUnavailableReason::UnsupportedSchema,
-            detail: format!("PRAGMA user_version = {user_ver} not in 1..=5"),
-        };
-    }
-    let mut existing_shards = std::collections::HashMap::new();
-    if let Ok(mut st) = conn.prepare("SELECT id, store_key FROM memory_shards") {
-        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-            for row in rows.flatten() {
-                existing_shards.insert(row.0, row.1);
-            }
-        }
-    }
-    let mut existing_capsules = std::collections::HashSet::new();
-    if let Ok(mut st) = conn.prepare("SELECT scope_key FROM anchor_capsules") {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
-            for row in rows.flatten() {
-                existing_capsules.insert(row);
-            }
-        }
-    }
-    MigrationPreviewState::Inspected(MigrationPreviewSnapshot {
-        schema_version: user_ver,
-        access_mode: "readonly_non_unix",
-        existing_shards,
-        existing_capsules,
-    })
 }
 
 #[cfg(not(unix))]
@@ -2456,6 +2480,7 @@ mod tests {
             MigrationPreviewState::Inspected(snap) => {
                 assert_eq!(snap.schema_version, 3);
                 assert_eq!(snap.access_mode, "wal_quiescent_immutable_readonly");
+                assert_eq!(snap.snapshot_consistency, "quiescent_immutable_best_effort");
                 assert_eq!(
                     snap.existing_shards.get("mem_dup_v3").map(String::as_str),
                     Some("unmapped::v1::repo_abc")
@@ -2489,6 +2514,7 @@ mod tests {
             MigrationPreviewState::Inspected(snap) => {
                 assert_eq!(snap.schema_version, 5);
                 assert_eq!(snap.access_mode, "wal_coordinated_snapshot_readonly");
+                assert_eq!(snap.snapshot_consistency, "sqlite_read_transaction_snapshot");
                 assert!(snap.existing_shards.contains_key("mem_uncheckpointed"));
             }
             other => panic!(
@@ -2564,6 +2590,7 @@ mod tests {
             MigrationPreviewState::Inspected(snap) => {
                 assert_eq!(snap.schema_version, 2);
                 assert_eq!(snap.access_mode, "rollback_journal_readonly");
+                assert_eq!(snap.snapshot_consistency, "sqlite_read_transaction_snapshot");
             }
             _ => panic!("expected v2 Inspected"),
         }
@@ -2572,6 +2599,255 @@ mod tests {
                 assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedSchema);
             }
             _ => panic!("expected v99 UnsupportedSchema"),
+        }
+    }
+
+    #[test]
+    fn migration_preview_active_wal_holds_coherent_snapshot_across_interleaved_commit() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state_coherent_wal.sqlite");
+        let writer = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                 VALUES ('shard_t1', 'git::k', 'HIDDEN_INVARIANT', 't1 shard', 'repository', 'TENTATIVE', 'active', 1.0, 1.0);
+                 INSERT INTO anchor_capsules (scope_key, platform, repo_root, worktree_id, capsule_json, rendered_markdown, git_snapshot_json, saved_at)
+                 VALUES ('cap_t1', 'cli', '/tmp/r', '/tmp/r::main', '{}', 't1', '{}', 1.0);",
+            )
+            .unwrap();
+
+        #[cfg(unix)]
+        let snap1 = {
+            let mut hooked = false;
+            match inspect_migration_preview_with_hook(&db_path, LockWaitBudget::DEFAULT_RECALL, || {
+                assert!(!hooked);
+                hooked = true;
+                writer
+                    .conn()
+                    .execute_batch(
+                        "BEGIN IMMEDIATE;
+                         INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                         VALUES ('shard_t2', 'git::k', 'HIDDEN_INVARIANT', 't2 shard', 'repository', 'TENTATIVE', 'active', 2.0, 2.0);
+                         INSERT INTO anchor_capsules (scope_key, platform, repo_root, worktree_id, capsule_json, rendered_markdown, git_snapshot_json, saved_at)
+                         VALUES ('cap_t2', 'cli', '/tmp/r', '/tmp/r::main', '{}', 't2', '{}', 2.0);
+                         COMMIT;",
+                    )
+                    .unwrap();
+            }) {
+                MigrationPreviewState::Inspected(s) => s,
+                MigrationPreviewState::Unavailable { reason, detail } => {
+                    panic!("expected coherent active WAL snapshot, got Unavailable({reason:?}): {detail}")
+                }
+                MigrationPreviewState::Absent => panic!("unexpected Absent"),
+            }
+        };
+
+        assert_eq!(snap1.access_mode, "wal_coordinated_snapshot_readonly");
+        assert_eq!(snap1.snapshot_consistency, "sqlite_read_transaction_snapshot");
+        assert!(snap1.existing_shards.contains_key("shard_t1"));
+        assert!(snap1.existing_capsules.contains("cap_t1"));
+        assert!(!snap1.existing_shards.contains_key("shard_t2"));
+        assert!(!snap1.existing_capsules.contains("cap_t2"));
+
+        match StateDb::inspect_migration_preview_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Inspected(snap2) => {
+                assert!(snap2.existing_shards.contains_key("shard_t1"));
+                assert!(snap2.existing_shards.contains_key("shard_t2"));
+                assert!(snap2.existing_capsules.contains("cap_t1"));
+                assert!(snap2.existing_capsules.contains("cap_t2"));
+            }
+            _ => panic!("expected post-commit snap2 to include both t1 and t2 coherently"),
+        }
+    }
+
+    #[test]
+    fn migration_preview_quiescent_immutable_detects_concurrent_writer_and_recovers_or_fails_closed() {
+        let (_tmp, priv_dir) = private_tmp();
+
+        // (a) Closed WAL transitions to active writer inside attempt-0 hook -> attempt-1 switches to wal_coordinated_snapshot_readonly.
+        let db_a = priv_dir.join("state_quiescent_to_wal.sqlite");
+        {
+            let w = StateDb::open(&db_a, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            w.conn()
+                .execute_batch(
+                    "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                     VALUES ('shard_init', 'git::k', 'HIDDEN_INVARIANT', 'init', 'repository', 'TENTATIVE', 'active', 1.0, 1.0);",
+                )
+                .unwrap();
+        }
+        assert!(!priv_dir.join("state_quiescent_to_wal.sqlite-wal").exists());
+        assert!(!priv_dir.join("state_quiescent_to_wal.sqlite-shm").exists());
+
+        #[cfg(unix)]
+        {
+            let mut active_writer: Option<StateDb> = None;
+            let mut attempts = 0usize;
+            let snap = match inspect_migration_preview_with_hook(&db_a, LockWaitBudget::DEFAULT_RECALL, || {
+                attempts += 1;
+                if attempts == 1 {
+                    let w = StateDb::open(&db_a, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+                    w.conn()
+                        .execute_batch(
+                            "PRAGMA wal_autocheckpoint = 0;
+                             INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                             VALUES ('shard_live', 'git::k', 'HIDDEN_INVARIANT', 'live', 'repository', 'TENTATIVE', 'active', 2.0, 2.0);
+                             INSERT INTO anchor_capsules (scope_key, platform, repo_root, worktree_id, capsule_json, rendered_markdown, git_snapshot_json, saved_at)
+                             VALUES ('cap_live', 'cli', '/tmp/r', '/tmp/r::main', '{}', 'live', '{}', 2.0);",
+                        )
+                        .unwrap();
+                    active_writer = Some(w);
+                }
+            }) {
+                MigrationPreviewState::Inspected(s) => s,
+                MigrationPreviewState::Unavailable { reason, detail } => {
+                    panic!("expected recovery into coordinated WAL snapshot, got {reason:?}: {detail}")
+                }
+                MigrationPreviewState::Absent => panic!("unexpected Absent"),
+            };
+            assert_eq!(attempts, 2);
+            assert_eq!(snap.access_mode, "wal_coordinated_snapshot_readonly");
+            assert_eq!(snap.snapshot_consistency, "sqlite_read_transaction_snapshot");
+            assert!(snap.existing_shards.contains_key("shard_init"));
+            assert!(snap.existing_shards.contains_key("shard_live"));
+            assert!(snap.existing_capsules.contains("cap_live"));
+            drop(active_writer);
+        }
+
+        // (b) Repeated quiescent commit+close on BOTH attempt 0 and attempt 1 -> fails closed with BusyTimeout.
+        let db_b = priv_dir.join("state_quiescent_unstable.sqlite");
+        {
+            let _w = StateDb::open(&db_b, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let mut seq = 0usize;
+            match inspect_migration_preview_with_hook(&db_b, LockWaitBudget::DEFAULT_RECALL, || {
+                seq += 1;
+                let w = StateDb::open(&db_b, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+                w.conn()
+                    .execute(
+                        "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                         VALUES (?1, 'git::k', 'HIDDEN_INVARIANT', 'churn', 'repository', 'TENTATIVE', 'active', 1.0, 1.0)",
+                        params![format!("shard_churn_{seq}")],
+                    )
+                    .unwrap();
+                drop(w);
+            }) {
+                MigrationPreviewState::Unavailable { reason, .. } => {
+                    assert_eq!(reason, ReadOnlyUnavailableReason::BusyTimeout);
+                }
+                _ => panic!("expected BusyTimeout when persistent DB changes across both immutable attempts"),
+            }
+            assert_eq!(seq, 2);
+        }
+    }
+
+    #[test]
+    fn migration_preview_query_or_row_decode_error_fails_closed_never_empty() {
+        let (_tmp, priv_dir) = private_tmp();
+
+        // (a) Non-TEXT (BLOB) in memory_shards.store_key must fail closed as MalformedDatabase, NEVER empty Inspected!
+        let db_blob_shard = priv_dir.join("blob_shard.sqlite");
+        {
+            let c = Connection::open(&db_blob_shard).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key BLOB NOT NULL);
+                 INSERT INTO memory_shards (id, store_key) VALUES ('s1', X'DEADBEEF');
+                 CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_blob_shard, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match StateDb::inspect_migration_preview_readonly(&db_blob_shard, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::MalformedDatabase);
+            }
+            _ => panic!("expected MalformedDatabase on BLOB store_key"),
+        }
+
+        // (b) NULL in anchor_capsules.scope_key must fail closed as MalformedDatabase.
+        let db_null_cap = priv_dir.join("null_cap.sqlite");
+        {
+            let c = Connection::open(&db_null_cap).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL);
+                 CREATE TABLE anchor_capsules (scope_key TEXT);
+                 INSERT INTO anchor_capsules (scope_key) VALUES (NULL);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_null_cap, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match StateDb::inspect_migration_preview_readonly(&db_null_cap, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::MalformedDatabase);
+            }
+            _ => panic!("expected MalformedDatabase on NULL scope_key"),
+        }
+
+        // (c) Missing memory_shards table fails closed with UnsupportedSchema.
+        let db_missing_tbl = priv_dir.join("missing_tbl.sqlite");
+        {
+            let c = Connection::open(&db_missing_tbl).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_missing_tbl, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match StateDb::inspect_migration_preview_readonly(&db_missing_tbl, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedSchema);
+            }
+            _ => panic!("expected UnsupportedSchema on missing memory_shards table"),
+        }
+
+        // (d) 0-byte -wal WITH initialized -shm uses wal_coordinated_snapshot_readonly; 0-byte -wal WITHOUT -shm fails closed.
+        let db_zero_wal = priv_dir.join("zero_wal_active.sqlite");
+        let w = StateDb::open(&db_zero_wal, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        w.conn().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        assert_eq!(std::fs::metadata(priv_dir.join("zero_wal_active.sqlite-wal")).unwrap().len(), 0);
+        assert!(std::fs::metadata(priv_dir.join("zero_wal_active.sqlite-shm")).unwrap().len() > 0);
+        match StateDb::inspect_migration_preview_readonly(&db_zero_wal, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Inspected(snap) => {
+                assert_eq!(snap.access_mode, "wal_coordinated_snapshot_readonly");
+                assert_eq!(snap.snapshot_consistency, "sqlite_read_transaction_snapshot");
+            }
+            _ => panic!("expected coordinated snapshot when 0-byte -wal and initialized -shm exist"),
+        }
+        drop(w);
+        let zero_wal_path = priv_dir.join("zero_wal_active.sqlite-wal");
+        std::fs::write(&zero_wal_path, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&zero_wal_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let _ = std::fs::remove_file(priv_dir.join("zero_wal_active.sqlite-shm"));
+        match StateDb::inspect_migration_preview_readonly(&db_zero_wal, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::WalRecoveryRequiresWriter);
+            }
+            _ => panic!("expected WalRecoveryRequiresWriter when 0-byte -wal exists without -shm"),
         }
     }
 }

@@ -176,6 +176,22 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
     }
 }
 
+const MAX_DRY_RUN_FIELD_WARNINGS: usize = 25;
+
+fn push_dry_run_warning(
+    warnings: &mut Vec<String>,
+    truncated: &mut bool,
+    record_had_warning: &mut bool,
+    msg: String,
+) {
+    *record_had_warning = true;
+    if warnings.len() < MAX_DRY_RUN_FIELD_WARNINGS {
+        warnings.push(msg);
+    } else {
+        *truncated = true;
+    }
+}
+
 fn scan_v1_dry_run_sources(
     v1_mem_dir: &Path,
     v1_anc_dir: &Path,
@@ -183,8 +199,13 @@ fn scan_v1_dry_run_sources(
 ) -> Result<DryRunSourceScan, String> {
     let mut shard_entries: Vec<(String, String, Option<PathBuf>)> = Vec::new();
     let mut capsule_keys: Vec<String> = Vec::new();
-    let mut anchors_unavailable = 0usize;
+    let mut unmapped_anchors_count = 0usize;
+    let mut mapped_anchors_unverified = 0usize;
+    let mut anchors_field_malformed = false;
     let mut unmapped_stores: BTreeSet<String> = BTreeSet::new();
+    let mut source_records_with_invalid_fields = 0usize;
+    let mut source_field_warnings: Vec<String> = Vec::new();
+    let mut source_field_warnings_truncated = false;
 
     if v1_mem_dir.is_dir() {
         let mut dir_paths = Vec::new();
@@ -240,10 +261,191 @@ fn scan_v1_dry_run_sources(
                         )
                     })?
                     .to_string();
-                if code_root_opt.is_none() {
-                    if let Some(arr) = obj.get("anchors").and_then(|v| v.as_array()) {
-                        anchors_unavailable += arr.len();
+
+                let mut had_warn = false;
+                let loc = format!("{}:{}", shards_file.display(), line_idx + 1);
+                if sid.trim().is_empty() {
+                    push_dry_run_warning(
+                        &mut source_field_warnings,
+                        &mut source_field_warnings_truncated,
+                        &mut had_warn,
+                        format!("{loc}: empty or whitespace shard 'id'"),
+                    );
+                }
+                match obj.get("kind") {
+                    Some(v) => match v.as_str() {
+                        Some(ks) => {
+                            if ShardKind::parse_strict(ks).is_err() {
+                                push_dry_run_warning(
+                                    &mut source_field_warnings,
+                                    &mut source_field_warnings_truncated,
+                                    &mut had_warn,
+                                    format!("{loc} ({sid}): invalid shard 'kind' value '{ks}'"),
+                                );
+                            }
+                        }
+                        None => push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc} ({sid}): non-string shard 'kind'"),
+                        ),
+                    },
+                    None => push_dry_run_warning(
+                        &mut source_field_warnings,
+                        &mut source_field_warnings_truncated,
+                        &mut had_warn,
+                        format!("{loc} ({sid}): missing shard 'kind'"),
+                    ),
+                }
+                if let Some(v) = obj.get("scope") {
+                    match v.as_str() {
+                        Some(ss) => {
+                            if ShardScope::parse_strict(ss).is_err() {
+                                push_dry_run_warning(
+                                    &mut source_field_warnings,
+                                    &mut source_field_warnings_truncated,
+                                    &mut had_warn,
+                                    format!("{loc} ({sid}): invalid shard 'scope' value '{ss}'"),
+                                );
+                            }
+                        }
+                        None => push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc} ({sid}): non-string shard 'scope'"),
+                        ),
                     }
+                }
+                if let Some(v) = obj.get("trust") {
+                    match v.as_str() {
+                        Some(ts)
+                            if matches!(
+                                ts.trim(),
+                                "TENTATIVE"
+                                    | "REFERENCE_CONFIRMED"
+                                    | "OWNER_CONFIRMED"
+                                    | "EVIDENCE_VERIFIED"
+                            ) => {}
+                        _ => push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc} ({sid}): invalid or unrecognized shard 'trust'"),
+                        ),
+                    }
+                }
+                if let Some(v) = obj.get("status") {
+                    match v.as_str() {
+                        Some(st_s)
+                            if matches!(
+                                st_s.trim(),
+                                "active" | "superseded" | "archived" | "forgotten"
+                            ) => {}
+                        _ => push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc} ({sid}): invalid or unrecognized shard 'status'"),
+                        ),
+                    }
+                }
+                match obj.get("statement").and_then(|v| v.as_str()) {
+                    Some(st) if !st.trim().is_empty() => {}
+                    _ => push_dry_run_warning(
+                        &mut source_field_warnings,
+                        &mut source_field_warnings_truncated,
+                        &mut had_warn,
+                        format!("{loc} ({sid}): missing, non-string, or empty 'statement'"),
+                    ),
+                }
+                for tfld in ["created_at", "updated_at"] {
+                    if let Some(v) = obj.get(tfld) {
+                        if !v.as_f64().is_some_and(f64::is_finite) {
+                            push_dry_run_warning(
+                                &mut source_field_warnings,
+                                &mut source_field_warnings_truncated,
+                                &mut had_warn,
+                                format!("{loc} ({sid}): non-finite or non-numeric '{tfld}'"),
+                            );
+                        }
+                    }
+                }
+                if let Some(v) = obj.get("corroboration_count") {
+                    if v.as_u64().is_none() {
+                        push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc} ({sid}): invalid non-integer 'corroboration_count'"),
+                        );
+                    }
+                }
+                if let Some(anc_val) = obj.get("anchors") {
+                    match anc_val.as_array() {
+                        Some(arr) => {
+                            let mut all_items_ok = true;
+                            for (a_idx, item) in arr.iter().enumerate() {
+                                let Some(a_obj) = item.as_object() else {
+                                    all_items_ok = false;
+                                    anchors_field_malformed = true;
+                                    push_dry_run_warning(
+                                        &mut source_field_warnings,
+                                        &mut source_field_warnings_truncated,
+                                        &mut had_warn,
+                                        format!("{loc} ({sid}): anchors[{a_idx}] is not a JSON object"),
+                                    );
+                                    continue;
+                                };
+                                match a_obj.get("file").and_then(|v| v.as_str()) {
+                                    Some(fp) if !fp.trim().is_empty() => {}
+                                    _ => {
+                                        all_items_ok = false;
+                                        anchors_field_malformed = true;
+                                        push_dry_run_warning(
+                                            &mut source_field_warnings,
+                                            &mut source_field_warnings_truncated,
+                                            &mut had_warn,
+                                            format!("{loc} ({sid}): anchors[{a_idx}].file is missing or empty"),
+                                        );
+                                    }
+                                }
+                                for opt_key in ["symbol", "fingerprint"] {
+                                    if let Some(ov) = a_obj.get(opt_key) {
+                                        if !ov.is_null() && !ov.is_string() {
+                                            anchors_field_malformed = true;
+                                            push_dry_run_warning(
+                                                &mut source_field_warnings,
+                                                &mut source_field_warnings_truncated,
+                                                &mut had_warn,
+                                                format!("{loc} ({sid}): anchors[{a_idx}].{opt_key} must be string or null"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if all_items_ok {
+                                if code_root_opt.is_none() {
+                                    unmapped_anchors_count += arr.len();
+                                } else {
+                                    mapped_anchors_unverified += arr.len();
+                                }
+                            }
+                        }
+                        None => {
+                            anchors_field_malformed = true;
+                            push_dry_run_warning(
+                                &mut source_field_warnings,
+                                &mut source_field_warnings_truncated,
+                                &mut had_warn,
+                                format!("{loc} ({sid}): 'anchors' is not a JSON array"),
+                            );
+                        }
+                    }
+                }
+                if had_warn {
+                    source_records_with_invalid_fields += 1;
                 }
                 shard_entries.push((sid, store_key.clone(), code_root_opt.clone()));
             }
@@ -276,6 +478,95 @@ fn scan_v1_dry_run_sources(
                     ));
                 }
             }
+            let mut had_warn = false;
+            let loc = p.display().to_string();
+            if !obj.is_object() {
+                push_dry_run_warning(
+                    &mut source_field_warnings,
+                    &mut source_field_warnings_truncated,
+                    &mut had_warn,
+                    format!("{loc}: top-level anchor JSON is not an object"),
+                );
+            } else {
+                match obj.get("capsule") {
+                    Some(v) if v.is_object() => {}
+                    _ => push_dry_run_warning(
+                        &mut source_field_warnings,
+                        &mut source_field_warnings_truncated,
+                        &mut had_warn,
+                        format!("{loc}: missing or non-object 'capsule'"),
+                    ),
+                }
+                if let Some(v) = obj.get("saved_at") {
+                    if !v.as_f64().is_some_and(f64::is_finite) {
+                        push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc}: non-finite or non-numeric 'saved_at'"),
+                        );
+                    }
+                }
+                if let Some(v) = obj.get("revision") {
+                    if v.as_i64().is_none() {
+                        push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc}: non-integer 'revision'"),
+                        );
+                    }
+                }
+                for bfld in ["handoff_ready", "needs_reinject"] {
+                    if let Some(v) = obj.get(bfld) {
+                        if !v.is_boolean() {
+                            push_dry_run_warning(
+                                &mut source_field_warnings,
+                                &mut source_field_warnings_truncated,
+                                &mut had_warn,
+                                format!("{loc}: non-boolean '{bfld}'"),
+                            );
+                        }
+                    }
+                }
+                if let Some(v) = obj.get("injected_sessions") {
+                    if !v.is_array() {
+                        push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc}: non-array 'injected_sessions'"),
+                        );
+                    }
+                }
+                if let Some(v) = obj.get("jev_audit") {
+                    if !v.is_object() {
+                        push_dry_run_warning(
+                            &mut source_field_warnings,
+                            &mut source_field_warnings_truncated,
+                            &mut had_warn,
+                            format!("{loc}: non-object 'jev_audit'"),
+                        );
+                    }
+                }
+                if let Some(snap_map) = obj.get("git_snapshot").and_then(|v| v.as_object()) {
+                    for sf in ["repo_root", "state_key", "branch"] {
+                        if let Some(sv) = snap_map.get(sf) {
+                            if !sv.is_null() && !sv.is_string() {
+                                push_dry_run_warning(
+                                    &mut source_field_warnings,
+                                    &mut source_field_warnings_truncated,
+                                    &mut had_warn,
+                                    format!("{loc}: git_snapshot.{sf} must be string or null"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if had_warn {
+                source_records_with_invalid_fields += 1;
+            }
             capsule_keys.push(name.trim_end_matches(".json").to_string());
         }
     }
@@ -283,16 +574,26 @@ fn scan_v1_dry_run_sources(
     Ok(DryRunSourceScan {
         shard_entries,
         capsule_keys,
-        anchors_unavailable,
+        unmapped_anchors_count,
+        mapped_anchors_unverified,
+        anchors_field_malformed,
         unmapped_stores,
+        source_records_with_invalid_fields,
+        source_field_warnings,
+        source_field_warnings_truncated,
     })
 }
 
 struct DryRunSourceScan {
     shard_entries: Vec<(String, String, Option<PathBuf>)>,
     capsule_keys: Vec<String>,
-    anchors_unavailable: usize,
+    unmapped_anchors_count: usize,
+    mapped_anchors_unverified: usize,
+    anchors_field_malformed: bool,
     unmapped_stores: BTreeSet<String>,
+    source_records_with_invalid_fields: usize,
+    source_field_warnings: Vec<String>,
+    source_field_warnings_truncated: bool,
 }
 
 fn run_migrate_dry_run(
@@ -322,9 +623,33 @@ fn run_migrate_dry_run(
 
     let source_shards_found = scan.shard_entries.len();
     let source_capsules_found = scan.capsule_keys.len();
+    let source_field_validation_ok = scan.source_records_with_invalid_fields == 0;
+    let anchors_unavailable_json = if scan.mapped_anchors_unverified > 0 || scan.anchors_field_malformed {
+        Value::Null
+    } else {
+        json!(scan.unmapped_anchors_count)
+    };
+    let validated_inputs = json!([
+        "jsonl_syntax",
+        "shard_id_presence",
+        "shard_metadata_fields",
+        "anchor_json_syntax",
+        "git_snapshot_type",
+        "capsule_metadata_fields",
+        "store_mapping_resolution",
+        "existing_db_id_and_scope_key_lookup"
+    ]);
+    let unvalidated_operations = json!([
+        "rw_schema_upgrade_to_v5",
+        "pre_migration_backup_io",
+        "sqlite_write_locks_and_constraints",
+        "symbol_resolver_anchor_verification",
+        "downstream_v2_record_decoding"
+    ]);
 
     let (
         existing_state_status,
+        existing_state_consistency,
         existing_schema_version,
         schema_upgrade_needed,
         preview_access_mode,
@@ -332,6 +657,7 @@ fn run_migrate_dry_run(
         mut known_capsules,
     ) = match preview_state {
         MigrationPreviewState::Absent => (
+            "absent",
             "absent",
             None::<i64>,
             true,
@@ -341,6 +667,7 @@ fn run_migrate_dry_run(
         ),
         MigrationPreviewState::Inspected(snap) => (
             "inspected_readonly",
+            snap.snapshot_consistency,
             Some(snap.schema_version),
             snap.schema_version < 5,
             snap.access_mode,
@@ -357,11 +684,14 @@ fn run_migrate_dry_run(
                     "dry_run": true,
                     "run_id": Value::Null,
                     "backup_dir": Value::Null,
-                    "message": format!("Cannot produce exact non-mutating migration preview because existing state.sqlite could not be inspected read-only: {detail}"),
+                    "message": format!("Cannot produce conditional migration preview plan because existing state.sqlite could not be inspected read-only: {detail}"),
                     "summary": {
                         "dry_run": true,
                         "forecast_exact": false,
+                        "migration_success_guaranteed": false,
+                        "forecast_kind": "unavailable_existing_state",
                         "existing_state_status": "unavailable",
+                        "existing_state_consistency": "unavailable",
                         "existing_state_reason": reason_val,
                         "existing_state_detail": detail,
                         "existing_schema_version": Value::Null,
@@ -372,13 +702,21 @@ fn run_migrate_dry_run(
                         "shards_migrated": Value::Null,
                         "shards_skipped": Value::Null,
                         "shards_rebound": Value::Null,
-                        "anchors_unavailable": scan.anchors_unavailable,
+                        "anchors_unavailable": anchors_unavailable_json,
+                        "anchors_unavailable_known_minimum": scan.unmapped_anchors_count,
+                        "anchors_unverified_count": scan.mapped_anchors_unverified,
                         "capsules_migrated": Value::Null,
                         "capsules_skipped": Value::Null,
                         "unmapped_stores": scan.unmapped_stores.into_iter().collect::<Vec<_>>(),
                         "affected_store_keys": Vec::<String>::new(),
                         "migrated_shard_ids": Vec::<String>::new(),
                         "migrated_capsule_keys": Vec::<String>::new(),
+                        "source_field_validation_ok": source_field_validation_ok,
+                        "source_records_with_invalid_fields": scan.source_records_with_invalid_fields,
+                        "source_field_warnings": scan.source_field_warnings,
+                        "source_field_warnings_truncated": scan.source_field_warnings_truncated,
+                        "validated_inputs": validated_inputs,
+                        "unvalidated_operations": unvalidated_operations,
                         "v1_memory_dir": v1_mem_dir,
                         "v1_anchor_dir": v1_anc_dir,
                     }
@@ -417,6 +755,12 @@ fn run_migrate_dry_run(
         }
     }
 
+    let forecast_kind = if source_field_validation_ok {
+        "conditional_source_scan_plan"
+    } else {
+        "conditional_source_scan_plan_with_field_warnings"
+    };
+
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
@@ -428,7 +772,9 @@ fn run_migrate_dry_run(
                 "shards_migrated": shards_migrated,
                 "shards_skipped": shards_skipped,
                 "shards_rebound": shards_rebound,
-                "anchors_unavailable": scan.anchors_unavailable,
+                "anchors_unavailable": anchors_unavailable_json,
+                "anchors_unavailable_known_minimum": scan.unmapped_anchors_count,
+                "anchors_unverified_count": scan.mapped_anchors_unverified,
                 "capsules_migrated": capsules_migrated,
                 "capsules_skipped": capsules_skipped,
                 "unmapped_stores": scan.unmapped_stores.into_iter().collect::<Vec<_>>(),
@@ -438,13 +784,22 @@ fn run_migrate_dry_run(
                 "v1_memory_dir": v1_mem_dir,
                 "v1_anchor_dir": v1_anc_dir,
                 "dry_run": true,
-                "forecast_exact": true,
+                "forecast_exact": false,
+                "migration_success_guaranteed": false,
+                "forecast_kind": forecast_kind,
                 "existing_state_status": existing_state_status,
+                "existing_state_consistency": existing_state_consistency,
                 "existing_schema_version": existing_schema_version,
                 "schema_upgrade_needed": schema_upgrade_needed,
                 "preview_access_mode": preview_access_mode,
                 "source_shards_found": source_shards_found,
                 "source_capsules_found": source_capsules_found,
+                "source_field_validation_ok": source_field_validation_ok,
+                "source_records_with_invalid_fields": scan.source_records_with_invalid_fields,
+                "source_field_warnings": scan.source_field_warnings,
+                "source_field_warnings_truncated": scan.source_field_warnings_truncated,
+                "validated_inputs": validated_inputs,
+                "unvalidated_operations": unvalidated_operations,
             }
         }))
         .unwrap_or_default()
