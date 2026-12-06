@@ -5,7 +5,9 @@ use crate::capsule::{
 };
 use crate::meter::AdaptiveMeterState;
 use crate::shadow::ShadowState;
-use crate::transcript::{detect_live_transcript_bytes, scan_antigravity_transcript};
+use crate::transcript::{
+    anchor_meter_to_observation, observe_live_transcript, TranscriptParserKind,
+};
 use crate::{AnchorError, AUTO_EXPIRE_SECONDS};
 use jev_core::git::{git_snapshot, GitSnapshot, SubRepoSnapshot};
 use jev_core::{
@@ -1972,18 +1974,28 @@ pub fn persist_validated_capsule_v2(
     if !is_targeted {
         if let Some(ref sid) = clean_session {
             if let Ok(mut cdb) = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL) {
-                let (t_path, t_bytes) = detect_live_transcript_bytes(None, Some(sid.as_str()), true);
                 let _ = update_meter_atomic(&mut cdb, platform, sid, |meter| {
+                    let existing_tp = meter.transcript_path.clone();
+                    let obs = observe_live_transcript(
+                        platform,
+                        existing_tp.as_deref(),
+                        Some(sid.as_str()),
+                    );
                     meter.reset_epoch_counters();
-                    meter.transcript_path = t_path.clone();
-                    meter.baseline_transcript_bytes = t_bytes;
-                    meter.last_seen_transcript_bytes = t_bytes;
-                    meter.epoch_start_offset = t_bytes;
                     meter.last_seen_head_sha = snap.head_sha.clone();
-                    if let Some(ref tp) = t_path {
-                        if tp.ends_with(".jsonl") {
-                            scan_antigravity_transcript(Path::new(tp), meter);
-                            meter.epoch_start_offset = meter.read_offset;
+                    if obs.parser != TranscriptParserKind::Unavailable {
+                        anchor_meter_to_observation(meter, &obs);
+                    } else {
+                        meter.baseline_transcript_bytes = 0;
+                        meter.baseline_initialized = false;
+                        meter.last_seen_transcript_bytes = 0;
+                        meter.epoch_start_offset = 0;
+                        if existing_tp
+                            .as_deref()
+                            .is_some_and(|p| !Path::new(p).is_file())
+                        {
+                            meter.transcript_path = None;
+                            meter.transcript_ino = 0;
                         }
                     }
                 });
@@ -2111,7 +2123,7 @@ pub fn resolve_anchor_lookup(
     if identity_conflict {
         return AnchorLookupResult::Ambiguous {
             ambiguous_repos: Vec::new(),
-            reason: "conflicting session identifiers in hook payload".to_string(),
+            reason: "conflicting or ambiguous session identity".to_string(),
         };
     }
 

@@ -9,7 +9,8 @@ use jev_anchor::store::{
     PersistOptions, StoredCapsuleRecord,
 };
 use jev_anchor::transcript::{
-    detect_live_transcript_bytes, scan_antigravity_transcript, transcript_delta_tokens,
+    observe_live_transcript, scan_antigravity_transcript, transcript_delta_bytes,
+    transcript_delta_tokens_checked, TranscriptObservation, TranscriptParserKind,
 };
 use jev_anchor::{AnchorError, MAX_EVICTED_ITEM_CHARS, SOFT_BLOAT_TOKEN_BUDGET};
 use jev_core::git::{git_snapshot, GitSnapshot};
@@ -265,6 +266,22 @@ fn anchor_err_code(err: &AnchorError, default_code: &str) -> &'static str {
     }
 }
 
+fn reject_identity_conflict(ident: &SessionIdentity) -> Option<ExitCode> {
+    if !ident.identity_conflict {
+        return None;
+    }
+    eprintln!(
+        "{}",
+        json!({
+            "ok": false,
+            "error_code": "IDENTITY_CONFLICT",
+            "session_source": ident.session_source,
+            "message": "Conflicting, nested, or malformed host/session identity; pass explicit --platform and --session (or scrub conflicting host env vars).",
+        })
+    );
+    Some(ExitCode::BadRequest)
+}
+
 pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) -> ExitCode {
     match args.cmd {
         AnchorCommands::Save {
@@ -319,6 +336,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
                 Some(&root),
             );
+            if let Some(code) = reject_identity_conflict(&ident) {
+                return code;
+            }
             let storage = StorageManager::new(Some(&root));
             let eff_b = if no_jev { None } else { backend };
             let resolver = UnifiedSymbolResolver::new();
@@ -393,6 +413,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
                 Some(&root),
             );
+            if let Some(code) = reject_identity_conflict(&ident) {
+                return code;
+            }
             let pins: Vec<String> = {
                 let p: Vec<String> = pin.into_iter().filter(|s| !s.trim().is_empty()).collect();
                 if p.is_empty() {
@@ -816,6 +839,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
                 Some(&root),
             );
+            if let Some(code) = reject_identity_conflict(&ident) {
+                return code;
+            }
             let Some(sid) = ident.session_id.as_deref() else {
                 eprintln!(
                     "{}",
@@ -972,19 +998,31 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                     }
                 };
 
-            let mut meter = match ident.session_id.as_deref() {
-                Some(sid) => storage
-                    .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
-                    .map(|cdb| load_meter(&cdb, ident.platform, sid))
-                    .unwrap_or_default(),
-                None => Default::default(),
+            let mut meter = if ident.identity_conflict {
+                Default::default()
+            } else {
+                match ident.session_id.as_deref() {
+                    Some(sid) => storage
+                        .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+                        .map(|cdb| load_meter(&cdb, ident.platform, sid))
+                        .unwrap_or_default(),
+                    None => Default::default(),
+                }
             };
 
-            let (t_path, t_bytes) =
-                detect_live_transcript_bytes(None, ident.session_id.as_deref(), false);
+            let t_obs = if ident.identity_conflict {
+                TranscriptObservation::default()
+            } else {
+                observe_live_transcript(
+                    ident.platform,
+                    meter.transcript_path.as_deref(),
+                    ident.session_id.as_deref(),
+                )
+            };
             let (compact_mode, metric_source, provider_usage, growth_bytes, t_toks) =
-                if let Some(ref tp) = t_path {
-                    if tp.ends_with(".jsonl") && Path::new(tp).is_file() {
+                match t_obs.parser {
+                    TranscriptParserKind::AntigravityJsonl => {
+                        let tp = t_obs.path.as_deref().unwrap_or("");
                         let sc = scan_antigravity_transcript(Path::new(tp), &mut meter);
                         let toks = ((sc.post_compact_growth_bytes as f64) / 4.0).round() as i64;
                         (
@@ -994,18 +1032,33 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                             sc.post_compact_growth_bytes,
                             toks,
                         )
-                    } else {
-                        let toks = transcript_delta_tokens(&meter, Some(tp), t_bytes);
+                    }
+                    TranscriptParserKind::GenericAppendOnlyBytes => {
+                        let tp = t_obs.path.as_deref();
+                        let growth =
+                            transcript_delta_bytes(&meter, tp, t_obs.inode, t_obs.bytes);
+                        let toks =
+                            transcript_delta_tokens_checked(&meter, tp, t_obs.inode, t_obs.bytes);
+                        let cmode = if meter.lifecycle_tracked {
+                            "lifecycle_hooks"
+                        } else {
+                            "heuristic"
+                        };
                         (
-                            "heuristic",
-                            "byte_heuristic",
-                            None,
-                            (toks * 4).max(0) as u64,
+                            cmode,
+                            "transcript_byte_estimate",
+                            meter.provider_usage_tokens,
+                            growth,
                             toks,
                         )
                     }
-                } else {
-                    ("unsupported", "byte_heuristic", None, 0, 0)
+                    TranscriptParserKind::Unavailable => (
+                        "unavailable",
+                        "unavailable",
+                        meter.provider_usage_tokens,
+                        0,
+                        0,
+                    ),
                 };
 
             let acc = meter.accumulated_tool_tokens.max(t_toks);
@@ -1042,6 +1095,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 "checkpoint_id": rec_opt.as_ref().map(|r| r.checkpoint_id_or_key()),
                 "task_id": rec_opt.as_ref().and_then(|r| r.task_id.clone()).or(ident.task_id),
                 "session_id": rec_opt.as_ref().and_then(|r| r.session_id.clone()).or(ident.session_id),
+                "session_source": ident.session_source,
+                "identity_conflict": ident.identity_conflict,
                 "revision": rec_opt.as_ref().map(|r| r.revision).unwrap_or(0),
                 "expired": expired,
                 "branch": snap.branch,
@@ -1091,6 +1146,9 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 None,
                 Some(&root),
             );
+            if let Some(code) = reject_identity_conflict(&ident) {
+                return code;
+            }
             let storage = StorageManager::new(Some(&root));
             match clear_capsule_and_shadow(
                 &storage,

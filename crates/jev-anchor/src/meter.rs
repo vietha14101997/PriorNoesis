@@ -19,6 +19,8 @@ pub struct AdaptiveMeterState {
     pub read_offset: u64,
     pub epoch_start_offset: u64,
     pub baseline_transcript_bytes: u64,
+    #[serde(default)]
+    pub baseline_initialized: bool,
     pub last_seen_transcript_bytes: u64,
     pub handled_checkpoints: Vec<String>,
     pub provider_usage_tokens: Option<i64>,
@@ -156,7 +158,10 @@ pub fn evaluate_pre_invocation_nudge(
                         pu / 1000,
                         transcript_tokens / 1000
                     ),
-                    _ => format!("~{}k est. tokens since checkpoint.", transcript_tokens / 1000),
+                    _ => format!(
+                        "~{}k est. transcript-growth tokens since last epoch/checkpoint.",
+                        transcript_tokens / 1000
+                    ),
                 };
                 return NudgeDecision::Meter {
                     text: format_anchor_meter_nudge(&prefix, is_first),

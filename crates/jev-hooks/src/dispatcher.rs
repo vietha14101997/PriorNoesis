@@ -13,7 +13,8 @@ use jev_anchor::store::{
     update_meter_atomic, update_shadow_observations_atomic, AnchorLookupResult,
 };
 use jev_anchor::transcript::{
-    detect_live_transcript_bytes, scan_antigravity_transcript, transcript_delta_tokens,
+    anchor_meter_to_observation, measure_transcript_for_meter, observe_live_transcript,
+    TranscriptObservation, TranscriptParserKind,
 };
 use jev_anchor::{NUDGE_COOLDOWN_SECONDS, SINGLE_TOOL_FLOOD_TOKENS};
 use jev_core::git::{find_nearest_git_root, git_snapshot};
@@ -33,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static PENDING_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -105,6 +106,9 @@ pub enum MeterCommitOp {
         expected_tool_calls: i64,
         transcript_path: Option<String>,
         transcript_bytes: u64,
+        transcript_inode: u64,
+        transcript_read_offset: u64,
+        is_antigravity_jsonl: bool,
     },
     ApplyPreNudge {
         expected_compact_epoch: i64,
@@ -506,10 +510,10 @@ pub fn prepare_hook_response_with_resolver(
         .get("transcriptPath")
         .or_else(|| payload.get("transcript_path"))
         .and_then(|v| v.as_str());
-    let (t_path, t_bytes) = if let Some(ref sid) = anchor_session_id {
-        detect_live_transcript_bytes(t_path_hint, Some(sid.as_str()), false)
+    let t_obs = if let Some(ref sid) = anchor_session_id {
+        observe_live_transcript(ident.platform, t_path_hint, Some(sid.as_str()))
     } else {
-        (None, 0)
+        TranscriptObservation::default()
     };
 
     // 1. Explicit compaction lifecycle events
@@ -527,11 +531,10 @@ pub fn prepare_hook_response_with_resolver(
             };
             let meter_res = update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
                 m.lifecycle_tracked = true;
-                if m.transcript_path.is_none() {
-                    m.transcript_path = t_path.clone();
-                }
                 let ep = m.bump_compact_epoch(now, dedup_win);
                 m.reset_epoch_counters();
+                m.provider_usage_tokens = None;
+                anchor_meter_to_observation(m, &t_obs);
                 ep
             });
             let new_epoch = meter_res.map(|(ep, _)| ep).unwrap_or(0);
@@ -629,46 +632,15 @@ pub fn prepare_hook_response_with_resolver(
                 }
             }
 
-            let is_agy_jsonl = t_path
-                .as_deref()
-                .map(|p| p.ends_with(".jsonl") && Path::new(p).is_file())
-                .unwrap_or(false);
-
             let ((new_compact_event, shrunk_after_compact, t_toks), meter) =
                 update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
-                    if t_path.is_some() || m.transcript_path.is_some() || host == HookHost::StandardHook {
+                    if t_obs.parser != TranscriptParserKind::Unavailable
+                        || m.transcript_path.is_some()
+                        || host == HookHost::StandardHook
+                    {
                         m.lifecycle_tracked = true;
-                        if m.transcript_path.is_none() {
-                            m.transcript_path = t_path.clone();
-                        }
                     }
-                    let mut nce = false;
-                    let mut shrunk = false;
-                    let toks: i64;
-                    if is_agy_jsonl {
-                        let scan = scan_antigravity_transcript(
-                            Path::new(t_path.as_ref().unwrap()),
-                            m,
-                        );
-                        nce = scan.new_compact_detected;
-                        toks = ((scan.post_compact_growth_bytes as f64) / 4.0).round() as i64;
-                    } else {
-                        let prev_path = m.transcript_path.as_deref();
-                        let prev_bytes = m.last_seen_transcript_bytes.max(m.baseline_transcript_bytes);
-                        shrunk = t_path.is_some()
-                            && prev_path == t_path.as_deref()
-                            && prev_bytes >= 32_000
-                            && t_bytes > 0
-                            && t_bytes < ((prev_bytes as f64) * 0.65) as u64;
-                        if let Some(ref tp) = t_path {
-                            if m.transcript_path.is_none() {
-                                m.transcript_path = Some(tp.clone());
-                                m.baseline_transcript_bytes = t_bytes;
-                            }
-                            m.last_seen_transcript_bytes = t_bytes;
-                        }
-                        toks = transcript_delta_tokens(m, t_path.as_deref(), t_bytes);
-                    }
+                    let (nce, shrunk, _growth_bytes, toks) = measure_transcript_for_meter(m, &t_obs);
                     if nce || shrunk {
                         m.bump_compact_epoch(now, 5.0);
                         m.reset_epoch_counters();
@@ -739,8 +711,12 @@ pub fn prepare_hook_response_with_resolver(
                             expected_compact_epoch: meter.compact_epoch,
                             expected_accumulated_tokens: meter.accumulated_tool_tokens,
                             expected_tool_calls: meter.tool_calls,
-                            transcript_path: t_path.clone(),
-                            transcript_bytes: t_bytes,
+                            transcript_path: t_obs.path.clone(),
+                            transcript_bytes: t_obs.bytes,
+                            transcript_inode: t_obs.inode,
+                            transcript_read_offset: meter.read_offset,
+                            is_antigravity_jsonl: t_obs.parser
+                                == TranscriptParserKind::AntigravityJsonl,
                         });
                         let base_md = record.render_safe_markdown();
                         let drift = format_drift_banner_checked(
@@ -818,8 +794,12 @@ pub fn prepare_hook_response_with_resolver(
                         expected_compact_epoch: meter.compact_epoch,
                         expected_accumulated_tokens: meter.accumulated_tool_tokens,
                         expected_tool_calls: meter.tool_calls,
-                        transcript_path: t_path.clone(),
-                        transcript_bytes: t_bytes,
+                        transcript_path: t_obs.path.clone(),
+                        transcript_bytes: t_obs.bytes,
+                        transcript_inode: t_obs.inode,
+                        transcript_read_offset: meter.read_offset,
+                        is_antigravity_jsonl: t_obs.parser
+                            == TranscriptParserKind::AntigravityJsonl,
                     });
                     let sh_txt = render_shadow_capsule_checked(&sh, &snap, false);
                     emit_items.push(PendingHookItem {
@@ -840,7 +820,12 @@ pub fn prepare_hook_response_with_resolver(
                 if new_compact_event || shrunk_after_compact {
                     meter_preview.reset_epoch_counters();
                 }
-                match evaluate_pre_invocation_nudge(&mut meter_preview, t_toks, t_path.is_some(), now)
+                match evaluate_pre_invocation_nudge(
+                    &mut meter_preview,
+                    t_toks,
+                    t_obs.parser != TranscriptParserKind::Unavailable,
+                    now,
+                )
                 {
                     NudgeDecision::HighWater {
                         text,
@@ -870,7 +855,7 @@ pub fn prepare_hook_response_with_resolver(
                         });
                         meter_commit = Some(MeterCommitOp::ApplyPreNudge {
                             expected_compact_epoch: meter.compact_epoch,
-                            transcript_path: t_path.clone(),
+                            transcript_path: t_obs.path.clone(),
                             last_transcript_nudge_tokens: meter_preview.last_transcript_nudge_tokens,
                             last_nudge_tokens: meter_preview.last_nudge_tokens,
                             epoch_nudge_count: meter_preview.epoch_nudge_count,
@@ -894,7 +879,7 @@ pub fn prepare_hook_response_with_resolver(
                         });
                         meter_commit = Some(MeterCommitOp::ApplyPreNudge {
                             expected_compact_epoch: meter.compact_epoch,
-                            transcript_path: t_path.clone(),
+                            transcript_path: t_obs.path.clone(),
                             last_transcript_nudge_tokens: meter_preview.last_transcript_nudge_tokens,
                             last_nudge_tokens: meter_preview.last_nudge_tokens,
                             epoch_nudge_count: meter_preview.epoch_nudge_count,
@@ -1315,13 +1300,35 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
                             expected_tool_calls,
                             transcript_path,
                             transcript_bytes,
+                            transcript_inode,
+                            transcript_read_offset,
+                            is_antigravity_jsonl,
                         } if meter.compact_epoch == *expected_compact_epoch => {
-                            meter.baseline_transcript_bytes =
-                                meter.baseline_transcript_bytes.max(*transcript_bytes);
-                            meter.last_seen_transcript_bytes =
-                                meter.last_seen_transcript_bytes.max(*transcript_bytes);
-                            if meter.transcript_path.is_none() {
-                                meter.transcript_path = transcript_path.clone();
+                            if let Some(ref tp) = transcript_path {
+                                let path_changed = meter.transcript_path.as_deref() != Some(tp.as_str());
+                                let ino_changed = meter.transcript_ino != 0
+                                    && *transcript_inode != 0
+                                    && meter.transcript_ino != *transcript_inode;
+                                if path_changed || ino_changed || !meter.baseline_initialized {
+                                    meter.transcript_path = Some(tp.clone());
+                                    meter.transcript_ino = *transcript_inode;
+                                    meter.baseline_transcript_bytes = *transcript_bytes;
+                                    meter.last_seen_transcript_bytes = *transcript_bytes;
+                                    meter.baseline_initialized = true;
+                                } else {
+                                    meter.baseline_transcript_bytes =
+                                        meter.baseline_transcript_bytes.max(*transcript_bytes);
+                                    meter.last_seen_transcript_bytes =
+                                        meter.last_seen_transcript_bytes.max(*transcript_bytes);
+                                    meter.baseline_initialized = true;
+                                    if meter.transcript_ino == 0 {
+                                        meter.transcript_ino = *transcript_inode;
+                                    }
+                                }
+                            }
+                            if *is_antigravity_jsonl {
+                                meter.epoch_start_offset =
+                                    meter.epoch_start_offset.max(*transcript_read_offset);
                             }
                             let rem_acc = meter
                                 .accumulated_tool_tokens

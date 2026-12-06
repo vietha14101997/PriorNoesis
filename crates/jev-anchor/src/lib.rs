@@ -31,7 +31,12 @@ pub use store::{
     CapsuleListResult, ClaimOptions, ClaimOutcome, ClaimResult, PersistOptions, ResolveMeta,
     StoredCapsuleRecord, UnreadableCapsuleEntry,
 };
-pub use transcript::{detect_live_transcript_bytes, scan_antigravity_transcript, TranscriptScanResult};
+pub use transcript::{
+    anchor_meter_to_observation, detect_live_transcript_bytes, measure_transcript_for_meter,
+    observe_live_transcript, scan_antigravity_transcript, select_transcript_parser,
+    transcript_delta_bytes, transcript_delta_tokens, transcript_delta_tokens_checked,
+    TranscriptObservation, TranscriptParserKind, TranscriptScanResult,
+};
 
 use thiserror::Error;
 

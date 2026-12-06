@@ -37,6 +37,7 @@ fn scrub_host_env() {
         "CLAUDE_PROJECT_DIR",
         "CODEX_PROJECT_DIR",
         "CODEX_SANDBOX",
+        "CODEX_THREAD_ID",
         "DEVIN_SESSION_ID",
         "DEVIN_PROJECT_DIR",
         "JEV_SESSION_ID",
