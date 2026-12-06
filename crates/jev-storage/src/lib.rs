@@ -28,8 +28,8 @@ pub use ir_cache_db::{
 };
 pub use locks::{AdvisoryFileLock, WorktreeBuildGuard, WorktreeBuildLock, WorktreeBuildLockHandle};
 pub use state_db::{
-    QueryWorkError, ReadOnlyAccessMode, ReadOnlyStateDb, ReadOnlyStateOpen,
-    ReadOnlyUnavailableReason, SqliteQueryWorkGuard, StateDb,
+    MigrationPreviewSnapshot, MigrationPreviewState, QueryWorkError, ReadOnlyAccessMode,
+    ReadOnlyStateDb, ReadOnlyStateOpen, ReadOnlyUnavailableReason, SqliteQueryWorkGuard, StateDb,
 };
 
 use jev_core::paths::{ensure_private_dir, ResolvedPaths};
@@ -169,6 +169,13 @@ impl StorageManager {
         budget: LockWaitBudget,
     ) -> Result<StateDb, StorageError> {
         StateDb::open_for_budget_ledger(&self.paths.state_db_file, budget)
+    }
+
+    pub fn inspect_state_db_for_migration_preview(
+        &self,
+        budget: LockWaitBudget,
+    ) -> MigrationPreviewState {
+        StateDb::inspect_migration_preview_readonly(&self.paths.state_db_file, budget)
     }
 
     pub fn open_cache_db(&self, budget: LockWaitBudget) -> Result<CacheDb, StorageError> {

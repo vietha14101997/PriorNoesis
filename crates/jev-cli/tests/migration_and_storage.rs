@@ -836,3 +836,244 @@ fn d7_v1_3_3_anchor_migration_exact_format_and_rollback() {
         .unwrap();
     assert_eq!(cnt, 0);
 }
+
+#[test]
+fn migrate_from_v1_dry_run_is_strictly_non_mutating_across_absent_v3_v5_and_wal_states() {
+    use rusqlite::Connection;
+    use std::collections::BTreeSet;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cache_dir = tmp.path().join("cache");
+    let v1_mem = tmp.path().join("v1_mem");
+    let v1_anc = tmp.path().join("v1_anc");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    fs::create_dir_all(v1_mem.join("repo_dry_01")).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "init", "-b", "main"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.email", "t@e.com"]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "config", "user.name", "T"]).output().unwrap();
+    fs::write(repo.join("lib.rs"), "pub fn preview_ok() {}\n").unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "add", "."]).output().unwrap();
+    Command::new("git").args(["-C", &repo.to_string_lossy(), "commit", "-m", "init"]).output().unwrap();
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let legacy_dir = format!("repo_{}", ctx.store_digest);
+    let mapped_mem_dir = v1_mem.join(&legacy_dir);
+    fs::rename(v1_mem.join("repo_dry_01"), &mapped_mem_dir).unwrap();
+    let shard_txt = format!(
+        "{}\n{}\n",
+        json!({
+            "id": "mem_dry_001",
+            "kind": "HIDDEN_INVARIANT",
+            "statement": "dry run invariant 1",
+            "scope": "repository",
+            "trust": "OWNER_CONFIRMED",
+            "status": "active",
+            "anchors": [{"file": "lib.rs", "symbol": "preview_ok"}],
+            "created_at": 100.0,
+            "updated_at": 100.0
+        }),
+        json!({
+            "id": "mem_dry_002",
+            "kind": "OWNER_PREFERENCE",
+            "statement": "dry run invariant 2",
+            "scope": "repository",
+            "trust": "OWNER_CONFIRMED",
+            "status": "active",
+            "anchors": [],
+            "created_at": 101.0,
+            "updated_at": 101.0
+        })
+    );
+    fs::write(mapped_mem_dir.join("shards.jsonl"), &shard_txt).unwrap();
+    let anc_txt = serde_json::to_string_pretty(&json!({
+        "scope_key": "anchor_dry_001",
+        "capsule": {"goal": "Dry run anchor", "user_constraints": [], "pinned_locations": [], "dead_ends": [], "completed_evicted": [], "next_steps": []},
+        "saved_at": 100.0
+    }))
+    .unwrap();
+    fs::write(v1_anc.join("anchor_dry_001.json"), &anc_txt).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+
+    // 1. Absent state DB & absent data_dir -> zero files/dirs created!
+    let absent_data = tmp.path().join("absent_data");
+    let out_abs = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &absent_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_abs.status.success(), "{}", String::from_utf8_lossy(&out_abs.stderr));
+    let j_abs: serde_json::Value = serde_json::from_slice(&out_abs.stdout).unwrap();
+    assert_eq!(j_abs["ok"], true);
+    assert_eq!(j_abs["backup_dir"], serde_json::Value::Null);
+    assert_eq!(j_abs["summary"]["forecast_exact"], true);
+    assert_eq!(j_abs["summary"]["existing_state_status"], "absent");
+    assert_eq!(j_abs["summary"]["existing_schema_version"], serde_json::Value::Null);
+    assert_eq!(j_abs["summary"]["schema_upgrade_needed"], true);
+    assert_eq!(j_abs["summary"]["shards_migrated"], 2);
+    assert_eq!(j_abs["summary"]["capsules_migrated"], 1);
+    assert!(!absent_data.exists(), "dry-run must NOT create absent data dir");
+
+    // 2. Closed WAL v3 DB with 1 existing duplicate shard -> zero -wal/-shm creation, zero byte change, user_version stays 3!
+    let v3_data = tmp.path().join("v3_data");
+    jev_core::paths::ensure_private_dir(&v3_data).unwrap();
+    let v3_db = v3_data.join("state.sqlite");
+    {
+        let c = Connection::open(&v3_db).unwrap();
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL);
+             INSERT INTO memory_shards (id, store_key) VALUES ('mem_dry_001', 'git::dummy');
+             CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    }
+    let _ = fs::remove_file(v3_data.join("state.sqlite-wal"));
+    let _ = fs::remove_file(v3_data.join("state.sqlite-shm"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&v3_db, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let v3_bytes_before = fs::read(&v3_db).unwrap();
+    let out_v3 = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &v3_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_v3.status.success(), "{}", String::from_utf8_lossy(&out_v3.stderr));
+    let j_v3: serde_json::Value = serde_json::from_slice(&out_v3.stdout).unwrap();
+    assert_eq!(j_v3["summary"]["forecast_exact"], true);
+    assert_eq!(j_v3["summary"]["existing_state_status"], "inspected_readonly");
+    assert_eq!(j_v3["summary"]["existing_schema_version"], 3);
+    assert_eq!(j_v3["summary"]["schema_upgrade_needed"], true);
+    assert_eq!(j_v3["summary"]["preview_access_mode"], "wal_quiescent_immutable_readonly");
+    assert_eq!(j_v3["summary"]["shards_migrated"], 1);
+    assert_eq!(j_v3["summary"]["shards_skipped"], 1);
+    assert_eq!(j_v3["summary"]["capsules_migrated"], 1);
+    let entries_v3: BTreeSet<String> = fs::read_dir(&v3_data)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries_v3, BTreeSet::from(["state.sqlite".to_string()]));
+    assert_eq!(fs::read(&v3_db).unwrap(), v3_bytes_before);
+
+    // 3. Corrupt v1 input on v3 DB -> aborts cleanly with zero mutation
+    fs::write(mapped_mem_dir.join("shards.jsonl"), format!("{shard_txt}{{BAD_JSON\n")).unwrap();
+    let out_corrupt = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &v3_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_corrupt.status.success());
+    let j_corr: serde_json::Value = serde_json::from_slice(&out_corrupt.stderr).unwrap();
+    assert_eq!(j_corr["error_code"], "MIGRATION_FAILED");
+    assert_eq!(fs::read(&v3_db).unwrap(), v3_bytes_before);
+    fs::write(mapped_mem_dir.join("shards.jsonl"), &shard_txt).unwrap();
+
+    // 4. Actual migration runs cleanly after preview and rollback works identically
+    let mig_data = tmp.path().join("mig_data");
+    let out_real = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &mig_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_real.status.success(), "{}", String::from_utf8_lossy(&out_real.stderr));
+    let j_real: serde_json::Value = serde_json::from_slice(&out_real.stdout).unwrap();
+    assert_eq!(j_real["summary"]["shards_migrated"], 2);
+    assert_eq!(j_real["summary"]["capsules_migrated"], 1);
+
+    // Repeat preview over v5 DB returns exact skipped counts with zero mutation
+    let out_rep = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &mig_data)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline",
+            "migrate",
+            "--from-v1",
+            "--dry-run",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--v1-memory-dir",
+            &v1_mem.to_string_lossy(),
+            "--v1-anchor-dir",
+            &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_rep.status.success(), "{}", String::from_utf8_lossy(&out_rep.stderr));
+    let j_rep: serde_json::Value = serde_json::from_slice(&out_rep.stdout).unwrap();
+    assert_eq!(j_rep["summary"]["existing_schema_version"], 5);
+    assert_eq!(j_rep["summary"]["schema_upgrade_needed"], false);
+    assert_eq!(j_rep["summary"]["shards_migrated"], 0);
+    assert_eq!(j_rep["summary"]["shards_skipped"], 2);
+    assert_eq!(j_rep["summary"]["capsules_migrated"], 0);
+    assert_eq!(j_rep["summary"]["capsules_skipped"], 1);
+    assert_eq!(fs::read_to_string(mapped_mem_dir.join("shards.jsonl")).unwrap(), shard_txt);
+    assert_eq!(fs::read_to_string(v1_anc.join("anchor_dry_001.json")).unwrap(), anc_txt);
+}

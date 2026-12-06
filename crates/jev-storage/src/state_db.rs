@@ -478,6 +478,34 @@ impl StateDb {
     pub fn open_for_budget_ledger(path: &Path, budget: LockWaitBudget) -> Result<Self, StorageError> {
         open_for_budget_ledger_impl(path, budget)
     }
+
+    /// Strictly non-mutating read-only state inspection for `jev migrate --from-v1 --dry-run`.
+    /// Never creates directories, files, `-wal`/`-shm` sidecars, or implicit schema migrations,
+    /// and supports `user_version` in `1..=5` across rollback-journal, quiescent WAL (`immutable=1`),
+    /// and active coordinated WAL+SHM databases.
+    pub fn inspect_migration_preview_readonly(
+        path: &Path,
+        budget: LockWaitBudget,
+    ) -> MigrationPreviewState {
+        inspect_migration_preview_impl(path, budget)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct MigrationPreviewSnapshot {
+    pub schema_version: i64,
+    pub access_mode: &'static str,
+    pub existing_shards: std::collections::HashMap<String, String>,
+    pub existing_capsules: std::collections::HashSet<String>,
+}
+
+pub enum MigrationPreviewState {
+    Absent,
+    Inspected(MigrationPreviewSnapshot),
+    Unavailable {
+        reason: ReadOnlyUnavailableReason,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1295,6 +1323,567 @@ fn open_for_budget_ledger_impl(path: &Path, budget: LockWaitBudget) -> Result<St
     Ok(StateDb { conn, budget_ms })
 }
 
+#[cfg(unix)]
+fn preview_unavail(reason: ReadOnlyUnavailableReason, detail: impl Into<String>) -> MigrationPreviewState {
+    MigrationPreviewState::Unavailable {
+        reason,
+        detail: detail.into(),
+    }
+}
+
+#[cfg(unix)]
+fn map_preview_sqlite_err(
+    err: rusqlite::Error,
+    budget_ms: u64,
+    is_wal_mode: bool,
+) -> MigrationPreviewState {
+    match map_sqlite_open_err(err, budget_ms, is_wal_mode) {
+        ReadOnlyStateOpen::Unavailable { reason, detail } => MigrationPreviewState::Unavailable { reason, detail },
+        ReadOnlyStateOpen::Absent => MigrationPreviewState::Absent,
+        ReadOnlyStateOpen::Opened(_) => unreachable!(),
+    }
+}
+
+#[cfg(unix)]
+fn encode_sqlite_uri_path(abs_path: &Path) -> Result<String, String> {
+    let raw = abs_path
+        .to_str()
+        .ok_or_else(|| "state_db path is not valid UTF-8 for SQLite URI".to_string())?;
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '?' => out.push_str("%3F"),
+            '#' => out.push_str("%23"),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(unix)]
+fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> MigrationPreviewState {
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    let Some(parent) = path.parent() else {
+        return preview_unavail(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db path has no parent directory",
+        );
+    };
+    let Some(file_name) = path.file_name() else {
+        return preview_unavail(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db path has no file name",
+        );
+    };
+
+    let parent_fd = match open_parent_dir_componentwise_nofollow(parent) {
+        ParentLookup::Absent => return MigrationPreviewState::Absent,
+        ParentLookup::Opened(fd) => fd,
+        ParentLookup::Unsafe(msg) => {
+            return preview_unavail(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+        }
+        ParentLookup::Io(e) => {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("parent lookup io error: {e}"),
+            );
+        }
+    };
+
+    let mut parent_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(parent_fd.as_raw_fd(), &mut parent_st) } != 0 {
+        return preview_unavail(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!("parent fstat failed: {}", std::io::Error::last_os_error()),
+        );
+    }
+    let euid = unsafe { libc::geteuid() };
+    if (parent_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || parent_st.st_uid != euid
+        || (parent_st.st_mode & 0o077) != 0
+    {
+        return preview_unavail(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            format!(
+                "parent directory has unsafe owner/mode ({:o})",
+                parent_st.st_mode & 0o777
+            ),
+        );
+    }
+
+    let Ok(leaf_c) = CString::new(file_name.as_bytes()) else {
+        return preview_unavail(
+            ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+            "state db file name contains NUL",
+        );
+    };
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(e) => {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                    format!("failed resolving cwd for state db: {e}"),
+                );
+            }
+        }
+    };
+
+    // Allow at most 1 retry if a quiescent closed-WAL snapshot transitions to active WAL mid-read.
+    for _attempt in 0..2 {
+        let leaf_raw = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if leaf_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOENT) {
+                return MigrationPreviewState::Absent;
+            }
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("state db leaf open failed: {err}"),
+            );
+        }
+        let leaf_fd = unsafe { OwnedFd::from_raw_fd(leaf_raw) };
+        let mut pre_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(leaf_fd.as_raw_fd(), &mut pre_st) } != 0 {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("state db leaf fstat failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        if let Err(msg) = check_owner_private_regular_stat(&pre_st, "state_db") {
+            return preview_unavail(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+        }
+
+        let mut hdr = [0u8; 100];
+        let mut leaf_file = std::fs::File::from(leaf_fd);
+        let mut filled = 0usize;
+        while filled < 100 {
+            match leaf_file.read(&mut hdr[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::MalformedDatabase,
+                        format!("failed reading SQLite header: {e}"),
+                    );
+                }
+            }
+        }
+        if filled < 100 || &hdr[0..16] != b"SQLite format 3\0" {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::MalformedDatabase,
+                "missing or invalid SQLite format 3 header",
+            );
+        }
+
+        let header_is_wal = hdr[18] == 2 && hdr[19] == 2;
+        let header_is_rollback = hdr[18] == 1 && hdr[19] == 1;
+        if !header_is_wal && !header_is_rollback {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedJournalMode,
+                format!("unsupported SQLite file-format versions [{}, {}]", hdr[18], hdr[19]),
+            );
+        }
+        let text_encoding = u32::from_be_bytes([hdr[56], hdr[57], hdr[58], hdr[59]]);
+        if (!header_is_wal && text_encoding != 1) || (header_is_wal && !matches!(text_encoding, 0 | 1)) {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedEncoding,
+                format!("SQLite text encoding code {text_encoding} unsupported (expected UTF-8)"),
+            );
+        }
+
+        let mut used_immutable = false;
+        let mut pre_wal_sz: Option<i64> = None;
+        let mut pre_shm_sz: Option<i64> = None;
+
+        let access_mode = if header_is_wal {
+            let wal_sz = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-wal", "state_db-wal") {
+                Ok(v) => v,
+                Err((r, m)) => return preview_unavail(r, m),
+            };
+            let shm_sz = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-shm", "state_db-shm") {
+                Ok(v) => v,
+                Err((r, m)) => return preview_unavail(r, m),
+            };
+            pre_wal_sz = wal_sz;
+            pre_shm_sz = shm_sz;
+
+            if wal_sz.unwrap_or(0) == 0 {
+                used_immutable = true;
+                "wal_quiescent_immutable_readonly"
+            } else if shm_sz.is_some() {
+                "wal_coordinated_snapshot_readonly"
+            } else {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::WalRecoveryRequiresWriter,
+                    format!(
+                        "uncheckpointed non-empty -wal ({} bytes) without -shm requires writer recovery",
+                        wal_sz.unwrap_or(0)
+                    ),
+                );
+            }
+        } else {
+            // Rollback-journal database: inspect `<db>-journal` via O_NOFOLLOW before SQLite open.
+            let mut journal_bytes = file_name.as_bytes().to_vec();
+            journal_bytes.extend_from_slice(b"-journal");
+            let Ok(journal_c) = CString::new(journal_bytes) else {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                    "journal path contains NUL",
+                );
+            };
+            let j_raw = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    journal_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if j_raw < 0 {
+                let j_err = std::io::Error::last_os_error();
+                if j_err.raw_os_error() != Some(libc::ENOENT) {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                        format!("rollback journal sidecar unsafe or unreadable: {j_err}"),
+                    );
+                }
+            } else {
+                let j_fd = unsafe { OwnedFd::from_raw_fd(j_raw) };
+                let mut j_st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::fstat(j_fd.as_raw_fd(), &mut j_st) } != 0 {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                        format!("journal fstat failed: {}", std::io::Error::last_os_error()),
+                    );
+                }
+                if (j_st.st_mode & libc::S_IFMT) != libc::S_IFREG || j_st.st_uid != euid || j_st.st_nlink != 1 {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                        "rollback journal sidecar is non-regular, hardlinked, or wrong owner",
+                    );
+                }
+                if j_st.st_size > 0 {
+                    return preview_unavail(
+                        ReadOnlyUnavailableReason::HotRollbackJournalPresentCannotRecoverReadOnly,
+                        format!("non-empty rollback journal ({} bytes) cannot recover read-only", j_st.st_size),
+                    );
+                }
+            }
+            "rollback_journal_readonly"
+        };
+
+        let budget_ms = budget.millis();
+        let conn = if used_immutable {
+            let enc = match encode_sqlite_uri_path(&abs_path) {
+                Ok(s) => s,
+                Err(msg) => return preview_unavail(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg),
+            };
+            let uri = format!("file:{enc}?mode=ro&immutable=1");
+            match Connection::open_with_flags(
+                uri,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(c) => c,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            }
+        } else {
+            match Connection::open_with_flags(
+                &abs_path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            ) {
+                Ok(c) => c,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            }
+        };
+
+        // Post-open stable-path identity verification (dev/ino match).
+        let post_open_raw = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                leaf_c.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if post_open_raw < 0 {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("post-open leaf verification failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        let post_open_fd = unsafe { OwnedFd::from_raw_fd(post_open_raw) };
+        let mut post_open_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(post_open_fd.as_raw_fd(), &mut post_open_st) } != 0 {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                format!("post-open fstat failed: {}", std::io::Error::last_os_error()),
+            );
+        }
+        if let Err(msg) = check_owner_private_regular_stat(&post_open_st, "state_db(post-open)") {
+            return preview_unavail(ReadOnlyUnavailableReason::UnsafeNonRegularPath, msg);
+        }
+        if post_open_st.st_dev != pre_st.st_dev || post_open_st.st_ino != pre_st.st_ino {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                "state_db pathname identity changed during preview open",
+            );
+        }
+
+        if let Err(e) = conn.busy_timeout(Duration::from_millis(budget_ms)) {
+            return map_preview_sqlite_err(e, budget_ms, header_is_wal);
+        }
+        if let Err(e) = conn.execute_batch("PRAGMA query_only = ON;") {
+            return map_preview_sqlite_err(e, budget_ms, header_is_wal);
+        }
+
+        let encoding: String = match conn.query_row("PRAGMA encoding", [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+        };
+        if !encoding.eq_ignore_ascii_case("UTF-8") {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedEncoding,
+                format!("PRAGMA encoding = '{encoding}' != 'UTF-8'"),
+            );
+        }
+
+        let user_ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+            Ok(v) => v,
+            Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+        };
+        if !matches!(user_ver, 1..=5) {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedSchema,
+                format!("PRAGMA user_version = {user_ver} not in supported range 1..=5"),
+            );
+        }
+
+        // Verify minimal required tables and columns exist without forcing schema migration.
+        let mut shards_cols = HashSet::new();
+        {
+            let mut st = match conn.prepare("PRAGMA table_info(memory_shards)") {
+                Ok(s) => s,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
+                Ok(m) => m,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            for row in mapped {
+                match row {
+                    Ok(col) => {
+                        shards_cols.insert(col);
+                    }
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                }
+            }
+        }
+        if !shards_cols.contains("id") || !shards_cols.contains("store_key") {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedSchema,
+                "table 'memory_shards' missing required preview columns (id, store_key)",
+            );
+        }
+
+        let mut cap_cols = HashSet::new();
+        {
+            let mut st = match conn.prepare("PRAGMA table_info(anchor_capsules)") {
+                Ok(s) => s,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            let mapped = match st.query_map([], |r| r.get::<_, String>(1)) {
+                Ok(m) => m,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            for row in mapped {
+                match row {
+                    Ok(col) => {
+                        cap_cols.insert(col);
+                    }
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                }
+            }
+        }
+        if !cap_cols.contains("scope_key") {
+            return preview_unavail(
+                ReadOnlyUnavailableReason::UnsupportedSchema,
+                "table 'anchor_capsules' missing required preview column (scope_key)",
+            );
+        }
+
+        let mut existing_shards = HashMap::new();
+        {
+            let mut st = match conn.prepare("SELECT id, store_key FROM memory_shards") {
+                Ok(s) => s,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            let mapped = match st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+                Ok(m) => m,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            for row in mapped {
+                match row {
+                    Ok((id, sk)) => {
+                        existing_shards.insert(id, sk);
+                    }
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                }
+            }
+        }
+
+        let mut existing_capsules = HashSet::new();
+        {
+            let mut st = match conn.prepare("SELECT scope_key FROM anchor_capsules") {
+                Ok(s) => s,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            let mapped = match st.query_map([], |r| r.get::<_, String>(0)) {
+                Ok(m) => m,
+                Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+            };
+            for row in mapped {
+                match row {
+                    Ok(skey) => {
+                        existing_capsules.insert(skey);
+                    }
+                    Err(e) => return map_preview_sqlite_err(e, budget_ms, header_is_wal),
+                }
+            }
+        }
+
+        drop(conn);
+
+        if used_immutable {
+            // Post-read check: ensure no concurrent writer mutated the closed DB or wrote WAL frames while immutable=1 read it.
+            let post_raw = unsafe {
+                libc::openat(
+                    parent_fd.as_raw_fd(),
+                    leaf_c.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if post_raw < 0 {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::BusyTimeout,
+                    "state_db disappeared during immutable preview read",
+                );
+            }
+            let post_fd = unsafe { OwnedFd::from_raw_fd(post_raw) };
+            let mut post_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(post_fd.as_raw_fd(), &mut post_st) } != 0 {
+                return preview_unavail(
+                    ReadOnlyUnavailableReason::UnsafeNonRegularPath,
+                    format!("post-read fstat failed: {}", std::io::Error::last_os_error()),
+                );
+            }
+            let wal_after = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-wal", "state_db-wal") {
+                Ok(v) => v,
+                Err((r, m)) => return preview_unavail(r, m),
+            };
+            let shm_after = match check_wal_or_shm_sidecar(&parent_fd, file_name, b"-shm", "state_db-shm") {
+                Ok(v) => v,
+                Err((r, m)) => return preview_unavail(r, m),
+            };
+            let main_changed = post_st.st_dev != pre_st.st_dev
+                || post_st.st_ino != pre_st.st_ino
+                || post_st.st_size != pre_st.st_size
+                || post_st.st_mtime != pre_st.st_mtime
+                || post_st.st_mtime_nsec != pre_st.st_mtime_nsec;
+            if main_changed || wal_after != pre_wal_sz || shm_after != pre_shm_sz {
+                continue;
+            }
+        }
+
+        return MigrationPreviewState::Inspected(MigrationPreviewSnapshot {
+            schema_version: user_ver,
+            access_mode,
+            existing_shards,
+            existing_capsules,
+        });
+    }
+
+    preview_unavail(
+        ReadOnlyUnavailableReason::BusyTimeout,
+        "state_db mutated concurrently during quiescent migration preview read",
+    )
+}
+
+#[cfg(not(unix))]
+fn inspect_migration_preview_impl(path: &Path, budget: LockWaitBudget) -> MigrationPreviewState {
+    if !path.exists() {
+        return MigrationPreviewState::Absent;
+    }
+    let conn = match Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            return MigrationPreviewState::Unavailable {
+                reason: ReadOnlyUnavailableReason::SqliteOpenFailed,
+                detail: e.to_string(),
+            }
+        }
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(budget.millis()));
+    if let Err(e) = conn.execute_batch("PRAGMA query_only = ON;") {
+        return MigrationPreviewState::Unavailable {
+            reason: ReadOnlyUnavailableReason::SqliteOpenFailed,
+            detail: e.to_string(),
+        };
+    }
+    let user_ver: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) => {
+            return MigrationPreviewState::Unavailable {
+                reason: ReadOnlyUnavailableReason::UnsupportedSchema,
+                detail: e.to_string(),
+            }
+        }
+    };
+    if !matches!(user_ver, 1..=5) {
+        return MigrationPreviewState::Unavailable {
+            reason: ReadOnlyUnavailableReason::UnsupportedSchema,
+            detail: format!("PRAGMA user_version = {user_ver} not in 1..=5"),
+        };
+    }
+    let mut existing_shards = std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT id, store_key FROM memory_shards") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() {
+                existing_shards.insert(row.0, row.1);
+            }
+        }
+    }
+    let mut existing_capsules = std::collections::HashSet::new();
+    if let Ok(mut st) = conn.prepare("SELECT scope_key FROM anchor_capsules") {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(0)) {
+            for row in rows.flatten() {
+                existing_capsules.insert(row);
+            }
+        }
+    }
+    MigrationPreviewState::Inspected(MigrationPreviewSnapshot {
+        schema_version: user_ver,
+        access_mode: "readonly_non_unix",
+        existing_shards,
+        existing_capsules,
+    })
+}
+
 #[cfg(not(unix))]
 fn open_readonly_impl(_path: &Path, _budget: LockWaitBudget, _allow_wal: bool) -> ReadOnlyStateOpen {
     unavailable(
@@ -1823,5 +2412,166 @@ mod tests {
             StateDb::open_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL),
             ReadOnlyStateOpen::Opened(_)
         ));
+    }
+
+    #[test]
+    fn migration_preview_absent_db_creates_no_dir_or_files() {
+        let (_tmp, priv_dir) = private_tmp();
+        let nested_dir = priv_dir.join("absent_mig_preview");
+        let db_path = nested_dir.join("state.sqlite");
+        let res = StateDb::inspect_migration_preview_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL);
+        assert!(matches!(res, MigrationPreviewState::Absent));
+        assert!(!nested_dir.exists());
+        assert!(!db_path.exists());
+    }
+
+    #[test]
+    fn migration_preview_closed_wal_v3_and_v5_zero_sidecar_or_byte_mutation() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_v3 = priv_dir.join("state_v3.sqlite");
+        {
+            let conn = Connection::open(&db_v3).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL);
+                 INSERT INTO memory_shards (id, store_key) VALUES ('mem_dup_v3', 'unmapped::v1::repo_abc');
+                 CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+                 INSERT INTO anchor_capsules (scope_key) VALUES ('anchor_dup_v3');
+                 PRAGMA wal_checkpoint(TRUNCATE);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        let _ = std::fs::remove_file(priv_dir.join("state_v3.sqlite-wal"));
+        let _ = std::fs::remove_file(priv_dir.join("state_v3.sqlite-shm"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_v3, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let names_before = snapshot_dir_names(&priv_dir);
+        let bytes_before = std::fs::read(&db_v3).unwrap();
+
+        match StateDb::inspect_migration_preview_readonly(&db_v3, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Inspected(snap) => {
+                assert_eq!(snap.schema_version, 3);
+                assert_eq!(snap.access_mode, "wal_quiescent_immutable_readonly");
+                assert_eq!(
+                    snap.existing_shards.get("mem_dup_v3").map(String::as_str),
+                    Some("unmapped::v1::repo_abc")
+                );
+                assert!(snap.existing_capsules.contains("anchor_dup_v3"));
+            }
+            MigrationPreviewState::Unavailable { reason, detail } => {
+                panic!("expected Inspected v3, got Unavailable {reason:?}: {detail}");
+            }
+            MigrationPreviewState::Absent => panic!("unexpected Absent"),
+        }
+        assert_eq!(snapshot_dir_names(&priv_dir), names_before);
+        assert_eq!(std::fs::read(&db_v3).unwrap(), bytes_before);
+    }
+
+    #[test]
+    fn migration_preview_active_wal_sees_uncheckpointed_and_orphan_wal_fails_closed() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("state_active.sqlite");
+        let writer = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        writer
+            .conn()
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                 VALUES ('mem_uncheckpointed', 'git::k', 'HIDDEN_INVARIANT', 'live wal row', 'repository', 'TENTATIVE', 'active', 1.0, 1.0);",
+            )
+            .unwrap();
+
+        match StateDb::inspect_migration_preview_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Inspected(snap) => {
+                assert_eq!(snap.schema_version, 5);
+                assert_eq!(snap.access_mode, "wal_coordinated_snapshot_readonly");
+                assert!(snap.existing_shards.contains_key("mem_uncheckpointed"));
+            }
+            other => panic!(
+                "expected Inspected active WAL, got {:?}",
+                matches!(other, MigrationPreviewState::Absent)
+            ),
+        }
+
+        // Simulate orphan non-empty -wal without -shm -> MUST fail closed before SQLite recovery.
+        let orphan_dir = priv_dir.join("orphan_dir");
+        jev_core::paths::ensure_private_dir(&orphan_dir).unwrap();
+        let orphan_db = orphan_dir.join("state.sqlite");
+        let w2 = StateDb::open(&orphan_db, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        w2.conn()
+            .execute_batch(
+                "PRAGMA wal_autocheckpoint = 0;
+                 INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, created_at, updated_at)
+                 VALUES ('mem_orphan', 'git::k', 'HIDDEN_INVARIANT', 'orphan', 'repository', 'TENTATIVE', 'active', 1.0, 1.0);",
+            )
+            .unwrap();
+        std::fs::copy(&orphan_db, orphan_dir.join("cp.sqlite")).unwrap();
+        std::fs::copy(orphan_dir.join("state.sqlite-wal"), orphan_dir.join("cp.sqlite-wal")).unwrap();
+        drop(w2);
+        let test_db = orphan_dir.join("cp.sqlite");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&test_db, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(orphan_dir.join("cp.sqlite-wal"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        assert!(!orphan_dir.join("cp.sqlite-shm").exists());
+        match StateDb::inspect_migration_preview_readonly(&test_db, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::WalRecoveryRequiresWriter);
+            }
+            _ => panic!("expected WalRecoveryRequiresWriter"),
+        }
+        assert!(!orphan_dir.join("cp.sqlite-shm").exists());
+    }
+
+    #[test]
+    fn migration_preview_accepts_v2_and_rejects_v99_schema() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_v2 = priv_dir.join("v2.sqlite");
+        {
+            let c = Connection::open(&db_v2).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL);
+                 CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let db_v99 = priv_dir.join("v99.sqlite");
+        {
+            let c = Connection::open(&db_v99).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE memory_shards (id TEXT PRIMARY KEY, store_key TEXT NOT NULL);
+                 CREATE TABLE anchor_capsules (scope_key TEXT PRIMARY KEY);
+                 PRAGMA user_version = 99;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_v2, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&db_v99, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        match StateDb::inspect_migration_preview_readonly(&db_v2, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Inspected(snap) => {
+                assert_eq!(snap.schema_version, 2);
+                assert_eq!(snap.access_mode, "rollback_journal_readonly");
+            }
+            _ => panic!("expected v2 Inspected"),
+        }
+        match StateDb::inspect_migration_preview_readonly(&db_v99, LockWaitBudget::DEFAULT_RECALL) {
+            MigrationPreviewState::Unavailable { reason, .. } => {
+                assert_eq!(reason, ReadOnlyUnavailableReason::UnsupportedSchema);
+            }
+            _ => panic!("expected v99 UnsupportedSchema"),
+        }
     }
 }

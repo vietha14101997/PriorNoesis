@@ -4,12 +4,12 @@ use jev_core::git::{discover_child_git_repos, resolve_store_context, StoreContex
 use jev_core::{now_unix_secs, ExitCode, Platform};
 use jev_memory::store::bump_revision;
 use jev_memory::{MemoryAnchor, ShardKind, ShardScope, ShardStatus, TrustTier};
-use jev_storage::{LockWaitBudget, StateDb, StorageManager};
+use jev_storage::{LockWaitBudget, MigrationPreviewState, StateDb, StorageManager};
 use jev_graph::UnifiedSymbolResolver;
 use jev_symbol::{AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, SymbolKey};
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -71,23 +71,25 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
         }
     };
 
+    if args.dry_run {
+        return run_migrate_dry_run(&storage, &v1_mem_dir, &v1_anc_dir, &legacy_dir_map);
+    }
+
     let now = now_unix_secs();
     let run_id = format!("mig_{}", (now * 1000.0) as u64);
     let backup_dir = storage.paths.backups_dir.join(&run_id);
 
-    if !args.dry_run {
-        if let Err(e) = jev_core::paths::ensure_private_dir(&backup_dir) {
-            eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
-            return ExitCode::BadRequest;
-        }
-        if let Err(e) = copy_dir_if_exists(&v1_mem_dir, &backup_dir.join("jev-memory")) {
-            eprintln!("{}", json!({"ok": false, "message": format!("Failed backing up v1 memory dir: {e}")}));
-            return ExitCode::BadRequest;
-        }
-        if let Err(e) = copy_dir_if_exists(&v1_anc_dir, &backup_dir.join("jev-anchor")) {
-            eprintln!("{}", json!({"ok": false, "message": format!("Failed backing up v1 anchor dir: {e}")}));
-            return ExitCode::BadRequest;
-        }
+    if let Err(e) = jev_core::paths::ensure_private_dir(&backup_dir) {
+        eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+        return ExitCode::BadRequest;
+    }
+    if let Err(e) = copy_dir_if_exists(&v1_mem_dir, &backup_dir.join("jev-memory")) {
+        eprintln!("{}", json!({"ok": false, "message": format!("Failed backing up v1 memory dir: {e}")}));
+        return ExitCode::BadRequest;
+    }
+    if let Err(e) = copy_dir_if_exists(&v1_anc_dir, &backup_dir.join("jev-anchor")) {
+        eprintln!("{}", json!({"ok": false, "message": format!("Failed backing up v1 anchor dir: {e}")}));
+        return ExitCode::BadRequest;
     }
 
     let mut sdb = match storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE) {
@@ -98,22 +100,20 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
         }
     };
 
-    if !args.dry_run {
-        if let Err(e) = sdb.online_backup(&backup_dir.join("pre_migration_state.sqlite")) {
-            eprintln!(
-                "{}",
-                json!({"ok": false, "message": format!("Pre-migration state.sqlite backup failed: {e}")})
-            );
-            return ExitCode::BadRequest;
-        }
-        if let Err(e) = sdb.conn().execute(
-            "INSERT INTO migration_runs (run_id, source_version, backup_dir, status, summary_json, started_at)
-             VALUES (?1, 'v1.3.x', ?2, 'in_progress', '{}', ?3)",
-            params![&run_id, backup_dir.to_string_lossy().as_ref(), now],
-        ) {
-            eprintln!("{}", json!({"ok": false, "message": format!("Failed recording migration run: {e}")}));
-            return ExitCode::BadRequest;
-        }
+    if let Err(e) = sdb.online_backup(&backup_dir.join("pre_migration_state.sqlite")) {
+        eprintln!(
+            "{}",
+            json!({"ok": false, "message": format!("Pre-migration state.sqlite backup failed: {e}")})
+        );
+        return ExitCode::BadRequest;
+    }
+    if let Err(e) = sdb.conn().execute(
+        "INSERT INTO migration_runs (run_id, source_version, backup_dir, status, summary_json, started_at)
+         VALUES (?1, 'v1.3.x', ?2, 'in_progress', '{}', ?3)",
+        params![&run_id, backup_dir.to_string_lossy().as_ref(), now],
+    ) {
+        eprintln!("{}", json!({"ok": false, "message": format!("Failed recording migration run: {e}")}));
+        return ExitCode::BadRequest;
     }
 
     match run_migrate_inner(
@@ -122,23 +122,20 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
         &v1_mem_dir,
         &v1_anc_dir,
         &legacy_dir_map,
-        args.dry_run,
         args.no_python_bridge,
         now,
     ) {
         Ok(summary) => {
-            if !args.dry_run {
-                let finished = now_unix_secs();
-                if let Err(e) = sdb.conn().execute(
-                    "UPDATE migration_runs SET status = 'completed', summary_json = ?2, finished_at = ?3 WHERE run_id = ?1",
-                    params![&run_id, summary.to_string(), finished],
-                ) {
-                    eprintln!(
-                        "{}",
-                        json!({"ok": false, "message": format!("Failed finalizing migration run: {e}")})
-                    );
-                    return ExitCode::BadRequest;
-                }
+            let finished = now_unix_secs();
+            if let Err(e) = sdb.conn().execute(
+                "UPDATE migration_runs SET status = 'completed', summary_json = ?2, finished_at = ?3 WHERE run_id = ?1",
+                params![&run_id, summary.to_string(), finished],
+            ) {
+                eprintln!(
+                    "{}",
+                    json!({"ok": false, "message": format!("Failed finalizing migration run: {e}")})
+                );
+                return ExitCode::BadRequest;
             }
             println!(
                 "{}",
@@ -153,19 +150,17 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
             ExitCode::Ok
         }
         Err(err_msg) => {
-            if !args.dry_run {
-                let finished = now_unix_secs();
-                let fail_json = json!({
-                    "error": err_msg,
-                    "v1_memory_dir": v1_mem_dir,
-                    "v1_anchor_dir": v1_anc_dir,
-                })
-                .to_string();
-                let _ = sdb.conn().execute(
-                    "UPDATE migration_runs SET status = 'failed', summary_json = ?2, finished_at = ?3 WHERE run_id = ?1",
-                    params![&run_id, fail_json, finished],
-                );
-            }
+            let finished = now_unix_secs();
+            let fail_json = json!({
+                "error": err_msg,
+                "v1_memory_dir": v1_mem_dir,
+                "v1_anchor_dir": v1_anc_dir,
+            })
+            .to_string();
+            let _ = sdb.conn().execute(
+                "UPDATE migration_runs SET status = 'failed', summary_json = ?2, finished_at = ?3 WHERE run_id = ?1",
+                params![&run_id, fail_json, finished],
+            );
             eprintln!(
                 "{}",
                 json!({
@@ -179,6 +174,282 @@ pub fn handle_migrate(args: MigrateArgs) -> ExitCode {
             ExitCode::BadRequest
         }
     }
+}
+
+fn scan_v1_dry_run_sources(
+    v1_mem_dir: &Path,
+    v1_anc_dir: &Path,
+    legacy_dir_map: &HashMap<String, StoreContext>,
+) -> Result<DryRunSourceScan, String> {
+    let mut shard_entries: Vec<(String, String, Option<PathBuf>)> = Vec::new();
+    let mut capsule_keys: Vec<String> = Vec::new();
+    let mut anchors_unavailable = 0usize;
+    let mut unmapped_stores: BTreeSet<String> = BTreeSet::new();
+
+    if v1_mem_dir.is_dir() {
+        let mut dir_paths = Vec::new();
+        for ent in fs::read_dir(v1_mem_dir)
+            .map_err(|e| format!("Failed reading v1 memory dir {}: {e}", v1_mem_dir.display()))?
+        {
+            let ent = ent.map_err(|e| format!("Failed reading v1 memory entry: {e}"))?;
+            dir_paths.push(ent.path());
+        }
+        dir_paths.sort();
+        for p in dir_paths {
+            if !p.is_dir() {
+                continue;
+            }
+            let shards_file = p.join("shards.jsonl");
+            if !shards_file.is_file() {
+                continue;
+            }
+            let dir_name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("default")
+                .to_string();
+            let (store_key, code_root_opt) = match legacy_dir_map.get(&dir_name) {
+                Some(ctx) => (ctx.store_key.clone(), Some(ctx.effective_code_root.clone())),
+                None => {
+                    unmapped_stores.insert(dir_name.clone());
+                    (format!("unmapped::v1::{dir_name}"), None)
+                }
+            };
+            let raw = fs::read_to_string(&shards_file)
+                .map_err(|e| format!("Failed reading {}: {e}", shards_file.display()))?;
+            for (line_idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let obj = serde_json::from_str::<Value>(t).map_err(|e| {
+                    format!(
+                        "Malformed JSONL in {} line {}: {e}",
+                        shards_file.display(),
+                        line_idx + 1
+                    )
+                })?;
+                let sid = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        format!(
+                            "Missing 'id' in {} line {}",
+                            shards_file.display(),
+                            line_idx + 1
+                        )
+                    })?
+                    .to_string();
+                if code_root_opt.is_none() {
+                    if let Some(arr) = obj.get("anchors").and_then(|v| v.as_array()) {
+                        anchors_unavailable += arr.len();
+                    }
+                }
+                shard_entries.push((sid, store_key.clone(), code_root_opt.clone()));
+            }
+        }
+    }
+
+    if v1_anc_dir.is_dir() {
+        let mut paths = Vec::new();
+        for ent in fs::read_dir(v1_anc_dir)
+            .map_err(|e| format!("Failed reading v1 anchor dir {}: {e}", v1_anc_dir.display()))?
+        {
+            let ent = ent.map_err(|e| format!("Failed reading v1 anchor entry: {e}"))?;
+            paths.push(ent.path());
+        }
+        paths.sort();
+        for p in paths {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !name.starts_with("anchor_") || !name.ends_with(".json") {
+                continue;
+            }
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| format!("Failed reading {}: {e}", p.display()))?;
+            let obj = serde_json::from_str::<Value>(&raw)
+                .map_err(|e| format!("Malformed JSON in {}: {e}", p.display()))?;
+            if let Some(snap_val) = obj.get("git_snapshot") {
+                if !snap_val.is_null() && !snap_val.is_object() {
+                    return Err(format!(
+                        "Invalid git_snapshot type in {}: expected JSON object or null, got {snap_val}",
+                        p.display()
+                    ));
+                }
+            }
+            capsule_keys.push(name.trim_end_matches(".json").to_string());
+        }
+    }
+
+    Ok(DryRunSourceScan {
+        shard_entries,
+        capsule_keys,
+        anchors_unavailable,
+        unmapped_stores,
+    })
+}
+
+struct DryRunSourceScan {
+    shard_entries: Vec<(String, String, Option<PathBuf>)>,
+    capsule_keys: Vec<String>,
+    anchors_unavailable: usize,
+    unmapped_stores: BTreeSet<String>,
+}
+
+fn run_migrate_dry_run(
+    storage: &StorageManager,
+    v1_mem_dir: &Path,
+    v1_anc_dir: &Path,
+    legacy_dir_map: &HashMap<String, StoreContext>,
+) -> ExitCode {
+    let preview_state = storage.inspect_state_db_for_migration_preview(LockWaitBudget::DEFAULT_RECALL);
+    let scan = match scan_v1_dry_run_sources(v1_mem_dir, v1_anc_dir, legacy_dir_map) {
+        Ok(s) => s,
+        Err(err_msg) => {
+            eprintln!(
+                "{}",
+                json!({
+                    "ok": false,
+                    "error_code": "MIGRATION_FAILED",
+                    "dry_run": true,
+                    "run_id": Value::Null,
+                    "backup_dir": Value::Null,
+                    "message": err_msg,
+                })
+            );
+            return ExitCode::BadRequest;
+        }
+    };
+
+    let source_shards_found = scan.shard_entries.len();
+    let source_capsules_found = scan.capsule_keys.len();
+
+    let (
+        existing_state_status,
+        existing_schema_version,
+        schema_upgrade_needed,
+        preview_access_mode,
+        mut known_shards,
+        mut known_capsules,
+    ) = match preview_state {
+        MigrationPreviewState::Absent => (
+            "absent",
+            None::<i64>,
+            true,
+            "none",
+            HashMap::<String, String>::new(),
+            HashSet::<String>::new(),
+        ),
+        MigrationPreviewState::Inspected(snap) => (
+            "inspected_readonly",
+            Some(snap.schema_version),
+            snap.schema_version < 5,
+            snap.access_mode,
+            snap.existing_shards,
+            snap.existing_capsules,
+        ),
+        MigrationPreviewState::Unavailable { reason, detail } => {
+            let reason_val = serde_json::to_value(reason).unwrap_or_else(|_| json!("unknown"));
+            eprintln!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "ok": false,
+                    "error_code": "PREVIEW_EXISTING_STATE_UNAVAILABLE",
+                    "dry_run": true,
+                    "run_id": Value::Null,
+                    "backup_dir": Value::Null,
+                    "message": format!("Cannot produce exact non-mutating migration preview because existing state.sqlite could not be inspected read-only: {detail}"),
+                    "summary": {
+                        "dry_run": true,
+                        "forecast_exact": false,
+                        "existing_state_status": "unavailable",
+                        "existing_state_reason": reason_val,
+                        "existing_state_detail": detail,
+                        "existing_schema_version": Value::Null,
+                        "schema_upgrade_needed": Value::Null,
+                        "preview_access_mode": Value::Null,
+                        "source_shards_found": source_shards_found,
+                        "source_capsules_found": source_capsules_found,
+                        "shards_migrated": Value::Null,
+                        "shards_skipped": Value::Null,
+                        "shards_rebound": Value::Null,
+                        "anchors_unavailable": scan.anchors_unavailable,
+                        "capsules_migrated": Value::Null,
+                        "capsules_skipped": Value::Null,
+                        "unmapped_stores": scan.unmapped_stores.into_iter().collect::<Vec<_>>(),
+                        "affected_store_keys": Vec::<String>::new(),
+                        "migrated_shard_ids": Vec::<String>::new(),
+                        "migrated_capsule_keys": Vec::<String>::new(),
+                        "v1_memory_dir": v1_mem_dir,
+                        "v1_anchor_dir": v1_anc_dir,
+                    }
+                }))
+                .unwrap_or_default()
+            );
+            return ExitCode::BadRequest;
+        }
+    };
+
+    let mut shards_migrated = 0usize;
+    let mut shards_skipped = 0usize;
+    let mut shards_rebound = 0usize;
+    for (sid, store_key, code_root_opt) in scan.shard_entries {
+        if let Some(prev_sk) = known_shards.get(&sid).cloned() {
+            if prev_sk.starts_with("unmapped::v1::") && code_root_opt.is_some() {
+                shards_rebound += 1;
+                known_shards.insert(sid, store_key);
+                continue;
+            }
+            shards_skipped += 1;
+            continue;
+        }
+        shards_migrated += 1;
+        known_shards.insert(sid, store_key);
+    }
+
+    let mut capsules_migrated = 0usize;
+    let mut capsules_skipped = 0usize;
+    for scope_key in scan.capsule_keys {
+        if known_capsules.contains(&scope_key) {
+            capsules_skipped += 1;
+        } else {
+            capsules_migrated += 1;
+            known_capsules.insert(scope_key);
+        }
+    }
+
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "ok": true,
+            "dry_run": true,
+            "run_id": Value::Null,
+            "backup_dir": Value::Null,
+            "summary": {
+                "shards_migrated": shards_migrated,
+                "shards_skipped": shards_skipped,
+                "shards_rebound": shards_rebound,
+                "anchors_unavailable": scan.anchors_unavailable,
+                "capsules_migrated": capsules_migrated,
+                "capsules_skipped": capsules_skipped,
+                "unmapped_stores": scan.unmapped_stores.into_iter().collect::<Vec<_>>(),
+                "affected_store_keys": Vec::<String>::new(),
+                "migrated_shard_ids": Vec::<String>::new(),
+                "migrated_capsule_keys": Vec::<String>::new(),
+                "v1_memory_dir": v1_mem_dir,
+                "v1_anchor_dir": v1_anc_dir,
+                "dry_run": true,
+                "forecast_exact": true,
+                "existing_state_status": existing_state_status,
+                "existing_schema_version": existing_schema_version,
+                "schema_upgrade_needed": schema_upgrade_needed,
+                "preview_access_mode": preview_access_mode,
+                "source_shards_found": source_shards_found,
+                "source_capsules_found": source_capsules_found,
+            }
+        }))
+        .unwrap_or_default()
+    );
+    ExitCode::Ok
 }
 
 fn build_legacy_dir_map(
@@ -289,7 +560,6 @@ fn run_migrate_inner(
     v1_mem_dir: &Path,
     v1_anc_dir: &Path,
     legacy_dir_map: &HashMap<String, StoreContext>,
-    dry_run: bool,
     no_python_bridge: bool,
     now: f64,
 ) -> Result<Value, String> {
@@ -369,10 +639,6 @@ fn run_migrate_inner(
                 if let Some(prev_sk) = existing_sk {
                     if prev_sk.starts_with("unmapped::v1::") {
                         if let Some(ref code_root) = code_root_opt {
-                            if dry_run {
-                                shards_rebound += 1;
-                                continue;
-                            }
                             let anc_rows: Vec<RebindAnchorRow> = {
                                 let mut stmt = sdb
                                     .conn()
@@ -507,11 +773,6 @@ fn run_migrate_inner(
                         }
                     }
                     shards_skipped += 1;
-                    continue;
-                }
-
-                if dry_run {
-                    shards_migrated += 1;
                     continue;
                 }
 
@@ -721,22 +982,6 @@ fn run_migrate_inner(
             let obj = serde_json::from_str::<Value>(&raw)
                 .map_err(|e| format!("Malformed JSON in {}: {e}", p.display()))?;
             let scope_key = name.trim_end_matches(".json");
-            if dry_run {
-                let already: bool = sdb
-                    .conn()
-                    .query_row(
-                        "SELECT 1 FROM anchor_capsules WHERE scope_key = ?1",
-                        params![scope_key],
-                        |_| Ok(true),
-                    )
-                    .unwrap_or(false);
-                if already {
-                    capsules_skipped += 1;
-                } else {
-                    capsules_migrated += 1;
-                }
-                continue;
-            }
             let (repo_root, state_key, branch_val, git_snapshot_json) = match obj.get("git_snapshot") {
                 None | Some(Value::Null) => (
                     String::new(),
@@ -865,7 +1110,7 @@ fn run_migrate_inner(
         "migrated_capsule_keys": migrated_capsule_keys,
         "v1_memory_dir": v1_mem_dir,
         "v1_anchor_dir": v1_anc_dir,
-        "dry_run": dry_run,
+        "dry_run": false,
     }))
 }
 
