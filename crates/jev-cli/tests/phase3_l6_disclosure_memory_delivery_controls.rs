@@ -2143,3 +2143,192 @@ fn memory_02b_cli_remember_and_distill_regression_unchanged() {
     assert_eq!(dv["summary"]["items"][0]["trust"], "TENTATIVE");
     assert_eq!(dv["summary"]["items"][0]["distill_status"], "unverified_fallback");
 }
+
+#[test]
+fn memory_02b_r1_cli_divergent_existing_symlink_containment_and_error_redaction() {
+    let env_src = V44Env::new("m02b_r1_src");
+    let env_dst = V44Env::new("m02b_r1_dst");
+    let src_s = env_src.repo.to_string_lossy().into_owned();
+    let dst_s = env_dst.repo.to_string_lossy().into_owned();
+    let dst_store_key = resolve_store_context(&fs::canonicalize(&env_dst.repo).unwrap()).store_key;
+
+    let rem = env_src.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &src_s,
+        "--kind",
+        "hidden_invariant",
+        "--file",
+        "src/retry_policy.rs",
+        "--evidence",
+        "user_explicit",
+        "--statement",
+        "Retry backoff must remain bounded across R1 imports",
+    ]);
+    assert!(rem.status.success(), "{}", String::from_utf8_lossy(&rem.stderr));
+
+    let exp_path = env_src._tmp.path().join("r1_export.jsonl");
+    let exp = env_src.run(&[
+        "--offline",
+        "memory",
+        "export",
+        "--repo",
+        &src_s,
+        "--all",
+        "--output",
+        &exp_path.to_string_lossy(),
+    ]);
+    assert!(exp.status.success());
+    let base_line = fs::read_to_string(&exp_path).unwrap().trim().to_string();
+    let base_val: Value = serde_json::from_str(&base_line).unwrap();
+    let base_id = base_val["id"].as_str().unwrap().to_string();
+
+    // 1. Initial CLI import -> imported_new=1
+    let f_first = env_dst._tmp.path().join("r1_first.jsonl");
+    fs::write(&f_first, format!("{base_line}\n")).unwrap();
+    let imp1 = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &f_first.to_string_lossy(),
+    ]);
+    assert!(imp1.status.success(), "{}", String::from_utf8_lossy(&imp1.stderr));
+    let v1: Value = serde_json::from_slice(&imp1.stdout).unwrap();
+    assert_eq!(v1["imported_new"], 1);
+    assert_eq!(v1["skipped_duplicates"], 0);
+    assert_eq!(v1["skipped_divergent_existing"], 0);
+
+    // 2. Divergent existing-ID import -> exit 0, skipped_divergent_existing=1, skipped_duplicates=0, DB unchanged
+    let mut div_val = base_val.clone();
+    div_val["source_commit"] = json!("feedface12345678");
+    let f_div = env_dst._tmp.path().join("r1_div.jsonl");
+    fs::write(&f_div, format!("{}\n", serde_json::to_string(&div_val).unwrap())).unwrap();
+    let imp_div = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &f_div.to_string_lossy(),
+    ]);
+    assert!(imp_div.status.success(), "{}", String::from_utf8_lossy(&imp_div.stderr));
+    let vd: Value = serde_json::from_slice(&imp_div.stdout).unwrap();
+    assert_eq!(vd["ok"], true);
+    assert_eq!(vd["imported_new"], 0);
+    assert_eq!(vd["skipped_duplicates"], 0);
+    assert_eq!(vd["skipped_divergent_existing"], 1);
+    assert_eq!(vd["divergent_existing_ids"], json!([base_id]));
+
+    let re_exp = env_dst.run(&["--offline", "memory", "export", "--repo", &dst_s, "--all"]);
+    assert!(re_exp.status.success());
+    let stored_val: Value = serde_json::from_str(String::from_utf8_lossy(&re_exp.stdout).trim()).unwrap();
+    assert_eq!(stored_val["source_commit"], base_val["source_commit"]);
+
+    // 3. Structural error non-disclosure canary via CLI (exit 12, INVALID_IMPORT_INPUT, zero canary echo)
+    let mut canary_val = base_val.clone();
+    canary_val["id"] = json!("CANARY_CLI_R1_ID_SECRET");
+    canary_val["anchors"][0]["fp_v2_ast"] = json!("ast-v2:python:1:99:CANARY_CLI_R1_FP_SECRET");
+    let f_canary = env_dst._tmp.path().join("r1_canary.jsonl");
+    fs::write(&f_canary, format!("{}\n", serde_json::to_string(&canary_val).unwrap())).unwrap();
+    let imp_canary = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &f_canary.to_string_lossy(),
+    ]);
+    assert_eq!(imp_canary.status.code(), Some(12));
+    let ce: Value = serde_json::from_str(String::from_utf8_lossy(&imp_canary.stderr).trim()).unwrap();
+    assert_eq!(ce["ok"], false);
+    assert_eq!(ce["error_code"], "INVALID_IMPORT_INPUT");
+    let cmsg = ce["message"].as_str().unwrap();
+    assert!(cmsg.contains("record #1"), "cmsg={cmsg}");
+    assert!(!cmsg.contains("CANARY_CLI_R1_ID_SECRET"), "leaked ID: {cmsg}");
+    assert!(!cmsg.contains("CANARY_CLI_R1_FP_SECRET"), "leaked fp2: {cmsg}");
+
+    // 4. Unix external symlink escape rejected atomically with exit 12 & 0 added rows
+    #[cfg(unix)]
+    {
+        let outside = env_dst._tmp.path().join("outside_secret");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret_r1.rs"), "pub fn leaked_r1() {}\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret_r1.rs"),
+            env_dst.repo.join("src/escape_r1.rs"),
+        )
+        .unwrap();
+
+        let mut ok_new = base_val.clone();
+        ok_new["id"] = json!("mem_r1_cli_rollback_canary");
+        ok_new["anchors"][0]["anchor_id"] = json!("");
+        let mut sym_new = base_val;
+        sym_new["id"] = json!("mem_r1_cli_sym_escape");
+        sym_new["anchors"][0]["anchor_id"] = json!("");
+        sym_new["anchors"][0]["file_path"] = json!("src/escape_r1.rs");
+        sym_new["anchors"][0]["canonical_key"] = Value::Null;
+        sym_new["anchors"][0]["signature_hash"] = Value::Null;
+        sym_new["anchors"][0]["fp_v2_ast"] = Value::Null;
+        sym_new["anchors"][0]["fp_v1_legacy"] = Value::Null;
+
+        let f_sym = env_dst._tmp.path().join("r1_sym.jsonl");
+        fs::write(
+            &f_sym,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&ok_new).unwrap(),
+                serde_json::to_string(&sym_new).unwrap()
+            ),
+        )
+        .unwrap();
+        let imp_sym = env_dst.run(&[
+            "--offline",
+            "memory",
+            "import",
+            "--repo",
+            &dst_s,
+            "--input",
+            &f_sym.to_string_lossy(),
+        ]);
+        assert_eq!(imp_sym.status.code(), Some(12));
+        let se: Value = serde_json::from_str(String::from_utf8_lossy(&imp_sym.stderr).trim()).unwrap();
+        assert_eq!(se["error_code"], "INVALID_IMPORT_INPUT");
+        let smsg = se["message"].as_str().unwrap();
+        assert!(smsg.contains("containment check"), "smsg={smsg}");
+        assert!(!smsg.contains("escape_r1"), "leaked symlink name: {smsg}");
+
+        let sdb = env_dst.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_shards WHERE store_key = ?1",
+                params![&dst_store_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 1, "rollback must leave only original 1 shard");
+    }
+
+    // 5. Updated R1 docs contract alignment
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let contract_md = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    let arch_md = fs::read_to_string(
+        root.join("crates/jev-cli/assets/skills/memory/references/memory-architecture.md"),
+    )
+    .unwrap();
+    assert!(contract_md.contains("skipped_divergent_existing"));
+    assert!(contract_md.contains("open_contained_regular_file_nofollow"));
+    assert!(arch_md.contains("skipped_divergent_existing"));
+}

@@ -74,7 +74,8 @@ pub fn validate_kind_anchor_requirement(
     Ok(())
 }
 
-/// Validate durable anchor identity fields (no snapshot-local ordinal discriminators, no incompatible AST-v2).
+/// Validate durable anchor identity fields (no snapshot-local ordinal discriminators, no incompatible AST-v2)
+/// without echoing raw caller-supplied field values in error messages.
 pub fn validate_anchor_durability_fields(
     context_label: &str,
     signature_hash: Option<&str>,
@@ -85,21 +86,21 @@ pub fn validate_anchor_durability_fields(
     if let Some(sh) = signature_hash {
         if SymbolKey::is_ordinal_sig_hash(sh) {
             return Err(MemoryError::InvalidInput(format!(
-                "Refusing {context_label}: snapshot-local ordinal signature_hash '{sh}' is not durable."
+                "Refusing {context_label}: snapshot-local ordinal signature_hash is not durable."
             )));
         }
     }
     if let Some(ck) = canonical_key {
         if SymbolKey::from_canonical_string(ck).is_some_and(|k| k.has_ordinal_discriminator()) {
             return Err(MemoryError::InvalidInput(format!(
-                "Refusing {context_label}: snapshot-local ordinal canonical_key '{ck}' is not durable."
+                "Refusing {context_label}: snapshot-local ordinal canonical_key is not durable."
             )));
         }
     }
     if let Some(fp2) = fp_v2_ast {
-        if !fp2.trim().is_empty() && !resolver.is_ast_v2_compatible(fp2) {
+        if !resolver.is_ast_v2_compatible(fp2) {
             return Err(MemoryError::InvalidInput(format!(
-                "Refusing {context_label}: incompatible AST-v2 fingerprint '{fp2}'."
+                "Refusing {context_label}: incompatible AST-v2 fingerprint."
             )));
         }
     }
@@ -107,24 +108,27 @@ pub fn validate_anchor_durability_fields(
 }
 
 /// Validate and normalize a portable relative anchor `file_path` for imported shards (without requiring
-/// the target file to exist on local disk, while rejecting empty, control chars, absolute paths, and `..`).
+/// the target file to exist on local disk, while rejecting empty, control chars, absolute paths, and `..`)
+/// using bounded record/anchor indices instead of interpolating raw shard/path values.
 pub fn validate_import_anchor(
-    shard_id: &str,
+    record_no: usize,
+    anchor_no: usize,
     file_path: &str,
     signature_hash: Option<&str>,
     canonical_key: Option<&str>,
     fp_v2_ast: Option<&str>,
     resolver: &dyn AnchorResolver,
 ) -> Result<String, MemoryError> {
+    let label = format!("import record #{record_no} anchor #{anchor_no}");
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
         return Err(MemoryError::InvalidInput(format!(
-            "Refusing import of shard '{shard_id}': anchor file_path cannot be empty."
+            "Refusing {label}: anchor file_path cannot be empty."
         )));
     }
     if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
         return Err(MemoryError::InvalidInput(format!(
-            "Refusing import of shard '{shard_id}': anchor file_path contains forbidden control characters."
+            "Refusing {label}: anchor file_path contains forbidden control characters."
         )));
     }
     let slash_norm = trimmed.replace('\\', "/");
@@ -139,7 +143,7 @@ pub fn validate_import_anchor(
         || Path::new(stripped).is_absolute()
     {
         return Err(MemoryError::InvalidInput(format!(
-            "Refusing import of shard '{shard_id}': anchor file_path must be repository-relative."
+            "Refusing {label}: anchor file_path must be repository-relative."
         )));
     }
     let mut clean_parts = Vec::new();
@@ -149,19 +153,19 @@ pub fn validate_import_anchor(
             Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(MemoryError::InvalidInput(format!(
-                    "Refusing import of shard '{shard_id}': anchor file_path contains invalid traversal component."
+                    "Refusing {label}: anchor file_path contains invalid traversal component."
                 )));
             }
         }
     }
     if clean_parts.is_empty() {
         return Err(MemoryError::InvalidInput(format!(
-            "Refusing import of shard '{shard_id}': anchor file_path cannot be empty."
+            "Refusing {label}: anchor file_path cannot be empty."
         )));
     }
     let norm_rel = clean_parts.join("/");
     validate_anchor_durability_fields(
-        &format!("import of shard '{shard_id}'"),
+        &label,
         signature_hash,
         canonical_key,
         fp_v2_ast,

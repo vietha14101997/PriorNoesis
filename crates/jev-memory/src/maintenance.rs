@@ -7,7 +7,7 @@ use crate::write_gate::{
 use crate::{MemoryAnchor, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
 use jev_core::git::resolve_store_context;
 use jev_core::now_unix_secs;
-use jev_storage::{LockWaitBudget, StorageManager};
+use jev_storage::{open_contained_regular_file_nofollow, LockWaitBudget, StorageError, StorageManager};
 use jev_symbol::{
     AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver, SymbolKey,
 };
@@ -15,7 +15,8 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Component, Path};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryStatusSummary {
@@ -317,13 +318,19 @@ pub struct ImportReport {
     pub ok: bool,
     pub imported_new: usize,
     pub skipped_duplicates: usize,
+    #[serde(default)]
+    pub skipped_divergent_existing: usize,
     pub rejected: usize,
     pub conflicting_detected: usize,
     pub total: usize,
     pub imported_ids: Vec<String>,
     pub duplicate_ids: Vec<String>,
+    #[serde(default)]
+    pub divergent_existing_ids: Vec<String>,
     pub conflicting_ids: Vec<String>,
 }
+
+const MAX_IMPORT_ANCHOR_VERIFY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Strictly parse JSONL import payloads without silently dropping malformed records
 /// or echoing raw rejected line text (which may contain sensitive source snippets/tokens).
@@ -349,6 +356,85 @@ pub fn parse_import_jsonl(raw: &str) -> Result<Vec<MemoryShard>, MemoryError> {
     Ok(out)
 }
 
+fn clean_opt(s: Option<&str>) -> Option<String> {
+    s.map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToString::to_string)
+}
+
+fn normalize_rel_path_for_compare(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let slash_norm = trimmed.replace('\\', "/");
+    let stripped = slash_norm.trim_start_matches("./");
+    let mut clean_parts = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Normal(p) => clean_parts.push(p.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return stripped.to_string(),
+        }
+    }
+    if clean_parts.is_empty() {
+        stripped.to_string()
+    } else {
+        clean_parts.join("/")
+    }
+}
+
+type MaterialAnchorKey = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+#[derive(Clone, PartialEq, Eq)]
+struct MaterialEquivalenceKey {
+    kind: ShardKind,
+    statement: String,
+    scope: ShardScope,
+    status: ShardStatus,
+    source_commit: Option<String>,
+    recorded_branch: Option<String>,
+    superseded_by: Option<String>,
+    evidence_raw: String,
+    anchors: Vec<MaterialAnchorKey>,
+}
+
+fn canonicalize_anchors_for_equivalence(anchors: &[MemoryAnchor]) -> Vec<MaterialAnchorKey> {
+    let mut out: Vec<MaterialAnchorKey> = anchors
+        .iter()
+        .map(|a| {
+            (
+                normalize_rel_path_for_compare(&a.file_path),
+                clean_opt(a.symbol_name.as_deref()),
+                clean_opt(a.canonical_key.as_deref()),
+                clean_opt(a.signature_hash.as_deref()),
+                clean_opt(a.fp_v1_legacy.as_deref()),
+                clean_opt(a.fp_v2_ast.as_deref()),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+fn material_equivalence_key_from_shard(s: &MemoryShard) -> MaterialEquivalenceKey {
+    MaterialEquivalenceKey {
+        kind: s.kind,
+        statement: normalize_statement(&s.statement),
+        scope: s.scope,
+        status: s.status,
+        source_commit: clean_opt(s.source_commit.as_deref()),
+        recorded_branch: clean_opt(s.recorded_branch.as_deref()),
+        superseded_by: clean_opt(s.superseded_by.as_deref()),
+        evidence_raw: s.evidence_raw.trim().to_string(),
+        anchors: canonicalize_anchors_for_equivalence(&s.anchors),
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 struct ValidatedImportAnchor {
     anchor: MemoryAnchor,
@@ -357,6 +443,7 @@ struct ValidatedImportAnchor {
 
 #[derive(Clone, PartialEq)]
 struct ValidatedImportShard {
+    record_no: usize,
     id: String,
     kind: ShardKind,
     statement: String,
@@ -371,40 +458,37 @@ struct ValidatedImportShard {
     superseded_by: Option<String>,
     created_at: f64,
     anchors: Vec<ValidatedImportAnchor>,
+    within_batch_duplicates: usize,
 }
 
 impl ValidatedImportShard {
-    fn idempotency_signature(
-        &self,
-    ) -> (
-        ShardKind,
-        &str,
-        ShardScope,
-        ShardStatus,
-        Vec<(&str, Option<&str>, Option<&str>, Option<&str>)>,
-        &str,
-    ) {
-        let mut ancs: Vec<_> = self
+    fn material_equivalence_key(&self) -> MaterialEquivalenceKey {
+        let mut ancs: Vec<MaterialAnchorKey> = self
             .anchors
             .iter()
             .map(|a| {
                 (
-                    a.anchor.file_path.as_str(),
-                    a.anchor.symbol_name.as_deref(),
-                    a.anchor.canonical_key.as_deref(),
-                    a.anchor.fp_v1_legacy.as_deref(),
+                    a.anchor.file_path.clone(),
+                    clean_opt(a.anchor.symbol_name.as_deref()),
+                    clean_opt(a.anchor.canonical_key.as_deref()),
+                    clean_opt(a.anchor.signature_hash.as_deref()),
+                    clean_opt(a.anchor.fp_v1_legacy.as_deref()),
+                    clean_opt(a.anchor.fp_v2_ast.as_deref()),
                 )
             })
             .collect();
         ancs.sort();
-        (
-            self.kind,
-            self.statement.as_str(),
-            self.scope,
-            self.status,
-            ancs,
-            self.evidence_raw.trim(),
-        )
+        MaterialEquivalenceKey {
+            kind: self.kind,
+            statement: self.statement.clone(),
+            scope: self.scope,
+            status: self.status,
+            source_commit: self.source_commit.clone(),
+            recorded_branch: self.recorded_branch.clone(),
+            superseded_by: self.superseded_by.clone(),
+            evidence_raw: self.evidence_raw.trim().to_string(),
+            anchors: ancs,
+        }
     }
 }
 
@@ -415,43 +499,85 @@ fn anchor_state_sql_str(state: AnchorState) -> String {
         .unwrap_or_else(|| "VERIFICATION_UNAVAILABLE".to_string())
 }
 
-fn compute_imported_anchor_state(
-    anc: &MemoryAnchor,
-    code_root: &Path,
-    resolver: &dyn AnchorResolver,
-    file_cache: &mut HashMap<std::path::PathBuf, Option<Vec<u8>>>,
-) -> AnchorState {
-    let abs_p = code_root.join(&anc.file_path);
-    if !abs_p.is_file() {
-        return AnchorState::TargetRemoved;
+enum ContainedAnchorRead {
+    Present(Vec<u8>),
+    Missing,
+    UnsafePath,
+    Unavailable { platform_limited: bool },
+}
+
+fn read_contained_anchor_bytes(canonical_code_root: &Path, rel_path: &str) -> ContainedAnchorRead {
+    match open_contained_regular_file_nofollow(canonical_code_root, rel_path) {
+        Ok(file) => {
+            let mut buf = Vec::new();
+            match file
+                .take((MAX_IMPORT_ANCHOR_VERIFY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) if buf.len() <= MAX_IMPORT_ANCHOR_VERIFY_BYTES => {
+                    ContainedAnchorRead::Present(buf)
+                }
+                _ => ContainedAnchorRead::Unavailable {
+                    platform_limited: false,
+                },
+            }
+        }
+        Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            ContainedAnchorRead::Missing
+        }
+        Err(StorageError::UnsafePath(_)) => ContainedAnchorRead::UnsafePath,
+        Err(StorageError::UnsupportedPlatform(_)) => ContainedAnchorRead::Unavailable {
+            platform_limited: true,
+        },
+        Err(_) => ContainedAnchorRead::Unavailable {
+            platform_limited: false,
+        },
     }
-    let bytes_opt = file_cache
-        .entry(abs_p.clone())
-        .or_insert_with(|| fs::read(&abs_p).ok());
-    let Some(bytes) = bytes_opt.as_deref() else {
-        return AnchorState::VerificationUnavailable;
-    };
-    let input = AnchorVerifyInput {
-        rel_path: &anc.file_path,
-        symbol_name: anc.symbol_name.as_deref(),
-        canonical_key: anc.canonical_key.as_deref(),
-        signature_hash: anc.signature_hash.as_deref(),
-        fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
-        fp_v2_ast: anc.fp_v2_ast.as_deref(),
-    };
-    resolver.verify_anchor_bytes(&input, bytes).state
+}
+
+fn compute_imported_anchor_state(
+    record_no: usize,
+    anchor_no: usize,
+    anc: &MemoryAnchor,
+    canonical_code_root: &Path,
+    resolver: &dyn AnchorResolver,
+    file_cache: &mut HashMap<String, ContainedAnchorRead>,
+) -> Result<(AnchorState, bool), MemoryError> {
+    let cached = file_cache
+        .entry(anc.file_path.clone())
+        .or_insert_with(|| read_contained_anchor_bytes(canonical_code_root, &anc.file_path));
+    match cached {
+        ContainedAnchorRead::Present(bytes) => {
+            let input = AnchorVerifyInput {
+                rel_path: &anc.file_path,
+                symbol_name: anc.symbol_name.as_deref(),
+                canonical_key: anc.canonical_key.as_deref(),
+                signature_hash: anc.signature_hash.as_deref(),
+                fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+                fp_v2_ast: anc.fp_v2_ast.as_deref(),
+            };
+            Ok((resolver.verify_anchor_bytes(&input, bytes).state, false))
+        }
+        ContainedAnchorRead::Missing => Ok((AnchorState::TargetRemoved, false)),
+        ContainedAnchorRead::UnsafePath => Err(MemoryError::InvalidInput(format!(
+            "Refusing import record #{record_no} anchor #{anchor_no}: anchor path failed repository containment check (symlink or non-regular target)."
+        ))),
+        ContainedAnchorRead::Unavailable { platform_limited } => {
+            Ok((AnchorState::VerificationUnavailable, *platform_limited))
+        }
+    }
 }
 
 fn validate_import_batch(
     incoming: &[MemoryShard],
     resolver: &dyn AnchorResolver,
-) -> Result<(Vec<ValidatedImportShard>, Vec<String>), MemoryError> {
+) -> Result<Vec<ValidatedImportShard>, MemoryError> {
     let mut unique: Vec<ValidatedImportShard> = Vec::new();
     let mut seen_by_id: HashMap<String, usize> = HashMap::new();
-    let mut batch_duplicate_ids: Vec<String> = Vec::new();
-    let mut batch_anchor_owners: HashMap<String, String> = HashMap::new();
+    let mut batch_anchor_owners: HashMap<String, (String, usize)> = HashMap::new();
 
-    for inc in incoming {
+    for (idx, inc) in incoming.iter().enumerate() {
+        let record_no = idx + 1;
         let clean_id = inc.id.trim().to_string();
         if clean_id.is_empty()
             || clean_id.len() > 128
@@ -459,32 +585,32 @@ fn validate_import_batch(
                 .chars()
                 .any(|c| c.is_control() || c.is_whitespace())
         {
-            return Err(MemoryError::InvalidInput(
-                "Refusing import: shard id must be non-empty, <= 128 chars, and free of whitespace/control chars.".to_string(),
-            ));
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing import record #{record_no}: shard id must be non-empty, <= 128 chars, and free of whitespace/control chars."
+            )));
         }
         if !inc.created_at.is_finite() || inc.created_at < 0.0 {
             return Err(MemoryError::InvalidInput(format!(
-                "Refusing import of shard '{clean_id}': invalid non-finite or negative created_at."
+                "Refusing import record #{record_no}: invalid non-finite or negative created_at."
             )));
         }
 
         let clean_stmt = if inc.status == ShardStatus::Active {
             normalize_and_validate_statement(&inc.statement).map_err(|e| {
                 MemoryError::InvalidInput(format!(
-                    "Refusing active import shard '{clean_id}': {e}"
+                    "Refusing active import record #{record_no}: {e}"
                 ))
             })?
         } else {
             if inc.statement.contains('\0') {
                 return Err(MemoryError::InvalidInput(format!(
-                    "Refusing import of shard '{clean_id}': statement contains forbidden NUL byte."
+                    "Refusing import record #{record_no}: statement contains forbidden NUL byte."
                 )));
             }
             let norm = normalize_statement(&inc.statement);
             if norm.is_empty() {
                 return Err(MemoryError::InvalidInput(format!(
-                    "Refusing import of shard '{clean_id}': statement cannot be empty."
+                    "Refusing import record #{record_no}: statement cannot be empty."
                 )));
             }
             norm
@@ -492,13 +618,18 @@ fn validate_import_batch(
 
         let mut val_anchors = Vec::with_capacity(inc.anchors.len());
         let mut shard_anchor_ids = HashSet::new();
-        for anc in &inc.anchors {
+        for (aidx, anc) in inc.anchors.iter().enumerate() {
+            let anchor_no = aidx + 1;
+            // Portable interchange normalizes empty/whitespace fp_v2_ast strings to None while preserving
+            // strict AST-v2 compatibility enforcement on non-empty values and ordinary write paths.
+            let norm_fp2 = clean_opt(anc.fp_v2_ast.as_deref());
             let norm_fp = validate_import_anchor(
-                &clean_id,
+                record_no,
+                anchor_no,
                 &anc.file_path,
                 anc.signature_hash.as_deref(),
                 anc.canonical_key.as_deref(),
-                anc.fp_v2_ast.as_deref(),
+                norm_fp2.as_deref(),
                 resolver,
             )?;
             let trimmed_aid = anc.anchor_id.trim();
@@ -507,7 +638,7 @@ fn validate_import_batch(
             } else {
                 if !shard_anchor_ids.insert(trimmed_aid.to_string()) {
                     return Err(MemoryError::InvalidInput(format!(
-                        "Refusing import of shard '{clean_id}': duplicate anchor_id '{trimmed_aid}' within shard."
+                        "Refusing import record #{record_no} anchor #{anchor_no}: duplicate anchor_id within record."
                     )));
                 }
                 Some(trimmed_aid.to_string())
@@ -515,6 +646,7 @@ fn validate_import_batch(
             let mut norm_anc = anc.clone();
             norm_anc.anchor_id = resolved_id_hint.clone().unwrap_or_default();
             norm_anc.file_path = norm_fp;
+            norm_anc.fp_v2_ast = norm_fp2;
             val_anchors.push(ValidatedImportAnchor {
                 anchor: norm_anc,
                 resolved_id_hint,
@@ -524,47 +656,52 @@ fn validate_import_batch(
         if inc.status == ShardStatus::Active {
             validate_kind_anchor_requirement(inc.kind, val_anchors.len()).map_err(|e| {
                 MemoryError::InvalidInput(format!(
-                    "Refusing active import shard '{clean_id}': {e}"
+                    "Refusing active import record #{record_no}: {e}"
                 ))
             })?;
         }
 
         let cand = ValidatedImportShard {
+            record_no,
             id: clean_id.clone(),
             kind: inc.kind,
             statement: clean_stmt,
             scope: inc.scope,
             status: inc.status,
-            source_commit: inc.source_commit.clone(),
-            recorded_branch: inc.recorded_branch.clone(),
+            source_commit: clean_opt(inc.source_commit.as_deref()),
+            recorded_branch: clean_opt(inc.recorded_branch.as_deref()),
             evidence_raw: inc.evidence_raw.clone(),
             claimed_trust: inc.trust,
             corroboration_count: inc.corroboration_count.max(1),
             version: inc.version.max(1),
-            superseded_by: inc.superseded_by.clone(),
+            superseded_by: clean_opt(inc.superseded_by.as_deref()),
             created_at: inc.created_at,
             anchors: val_anchors,
+            within_batch_duplicates: 0,
         };
 
         if let Some(&prev_idx) = seen_by_id.get(&clean_id) {
-            if unique[prev_idx].idempotency_signature() == cand.idempotency_signature() {
-                batch_duplicate_ids.push(clean_id);
+            if unique[prev_idx].material_equivalence_key() == cand.material_equivalence_key() {
+                unique[prev_idx].within_batch_duplicates += 1;
                 continue;
             }
             return Err(MemoryError::InvalidInput(format!(
-                "Refusing import: conflicting duplicate shard id '{clean_id}' within import batch."
+                "Refusing import record #{record_no}: conflicting duplicate shard id within import batch (conflicts with record #{}).",
+                unique[prev_idx].record_no
             )));
         }
 
-        for va in &cand.anchors {
+        for (aidx, va) in cand.anchors.iter().enumerate() {
+            let anchor_no = aidx + 1;
             if let Some(ref aid) = va.resolved_id_hint {
-                if let Some(prev_shard) = batch_anchor_owners.insert(aid.clone(), clean_id.clone())
-                {
-                    if prev_shard != clean_id {
+                if let Some((prev_shard, prev_record_no)) = batch_anchor_owners.get(aid) {
+                    if prev_shard != &clean_id {
                         return Err(MemoryError::InvalidInput(format!(
-                            "Refusing import of shard '{clean_id}': anchor_id '{aid}' collides within batch."
+                            "Refusing import record #{record_no} anchor #{anchor_no}: anchor_id collides with import record #{prev_record_no}."
                         )));
                     }
+                } else {
+                    batch_anchor_owners.insert(aid.clone(), (clean_id.clone(), record_no));
                 }
             }
         }
@@ -573,7 +710,7 @@ fn validate_import_batch(
         unique.push(cand);
     }
 
-    Ok((unique, batch_duplicate_ids))
+    Ok(unique)
 }
 
 pub fn import_shards(
@@ -601,16 +738,21 @@ pub fn import_shards_detailed_with_resolver(
     incoming: &[MemoryShard],
     resolver: &dyn AnchorResolver,
 ) -> Result<ImportReport, MemoryError> {
-    let (unique, batch_dup_ids) = validate_import_batch(incoming, resolver)?;
+    let unique = validate_import_batch(incoming, resolver)?;
     let ctx = resolve_store_context(repo_root);
+    let canonical_code_root =
+        fs::canonicalize(&ctx.effective_code_root).unwrap_or_else(|_| ctx.effective_code_root.clone());
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let existing = load_store_shards(sdb.conn(), &ctx.store_key)?;
 
     with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        // Transactional snapshot inside BEGIN IMMEDIATE prevents stale concurrent skip/polarity drift.
+        let existing = load_store_shards(tx, &ctx.store_key)?;
+        let existing_by_id: HashMap<String, MaterialEquivalenceKey> = existing
+            .iter()
+            .map(|s| (s.id.clone(), material_equivalence_key_from_shard(s)))
+            .collect();
         let mut report = ImportReport {
             ok: true,
-            skipped_duplicates: batch_dup_ids.len(),
-            duplicate_ids: batch_dup_ids.clone(),
             ..Default::default()
         };
         let mut active_polarity_pool: Vec<(ShardKind, String, HashSet<String>)> = existing
@@ -620,11 +762,14 @@ pub fn import_shards_detailed_with_resolver(
                 (
                     s.kind,
                     s.statement.clone(),
-                    s.anchors.iter().map(|a| a.file_path.clone()).collect(),
+                    s.anchors
+                        .iter()
+                        .map(|a| normalize_rel_path_for_compare(&a.file_path))
+                        .collect(),
                 )
             })
             .collect();
-        let mut file_cache: HashMap<std::path::PathBuf, Option<Vec<u8>>> = HashMap::new();
+        let mut file_cache: HashMap<String, ContainedAnchorRead> = HashMap::new();
 
         for inc in &unique {
             let existing_sk: Option<String> = tx
@@ -636,14 +781,70 @@ pub fn import_shards_detailed_with_resolver(
                 .ok();
             if let Some(found_sk) = existing_sk {
                 if found_sk == ctx.store_key {
-                    report.skipped_duplicates += 1;
-                    report.duplicate_ids.push(inc.id.clone());
+                    let occurrences = 1 + inc.within_batch_duplicates;
+                    let is_equivalent = existing_by_id
+                        .get(&inc.id)
+                        .is_some_and(|ex| *ex == inc.material_equivalence_key());
+                    if is_equivalent {
+                        report.skipped_duplicates += occurrences;
+                        for _ in 0..occurrences {
+                            report.duplicate_ids.push(inc.id.clone());
+                        }
+                    } else {
+                        report.skipped_divergent_existing += occurrences;
+                        for _ in 0..occurrences {
+                            report.divergent_existing_ids.push(inc.id.clone());
+                        }
+                    }
                     continue;
                 }
                 return Err(MemoryError::InvalidInput(format!(
-                    "Refusing import of shard '{}': shard id already exists in another repository namespace.",
-                    inc.id
+                    "Refusing import record #{}: shard id already exists in another repository namespace.",
+                    inc.record_no
                 )));
+            }
+
+            let mut prepared_anchors = Vec::with_capacity(inc.anchors.len());
+            let mut any_platform_limited = false;
+            for (idx, va) in inc.anchors.iter().enumerate() {
+                let anchor_no = idx + 1;
+                let anc = &va.anchor;
+                let anc_id = match va.resolved_id_hint {
+                    Some(ref explicit_id) => explicit_id.clone(),
+                    None => AnchorId::generate(
+                        &inc.id,
+                        &ctx.store_key,
+                        &anc.file_path,
+                        anc.symbol_name.as_deref(),
+                        idx,
+                    )
+                    .0,
+                };
+                let existing_anc: Option<String> = tx
+                    .query_row(
+                        "SELECT shard_id FROM memory_anchors WHERE anchor_id = ?1",
+                        params![&anc_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if existing_anc.is_some() {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import record #{} anchor #{anchor_no}: anchor_id already exists in storage.",
+                        inc.record_no
+                    )));
+                }
+                let (anc_state, platform_limited) = compute_imported_anchor_state(
+                    inc.record_no,
+                    anchor_no,
+                    anc,
+                    &canonical_code_root,
+                    resolver,
+                    &mut file_cache,
+                )?;
+                if platform_limited {
+                    any_platform_limited = true;
+                }
+                prepared_anchors.push((anc_id, idx as i64, anc, anchor_state_sql_str(anc_state)));
             }
 
             // Section 5: Re-verify provenance on import; never trust unverified high-trust labels from external JSONL
@@ -664,6 +865,14 @@ pub fn import_shards_detailed_with_resolver(
                     obj.insert(
                         "imported_original_trust".to_string(),
                         serde_json::Value::String(inc.claimed_trust.as_str().to_string()),
+                    );
+                }
+                if any_platform_limited {
+                    obj.insert(
+                        "anchor_verification_limitation".to_string(),
+                        serde_json::Value::String(
+                            "contained_nofollow_unavailable_on_platform".to_string(),
+                        ),
                     );
                 }
             }
@@ -693,39 +902,7 @@ pub fn import_shards_detailed_with_resolver(
                 ],
             )?;
 
-            for (idx, va) in inc.anchors.iter().enumerate() {
-                let anc = &va.anchor;
-                let anc_id = match va.resolved_id_hint {
-                    Some(ref explicit_id) => explicit_id.clone(),
-                    None => AnchorId::generate(
-                        &inc.id,
-                        &ctx.store_key,
-                        &anc.file_path,
-                        anc.symbol_name.as_deref(),
-                        idx,
-                    )
-                    .0,
-                };
-                let existing_anc: Option<String> = tx
-                    .query_row(
-                        "SELECT shard_id FROM memory_anchors WHERE anchor_id = ?1",
-                        params![&anc_id],
-                        |r| r.get(0),
-                    )
-                    .ok();
-                if existing_anc.is_some() {
-                    return Err(MemoryError::InvalidInput(format!(
-                        "Refusing import of shard '{}': anchor_id '{anc_id}' already exists in storage.",
-                        inc.id
-                    )));
-                }
-                let anc_state = compute_imported_anchor_state(
-                    anc,
-                    &ctx.effective_code_root,
-                    resolver,
-                    &mut file_cache,
-                );
-                let anc_state_s = anchor_state_sql_str(anc_state);
+            for (anc_id, anc_idx, anc, anc_state_s) in prepared_anchors {
                 tx.execute(
                     "INSERT INTO memory_anchors
                      (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
@@ -733,7 +910,7 @@ pub fn import_shards_detailed_with_resolver(
                     params![
                         &anc_id,
                         &inc.id,
-                        idx as i64,
+                        anc_idx,
                         &anc.file_path,
                         &anc.symbol_name,
                         &anc.canonical_key,
@@ -761,6 +938,12 @@ pub fn import_shards_detailed_with_resolver(
 
             report.imported_new += 1;
             report.imported_ids.push(inc.id.clone());
+            if inc.within_batch_duplicates > 0 {
+                report.skipped_duplicates += inc.within_batch_duplicates;
+                for _ in 0..inc.within_batch_duplicates {
+                    report.duplicate_ids.push(inc.id.clone());
+                }
+            }
         }
 
         let total_rows: i64 = tx.query_row(
