@@ -7632,6 +7632,265 @@ fn memory_05a_r1_a2a_a2d_bounded_discovery_and_input_preparation() {
     assert_eq!(explicit_big[0].verification_state, AnchorState::AnchorUnchanged);
 }
 
+#[test]
+fn memory_05a_r2_a5_b1_b6_namespace_lifecycle_and_incomplete_discovery() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_symbol::LegacyV1Resolver {
+        allow_python_bridge: false,
+    };
+
+    // A5: Authoritative namespace & lifecycle ops on a >4096-entry multi-child container
+    let big_ws = tmp.path().join("big_authoritative_ws");
+    let c_alpha = big_ws.join("000_alpha");
+    let c_omega = big_ws.join("zzz_omega");
+    init_git_repo(&c_alpha);
+    init_git_repo(&c_omega);
+    for i in 0..4_200 {
+        std::fs::write(big_ws.join(format!("pad_{i:04}.txt")), "p").unwrap();
+    }
+    let canon_big_ws = std::fs::canonicalize(&big_ws).unwrap();
+    let expected_ws_key = format!("dir::{}", canon_big_ws.display());
+    assert_eq!(
+        jev_core::git::resolve_store_context(&big_ws).store_key,
+        expected_ws_key
+    );
+
+    let ws_pref = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: big_ws.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Authoritative workspace preference stays under dir namespace".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(ws_pref.shard.store_key, expected_ws_key);
+
+    let ws_explicit = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: big_ws.clone(),
+            include_preferences: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ws_explicit.len(), 1);
+    assert_eq!(ws_explicit[0].store_key, expected_ws_key);
+
+    let exported = export_shards(&storage, &big_ws, true).unwrap();
+    assert_eq!(exported.len(), 1);
+    let forget_rep = jev_memory::forget_shard_detailed(&storage, &big_ws, &ws_pref.shard.id).unwrap();
+    assert_eq!(forget_rep.outcome, jev_memory::ForgetOutcome::Forgotten);
+    let _ = prune_shards(&storage, &big_ws).unwrap();
+    let imp_parsed = parse_import_jsonl(&format!("{}\n", serde_json::to_string(&exported[0]).unwrap())).unwrap();
+    let _imp_rep = import_shards(&storage, &big_ws, &imp_parsed).unwrap();
+    let purge_rep = jev_memory::purge_shards_scoped(
+        &storage,
+        &big_ws,
+        jev_memory::PurgeScope::SingleId(&ws_pref.shard.id),
+        false,
+    )
+    .unwrap();
+    assert_eq!(purge_rep.deleted_shards, 1);
+
+    // B1: Small complete workspace discovers child repos cleanly and emits legitimate automatic Memory
+    let small_ws = tmp.path().join("small_ws");
+    let small_child = small_ws.join("svc");
+    init_git_repo(&small_child);
+    std::fs::write(small_child.join("s.rs"), "pub fn small_fn() {}\n").unwrap();
+    let _sp = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: small_ws.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Small complete container emits preference reliably".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s_b1 = prepare_hook_session_recall(
+        &storage,
+        &small_ws,
+        Some("s_b1"),
+        Some("claude"),
+        false,
+    );
+    assert!(!s_b1.work_stats.discovery_truncated);
+    assert_eq!(s_b1.work_stats.stores_omitted_budget, 0);
+    assert!(s_b1.banner.contains("Small complete container emits preference reliably"));
+
+    // B2 & B3: Large truncated container omits container-level namespace conservatively,
+    // while preserving independently established child repo usability.
+    let trunc_ws = tmp.path().join("trunc_ws");
+    let child_indep = trunc_ws.join("000_indep_repo");
+    let child_hidden = trunc_ws.join("zzz_hidden_repo");
+    init_git_repo(&child_indep);
+    init_git_repo(&child_hidden);
+    for i in 0..80 {
+        std::fs::write(trunc_ws.join(format!("noise_{i:03}.txt")), "n").unwrap();
+    }
+    std::fs::write(child_indep.join("indep.rs"), "pub fn indep() {}\n").unwrap();
+    std::fs::write(trunc_ws.join("top_unowned.rs"), "pub fn top() {}\n").unwrap();
+
+    // Save container-keyed preference under `dir::<trunc_ws>` and child-anchored invariant under `child_indep`
+    let ws_only_pref = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: trunc_ws.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Container-level preference MUST NOT emit under incomplete discovery".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let indep_inv = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: child_indep.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Independently established repo invariant stays usable".to_string(),
+            anchors_raw: vec![("indep.rs".to_string(), Some("indep".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let tight_disc = jev_memory::HookRecallWorkBudget {
+        max_discovery_dirs: 4,
+        max_discovery_entries: 16,
+        ..Default::default()
+    };
+    let s_b2 = jev_memory::prepare_hook_session_recall_with_work_budget(
+        &storage,
+        &trunc_ws,
+        Some("s_b2"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_SESSION_BANNER_BYTES,
+        &tight_disc,
+    );
+    assert!(s_b2.work_stats.discovery_truncated);
+    assert!(s_b2.work_stats.stores_omitted_budget >= 1);
+    assert_eq!(
+        s_b2.work_stats.budget_exhausted.as_deref(),
+        Some("max_discovery_bounds")
+    );
+    assert!(
+        !s_b2.banner.contains("Container-level preference MUST NOT emit under incomplete discovery"),
+        "truncated container discovery must never emit container-keyed memory"
+    );
+
+    // File recall with mixed top-level container file + independently established child repo file
+    let f_b3 = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &trunc_ws,
+        &[trunc_ws.join("top_unowned.rs"), child_indep.join("indep.rs")],
+        Some("s_b3"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_FILE_BANNER_BYTES,
+        &tight_disc,
+    );
+    assert!(f_b3.work_stats.discovery_truncated);
+    assert_eq!(f_b3.delivered_shards.len(), 1);
+    assert_eq!(f_b3.delivered_shards[0].id, indep_inv.shard.id);
+    assert!(f_b3.work_stats.stores_omitted_budget >= 1);
+
+    // B6: Queued revalidation over truncated container discovery with empty store_key fails closed to OmitUnavailable
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let dref_incomplete = jev_memory::DeliveredShardRef {
+        id: indep_inv.shard.id.clone(),
+        store_key: String::new(),
+        state_sig: "dsig-v1:00000000000000000000000000000000".to_string(),
+        conflict_partners: vec![],
+    };
+    let reval_b6 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &trunc_ws,
+        &[dref_incomplete],
+        false,
+        jev_core::Platform::Claude,
+        Some("s_b6"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_discovery_dirs: 4,
+            max_discovery_entries: 16,
+            ..Default::default()
+        },
+    );
+    assert_eq!(reval_b6.outcome, jev_memory::QueuedMemoryRevalidation::OmitUnavailable);
+    assert_eq!(reval_b6.budget_exceeded, Some("max_discovery_bounds"));
+    assert!(reval_b6.stats.discovery_truncated);
+    assert!(reval_b6.stats.discovery_entries_scanned <= 16);
+
+    // Explicit container-keyed DeliveredShardRef over truncated container discovery must also fail closed to OmitUnavailable
+    let dref_container_b6 = jev_memory::DeliveredShardRef {
+        id: ws_only_pref.shard.id.clone(),
+        store_key: ws_only_pref.shard.store_key.clone(),
+        state_sig: "dsig-v1:00000000000000000000000000000000".to_string(),
+        conflict_partners: vec![],
+    };
+    let reval_b6_container = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &trunc_ws,
+        &[dref_container_b6],
+        false,
+        jev_core::Platform::Claude,
+        Some("s_b6_container"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_discovery_dirs: 4,
+            max_discovery_entries: 16,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        reval_b6_container.outcome,
+        jev_memory::QueuedMemoryRevalidation::OmitUnavailable
+    );
+    assert_eq!(reval_b6_container.budget_exceeded, Some("max_discovery_bounds"));
+    assert!(reval_b6_container.stats.discovery_truncated);
+    assert!(reval_b6_container.stats.discovery_entries_scanned <= 16);
+}
+
+
 
 
 

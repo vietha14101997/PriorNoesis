@@ -236,6 +236,7 @@ pub fn discover_child_git_repos_bounded(
         }
         *dirs_visited += 1;
         let Ok(mut rd) = fs::read_dir(cur) else {
+            *truncated = true;
             return;
         };
         let mut children: Vec<PathBuf> = Vec::new();
@@ -320,42 +321,31 @@ pub fn discover_child_git_repos(container: &Path, max_depth: usize) -> Vec<(Stri
     discover_child_git_repos_bounded(container, max_depth, usize::MAX, usize::MAX, usize::MAX).repos
 }
 
-pub fn resolve_store_context_bounded(
-    repo_or_path: &Path,
-    max_depth: usize,
-    max_repos: usize,
-    max_dirs: usize,
-    max_entries: usize,
-) -> (StoreContext, usize, usize, bool) {
-    let target = fs::canonicalize(repo_or_path).unwrap_or_else(|_| repo_or_path.to_path_buf());
-    if let Some(git_root) = find_nearest_git_root(&target) {
-        let key = match resolve_git_common_dir(&git_root) {
-            Some(cdir) => format!("git::{}", cdir.display()),
-            None => format!("git::{}", git_root.display()),
-        };
-        let digest = short_sha256_16(&key);
-        return (
-            StoreContext {
-                effective_code_root: git_root,
-                store_key: key,
-                store_digest: digest,
-            },
-            0,
-            0,
-            false,
-        );
-    }
-
-    let base_dir = if target.is_file() {
-        target.parent().unwrap_or(&target).to_path_buf()
-    } else {
-        target
+fn resolve_direct_git_store_context_canonical(target: &Path) -> Option<StoreContext> {
+    let git_root = find_nearest_git_root(target)?;
+    let key = match resolve_git_common_dir(&git_root) {
+        Some(cdir) => format!("git::{}", cdir.display()),
+        None => format!("git::{}", git_root.display()),
     };
-    let disc = discover_child_git_repos_bounded(&base_dir, max_depth, max_repos, max_dirs, max_entries);
-    let child_roots = disc.repos;
+    let digest = short_sha256_16(&key);
+    Some(StoreContext {
+        effective_code_root: git_root,
+        store_key: key,
+        store_digest: digest,
+    })
+}
+
+/// Resolve authoritative `StoreContext` ONLY when `repo_or_path` is directly inside a Git repository
+/// (zero container directory enumeration).
+pub fn resolve_direct_git_store_context(repo_or_path: &Path) -> Option<StoreContext> {
+    let target = fs::canonicalize(repo_or_path).unwrap_or_else(|_| repo_or_path.to_path_buf());
+    resolve_direct_git_store_context_canonical(&target)
+}
+
+fn build_container_store_context(base_dir: PathBuf, child_roots: &[(String, PathBuf)]) -> StoreContext {
     let mut common_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
-    for (_, cr) in &child_roots {
+    for (_, cr) in child_roots {
         if let Some(cd) = resolve_git_common_dir(cr) {
             let cd_s = cd.to_string_lossy().into_owned();
             if seen.insert(cd_s) {
@@ -372,34 +362,98 @@ pub fn resolve_store_context_bounded(
             .unwrap_or_else(|| common_dirs[0].0.clone());
         let key = format!("git::{}", common_dirs[0].1.display());
         let digest = short_sha256_16(&key);
-        return (
-            StoreContext {
-                effective_code_root: primary_cr,
-                store_key: key,
-                store_digest: digest,
-            },
-            disc.dirs_visited,
-            disc.entries_scanned,
-            disc.truncated,
-        );
+        return StoreContext {
+            effective_code_root: primary_cr,
+            store_key: key,
+            store_digest: digest,
+        };
     }
 
     let key = format!("dir::{}", base_dir.display());
     let digest = short_sha256_16(&key);
-    (
-        StoreContext {
-            effective_code_root: base_dir,
-            store_key: key,
-            store_digest: digest,
-        },
-        disc.dirs_visited,
-        disc.entries_scanned,
-        disc.truncated,
-    )
+    StoreContext {
+        effective_code_root: base_dir,
+        store_key: key,
+        store_digest: digest,
+    }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedStoreContextResolution {
+    pub resolved: Option<StoreContext>,
+    pub discovered_child_repos: Vec<PathBuf>,
+    pub dirs_visited: usize,
+    pub entries_scanned: usize,
+    pub truncated: bool,
+}
+
+/// Bounded automatic store-context resolution: never infers a container-level `git::` or `dir::`
+/// namespace when directory discovery was truncated (`resolved: None`), while returning all
+/// independently discovered child `.git` repositories.
+pub fn resolve_store_context_bounded_detailed(
+    repo_or_path: &Path,
+    max_depth: usize,
+    max_repos: usize,
+    max_dirs: usize,
+    max_entries: usize,
+) -> BoundedStoreContextResolution {
+    let target = fs::canonicalize(repo_or_path).unwrap_or_else(|_| repo_or_path.to_path_buf());
+    if let Some(ctx) = resolve_direct_git_store_context_canonical(&target) {
+        return BoundedStoreContextResolution {
+            resolved: Some(ctx),
+            discovered_child_repos: Vec::new(),
+            dirs_visited: 0,
+            entries_scanned: 0,
+            truncated: false,
+        };
+    }
+
+    let base_dir = if target.is_file() {
+        target.parent().unwrap_or(&target).to_path_buf()
+    } else {
+        target
+    };
+    let disc = discover_child_git_repos_bounded(&base_dir, max_depth, max_repos, max_dirs, max_entries);
+    let discovered_child_repos: Vec<PathBuf> = disc.repos.iter().map(|(_, p)| p.clone()).collect();
+    let resolved = if disc.truncated {
+        None
+    } else {
+        Some(build_container_store_context(base_dir, &disc.repos))
+    };
+    BoundedStoreContextResolution {
+        resolved,
+        discovered_child_repos,
+        dirs_visited: disc.dirs_visited,
+        entries_scanned: disc.entries_scanned,
+        truncated: disc.truncated,
+    }
+}
+
+pub fn resolve_store_context_bounded(
+    repo_or_path: &Path,
+    max_depth: usize,
+    max_repos: usize,
+    max_dirs: usize,
+    max_entries: usize,
+) -> BoundedStoreContextResolution {
+    resolve_store_context_bounded_detailed(repo_or_path, max_depth, max_repos, max_dirs, max_entries)
+}
+
+/// Authoritative shared workspace namespace resolver: preserves complete container child-repo
+/// inspection without introducing truncation-dependent durable namespace drift.
 pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
-    resolve_store_context_bounded(repo_or_path, 2, 64, 256, 4096).0
+    let target = fs::canonicalize(repo_or_path).unwrap_or_else(|_| repo_or_path.to_path_buf());
+    if let Some(ctx) = resolve_direct_git_store_context_canonical(&target) {
+        return ctx;
+    }
+
+    let base_dir = if target.is_file() {
+        target.parent().unwrap_or(&target).to_path_buf()
+    } else {
+        target
+    };
+    let child_roots = discover_child_git_repos(&base_dir, 2);
+    build_container_store_context(base_dir, &child_roots)
 }
 
 fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, String, usize) {
@@ -2367,7 +2421,92 @@ mod tests {
         let single_repo = tmp.path().join("single_repo");
         fs::create_dir_all(&single_repo).unwrap();
         run_git(&single_repo, &["init", "-b", "main"]);
-        let (_ctx, dv, es, trunc) = resolve_store_context_bounded(&single_repo, 2, 8, 16, 128);
-        assert_eq!((dv, es, trunc), (0, 0, false));
+        let bres = resolve_store_context_bounded(&single_repo, 2, 8, 16, 128);
+        assert!(bres.resolved.is_some());
+        assert_eq!((bres.dirs_visited, bres.entries_scanned, bres.truncated), (0, 0, false));
+    }
+
+    #[test]
+    fn memory_05a_r2_a1_a4_authoritative_namespace_preservation_and_bounded_resolution() {
+        let tmp = TempDir::new().unwrap();
+
+        // A1: Single child repository container retains its git::<common_dir> namespace
+        let single_ws = tmp.path().join("single_ws");
+        let child_one = single_ws.join("svc_one");
+        fs::create_dir_all(&child_one).unwrap();
+        run_git(&child_one, &["init", "-b", "main"]);
+        let expected_cdir = resolve_git_common_dir(&child_one).unwrap();
+        let expected_git_key = format!("git::{}", expected_cdir.display());
+        assert_eq!(resolve_store_context(&single_ws).store_key, expected_git_key);
+
+        // A3: Linked worktrees sharing one common directory (both direct & inside container) retain identical namespace
+        let wt_ws = tmp.path().join("wt_ws");
+        let wt_main = wt_ws.join("main_checkout");
+        fs::create_dir_all(&wt_main).unwrap();
+        run_git(&wt_main, &["init", "-b", "main"]);
+        run_git(&wt_main, &["config", "user.email", "t@e.com"]);
+        run_git(&wt_main, &["config", "user.name", "T"]);
+        fs::write(wt_main.join("f.txt"), "1\n").unwrap();
+        run_git(&wt_main, &["add", "f.txt"]);
+        run_git(&wt_main, &["commit", "-m", "init"]);
+        let wt_linked = wt_ws.join("linked_checkout");
+        run_git(&wt_main, &["worktree", "add", "-b", "feat", &wt_linked.to_string_lossy()]);
+        let k_main = resolve_store_context(&wt_main).store_key;
+        let k_linked = resolve_store_context(&wt_linked).store_key;
+        let k_container = resolve_store_context(&wt_ws).store_key;
+        assert!(k_main.starts_with("git::"));
+        assert_eq!(k_main, k_linked);
+        assert_eq!(k_main, k_container);
+        assert_eq!(
+            resolve_direct_git_store_context(&wt_linked).unwrap().store_key,
+            k_main
+        );
+
+        // A2: Multiple distinct child repositories retain dir::<container> namespace
+        let multi_ws = tmp.path().join("multi_ws");
+        let r_a = multi_ws.join("alpha_repo");
+        let r_b = multi_ws.join("beta_repo");
+        fs::create_dir_all(&r_a).unwrap();
+        fs::create_dir_all(&r_b).unwrap();
+        run_git(&r_a, &["init", "-b", "main"]);
+        run_git(&r_b, &["init", "-b", "main"]);
+        let canon_multi = fs::canonicalize(&multi_ws).unwrap();
+        assert_eq!(
+            resolve_store_context(&multi_ws).store_key,
+            format!("dir::{}", canon_multi.display())
+        );
+
+        // A4: Large container (>4096 entries) with two distinct child repos keeps dir::<container>
+        // under authoritative resolve_store_context (NOT misclassified as single-repo git::),
+        // while bounded resolution returns resolved=None with truncated=true!
+        let large_ws = tmp.path().join("large_ws");
+        let lr_first = large_ws.join("000_first_repo");
+        let lr_last = large_ws.join("zzz_second_repo");
+        fs::create_dir_all(&lr_first).unwrap();
+        fs::create_dir_all(&lr_last).unwrap();
+        run_git(&lr_first, &["init", "-b", "main"]);
+        run_git(&lr_last, &["init", "-b", "main"]);
+        for i in 0..4_200 {
+            fs::write(large_ws.join(format!("m_{i:04}.dat")), b"x").unwrap();
+        }
+        let canon_large = fs::canonicalize(&large_ws).unwrap();
+        let auth_large = resolve_store_context(&large_ws);
+        assert_eq!(
+            auth_large.store_key,
+            format!("dir::{}", canon_large.display()),
+            "authoritative namespace must not truncate past 4096 entries"
+        );
+        let bounded_large = resolve_store_context_bounded_detailed(&large_ws, 2, 64, 256, 4_096);
+        assert!(bounded_large.truncated);
+        assert!(
+            bounded_large.resolved.is_none(),
+            "truncated bounded resolution must not invent an incomplete namespace"
+        );
+        assert!(
+            resolve_direct_git_store_context(&lr_first)
+                .unwrap()
+                .store_key
+                .starts_with("git::")
+        );
     }
 }

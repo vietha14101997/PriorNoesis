@@ -7,8 +7,8 @@ use crate::{
 };
 use jev_core::git::{
     check_git_ancestry, check_git_ancestry_bounded, discover_child_git_repos,
-    discover_child_git_repos_bounded, resolve_store_context, resolve_store_context_bounded,
-    AncestryStatus, StoreContext,
+    discover_child_git_repos_bounded, resolve_direct_git_store_context, resolve_store_context,
+    resolve_store_context_bounded_detailed, AncestryStatus, StoreContext,
 };
 use jev_core::session::resolve_session_identity;
 use jev_core::{
@@ -843,6 +843,7 @@ struct VerificationBudgetLimits {
     max_verified_shards: Option<usize>,
     max_discovery_dirs: Option<usize>,
     max_discovery_entries: Option<usize>,
+    fail_closed_on_incomplete_discovery: bool,
     max_anchor_files_read: Option<usize>,
     max_single_anchor_file_bytes: Option<usize>,
     fail_closed_on_single_file_oversize: bool,
@@ -1005,14 +1006,19 @@ fn read_one_anchor_file_budgeted(
     }
 }
 
+enum BoundedAnchorLookup<'a> {
+    Cached(&'a ContainedAnchorRead),
+    IncompleteChildFallback,
+}
+
 fn load_anchor_bytes_bounded<'a>(
     canonical_root: &Path,
     rel_f: &str,
     file_cache: &'a mut HashMap<(PathBuf, String), ContainedAnchorRead>,
-    child_repos_cache: &mut Option<Vec<PathBuf>>,
+    child_repos_cache: &mut Option<(Vec<PathBuf>, bool)>,
     limits: &VerificationBudgetLimits,
     counters: &mut VerificationWorkCounters,
-) -> Result<&'a ContainedAnchorRead, &'static str> {
+) -> Result<BoundedAnchorLookup<'a>, &'static str> {
     let primary_key = (canonical_root.to_path_buf(), rel_f.to_string());
     let single_cap = limits
         .max_single_anchor_file_bytes
@@ -1027,7 +1033,7 @@ fn load_anchor_bytes_bounded<'a>(
 
     let is_missing = matches!(file_cache.get(&primary_key), Some(ContainedAnchorRead::Missing));
     if is_missing && !canonical_root.join(".git").exists() {
-        let children = child_repos_cache.get_or_insert_with(|| {
+        let (children, child_disc_truncated) = child_repos_cache.get_or_insert_with(|| {
             let max_dirs = limits
                 .max_discovery_dirs
                 .map(|m| m.saturating_sub(counters.discovery_dirs_visited))
@@ -1038,7 +1044,7 @@ fn load_anchor_bytes_bounded<'a>(
                 .unwrap_or(usize::MAX);
             if max_dirs == 0 || max_entries == 0 {
                 counters.discovery_truncated = true;
-                return Vec::new();
+                return (Vec::new(), true);
             }
             let disc = discover_child_git_repos_bounded(canonical_root, 2, 16, max_dirs, max_entries);
             counters.discovery_dirs_visited =
@@ -1046,10 +1052,12 @@ fn load_anchor_bytes_bounded<'a>(
             counters.discovery_entries_scanned =
                 counters.discovery_entries_scanned.saturating_add(disc.entries_scanned);
             counters.discovery_truncated |= disc.truncated;
-            disc.repos
+            let paths = disc
+                .repos
                 .into_iter()
                 .filter_map(|(_, croot)| fs::canonicalize(&croot).ok().filter(|cp| cp.is_dir()))
-                .collect()
+                .collect();
+            (paths, disc.truncated)
         });
         for croot in children.iter() {
             let child_key = (croot.clone(), rel_f.to_string());
@@ -1059,12 +1067,18 @@ fn load_anchor_bytes_bounded<'a>(
                 file_cache.insert(child_key.clone(), read_res);
             }
             if !matches!(file_cache.get(&child_key), Some(ContainedAnchorRead::Missing)) {
-                return Ok(&file_cache[&child_key]);
+                return Ok(BoundedAnchorLookup::Cached(&file_cache[&child_key]));
             }
+        }
+        if *child_disc_truncated {
+            if limits.fail_closed_on_incomplete_discovery {
+                return Err("max_discovery_bounds");
+            }
+            return Ok(BoundedAnchorLookup::IncompleteChildFallback);
         }
     }
 
-    Ok(&file_cache[&primary_key])
+    Ok(BoundedAnchorLookup::Cached(&file_cache[&primary_key]))
 }
 
 fn verify_shard_against_disk_bounded(
@@ -1072,7 +1086,7 @@ fn verify_shard_against_disk_bounded(
     repo_root: &Path,
     resolver: &dyn AnchorResolver,
     file_cache: &mut HashMap<(PathBuf, String), ContainedAnchorRead>,
-    child_repos_cache: &mut Option<Vec<PathBuf>>,
+    child_repos_cache: &mut Option<(Vec<PathBuf>, bool)>,
     limits: &VerificationBudgetLimits,
     counters: &mut VerificationWorkCounters,
 ) -> Result<(AnchorState, &'static str), &'static str> {
@@ -1114,12 +1128,15 @@ fn verify_shard_against_disk_bounded(
             limits,
             counters,
         )? {
-            ContainedAnchorRead::Present(b) => b.as_slice(),
-            ContainedAnchorRead::Missing => {
+            BoundedAnchorLookup::Cached(ContainedAnchorRead::Present(b)) => b.as_slice(),
+            BoundedAnchorLookup::Cached(ContainedAnchorRead::Missing) => {
                 removed_count += 1;
                 continue;
             }
-            ContainedAnchorRead::UnsafePath | ContainedAnchorRead::Unavailable { .. } => {
+            BoundedAnchorLookup::Cached(
+                ContainedAnchorRead::UnsafePath | ContainedAnchorRead::Unavailable { .. },
+            )
+            | BoundedAnchorLookup::IncompleteChildFallback => {
                 any_unavailable = true;
                 continue;
             }
@@ -1250,7 +1267,7 @@ fn evaluate_loaded_shards_with_budget(
     }
 
     let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
-    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
+    let mut child_repos_cache: Option<(Vec<PathBuf>, bool)> = None;
     let mut ancestry_cache: HashMap<(String, String), AncestryStatus> = HashMap::new();
     let mut cands = Vec::new();
     for s in shards {
@@ -1774,14 +1791,16 @@ pub fn commit_bound_delivery_receipts_detailed(
         return report;
     }
 
-    let default_store_key = resolve_store_context(repo_root).store_key;
+    let mut default_store_key: Option<String> = None;
     let now = now_unix_secs();
     for s in shards {
         report.attempted += 1;
         let skey = if s.store_key.is_empty() {
-            &default_store_key
+            default_store_key
+                .get_or_insert_with(|| resolve_store_context(repo_root).store_key)
+                .as_str()
         } else {
-            &s.store_key
+            s.store_key.as_str()
         };
         let scope_hash = DeliveryScope {
             platform: target.platform,
@@ -1871,6 +1890,10 @@ impl Drop for QueuedReadTxGuard<'_> {
 pub struct QueuedRevalidationBudget {
     pub max_queued_refs: usize,
     pub max_stores: usize,
+    #[serde(default = "default_max_discovery_dirs")]
+    pub max_discovery_dirs: usize,
+    #[serde(default = "default_max_discovery_entries")]
+    pub max_discovery_entries: usize,
     pub max_peer_scan_rows: usize,
     pub max_verified_shards: usize,
     pub max_anchor_files_read: usize,
@@ -1886,6 +1909,8 @@ impl Default for QueuedRevalidationBudget {
         Self {
             max_queued_refs: 16,
             max_stores: 5,
+            max_discovery_dirs: default_max_discovery_dirs(),
+            max_discovery_entries: default_max_discovery_entries(),
             max_peer_scan_rows: 128,
             max_verified_shards: 24,
             max_anchor_files_read: 16,
@@ -1902,6 +1927,9 @@ impl Default for QueuedRevalidationBudget {
 pub struct QueuedRevalidationStats {
     pub stores_checked: usize,
     pub child_repo_scans: usize,
+    pub discovery_dirs_visited: usize,
+    pub discovery_entries_scanned: usize,
+    pub discovery_truncated: bool,
     pub queued_refs_checked: usize,
     pub peer_rows_scanned: usize,
     pub verified_shards: usize,
@@ -1911,6 +1939,21 @@ pub struct QueuedRevalidationStats {
     pub aggregate_anchor_bytes: usize,
     pub git_ancestry_checks: usize,
     pub resolver_calls: usize,
+}
+
+fn sync_reval_stats_from_eval_counters(
+    stats: &mut QueuedRevalidationStats,
+    eval_counters: &VerificationWorkCounters,
+) {
+    stats.discovery_dirs_visited = eval_counters.discovery_dirs_visited;
+    stats.discovery_entries_scanned = eval_counters.discovery_entries_scanned;
+    stats.discovery_truncated |= eval_counters.discovery_truncated;
+    stats.anchor_files_read = eval_counters.anchor_files_read;
+    stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
+    stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
+    stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
+    stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+    stats.resolver_calls = eval_counters.resolver_calls;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2294,10 +2337,46 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         };
     };
 
-    let (primary_ctx, _, _, _) = resolve_store_context_bounded(repo_root, 2, 16, 16, 256);
+    let mut eval_counters = VerificationWorkCounters::default();
+    let res_ctx = resolve_store_context_bounded_detailed(
+        repo_root,
+        2,
+        budget.max_stores.max(8),
+        budget.max_discovery_dirs,
+        budget.max_discovery_entries,
+    );
+    if res_ctx.dirs_visited > 0 {
+        stats.child_repo_scans += 1;
+    }
+    eval_counters.discovery_dirs_visited = res_ctx.dirs_visited;
+    eval_counters.discovery_entries_scanned = res_ctx.entries_scanned;
+    eval_counters.discovery_truncated = res_ctx.truncated;
+    sync_reval_stats_from_eval_counters(&mut stats, &eval_counters);
+
+    let mut ctx_by_store: HashMap<String, StoreContext> = HashMap::new();
+    if let Some(ref primary_ctx) = res_ctx.resolved {
+        ctx_by_store.insert(primary_ctx.store_key.clone(), primary_ctx.clone());
+    }
+    for cr in &res_ctx.discovered_child_repos {
+        if let Some(ctx) = resolve_direct_git_store_context(cr) {
+            ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
+        }
+    }
+
     let mut grouped: HashMap<String, Vec<&DeliveredShardRef>> = HashMap::new();
     for dref in delivered_shards {
         let skey = if dref.store_key.is_empty() {
+            let Some(ref primary_ctx) = res_ctx.resolved else {
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                    stats,
+                    budget_exceeded: Some(if res_ctx.truncated {
+                        "max_discovery_bounds"
+                    } else {
+                        "store_context_missing"
+                    }),
+                };
+            };
             primary_ctx.store_key.clone()
         } else {
             dref.store_key.clone()
@@ -2312,22 +2391,11 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         };
     }
 
-    let mut ctx_by_store: HashMap<String, StoreContext> = HashMap::new();
-    ctx_by_store.insert(primary_ctx.store_key.clone(), primary_ctx.clone());
-    let needs_child_scan = !repo_root.join(".git").exists()
-        && grouped.keys().any(|k| k != &primary_ctx.store_key);
-    if needs_child_scan {
-        stats.child_repo_scans += 1;
-        for (_, cr) in discover_child_git_repos_bounded(repo_root, 2, 8, 16, 256).repos {
-            let (ctx, _, _, _) = resolve_store_context_bounded(&cr, 2, 1, 4, 64);
-            ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
-        }
-    }
-
     let limits = VerificationBudgetLimits {
         max_verified_shards: Some(budget.max_verified_shards),
-        max_discovery_dirs: Some(16),
-        max_discovery_entries: Some(256),
+        max_discovery_dirs: Some(budget.max_discovery_dirs),
+        max_discovery_entries: Some(budget.max_discovery_entries),
+        fail_closed_on_incomplete_discovery: true,
         max_anchor_files_read: Some(budget.max_anchor_files_read),
         max_single_anchor_file_bytes: Some(budget.max_single_anchor_file_bytes),
         fail_closed_on_single_file_oversize: true,
@@ -2337,7 +2405,6 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         git_subprocess_timeout_ms: Some(budget.sqlite_query_work_timeout_ms.clamp(10, 250)),
         max_git_stdout_bytes: Some(4_096),
     };
-    let mut eval_counters = VerificationWorkCounters::default();
     let now = now_unix_secs();
 
     for (skey, refs) in &grouped {
@@ -2345,7 +2412,11 @@ pub fn revalidate_queued_memory_delivery_with_budget(
             return QueuedRevalidationReport {
                 outcome: QueuedMemoryRevalidation::OmitUnavailable,
                 stats,
-                budget_exceeded: Some("store_context_missing"),
+                budget_exceeded: Some(if res_ctx.truncated {
+                    "max_discovery_bounds"
+                } else {
+                    "store_context_missing"
+                }),
             };
         };
         stats.stores_checked += 1;
@@ -2461,12 +2532,7 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         ) {
             Ok(items) => items,
             Err(RecallEvalError::BudgetExceeded(reason)) => {
-                stats.anchor_files_read = eval_counters.anchor_files_read;
-                stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
-                stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
-                stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
-                stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
-                stats.resolver_calls = eval_counters.resolver_calls;
+                sync_reval_stats_from_eval_counters(&mut stats, &eval_counters);
                 return QueuedRevalidationReport {
                     outcome: QueuedMemoryRevalidation::OmitUnavailable,
                     stats,
@@ -2474,12 +2540,7 @@ pub fn revalidate_queued_memory_delivery_with_budget(
                 };
             }
             Err(RecallEvalError::Memory(_)) => {
-                stats.anchor_files_read = eval_counters.anchor_files_read;
-                stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
-                stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
-                stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
-                stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
-                stats.resolver_calls = eval_counters.resolver_calls;
+                sync_reval_stats_from_eval_counters(&mut stats, &eval_counters);
                 return QueuedRevalidationReport {
                     outcome: QueuedMemoryRevalidation::OmitUnavailable,
                     stats,
@@ -2488,12 +2549,7 @@ pub fn revalidate_queued_memory_delivery_with_budget(
             }
         };
 
-        stats.anchor_files_read = eval_counters.anchor_files_read;
-        stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
-        stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
-        stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
-        stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
-        stats.resolver_calls = eval_counters.resolver_calls;
+        sync_reval_stats_from_eval_counters(&mut stats, &eval_counters);
 
         let live_by_id: HashMap<&str, &RecalledShard> =
             live_items.iter().map(|s| (s.id.as_str(), s)).collect();
@@ -2523,9 +2579,20 @@ pub fn revalidate_queued_memory_delivery_with_budget(
             let mut all_seen = true;
             for dref in delivered_shards {
                 let skey = if dref.store_key.is_empty() {
-                    &primary_ctx.store_key
+                    let Some(ref primary_ctx) = res_ctx.resolved else {
+                        return QueuedRevalidationReport {
+                            outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                            stats,
+                            budget_exceeded: Some(if res_ctx.truncated {
+                                "max_discovery_bounds"
+                            } else {
+                                "store_context_missing"
+                            }),
+                        };
+                    };
+                    primary_ctx.store_key.as_str()
                 } else {
-                    &dref.store_key
+                    dref.store_key.as_str()
                 };
                 let scope_hash = DeliveryScope {
                     platform: scope_plat,
@@ -2701,15 +2768,17 @@ pub fn mark_shards_delivered(
     else {
         return 0;
     };
-    let default_store_key = resolve_store_context(repo_root).store_key;
+    let mut default_store_key: Option<String> = None;
     let now = now_unix_secs();
 
     let mut rows_affected = 0usize;
     for s in shards {
         let skey = if s.store_key.is_empty() {
-            &default_store_key
+            default_store_key
+                .get_or_insert_with(|| resolve_store_context(repo_root).store_key)
+                .as_str()
         } else {
-            &s.store_key
+            s.store_key.as_str()
         };
         let scope_hash = DeliveryScope {
             platform: resolved_platform,
@@ -3077,6 +3146,7 @@ fn verification_limits_from_hook_budget(
         max_verified_shards: Some(work_budget.max_verified_shards),
         max_discovery_dirs: Some(work_budget.max_discovery_dirs),
         max_discovery_entries: Some(work_budget.max_discovery_entries),
+        fail_closed_on_incomplete_discovery: false,
         max_anchor_files_read: Some(work_budget.max_anchor_files_read),
         max_single_anchor_file_bytes: Some(work_budget.max_single_anchor_file_bytes.max(1)),
         fail_closed_on_single_file_oversize: false,
@@ -3281,48 +3351,32 @@ pub fn prepare_hook_session_recall_with_work_budget(
     }
 
     let mut stores_to_check: Vec<StoreContext> = Vec::new();
-    let (primary_ctx, dv0, es0, tr0) = resolve_store_context_bounded(
+    let res_primary = resolve_store_context_bounded_detailed(
         repo_root,
         2,
         work_budget.max_stores.max(8),
         work_budget.max_discovery_dirs,
         work_budget.max_discovery_entries,
     );
-    work_stats.discovery_dirs_visited = work_stats.discovery_dirs_visited.saturating_add(dv0);
-    work_stats.discovery_entries_scanned =
-        work_stats.discovery_entries_scanned.saturating_add(es0);
-    work_stats.discovery_truncated |= tr0;
-    stores_to_check.push(primary_ctx);
+    if res_primary.dirs_visited > 0 {
+        work_stats.child_repo_scans += 1;
+    }
+    work_stats.discovery_dirs_visited = res_primary.dirs_visited;
+    work_stats.discovery_entries_scanned = res_primary.entries_scanned;
+    work_stats.discovery_truncated = res_primary.truncated;
 
-    if !repo_root.join(".git").exists() {
-        let rem_dirs = work_budget
-            .max_discovery_dirs
-            .saturating_sub(work_stats.discovery_dirs_visited);
-        let rem_entries = work_budget
-            .max_discovery_entries
-            .saturating_sub(work_stats.discovery_entries_scanned);
-        if rem_dirs > 0 && rem_entries > 0 {
-            work_stats.child_repo_scans += 1;
-            let disc = discover_child_git_repos_bounded(
-                repo_root,
-                2,
-                work_budget.max_stores.max(8),
-                rem_dirs,
-                rem_entries,
-            );
-            work_stats.discovery_dirs_visited = work_stats
-                .discovery_dirs_visited
-                .saturating_add(disc.dirs_visited);
-            work_stats.discovery_entries_scanned = work_stats
-                .discovery_entries_scanned
-                .saturating_add(disc.entries_scanned);
-            work_stats.discovery_truncated |= disc.truncated;
-            for (_, cr) in disc.repos {
-                let (cctx, _, _, _) = resolve_store_context_bounded(&cr, 2, 1, 4, 64);
-                stores_to_check.push(cctx);
-            }
-        } else {
-            work_stats.discovery_truncated = true;
+    if let Some(primary_ctx) = res_primary.resolved {
+        stores_to_check.push(primary_ctx);
+    } else {
+        // Incomplete container discovery MUST NOT invent a container-level git:: or dir:: namespace.
+        work_stats.stores_omitted_budget += 1;
+        work_stats
+            .budget_exhausted
+            .get_or_insert_with(|| "max_discovery_bounds".to_string());
+    }
+    for cr in res_primary.discovered_child_repos {
+        if let Some(cctx) = resolve_direct_git_store_context(&cr) {
+            stores_to_check.push(cctx);
         }
     }
 
@@ -3551,31 +3605,65 @@ pub fn prepare_hook_file_recall_with_work_budget(
     }
 
     let mut grouped: BTreeMap<String, (StoreContext, BTreeSet<String>)> = BTreeMap::new();
+    let mut resolved_container_cache: HashMap<PathBuf, Option<StoreContext>> = HashMap::new();
     for fp in &file_paths[..capped_input_len] {
         let (eff_r, rel_f, abs_p) = normalize_anchor_file(repo_root, &fp.to_string_lossy());
         let ctx_path = if abs_p.exists() { &abs_p } else { &eff_r };
-        let rem_dirs = work_budget
-            .max_discovery_dirs
-            .saturating_sub(work_stats.discovery_dirs_visited);
-        let rem_entries = work_budget
-            .max_discovery_entries
-            .saturating_sub(work_stats.discovery_entries_scanned);
-        let (ctx, dv, es, tr) = resolve_store_context_bounded(
-            ctx_path,
-            2,
-            work_budget.max_stores.max(8),
-            rem_dirs,
-            rem_entries,
-        );
-        work_stats.discovery_dirs_visited = work_stats.discovery_dirs_visited.saturating_add(dv);
-        work_stats.discovery_entries_scanned =
-            work_stats.discovery_entries_scanned.saturating_add(es);
-        work_stats.discovery_truncated |= tr;
-        grouped
-            .entry(ctx.store_key.clone())
-            .or_insert_with(|| (ctx, BTreeSet::new()))
-            .1
-            .insert(rel_f);
+        if let Some(ctx) = resolve_direct_git_store_context(ctx_path) {
+            grouped
+                .entry(ctx.store_key.clone())
+                .or_insert_with(|| (ctx, BTreeSet::new()))
+                .1
+                .insert(rel_f);
+            continue;
+        }
+
+        let container_raw = if ctx_path.is_file() {
+            ctx_path.parent().unwrap_or(ctx_path).to_path_buf()
+        } else {
+            ctx_path.to_path_buf()
+        };
+        let container_dir = fs::canonicalize(&container_raw).unwrap_or(container_raw);
+        let maybe_ctx = if let Some(cached) = resolved_container_cache.get(&container_dir) {
+            cached.clone()
+        } else {
+            let rem_dirs = work_budget
+                .max_discovery_dirs
+                .saturating_sub(work_stats.discovery_dirs_visited);
+            let rem_entries = work_budget
+                .max_discovery_entries
+                .saturating_sub(work_stats.discovery_entries_scanned);
+            let res = resolve_store_context_bounded_detailed(
+                &container_dir,
+                2,
+                work_budget.max_stores.max(8),
+                rem_dirs,
+                rem_entries,
+            );
+            if res.dirs_visited > 0 {
+                work_stats.child_repo_scans += 1;
+            }
+            work_stats.discovery_dirs_visited =
+                work_stats.discovery_dirs_visited.saturating_add(res.dirs_visited);
+            work_stats.discovery_entries_scanned =
+                work_stats.discovery_entries_scanned.saturating_add(res.entries_scanned);
+            work_stats.discovery_truncated |= res.truncated;
+            if res.resolved.is_none() {
+                work_stats.stores_omitted_budget += 1;
+                work_stats
+                    .budget_exhausted
+                    .get_or_insert_with(|| "max_discovery_bounds".to_string());
+            }
+            resolved_container_cache.insert(container_dir, res.resolved.clone());
+            res.resolved
+        };
+        if let Some(ctx) = maybe_ctx {
+            grouped
+                .entry(ctx.store_key.clone())
+                .or_insert_with(|| (ctx, BTreeSet::new()))
+                .1
+                .insert(rel_f);
+        }
     }
 
     let now = now_unix_secs();
@@ -4350,7 +4438,7 @@ mod tests {
         };
         let mut counters = VerificationWorkCounters::default();
         let mut cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
-        let mut child_cache: Option<Vec<PathBuf>> = None;
+        let mut child_cache: Option<(Vec<PathBuf>, bool)> = None;
 
         TEST_PHYSICAL_IO_OBSERVER.with(|slot| *slot.borrow_mut() = Some((0, 0)));
 
@@ -4363,7 +4451,10 @@ mod tests {
             &mut counters,
         )
         .unwrap();
-        assert!(matches!(r1, ContainedAnchorRead::Present(v) if v.len() == 600));
+        assert!(matches!(
+            r1,
+            BoundedAnchorLookup::Cached(ContainedAnchorRead::Present(v)) if v.len() == 600
+        ));
 
         // Cache hit on f1.rs triggers 0 extra opens / 0 extra OS reads / 0 double counting
         let r1_cached = load_anchor_bytes_bounded(
@@ -4375,7 +4466,10 @@ mod tests {
             &mut counters,
         )
         .unwrap();
-        assert!(matches!(r1_cached, ContainedAnchorRead::Present(v) if v.len() == 600));
+        assert!(matches!(
+            r1_cached,
+            BoundedAnchorLookup::Cached(ContainedAnchorRead::Present(v)) if v.len() == 600
+        ));
 
         // Oversized single file degrades on automatic path via metadata pre-check without wasting aggregate budget
         let r_huge = load_anchor_bytes_bounded(
@@ -4387,7 +4481,10 @@ mod tests {
             &mut counters,
         )
         .unwrap();
-        assert!(matches!(r_huge, ContainedAnchorRead::Unavailable { .. }));
+        assert!(matches!(
+            r_huge,
+            BoundedAnchorLookup::Cached(ContainedAnchorRead::Unavailable { .. })
+        ));
 
         // Remaining aggregate budget is 400 B; f2.rs (500 B) is rejected BEFORE any File::read!
         let err_f2 = load_anchor_bytes_bounded(
@@ -4450,5 +4547,134 @@ mod tests {
             read_contained_anchor_bytes(&ws, "f_1_2mib.rs"),
             ContainedAnchorRead::Present(b) if b.len() == 1_200_000
         ));
+    }
+
+    #[test]
+    fn memory_05a_r2_b4_b5_incomplete_child_fallback_conservative_and_read_work() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_b4_b5");
+        let early_child = ws.join("000_early_repo");
+        let late_child = ws.join("zzz_late_repo");
+        fs::create_dir_all(early_child.join(".git")).unwrap();
+        fs::create_dir_all(late_child.join(".git")).unwrap();
+        for i in 0..80 {
+            fs::write(ws.join(format!("noise_{i:03}.txt")), "n").unwrap();
+        }
+        let early_bytes = vec![b'e'; 256];
+        fs::write(early_child.join("early.rs"), &early_bytes).unwrap();
+        let late_bytes = vec![b't'; 256];
+        fs::write(late_child.join("target_in_late.rs"), &late_bytes).unwrap();
+
+        let resolver = jev_symbol::LegacyV1Resolver {
+            allow_python_bridge: false,
+        };
+        let mk_shard = |id: &str, rel_file: &str, src_bytes: &[u8]| {
+            let built = resolver.build_anchor_from_bytes(rel_file, src_bytes, None).unwrap();
+            MemoryShard {
+                id: id.to_string(),
+                store_key: "dir::test".to_string(),
+                kind: ShardKind::HiddenInvariant,
+                statement: format!("Shard for {rel_file}"),
+                scope: ShardScope::Repository,
+                trust: TrustTier::OwnerConfirmed,
+                status: ShardStatus::Active,
+                source_commit: None,
+                recorded_branch: None,
+                evidence_raw: "user_explicit".to_string(),
+                evidence_meta: serde_json::json!({}),
+                corroboration_count: 1,
+                version: 1,
+                superseded_by: None,
+                created_at: 1_796_000_000.0,
+                updated_at: 1_796_000_000.0,
+                anchors: vec![crate::MemoryAnchor {
+                    anchor_id: format!("anc_{id}"),
+                    file_path: rel_file.to_string(),
+                    symbol_name: built.symbol_name,
+                    canonical_key: built.canonical_key,
+                    signature_hash: built.signature_hash,
+                    fp_v1_legacy: built.fp_v1_legacy,
+                    fp_v2_ast: built.fp_v2_ast,
+                    last_state: AnchorState::AnchorUnchanged,
+                }],
+                conflicts_with: vec![],
+                supersedes_candidates: vec![],
+                supersedes: vec![],
+            }
+        };
+
+        let shard_late = mk_shard("s_late", "target_in_late.rs", &late_bytes);
+        let shard_early = mk_shard("s_early", "early.rs", &early_bytes);
+
+        // B4: Primary missing + truncated child discovery MUST yield VerificationUnavailable (NEVER TargetRemoved!)
+        let mut fc_b4 = HashMap::new();
+        let mut cc_b4 = None;
+        let mut ctrs_b4 = VerificationWorkCounters::default();
+        let limits_b4 = VerificationBudgetLimits {
+            max_discovery_dirs: Some(4),
+            max_discovery_entries: Some(12),
+            fail_closed_on_incomplete_discovery: false,
+            max_aggregate_anchor_bytes: Some(4096),
+            ..Default::default()
+        };
+        let (st_b4, tag_b4) = verify_shard_against_disk_bounded(
+            &shard_late,
+            &ws,
+            &resolver,
+            &mut fc_b4,
+            &mut cc_b4,
+            &limits_b4,
+            &mut ctrs_b4,
+        )
+        .unwrap();
+        assert_eq!(st_b4, AnchorState::VerificationUnavailable);
+        assert_eq!(tag_b4, "[VERIFICATION_UNAVAILABLE]");
+        assert!(ctrs_b4.discovery_truncated);
+
+        // With strict fail_closed_on_incomplete_discovery (queued revalidation mode), returns Err("max_discovery_bounds")
+        let mut fc_strict = HashMap::new();
+        let mut cc_strict = None;
+        let mut ctrs_strict = VerificationWorkCounters::default();
+        let limits_strict = VerificationBudgetLimits {
+            fail_closed_on_incomplete_discovery: true,
+            ..limits_b4
+        };
+        assert_eq!(
+            verify_shard_against_disk_bounded(
+                &shard_late,
+                &ws,
+                &resolver,
+                &mut fc_strict,
+                &mut cc_strict,
+                &limits_strict,
+                &mut ctrs_strict,
+            ),
+            Err("max_discovery_bounds")
+        );
+
+        // B5: Genuine complete child fallback reads early.rs and accounts actual bytes read in counters
+        let mut fc_b5 = HashMap::new();
+        let mut cc_b5 = None;
+        let mut ctrs_b5 = VerificationWorkCounters::default();
+        let limits_b5 = VerificationBudgetLimits {
+            max_discovery_dirs: Some(8),
+            max_discovery_entries: Some(256),
+            max_aggregate_anchor_bytes: Some(4096),
+            ..Default::default()
+        };
+        let (st_b5, _) = verify_shard_against_disk_bounded(
+            &shard_early,
+            &ws,
+            &resolver,
+            &mut fc_b5,
+            &mut cc_b5,
+            &limits_b5,
+            &mut ctrs_b5,
+        )
+        .unwrap();
+        assert_eq!(st_b5, AnchorState::AnchorUnchanged);
+        assert_eq!(ctrs_b5.anchor_bytes_read, 256);
+        assert_eq!(ctrs_b5.anchor_bytes_retained, 256);
+        assert_eq!(ctrs_b5.aggregate_anchor_bytes, 256);
     }
 }
