@@ -385,9 +385,13 @@ fn expected_state_sigs_from_authoritative_shards(
     store_key: &str,
     candidate_files: &[String],
 ) -> BTreeMap<String, String> {
-    use jev_core::framed_blake3_hex;
-    use jev_memory::{load_recall_candidate_shards_bounded_readonly, BoundedReadOnlyMemoryBudgets};
+    use jev_memory::{
+        classify_l4_authority, compute_delivery_identity_v1, has_verified_l5_authority,
+        load_recall_candidate_shards_bounded_readonly, BoundedReadOnlyMemoryBudgets,
+        DeliveryAnchorIdentity, DeliveryIdentityInput, DELIVERY_IDENTITY_VERSION_PREFIX,
+    };
     use jev_storage::{ReadOnlyStateOpen, StateDb};
+    use jev_symbol::AnchorState;
 
     let db = match StateDb::open_coordinated_wal_reader(
         &env.storage.paths.state_db_file,
@@ -410,25 +414,55 @@ fn expected_state_sigs_from_authoritative_shards(
 
     let mut out = BTreeMap::new();
     for raw in loaded.shards {
-        let anchor_display = raw
+        let authority = classify_l4_authority(
+            &raw.trust_raw,
+            &raw.shard.evidence_raw,
+            &raw.evidence_meta_json,
+        );
+        let effective_trust = if has_verified_l5_authority(&raw.shard) {
+            raw.trust_raw.as_str()
+        } else {
+            "TENTATIVE"
+        };
+        let partners: Vec<String> = raw
+            .conflict_partner_summaries
+            .iter()
+            .map(|p| p.partner_id.clone())
+            .collect();
+        let anchors: Vec<DeliveryAnchorIdentity> = raw
             .shard
             .anchors
-            .first()
-            .map(|a| a.canonical_key.as_deref().unwrap_or(a.file_path.as_str()))
-            .unwrap_or("");
-        let parts: [(&[u8], &[u8]); 5] = [
-            (b"SHARD_SIG", raw.shard.id.as_bytes()),
-            (b"STORE", raw.shard.store_key.as_bytes()),
-            (b"STMT", raw.shard.statement.as_bytes()),
-            (b"TRUST", raw.trust_raw.as_bytes()),
-            (b"ANCHOR", anchor_display.as_bytes()),
-        ];
-        let prod_sig = framed_blake3_hex(&parts);
-        let indep_sig = standalone_framed_blake3_hex(&parts);
-        assert_eq!(prod_sig, indep_sig);
-        let expected = prod_sig[..16].to_string();
-        assert_eq!(expected.len(), 16);
-        assert!(expected.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+            .iter()
+            .map(|a| DeliveryAnchorIdentity {
+                file_path: a.file_path.clone(),
+                symbol_name: a.symbol_name.clone().unwrap_or_default(),
+                canonical_key: a.canonical_key.clone().unwrap_or_default(),
+            })
+            .collect();
+        let expected = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            shard_id: &raw.shard.id,
+            store_key: &raw.shard.store_key,
+            kind: &raw.kind_raw,
+            scope: &raw.scope_raw,
+            statement: &raw.shard.statement,
+            stored_trust: &raw.trust_raw,
+            effective_trust,
+            evidence_raw: &raw.shard.evidence_raw,
+            technical_evidence: authority.technical_evidence,
+            human_authority: authority.human_authority,
+            malformed_metadata: authority.malformed_metadata || raw.evidence_meta_parse_error,
+            anchor_state: if anchors.is_empty() {
+                None
+            } else {
+                Some(AnchorState::AnchorUnchanged)
+            },
+            applicability: "APPLICABLE",
+            conflict: !partners.is_empty(),
+            conflict_partners: &partners,
+            anchors: &anchors,
+        });
+        assert!(expected.starts_with(DELIVERY_IDENTITY_VERSION_PREFIX));
+        assert_eq!(expected.len(), 40);
         assert!(
             out.insert(raw.shard.id, expected).is_none(),
             "duplicate shard id in authoritative shard load"
@@ -3748,4 +3782,783 @@ fn memory_04a_cli_legacy_malformed_unavailable_unversioned_and_readonly_fail_clo
     assert!(mem_contract.contains("MEMORY-04A"));
     assert!(loc_arch.contains("MEMORY_ARTIFACT_STALE"));
     assert!(mem_arch.contains("MEMORY-04A"));
+}
+
+#[test]
+fn memory_04b_cross_channel_locate_expand_and_hook_dedup_scopes_and_epochs() {
+    let env = V44Env::new("m04b_cross_chan");
+    let [id_pref, id_inv] = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let sib_dir = env._tmp.path().join("m04b_sib");
+    init_sibling_repo(&sib_dir);
+    let sib_s = sib_dir.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+
+    let run_hook = |platform: &str, payload: Value| -> Output {
+        use std::io::Write;
+        let mut child = env
+            .cmd(&["hook", "--platform", platform])
+            .env_remove("CLAUDE_CODE_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("DEVIN_SESSION_ID")
+            .env_remove("JEV_SESSION_ID")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    // 1. Tracked Claude session `sess_loc_to_hook` begins lifecycle (`SessionStart` sees empty DB first, sets lifecycle_tracked=1)
+    let init_hook = run_hook(
+        "claude",
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess_loc_to_hook",
+            "cwd": sib_s,
+            "source": "startup"
+        }),
+    );
+    assert!(init_hook.status.success());
+
+    // Pre-mark lifecycle_tracked=1 in cache.sqlite for `claude|sess_loc_to_hook` and `claude|sess_expand_to_hook`
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|sess_loc_to_hook', 'claude', 'sess_loc_to_hook', 0, 1, 0.0, '{}', 1.0),
+                        ('claude|sess_expand_to_hook', 'claude', 'sess_expand_to_hook', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+
+    // P1 & P2: Locate Brief (without --delivery-epoch!) commits live-epoch canonical `dsig-v1:` receipts
+    // and suppresses repeat SessionStart + PostToolUse hook emission on the SAME repo/platform/session/epoch!
+    let loc_brief = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "warm_slot retry_backoff",
+        "--terms",
+        "warm_slot,retry_backoff",
+        "--detail",
+        "brief",
+        "--delivery-session",
+        "sess_loc_to_hook",
+        "--delivery-platform",
+        "claude",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc_brief.status.success());
+    let lv: Value = serde_json::from_slice(&loc_brief.stdout).unwrap();
+    let rid = lv["result_id"].as_str().unwrap().to_string();
+
+    let scope_a = DeliveryScope {
+        platform: Platform::Claude,
+        store_key: store_key.clone(),
+        session_id: "sess_loc_to_hook".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        for sid in [&id_pref, &id_inv] {
+            let (ep, sig, ch): (i64, String, String) = cdb
+                .conn()
+                .query_row(
+                    "SELECT compact_epoch, state_sig, channel FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                    params![&scope_a, sid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(ep, 0);
+            assert!(sig.starts_with("dsig-v1:"), "got {sig}");
+            assert_eq!(ch, "locate");
+        }
+    }
+
+    let hook_ss_sup = run_hook(
+        "claude",
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess_loc_to_hook",
+            "cwd": repo_s,
+            "source": "startup"
+        }),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&hook_ss_sup.stdout).trim(),
+        "{}",
+        "Locate emission must suppress identical SessionStart hook recall in same scope & epoch"
+    );
+
+    let hook_file_sup = run_hook(
+        "claude",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_loc_to_hook",
+            "cwd": repo_s,
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&hook_file_sup.stdout).trim(),
+        "{}",
+        "Locate emission must suppress identical PostToolUse hook_file recall in same scope & epoch"
+    );
+
+    // P2 via Locate Expand (`--section memory`): fresh session `sess_expand_to_hook` receives expand then suppresses hook
+    let exp_mem = env.run(&[
+        "locate",
+        "expand",
+        &rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--delivery-session",
+        "sess_expand_to_hook",
+        "--delivery-platform",
+        "claude",
+        "--json",
+    ]);
+    assert!(exp_mem.status.success());
+    let hook_after_exp = run_hook(
+        "claude",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_expand_to_hook",
+            "cwd": repo_s,
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert_eq!(String::from_utf8_lossy(&hook_after_exp.stdout).trim(), "{}");
+
+    // P5: Insignificant age decay (5 days) still suppressed in same epoch!
+    {
+        let sdb = env
+            .storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        let five_days = jev_core::now_unix_secs() - 5.0 * 86_400.0;
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1",
+                params![five_days],
+            )
+            .unwrap();
+    }
+    let hook_aged_sup = run_hook(
+        "claude",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_loc_to_hook",
+            "cwd": repo_s,
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert_eq!(String::from_utf8_lossy(&hook_aged_sup.stdout).trim(), "{}");
+
+    // P6 & P8: Explicit `jev memory recall`, `jev locate`, AND different session / platform still emit!
+    let mem_recall = env.run(&[
+        "memory",
+        "recall",
+        "--repo",
+        &repo_s,
+        "--file",
+        "src/cache_store.rs",
+        "--include-preferences",
+        "--json",
+    ]);
+    assert!(mem_recall.status.success());
+    let rec_v: Value = serde_json::from_slice(&mem_recall.stdout).unwrap();
+    assert_eq!(rec_v["shards"].as_array().unwrap().len(), 2);
+
+    // P3: Hook emission in `codex|sess_hook_first` (epoch 0) emits via hook AND does NOT suppress Locate or `memory recall`!
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('codex|sess_hook_first', 'codex', 'sess_hook_first', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+    let hook_codex = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "source": "startup"
+        }),
+    );
+    let hook_codex_s = String::from_utf8_lossy(&hook_codex.stdout);
+    assert!(hook_codex_s.contains("Preserve retry_backoff exponential cap"));
+
+    let loc_after_hook = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "warm_slot retry_backoff",
+        "--delivery-session",
+        "sess_hook_first",
+        "--delivery-platform",
+        "codex",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc_after_hook.status.success());
+    let loc_ah_v: Value = serde_json::from_slice(&loc_after_hook.stdout).unwrap();
+    assert_eq!(loc_ah_v["memory"]["advisories"].as_array().unwrap().len(), 2);
+
+    // After Locate wrote canonical `dsig-v1:` receipts in `codex|sess_hook_first`, PostToolUse suppresses cached invariant
+    let hook_codex_file_sup = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "tool_use_id": "tu_sup_1",
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&hook_codex_file_sup.stdout).trim(),
+        "{}"
+    );
+
+    // P6: PreCompact bumps compact_epoch -> PostToolUse re-emits after compaction!
+    let pre_compact = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PreCompact",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s
+        }),
+    );
+    assert!(pre_compact.status.success());
+    let hook_post_compact = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "tool_use_id": "tu_post_cmp_2",
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert!(
+        String::from_utf8_lossy(&hook_post_compact.stdout).contains(&id_inv)
+            || String::from_utf8_lossy(&hook_post_compact.stdout).contains("warm_slot delegates"),
+        "expected re-emission in new compact_epoch, got {}",
+        String::from_utf8_lossy(&hook_post_compact.stdout)
+    );
+
+    // P4: Material change (code modification on src/cache_store.rs -> CODE_MODIFIED_SINCE_SAVED) in SAME epoch re-emits immediately!
+    let hook_same_ep_sup = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "tool_use_id": "tu_same_ep_3",
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    assert_eq!(String::from_utf8_lossy(&hook_same_ep_sup.stdout).trim(), "{}");
+
+    fs::write(
+        env.repo.join("src/cache_store.rs"),
+        "use crate::retry_policy::retry_backoff;\npub fn warm_slot(a: u32) -> u64 { retry_backoff(a) + 42 }\n",
+    )
+    .unwrap();
+    let hook_mat_mod = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "tool_use_id": "tu_mat_mod_4",
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    let mod_out = String::from_utf8_lossy(&hook_mat_mod.stdout);
+    assert!(mod_out.contains("warm_slot delegates"), "got {mod_out}");
+    assert!(mod_out.contains("CODE_MODIFIED_SINCE_SAVED"), "got {mod_out}");
+
+    // P4: Conflict polarity change adds partner & alters dsig-v1: without epoch bump
+    let c_rep = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "HIDDEN_INVARIANT",
+        "--file",
+        "src/cache_store.rs",
+        "--statement",
+        "Never use cache_store warm_slot delegates directly to retry_backoff",
+    ]);
+    assert!(c_rep.status.success());
+    let hook_conflict_new = run_hook(
+        "codex",
+        json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "sess_hook_first",
+            "cwd": repo_s,
+            "tool_use_id": "tu_conflict_5",
+            "tool_name": "Read",
+            "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+        }),
+    );
+    let conf_out = String::from_utf8_lossy(&hook_conflict_new.stdout);
+    assert!(conf_out.contains("UNRESOLVED_CONFLICT"), "got {conf_out}");
+}
+
+#[test]
+fn memory_04b_fail_closed_session_conflict_legacy_receipts_and_receipt_correctness() {
+    let env = V44Env::new("m04b_receipts");
+    let [_id_pref, id_inv] = seed_two_shards(&env);
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+
+    // 1. P7: Ambient CLAUDE_CODE_SESSION_ID MUST NOT cause suppression when hook payload lacks session_id or passes "default",
+    // nor when payload vs ambient env conflicts!
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|env_s1', 'claude', 'env_s1', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+    // Emit receipt for claude|env_s1 via Locate
+    assert!(env
+        .run(&[
+            "--offline",
+            "locate",
+            "--repo",
+            &repo_s,
+            "--goal",
+            "warm_slot retry_backoff",
+            "--delivery-session",
+            "env_s1",
+            "--delivery-platform",
+            "claude",
+            "--no-jev",
+            "--json",
+        ])
+        .status
+        .success());
+
+    // Hook with explicit `"default"` session_id + ambient CLAUDE_CODE_SESSION_ID=env_s1 MUST fail open & emit without suppressing
+    {
+        use std::io::Write;
+        let mut ch = env
+            .cmd(&["hook", "--platform", "claude"])
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("DEVIN_SESSION_ID")
+            .env_remove("JEV_SESSION_ID")
+            .env("CLAUDE_CODE_SESSION_ID", "env_s1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "default",
+                    "cwd": repo_s,
+                    "tool_use_id": "tu_default_sess",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = ch.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("warm_slot delegates"));
+    }
+
+    // Hook with conflicting payload session_id vs ambient CLAUDE_CODE_SESSION_ID MUST NOT suppress
+    {
+        use std::io::Write;
+        let mut ch = env
+            .cmd(&["hook", "--platform", "claude"])
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("DEVIN_SESSION_ID")
+            .env_remove("JEV_SESSION_ID")
+            .env("CLAUDE_CODE_SESSION_ID", "env_s1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin
+            .as_mut()
+            .unwrap()
+            .write_all(
+                json!({
+                    "hook_event_name": "PostToolUse",
+                    "session_id": "other_payload_s2",
+                    "cwd": repo_s,
+                    "tool_use_id": "tu_conflict_sess",
+                    "tool_name": "Read",
+                    "tool_input": {"file_path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .unwrap();
+        let out = ch.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("warm_slot delegates"));
+    }
+
+    // 2. P9: Broken-pipe hook writer NEVER commits memory_seen_deliveries receipts or consumes pending items
+    {
+        struct FailFlushWriter;
+        impl std::io::Write for FailFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated broken pipe",
+                ))
+            }
+        }
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('codex|sess_broken_hook', 'codex', 'sess_broken_hook', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+        drop(cdb);
+
+        let resolver = jev_graph::UnifiedSymbolResolver::new();
+        let mut writer = FailFlushWriter;
+        let outcome = jev_hooks::dispatch_hook_to_writer_with_platform(
+            &json!({
+                "hook_event_name": "SessionStart",
+                "session_id": "sess_broken_hook",
+                "cwd": repo_s,
+                "source": "startup"
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("codex"),
+            &mut writer,
+        );
+        assert!(matches!(outcome, jev_hooks::HookEmitOutcome::FlushFailed(_)));
+
+        let bh_scope = DeliveryScope {
+            platform: Platform::Codex,
+            store_key: store_key.clone(),
+            session_id: "sess_broken_hook".to_string(),
+        }
+        .scope_hash();
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let bh_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                params![&bh_scope],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(bh_cnt, 0, "failed hook flush must record 0 delivery receipts");
+    }
+
+    // 3. P9: SuppressedStaleDecay shard (>60d) excluded from Locate delivery_refs & receipts
+    {
+        let sdb = env
+            .storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        let old_ts = jev_core::now_unix_secs() - 60.0 * 86_400.0;
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?2, updated_at = ?2 WHERE id = ?1",
+                params![&id_inv, old_ts],
+            )
+            .unwrap();
+    }
+    let loc_sup = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "warm_slot retry_backoff",
+        "--delivery-session",
+        "sess_suppressed_check",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "0",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc_sup.status.success());
+    let sup_rid = serde_json::from_slice::<Value>(&loc_sup.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let sup_scope = DeliveryScope {
+        platform: Platform::Codex,
+        store_key: store_key.clone(),
+        session_id: "sess_suppressed_check".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let inv_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&sup_scope, &id_inv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(inv_cnt, 0, "SuppressedStaleDecay advisory must produce 0 receipts");
+    }
+
+    // 4. P9 & P10: Graph-only expand (`--section impact`) & MEMORY-04A rejected expand write 0 receipts!
+    assert!(env
+        .run(&[
+            "locate",
+            "expand",
+            &sup_rid,
+            "--repo",
+            &repo_s,
+            "--section",
+            "impact",
+            "--delivery-session",
+            "sess_graph_only_04b",
+            "--delivery-platform",
+            "codex",
+            "--delivery-epoch",
+            "0",
+            "--json",
+        ])
+        .status
+        .success());
+    let g_scope = DeliveryScope {
+        platform: Platform::Codex,
+        store_key: store_key.clone(),
+        session_id: "sess_graph_only_04b".to_string(),
+    }
+    .scope_hash();
+    assert!(env
+        .run(&["memory", "forget", "--repo", &repo_s, "--id", &id_inv])
+        .status
+        .success());
+    let stale_mem = env.run(&[
+        "locate",
+        "expand",
+        &sup_rid,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--delivery-session",
+        "sess_stale_04b",
+        "--delivery-platform",
+        "codex",
+        "--delivery-epoch",
+        "0",
+        "--json",
+    ]);
+    assert_eq!(stale_mem.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&stale_mem.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+    let st_scope = DeliveryScope {
+        platform: Platform::Codex,
+        store_key: store_key.clone(),
+        session_id: "sess_stale_04b".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        for sc in [&g_scope, &st_scope] {
+            let cnt: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                    params![sc],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 0);
+        }
+    }
+
+    // 5. Antigravity pending queue: PostToolUse queues in epoch 0 -> PreCompact -> PreInvocation commits at live epoch >= 1!
+    let agy_env = V44Env::new("m04b_agy_q");
+    let agy_repo_s = agy_env.repo.to_string_lossy().into_owned();
+    let agy_sk = resolve_store_context(&fs::canonicalize(&agy_env.repo).unwrap()).store_key;
+    let [_, agy_inv_id] = seed_two_shards(&agy_env);
+    {
+        let cdb = agy_env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('antigravity|agy_conv_1', 'antigravity', 'agy_conv_1', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+    let resolver = jev_graph::UnifiedSymbolResolver::new();
+    let prep_post = jev_hooks::prepare_hook_response_with_platform(
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "agy_conv_1",
+            "workspacePaths": [agy_repo_s],
+            "toolCall": {
+                "name": "read_file",
+                "args": {"path": agy_env.repo.join("src/cache_store.rs").to_string_lossy()}
+            }
+        })
+        .to_string(),
+        &agy_env.storage,
+        &resolver,
+        Some("antigravity"),
+    );
+    assert_eq!(prep_post.stdout_json, "{}");
+    jev_hooks::commit_emitted(&agy_env.storage, prep_post.commit_plan.as_ref().unwrap());
+
+    // Compaction occurs while pending item waits
+    let prep_cmp = jev_hooks::prepare_hook_response_with_platform(
+        &json!({
+            "hookEventName": "PreCompact",
+            "conversationId": "agy_conv_1",
+            "workspacePaths": [agy_repo_s]
+        })
+        .to_string(),
+        &agy_env.storage,
+        &resolver,
+        Some("antigravity"),
+    );
+    jev_hooks::commit_emitted(&agy_env.storage, prep_cmp.commit_plan.as_ref().unwrap());
+
+    // PreInvocation pops & emits -> committed receipt MUST carry live epoch=1
+    let mut emitted_buf = Vec::new();
+    let emit_res = jev_hooks::dispatch_hook_to_writer_with_platform(
+        &json!({
+            "hookEventName": "PreInvocation",
+            "conversationId": "agy_conv_1",
+            "workspacePaths": [agy_repo_s]
+        })
+        .to_string(),
+        &agy_env.storage,
+        &resolver,
+        Some("antigravity"),
+        &mut emitted_buf,
+    );
+    assert_eq!(emit_res, jev_hooks::HookEmitOutcome::EmittedAndCommitted);
+    assert!(String::from_utf8_lossy(&emitted_buf).contains("warm_slot delegates"));
+    let agy_scope = DeliveryScope {
+        platform: Platform::Antigravity,
+        store_key: agy_sk,
+        session_id: "agy_conv_1".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = agy_env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+            .unwrap();
+        let rec_ep: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&agy_scope, &agy_inv_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rec_ep, 1, "queued Antigravity recall must commit at live emission epoch=1");
+    }
+
+    // 6. P11: Docs, skills, and help text alignment
+    let help_loc = env.run(&["locate", "--help"]);
+    assert!(help_loc.status.success());
+    assert!(String::from_utf8_lossy(&help_loc.stdout).contains("does not prove host uptake"));
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let loc_contract = fs::read_to_string(root.join("docs/contracts/locate.md")).unwrap();
+    let mem_contract = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    let loc_arch = fs::read_to_string(
+        root.join("crates/jev-cli/assets/skills/locate/references/locate-architecture.md"),
+    )
+    .unwrap();
+    let mem_arch = fs::read_to_string(
+        root.join("crates/jev-cli/assets/skills/memory/references/memory-architecture.md"),
+    )
+    .unwrap();
+    assert!(loc_contract.contains("MEMORY-04B"));
+    assert!(loc_contract.contains("dsig-v1:"));
+    assert!(mem_contract.contains("MEMORY-04B"));
+    assert!(mem_contract.contains("dsig-v1:"));
+    assert!(loc_arch.contains("MEMORY-04B"));
+    assert!(mem_arch.contains("MEMORY-04B"));
 }

@@ -3,7 +3,7 @@ use jev_core::git::{find_nearest_git_root, git_snapshot, read_git_head_oid_bytes
 use jev_core::paths::{
     owner_private_temp_cache_dir, path_is_within_workspace_checked, resolve_path_fail_closed,
 };
-use jev_core::{framed_blake3_hex, now_unix_secs, ExitCode};
+use jev_core::{now_unix_secs, ExitCode};
 use jev_graph::{
     CommunityPeerStatus, DocstringScanStatus, GraphPublisher, ImpactCompletenessStatus,
     PublishError, PublishOptions,
@@ -21,9 +21,10 @@ use jev_locate::{
 };
 #[cfg(feature = "online")]
 use jev_locate::{JudgmentConfig, ProductionLocateJevAdapter, HARD_MAX_JUDGE_CANDIDATES};
-use jev_memory::recall::{read_compact_epoch, DeliveredShardRef};
+use jev_memory::recall::DeliveredShardRef;
 use jev_memory::{
-    mark_shards_delivered, observe_memory_revision_readonly, MemoryRevisionObservation,
+    compute_delivery_identity_v1, mark_shards_delivered, observe_memory_revision_readonly,
+    DeliveryAnchorIdentity, DeliveryIdentityInput, MemoryRevisionObservation,
     MemoryRevisionReadResult,
 };
 use jev_storage::{
@@ -73,11 +74,11 @@ pub struct LocateArgs {
     pub no_memory: bool,
     #[arg(long = "no-cache-result", help = "Skip persisting result into cache.sqlite")]
     pub no_cache_result: bool,
-    #[arg(long = "delivery-session", help = "Session ID for delivery receipt tracking")]
+    #[arg(long = "delivery-session", help = "Explicit session ID for post-flush emission receipt tracking (same-scope hook dedup; does not prove host uptake)")]
     pub delivery_session: Option<String>,
-    #[arg(long = "delivery-platform", help = "Platform name for delivery receipt tracking")]
+    #[arg(long = "delivery-platform", help = "Platform name paired with --delivery-session for delivery receipt scoping")]
     pub delivery_platform: Option<String>,
-    #[arg(long = "delivery-epoch", help = "Explicit compact epoch for delivery tracking")]
+    #[arg(long = "delivery-epoch", help = "Explicit non-negative compact epoch override for delivery receipt tracking")]
     pub delivery_epoch: Option<i64>,
 }
 
@@ -101,11 +102,11 @@ pub struct ExpandArgs {
         help = "Serve valid non-expired code/graph-drifted result marked non-current with 0 delivery receipts (cannot override RESULT_EXPIRED or Memory freshness failures)"
     )]
     pub allow_stale: bool,
-    #[arg(long = "delivery-session")]
+    #[arg(long = "delivery-session", help = "Explicit session ID for post-flush emission receipt tracking (current memory/full only)")]
     pub delivery_session: Option<String>,
-    #[arg(long = "delivery-platform")]
+    #[arg(long = "delivery-platform", help = "Platform name paired with --delivery-session")]
     pub delivery_platform: Option<String>,
-    #[arg(long = "delivery-epoch")]
+    #[arg(long = "delivery-epoch", help = "Explicit non-negative compact epoch override")]
     pub delivery_epoch: Option<i64>,
 }
 
@@ -1302,23 +1303,66 @@ fn build_delivery_refs(
 ) -> Vec<DeliveredShardRef> {
     advisories
         .iter()
+        .filter(|adv| {
+            !matches!(
+                adv.validation.influence_state,
+                jev_locate::MemoryInfluenceState::SuppressedStaleDecay
+                    | jev_locate::MemoryInfluenceState::UnavailableUnverified
+            ) && (adv.anchors.is_empty()
+                || adv.validation.anchor_state != jev_symbol::AnchorState::TargetRemoved)
+                && adv.validation.applicability != jev_memory::ShardApplicability::NotApplicable
+        })
         .map(|adv| {
-            let sig = framed_blake3_hex(&[
-                (b"SHARD_SIG", adv.shard_id.as_bytes()),
-                (b"STORE", adv.store_key.as_bytes()),
-                (b"STMT", adv.statement.as_bytes()),
-                (b"TRUST", adv.trust_raw.as_bytes()),
-                (b"ANCHOR", adv.anchor_display.as_bytes()),
-            ]);
+            let partner_ids: Vec<String> = adv
+                .conflict_partners
+                .iter()
+                .map(|p| p.partner_id.clone())
+                .collect();
+            let anchors: Vec<DeliveryAnchorIdentity> = adv
+                .anchors
+                .iter()
+                .map(|a| DeliveryAnchorIdentity {
+                    file_path: a.file_path.clone(),
+                    symbol_name: a.symbol_name.clone().unwrap_or_default(),
+                    canonical_key: a.canonical_key.clone().unwrap_or_default(),
+                })
+                .collect();
+            let effective_trust = if adv.validation.binding_authority_granted {
+                adv.trust_raw.as_str()
+            } else {
+                "TENTATIVE"
+            };
+            let malformed_metadata = adv
+                .validation
+                .reason_codes
+                .contains(&jev_locate::MemoryReasonCode::MalformedOrUnverifiedMetadata);
+            let sig = compute_delivery_identity_v1(&DeliveryIdentityInput {
+                shard_id: &adv.shard_id,
+                store_key: &adv.store_key,
+                kind: &adv.kind_raw,
+                scope: &adv.scope_raw,
+                statement: &adv.statement,
+                stored_trust: &adv.trust_raw,
+                effective_trust,
+                evidence_raw: &adv.evidence_raw,
+                technical_evidence: adv.validation.technical_evidence,
+                human_authority: adv.validation.human_authority,
+                malformed_metadata,
+                anchor_state: if anchors.is_empty() {
+                    None
+                } else {
+                    Some(adv.validation.anchor_state)
+                },
+                applicability: adv.validation.applicability.as_str(),
+                conflict: !partner_ids.is_empty(),
+                conflict_partners: &partner_ids,
+                anchors: &anchors,
+            });
             DeliveredShardRef {
                 id: adv.shard_id.clone(),
                 store_key: adv.store_key.clone(),
-                state_sig: sig[..16].to_string(),
-                conflict_partners: adv
-                    .conflict_partners
-                    .iter()
-                    .map(|p| p.partner_id.clone())
-                    .collect(),
+                state_sig: sig,
+                conflict_partners: partner_ids,
             }
         })
         .collect()
@@ -1339,14 +1383,15 @@ fn commit_delivery_receipts(
     if refs.is_empty() {
         return;
     }
-    let resolved_epoch = explicit_epoch.or_else(|| {
-        let plat = jev_core::Platform::parse_lossy(platform.unwrap_or("unknown"));
-        storage
-            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
-            .ok()
-            .and_then(|cdb| read_compact_epoch(&cdb, plat, Some(sid)))
-    });
-    let _ = mark_shards_delivered(storage, repo_root, refs, Some(sid), platform, channel, resolved_epoch);
+    let _ = mark_shards_delivered(
+        storage,
+        repo_root,
+        refs,
+        Some(sid),
+        platform,
+        channel,
+        explicit_epoch,
+    );
 }
 
 #[cfg(feature = "online")]

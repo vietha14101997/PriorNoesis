@@ -8,7 +8,7 @@ use jev_core::git::{
     check_git_ancestry, discover_child_git_repos, resolve_store_context, AncestryStatus,
 };
 use jev_core::session::resolve_session_identity;
-use jev_core::{now_unix_secs, DeliveryScope, HostSessionKey, Platform};
+use jev_core::{framed_blake3_hex, now_unix_secs, DeliveryScope, HostSessionKey, Platform};
 use jev_storage::{
     open_contained_regular_file_nofollow, CacheDb, LockWaitBudget, StorageError, StorageManager,
 };
@@ -17,8 +17,6 @@ use jev_symbol::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
@@ -202,6 +200,155 @@ pub struct DeliveredShardRef {
     pub store_key: String,
     pub state_sig: String,
     pub conflict_partners: Vec<String>,
+}
+
+/// Canonical versioned delivery-identity prefix shared by Locate, Locate Expand, and Hooks (`MEMORY-04B`).
+pub const DELIVERY_IDENTITY_VERSION_PREFIX: &str = "dsig-v1:";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeliveryAnchorIdentity {
+    pub file_path: String,
+    pub symbol_name: String,
+    pub canonical_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryIdentityInput<'a> {
+    pub shard_id: &'a str,
+    pub store_key: &'a str,
+    pub kind: &'a str,
+    pub scope: &'a str,
+    pub statement: &'a str,
+    pub stored_trust: &'a str,
+    pub effective_trust: &'a str,
+    pub evidence_raw: &'a str,
+    pub technical_evidence: TechnicalEvidenceStrength,
+    pub human_authority: HumanAuthorityStrength,
+    pub malformed_metadata: bool,
+    pub anchor_state: Option<AnchorState>,
+    pub applicability: &'a str,
+    pub conflict: bool,
+    pub conflict_partners: &'a [String],
+    pub anchors: &'a [DeliveryAnchorIdentity],
+}
+
+fn delivery_anchor_state_tag(state: Option<AnchorState>, has_anchors: bool) -> &'static str {
+    if !has_anchors {
+        return "UNANCHORED";
+    }
+    match state {
+        Some(AnchorState::AnchorUnchanged) => "ANCHOR_UNCHANGED",
+        Some(AnchorState::CodeModifiedSinceSaved) => "CODE_MODIFIED_SINCE_SAVED",
+        Some(AnchorState::PartialAnchorRemoved) => "PARTIAL_ANCHOR_REMOVED",
+        Some(AnchorState::TargetRemoved) => "TARGET_REMOVED",
+        Some(AnchorState::RelocationCandidate) => "RELOCATION_CANDIDATE",
+        Some(AnchorState::AmbiguousTarget) => "AMBIGUOUS_TARGET",
+        Some(AnchorState::VerificationUnavailable) | None => "VERIFICATION_UNAVAILABLE",
+    }
+}
+
+fn delivery_tech_evidence_tag(te: TechnicalEvidenceStrength) -> &'static str {
+    match te {
+        TechnicalEvidenceStrength::UnverifiedAssertion => "UnverifiedAssertion",
+        TechnicalEvidenceStrength::WeakCommitAssociation => "WeakCommitAssociation",
+        TechnicalEvidenceStrength::StoredVerificationClaimUnreplayed => {
+            "StoredVerificationClaimUnreplayed"
+        }
+    }
+}
+
+fn delivery_human_authority_tag(ha: HumanAuthorityStrength) -> &'static str {
+    match ha {
+        HumanAuthorityStrength::None => "None",
+        HumanAuthorityStrength::CallerAssertedOwnerFlagOnly => "CallerAssertedOwnerFlagOnly",
+    }
+}
+
+/// Deterministic versioned canonical delivery identity over qualified shard semantics (`MEMORY-04B`).
+/// Excludes presentation-only formatting, ranking scores, timestamps, and continuous decay weights.
+pub fn compute_delivery_identity_v1(input: &DeliveryIdentityInput<'_>) -> String {
+    let norm_kind = input.kind.trim().to_ascii_uppercase();
+    let norm_scope = input.scope.trim().to_ascii_lowercase();
+    let norm_stored_trust = input.stored_trust.trim().to_ascii_uppercase();
+    let norm_eff_trust = input.effective_trust.trim().to_ascii_uppercase();
+    let norm_app = input.applicability.trim().to_ascii_uppercase();
+    let norm_ev = input.evidence_raw.trim();
+
+    let norm_partners: Vec<String> = input
+        .conflict_partners
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let norm_anchors: Vec<(String, String, String)> = input
+        .anchors
+        .iter()
+        .map(|a| {
+            (
+                a.file_path.trim().to_string(),
+                a.symbol_name.trim().to_string(),
+                a.canonical_key.trim().to_string(),
+            )
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let anchor_tag = delivery_anchor_state_tag(input.anchor_state, !norm_anchors.is_empty());
+    let has_conflict = input.conflict || !norm_partners.is_empty();
+    let mal_flag = if input.malformed_metadata { "1" } else { "0" };
+    let conf_flag = if has_conflict { "1" } else { "0" };
+    let partner_cnt = norm_partners.len().to_string();
+    let anchor_cnt = norm_anchors.len().to_string();
+
+    let mut parts: Vec<(&[u8], &[u8])> = Vec::with_capacity(18 + norm_partners.len() + norm_anchors.len() * 3);
+    parts.push((b"DOMAIN", b"MEMORY_DELIVERY_IDENTITY_V1"));
+    parts.push((b"ID", input.shard_id.trim().as_bytes()));
+    parts.push((b"STORE", input.store_key.trim().as_bytes()));
+    parts.push((b"KIND", norm_kind.as_bytes()));
+    parts.push((b"SCOPE", norm_scope.as_bytes()));
+    parts.push((b"STMT", input.statement.as_bytes()));
+    parts.push((b"STORED_TRUST", norm_stored_trust.as_bytes()));
+    parts.push((b"EFF_TRUST", norm_eff_trust.as_bytes()));
+    parts.push((b"EVIDENCE", norm_ev.as_bytes()));
+    parts.push((b"TECH_EV", delivery_tech_evidence_tag(input.technical_evidence).as_bytes()));
+    parts.push((b"HUMAN_AUTH", delivery_human_authority_tag(input.human_authority).as_bytes()));
+    parts.push((b"MALFORMED_META", mal_flag.as_bytes()));
+    parts.push((b"ANCHOR_STATE", anchor_tag.as_bytes()));
+    parts.push((b"APP", norm_app.as_bytes()));
+    parts.push((b"CONFLICT", conf_flag.as_bytes()));
+    parts.push((b"PARTNER_CNT", partner_cnt.as_bytes()));
+    for p in &norm_partners {
+        parts.push((b"PARTNER", p.as_bytes()));
+    }
+    parts.push((b"ANCHOR_CNT", anchor_cnt.as_bytes()));
+    for (fp, sym, ck) in &norm_anchors {
+        parts.push((b"ANC_FILE", fp.as_bytes()));
+        parts.push((b"ANC_SYM", sym.as_bytes()));
+        parts.push((b"ANC_CKEY", ck.as_bytes()));
+    }
+
+    let hex_full = framed_blake3_hex(&parts);
+    format!("{DELIVERY_IDENTITY_VERSION_PREFIX}{}", &hex_full[..32])
+}
+
+/// Resolve an explicit non-conflicting delivery scope identity `(Platform, session_id)`.
+/// Missing/empty/\"default\" or conflicting session identities MUST return `None` without ambient env fallback.
+pub fn resolve_delivery_scope_identity(
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    repo_root: &Path,
+) -> Option<(Platform, String)> {
+    let raw_sid = session_id?;
+    let ident = resolve_session_identity(Some(raw_sid), None, None, platform, None, Some(repo_root));
+    if ident.identity_conflict {
+        return None;
+    }
+    ident.session_id.map(|sid| (ident.platform, sid))
 }
 
 #[derive(Debug, Clone)]
@@ -775,33 +922,45 @@ pub fn recall_shards_with_resolver(
             .map(|s| s.iter().cloned().collect())
             .unwrap_or_default();
 
-        let mut raw_anchors: Vec<(String, String, String, String, String)> = item
+        let ev_meta_json =
+            serde_json::to_string(&item.shard.evidence_meta).unwrap_or_else(|_| "{}".to_string());
+        let authority = classify_l4_authority(
+            item.shard.trust.as_str(),
+            &item.shard.evidence_raw,
+            &ev_meta_json,
+        );
+        let delivery_anchors: Vec<DeliveryAnchorIdentity> = item
             .shard
             .anchors
             .iter()
-            .map(|a| {
-                (
-                    a.file_path.clone(),
-                    a.symbol_name.clone().unwrap_or_default(),
-                    a.canonical_key.clone().unwrap_or_default(),
-                    a.fp_v1_legacy.clone().unwrap_or_default(),
-                    a.fp_v2_ast.clone().unwrap_or_default(),
-                )
+            .map(|a| DeliveryAnchorIdentity {
+                file_path: a.file_path.clone(),
+                symbol_name: a.symbol_name.clone().unwrap_or_default(),
+                canonical_key: a.canonical_key.clone().unwrap_or_default(),
             })
             .collect();
-        raw_anchors.sort();
-
-        let sig_payload = json!({
-            "anchors": raw_anchors,
-            "app": item.applicability,
-            "conflict": item.conflict,
-            "partners": partners,
-            "stmt": item.shard.statement,
-            "trust": item.shard.trust.as_str(),
-            "vstate": item.anchor_state,
+        let state_sig = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            shard_id: &item.shard.id,
+            store_key: &store_ctx.store_key,
+            kind: item.shard.kind.as_str(),
+            scope: item.shard.scope.as_str(),
+            statement: &item.shard.statement,
+            stored_trust: item.shard.trust.as_str(),
+            effective_trust: effective_trust.as_str(),
+            evidence_raw: &item.shard.evidence_raw,
+            technical_evidence: authority.technical_evidence,
+            human_authority: authority.human_authority,
+            malformed_metadata: authority.malformed_metadata,
+            anchor_state: if delivery_anchors.is_empty() {
+                None
+            } else {
+                Some(item.anchor_state)
+            },
+            applicability: item.applicability,
+            conflict: item.conflict,
+            conflict_partners: &partners,
+            anchors: &delivery_anchors,
         });
-        let sig_bytes = serde_json::to_vec(&sig_payload).unwrap_or_default();
-        let state_sig = hex::encode(&Sha256::digest(&sig_bytes)[..8]);
 
         out.push(RecalledShard {
             id: item.shard.id.clone(),
@@ -867,6 +1026,9 @@ fn filter_unseen_items(
         return all_ids;
     };
     let epoch = explicit_epoch.unwrap_or(cur_ep);
+    if epoch < 0 {
+        return all_ids;
+    }
     let scope_hash = DeliveryScope {
         platform,
         store_key: store_key.to_string(),
@@ -889,7 +1051,8 @@ fn filter_unseen_items(
             ))
         }) {
             for r in rows.flatten() {
-                if (now - r.3) < 18.0 * 3600.0 {
+                let age = now - r.3;
+                if r.3.is_finite() && r.3 >= 0.0 && age >= -300.0 && age < 18.0 * 3600.0 {
                     seen_map.insert(r.0, (r.1, r.2));
                 }
             }
@@ -951,14 +1114,16 @@ pub fn mark_shards_delivered(
     if shards.is_empty() {
         return 0;
     }
-    let ident = resolve_session_identity(session_id, None, None, platform, None, Some(repo_root));
-    let Some(ref sid) = ident.session_id else {
+    if matches!(explicit_epoch, Some(ep) if ep < 0) {
+        return 0;
+    }
+    let Some((resolved_platform, sid)) = resolve_delivery_scope_identity(session_id, platform, repo_root) else {
         return 0;
     };
     let Ok(cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
         return 0;
     };
-    let Some(epoch) = explicit_epoch.or_else(|| read_compact_epoch(&cache_db, ident.platform, Some(sid))) else {
+    let Some(epoch) = explicit_epoch.or_else(|| read_compact_epoch(&cache_db, resolved_platform, Some(&sid))) else {
         return 0;
     };
     let default_store_key = resolve_store_context(repo_root).store_key;
@@ -972,7 +1137,7 @@ pub fn mark_shards_delivered(
             &s.store_key
         };
         let scope_hash = DeliveryScope {
-            platform: ident.platform,
+            platform: resolved_platform,
             store_key: skey.to_string(),
             session_id: sid.clone(),
         }
@@ -1019,11 +1184,16 @@ pub fn prepare_hook_session_recall_with_resolver(
     mark_seen: bool,
     resolver: &dyn AnchorResolver,
 ) -> HookRecallResult {
-    let ident = resolve_session_identity(session_id, None, None, platform, None, Some(repo_root));
+    let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
+    let scope_platform = scope_ident
+        .as_ref()
+        .map(|(p, _)| *p)
+        .unwrap_or_else(|| Platform::parse_lossy(platform.unwrap_or("cli")));
+    let scope_sid = scope_ident.as_ref().map(|(_, s)| s.as_str());
     let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok();
     let epoch = cache_db
         .as_ref()
-        .and_then(|cdb| read_compact_epoch(cdb, ident.platform, ident.session_id.as_deref()));
+        .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid));
 
     let mut stores_to_check = vec![repo_root.to_path_buf()];
     if !repo_root.join(".git").exists() {
@@ -1081,9 +1251,9 @@ pub fn prepare_hook_session_recall_with_resolver(
         for (skey, grp) in by_store {
             visible_ids.extend(filter_unseen_items(
                 cdb,
-                ident.platform,
+                scope_platform,
                 &skey,
-                ident.session_id.as_deref(),
+                scope_sid,
                 &grp,
                 "hook_session",
                 mark_seen,
@@ -1158,11 +1328,16 @@ pub fn prepare_hook_file_recall_with_resolver(
     mark_seen: bool,
     resolver: &dyn AnchorResolver,
 ) -> HookRecallResult {
-    let ident = resolve_session_identity(session_id, None, None, platform, None, Some(repo_root));
+    let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
+    let scope_platform = scope_ident
+        .as_ref()
+        .map(|(p, _)| *p)
+        .unwrap_or_else(|| Platform::parse_lossy(platform.unwrap_or("cli")));
+    let scope_sid = scope_ident.as_ref().map(|(_, s)| s.as_str());
     let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok();
     let epoch = cache_db
         .as_ref()
-        .and_then(|cdb| read_compact_epoch(cdb, ident.platform, ident.session_id.as_deref()));
+        .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid));
 
     let mut grouped: HashMap<String, (PathBuf, HashSet<String>)> = HashMap::new();
     for fp in file_paths {
@@ -1247,9 +1422,9 @@ pub fn prepare_hook_file_recall_with_resolver(
         for (skey, grp) in by_store {
             visible_ids.extend(filter_unseen_items(
                 cdb,
-                ident.platform,
+                scope_platform,
                 &skey,
-                ident.session_id.as_deref(),
+                scope_sid,
                 &grp,
                 "hook_file",
                 mark_seen,
@@ -1565,5 +1740,117 @@ mod tests {
         assert_eq!(res.rounded_weight, 0.002629);
         assert!(res.below_threshold);
         assert!(res.corroboration_refresh_suspect);
+    }
+
+    #[test]
+    fn memory_04b_delivery_identity_v1_determinism_canonicalization_and_material_sensitivity() {
+        let anchors_ab = vec![
+            DeliveryAnchorIdentity {
+                file_path: "src/b.rs".into(),
+                symbol_name: "beta".into(),
+                canonical_key: "rust|src/b.rs|fn|beta".into(),
+            },
+            DeliveryAnchorIdentity {
+                file_path: "src/a.rs".into(),
+                symbol_name: "alpha".into(),
+                canonical_key: "rust|src/a.rs|fn|alpha".into(),
+            },
+        ];
+        let anchors_ba = vec![anchors_ab[1].clone(), anchors_ab[0].clone()];
+        let partners_12 = vec!["mem_p2".to_string(), "mem_p1".to_string()];
+        let partners_21 = vec!["mem_p1".to_string(), "mem_p2".to_string()];
+
+        let base = DeliveryIdentityInput {
+            shard_id: "mem_1",
+            store_key: "store_k",
+            kind: "HIDDEN_INVARIANT",
+            scope: "repository",
+            statement: "Keep retry backoff bounded",
+            stored_trust: "OWNER_CONFIRMED",
+            effective_trust: "TENTATIVE",
+            evidence_raw: "commit:abc123",
+            technical_evidence: TechnicalEvidenceStrength::WeakCommitAssociation,
+            human_authority: HumanAuthorityStrength::CallerAssertedOwnerFlagOnly,
+            malformed_metadata: false,
+            anchor_state: Some(AnchorState::AnchorUnchanged),
+            applicability: "APPLICABLE",
+            conflict: true,
+            conflict_partners: &partners_12,
+            anchors: &anchors_ab,
+        };
+        let sig1 = compute_delivery_identity_v1(&base);
+        assert!(sig1.starts_with(DELIVERY_IDENTITY_VERSION_PREFIX));
+        assert_eq!(sig1.len(), 40);
+
+        // Anchor & partner order + whitespace normalization remain invariant
+        let sig_reordered = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            kind: "hidden_invariant ",
+            scope: "REPOSITORY",
+            stored_trust: "owner_confirmed",
+            effective_trust: "tentative",
+            evidence_raw: " commit:abc123 ",
+            applicability: "applicable",
+            conflict_partners: &partners_21,
+            anchors: &anchors_ba,
+            ..base.clone()
+        });
+        assert_eq!(sig1, sig_reordered);
+
+        // Unanchored normalization converges AnchorUnchanged vs VerificationUnavailable vs None
+        let unanc_a = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            anchor_state: Some(AnchorState::AnchorUnchanged),
+            anchors: &[],
+            conflict: false,
+            conflict_partners: &[],
+            ..base.clone()
+        });
+        let unanc_b = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            anchor_state: Some(AnchorState::VerificationUnavailable),
+            anchors: &[],
+            conflict: false,
+            conflict_partners: &[],
+            ..base.clone()
+        });
+        let unanc_c = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            anchor_state: None,
+            anchors: &[],
+            conflict: false,
+            conflict_partners: &[],
+            ..base.clone()
+        });
+        assert_eq!(unanc_a, unanc_b);
+        assert_eq!(unanc_b, unanc_c);
+
+        // Material changes must alter dsig-v1:
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { statement: "Changed", ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { effective_trust: "OWNER_CONFIRMED", ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { technical_evidence: TechnicalEvidenceStrength::StoredVerificationClaimUnreplayed, ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { malformed_metadata: true, ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { anchor_state: Some(AnchorState::CodeModifiedSinceSaved), ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { applicability: "UNCERTAIN", ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { conflict: false, conflict_partners: &[], ..base.clone() }));
+        assert_ne!(sig1, compute_delivery_identity_v1(&DeliveryIdentityInput { evidence_raw: "test:unit", ..base.clone() }));
+
+        // Framed concatenation resistance
+        let p_empty: Vec<String> = Vec::new();
+        let f1 = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            shard_id: "ab",
+            store_key: "c",
+            conflict: false,
+            conflict_partners: &p_empty,
+            anchors: &[],
+            anchor_state: None,
+            ..base.clone()
+        });
+        let f2 = compute_delivery_identity_v1(&DeliveryIdentityInput {
+            shard_id: "a",
+            store_key: "bc",
+            conflict: false,
+            conflict_partners: &p_empty,
+            anchors: &[],
+            anchor_state: None,
+            ..base
+        });
+        assert_ne!(f1, f2);
     }
 }

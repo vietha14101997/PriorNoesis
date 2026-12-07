@@ -751,6 +751,11 @@ pub fn prepare_hook_response_with_platform(
             .unwrap_or_else(|_| ((false, false, 0, false), Default::default()));
 
             cur_compact_epoch = Some(meter.compact_epoch);
+            for it in &mut emit_items {
+                if !it.delivered_shards.is_empty() {
+                    it.compact_epoch = cur_compact_epoch;
+                }
+            }
             let mut injected_capsule = false;
             let mut shadow_fallback_allowed = false;
 

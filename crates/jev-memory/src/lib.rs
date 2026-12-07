@@ -17,15 +17,16 @@ pub use maintenance::{
     ForgetOutcome, ForgetReport, ImportReport, MemoryStatusSummary, PurgeReport, PurgeScope,
 };
 pub use recall::{
-    classify_l4_authority, compute_l4_conservative_decay, evaluate_shard_applicability,
-    evaluate_shard_applicability_in_repo, mark_shards_delivered, prepare_hook_file_recall,
-    prepare_hook_file_recall_with_resolver, prepare_hook_session_recall,
-    prepare_hook_session_recall_with_resolver, recall_shards, recall_shards_with_resolver,
-    round_half_away_to_6_decimals, verify_shard_against_disk,
-    verify_shard_against_disk_with_resolver, DeliveredShardRef, HookRecallResult,
-    HumanAuthorityStrength, L4AuthorityAssessment, L4ConservativeDecayResult,
-    L4DecaySuppressionReason, RecallQuery, RecalledShard, ShardApplicability,
-    TechnicalEvidenceStrength, L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD,
+    classify_l4_authority, compute_delivery_identity_v1, compute_l4_conservative_decay,
+    evaluate_shard_applicability, evaluate_shard_applicability_in_repo, mark_shards_delivered,
+    prepare_hook_file_recall, prepare_hook_file_recall_with_resolver,
+    prepare_hook_session_recall, prepare_hook_session_recall_with_resolver, recall_shards,
+    recall_shards_with_resolver, resolve_delivery_scope_identity, round_half_away_to_6_decimals,
+    verify_shard_against_disk, verify_shard_against_disk_with_resolver, DeliveredShardRef,
+    DeliveryAnchorIdentity, DeliveryIdentityInput, HookRecallResult, HumanAuthorityStrength,
+    L4AuthorityAssessment, L4ConservativeDecayResult, L4DecaySuppressionReason, RecallQuery,
+    RecalledShard, ShardApplicability, TechnicalEvidenceStrength,
+    DELIVERY_IDENTITY_VERSION_PREFIX, L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD,
     L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
 };
 pub use store::{

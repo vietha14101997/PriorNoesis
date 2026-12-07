@@ -4720,4 +4720,350 @@ fn memory_04a_concurrent_wal_snapshot_binding_prevents_revision_data_skew() {
     assert!(consistent_reads >= 10);
 }
 
+#[test]
+fn memory_04b_delivery_identity_material_sensitivity_decay_stability_and_scope_boundaries() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo_a = tmp.path().join("repo_04b_a");
+    let repo_b = tmp.path().join("repo_04b_b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    std::fs::write(repo_a.join("lib.rs"), "pub fn anchor_fn() { let _x = 1; }\n").unwrap();
+    std::fs::write(repo_a.join("other.rs"), "pub fn other_fn() {}\n").unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo_a)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "add other"])
+        .current_dir(&repo_a)
+        .output()
+        .unwrap();
+
+    // Seed OwnerPreference + HiddenInvariant anchored to lib.rs::anchor_fn
+    let pref = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Keep anchor_fn error path deterministic across callers".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let inv = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "anchor_fn requires bounded retry state".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Enable tracked lifecycle for claude|s04b at epoch=0
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+    cdb.conn()
+        .execute(
+            "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+             VALUES ('claude|s04b', 'claude', 's04b', 0, 1, 0.0, '{}', 1.0),
+                    ('codex|s04b', 'codex', 's04b', 0, 1, 0.0, '{}', 1.0),
+                    ('claude|s04b_other', 'claude', 's04b_other', 0, 1, 0.0, '{}', 1.0)",
+            [],
+        )
+        .unwrap();
+    drop(cdb);
+
+    // Explicit recall emits canonical dsig-v1: signatures
+    let mut prim = HashMap::new();
+    prim.insert("lib.rs".to_string(), HashSet::new());
+    let recalled_1 = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo_a.clone(),
+            primary_files: prim.clone(),
+            include_preferences: true,
+            limit: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled_1.len(), 2);
+    for r in &recalled_1 {
+        assert!(
+            r.state_sig.starts_with(jev_memory::DELIVERY_IDENTITY_VERSION_PREFIX),
+            "expected dsig-v1: got {}",
+            r.state_sig
+        );
+    }
+
+    // Insignificant age decay (+5 days) must NOT change dsig-v1: or redeliver in same epoch (P5)
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let five_days_ago = jev_core::now_unix_secs() - 5.0 * 86_400.0;
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1",
+                params![five_days_ago],
+            )
+            .unwrap();
+    }
+    let recalled_aged = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo_a.clone(),
+            primary_files: prim.clone(),
+            include_preferences: true,
+            limit: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let sig_map_1: HashMap<String, String> = recalled_1
+        .iter()
+        .map(|r| (r.id.clone(), r.state_sig.clone()))
+        .collect();
+    for r in &recalled_aged {
+        assert_eq!(sig_map_1.get(&r.id), Some(&r.state_sig));
+    }
+
+    // Mark hook_file receipt for claude|s04b in epoch 0 -> repeat hook_file suppressed,
+    // BUT explicit caller-requested recall_shards remains non-suppressed (P8),
+    // AND different platform (codex|s04b) / different session (claude|s04b_other) / bumped epoch=1 are NOT suppressed (P6).
+    let hf1 = prepare_hook_file_recall(
+        &storage,
+        &repo_a,
+        &[repo_a.join("lib.rs")],
+        Some("s04b"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(hf1.delivered_shards.len(), 1);
+    assert_eq!(hf1.delivered_shards[0].id, inv.shard.id);
+    assert_eq!(hf1.delivered_shards[0].state_sig, sig_map_1[&inv.shard.id]);
+    assert_eq!(
+        jev_memory::mark_shards_delivered(
+            &storage,
+            &repo_a,
+            &hf1.delivered_shards,
+            Some("s04b"),
+            Some("claude"),
+            "hook_file",
+            hf1.compact_epoch,
+        ),
+        1
+    );
+
+    let hf2_sup = prepare_hook_file_recall(
+        &storage,
+        &repo_a,
+        &[repo_a.join("lib.rs")],
+        Some("s04b"),
+        Some("claude"),
+        false,
+    );
+    assert!(hf2_sup.banner.is_empty());
+    assert_eq!(hf2_sup.suppressed_count, 1);
+
+    let recalled_explicit = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo_a.clone(),
+            primary_files: prim.clone(),
+            include_preferences: true,
+            limit: 8,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled_explicit.len(), 2);
+
+    let hf_codex = prepare_hook_file_recall(
+        &storage,
+        &repo_a,
+        &[repo_a.join("lib.rs")],
+        Some("s04b"),
+        Some("codex"),
+        false,
+    );
+    assert_eq!(hf_codex.delivered_shards.len(), 1);
+    let hf_other_sess = prepare_hook_file_recall(
+        &storage,
+        &repo_a,
+        &[repo_a.join("lib.rs")],
+        Some("s04b_other"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(hf_other_sess.delivered_shards.len(), 1);
+
+    // Material anchor modification (AnchorUnchanged -> CodeModifiedSinceSaved) changes dsig-v1:
+    // and re-enables delivery within the SAME epoch=0 (P4)!
+    std::fs::write(repo_a.join("lib.rs"), "pub fn anchor_fn() { let _x = 999; }\n").unwrap();
+    let hf_mod = prepare_hook_file_recall(
+        &storage,
+        &repo_a,
+        &[repo_a.join("lib.rs")],
+        Some("s04b"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(hf_mod.delivered_shards.len(), 1);
+    assert_ne!(hf_mod.delivered_shards[0].state_sig, sig_map_1[&inv.shard.id]);
+    assert!(hf_mod.banner.contains("CODE_MODIFIED_SINCE_SAVED"));
+    let _ = (pref, repo_b);
+}
+
+#[test]
+fn memory_04b_missing_conflicting_session_and_legacy_receipts_never_suppress() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_04b_guards");
+    init_git_repo(&repo);
+
+    let inv = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Guard anchor_fn against legacy or invalid receipt suppression".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let pref = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Never suppress preferences under legacy 16-hex receipt signatures".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Missing / blank / "default" / invalid-platform scope must resolve to None & mark 0 rows (P7)
+    assert!(jev_memory::resolve_delivery_scope_identity(None, Some("claude"), &repo).is_none());
+    assert!(jev_memory::resolve_delivery_scope_identity(Some(""), Some("claude"), &repo).is_none());
+    assert!(jev_memory::resolve_delivery_scope_identity(Some("default"), Some("claude"), &repo).is_none());
+    assert!(jev_memory::resolve_delivery_scope_identity(Some("s1"), Some("bogus_host"), &repo).is_none());
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let bogus_ref = vec![jev_memory::DeliveredShardRef {
+        id: inv.shard.id.clone(),
+        store_key: ctx.store_key.clone(),
+        state_sig: "dsig-v1:00000000000000000000000000000000".to_string(),
+        conflict_partners: vec![],
+    }];
+    assert_eq!(
+        jev_memory::mark_shards_delivered(&storage, &repo, &bogus_ref, Some("default"), Some("claude"), "locate", Some(0)),
+        0
+    );
+    assert_eq!(
+        jev_memory::mark_shards_delivered(&storage, &repo, &bogus_ref, Some("s_valid"), Some("claude"), "locate", Some(-1)),
+        0
+    );
+
+    // Seed lifecycle_tracked=1 at epoch=0 AND pre-seed INCOMPATIBLE legacy 16-hex receipts + corrupt future delivered_at
+    let scope_hash = jev_core::DeliveryScope {
+        platform: jev_core::Platform::Claude,
+        store_key: ctx.store_key.clone(),
+        session_id: "s_leg".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let now = jev_core::now_unix_secs();
+        cdb.conn()
+            .execute(
+                "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|s_leg', 'claude', 's_leg', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+        // Legacy 16-hex SHA-256 signature for inv.shard.id & 16-hex BLAKE3 signature for pref.shard.id
+        cdb.conn()
+            .execute(
+                "INSERT INTO memory_seen_deliveries (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
+                 VALUES (?1, ?2, 0, 'abcdef0123456789', 'hook_file', ?4),
+                        (?1, ?3, 0, '0123456789abcdef', 'locate', ?4)",
+                params![&scope_hash, &inv.shard.id, &pref.shard.id, now],
+            )
+            .unwrap();
+    }
+
+    let r_file = prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("s_leg"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(r_file.delivered_shards.len(), 1);
+    assert_eq!(r_file.suppressed_count, 0);
+
+    let r_sess = prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_leg"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(r_sess.delivered_shards.len(), 1);
+    assert_eq!(r_sess.suppressed_count, 0);
+
+    // Corrupt future delivered_at (> now + 300s) even with matching dsig-v1: MUST NOT suppress!
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let fut = jev_core::now_unix_secs() + 900.0;
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO memory_seen_deliveries (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
+                 VALUES (?1, ?2, 0, ?3, 'locate', ?4)",
+                params![&scope_hash, &inv.shard.id, &r_file.delivered_shards[0].state_sig, fut],
+            )
+            .unwrap();
+    }
+    let r_fut = prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("s_leg"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(r_fut.delivered_shards.len(), 1);
+}
+
 
