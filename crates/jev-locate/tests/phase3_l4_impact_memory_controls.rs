@@ -3841,3 +3841,120 @@ fn memory_03a_locate_multi_anchor_target_removed_ambiguous_legacy_and_parse_erro
     let qk = find_adv("sh_qual_ok");
     assert_eq!(qk.validation.anchor_state, AnchorState::AnchorUnchanged);
 }
+
+#[test]
+fn memory_04c_p8_p9_enforce_memory_cap_preserves_conflict_qualifications() {
+    let mut ir = GraphIr::default();
+    add_file(&mut ir, "src/mode.py", "mode", 0);
+    let _f = add_fn_node_with_fp(&mut ir, "src/mode.py", "mode", "run_mode", 1, 10, None);
+    let view = build_owned_view(ir, 1);
+    let sl = make_synthetic_shortlist(view.generation_id(), &["src/mode.py"]);
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_path, db) = open_private_rollback_db(db_dir.path(), "state.db");
+    db.conn()
+        .execute_batch(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw,
+                evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('S_A_CONF_1', 'repo:deadbeef04c', 'HIDDEN_INVARIANT',
+              'Preserve conflict qualification integrity on mode path alpha', 'repository', 'TENTATIVE', 'active', 'manual', '{}',
+              1, 1, 1796000000.0, 1796000000.0),
+             ('S_A_CONF_2', 'repo:deadbeef04c', 'HIDDEN_INVARIANT',
+              'Never alter conflict partners when enforcing memory DTO byte budget', 'repository', 'TENTATIVE', 'active', 'manual', '{}',
+              1, 1, 1796000000.0, 1796000000.0),
+             ('S_Z_DROP_3', 'repo:deadbeef04c', 'COSTLY_DEAD_END',
+              'Trailing advisory three pushed over tight max_memory_dto_bytes cap cleanly without corrupting prior shards', 'repository', 'TENTATIVE', 'active', 'manual', '{}',
+              1, 1, 1796000000.0, 1796000000.0);
+             INSERT INTO memory_anchors (
+                anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state
+             ) VALUES
+             ('anc_k1', 'S_A_CONF_1', 0, 'src/mode.py', 'run_mode', 'ANCHOR_UNCHANGED'),
+             ('anc_k2', 'S_A_CONF_2', 0, 'src/mode.py', 'run_mode', 'ANCHOR_UNCHANGED'),
+             ('anc_d3', 'S_Z_DROP_3', 0, 'src/mode.py', 'run_mode', 'ANCHOR_UNCHANGED');
+             INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES
+             ('S_A_CONF_1', 'S_A_CONF_2', 'conflicts_with'),
+             ('S_A_CONF_2', 'S_A_CONF_1', 'conflicts_with');",
+        )
+        .unwrap();
+    drop(db);
+
+    let req = L4Request {
+        store_key: "repo:deadbeef04c".to_string(),
+        memory_db_path: Some(db_path),
+        memory_candidate_files: vec!["src/mode.py".to_string()],
+        ..L4Request::default()
+    };
+    let out_full = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        None,
+        None,
+        false,
+        &req,
+        &L4Policy {
+            now_unix_secs: Some(1_796_000_000),
+            ..L4Policy::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(out_full.memory.advisories.len(), 3);
+    let full_bytes = out_full.memory.diagnostics.dto_logical_bytes;
+    assert!(full_bytes > 300);
+
+    // 1. Tighten max_memory_dto_bytes by 1 byte below full_bytes -> drops whole trailing S_Z_DROP_3.
+    let mut pol_tight = L4Policy {
+        now_unix_secs: Some(1_796_000_000),
+        ..L4Policy::default()
+    };
+    pol_tight.memory.max_memory_dto_bytes = full_bytes - 1;
+    let out_trimmed2 = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        None,
+        None,
+        false,
+        &req,
+        &pol_tight,
+        None,
+    )
+    .unwrap();
+    assert!(out_trimmed2.memory.diagnostics.truncated_by_dto_budget);
+    assert_eq!(out_trimmed2.memory.advisories.len(), 2);
+    for adv in &out_trimmed2.memory.advisories {
+        assert_eq!(adv.conflict_partners.len(), 1, "retained advisory must keep full conflict_partners");
+        assert!(!adv.links.is_empty(), "retained advisory must keep full links");
+        assert!(!adv.anchors.is_empty(), "retained advisory must keep full anchors");
+    }
+
+    // 2. Tighten below 2-advisory size -> drops whole S_A_CONF_2 while retained S_A_CONF_1 preserves conflict_partners!
+    let two_bytes = out_trimmed2.memory.diagnostics.dto_logical_bytes;
+    pol_tight.memory.max_memory_dto_bytes = two_bytes - 1;
+    let out_trimmed1 = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        None,
+        None,
+        false,
+        &req,
+        &pol_tight,
+        None,
+    )
+    .unwrap();
+    assert!(out_trimmed1.memory.diagnostics.truncated_by_dto_budget);
+    assert_eq!(out_trimmed1.memory.advisories.len(), 1);
+    let kept = &out_trimmed1.memory.advisories[0];
+    assert_eq!(kept.shard_id, "S_A_CONF_1");
+    assert_eq!(kept.conflict_partners.len(), 1);
+    assert_eq!(kept.conflict_partners[0].partner_id, "S_A_CONF_2");
+    assert!(!kept.links.is_empty());
+    assert!(!kept.anchors.is_empty());
+}

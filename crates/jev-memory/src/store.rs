@@ -473,21 +473,35 @@ pub fn load_recall_candidate_shards(
     }
 
     let id_vec: Vec<String> = matched_ids.into_iter().collect();
+    load_shards_by_ids(conn, store_key, &id_vec)
+}
+
+pub(crate) fn load_shards_by_ids(
+    conn: &Connection,
+    store_key: &str,
+    id_vec: &[String],
+) -> Result<Vec<MemoryShard>, MemoryError> {
+    if id_vec.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut shards = Vec::new();
     let mut idx_by_id = HashMap::new();
 
     for chunk in id_vec.chunks(200) {
         let placeholders = (0..chunk.len())
-            .map(|i| format!("?{}", i + 1))
+            .map(|i| format!("?{}", i + 2))
             .collect::<Vec<_>>()
             .join(", ");
         let sql = format!(
             "SELECT id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
                     evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by, created_at, updated_at
-             FROM memory_shards WHERE id IN ({placeholders}) ORDER BY created_at ASC"
+             FROM memory_shards WHERE store_key = ?1 AND id IN ({placeholders}) ORDER BY created_at ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(chunk.iter()), |r| {
+        let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+        bind_vals.push(store_key.to_string());
+        bind_vals.extend(chunk.iter().cloned());
+        let rows = stmt.query_map(params_from_iter(bind_vals.iter()), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -551,10 +565,14 @@ pub fn load_recall_candidate_shards(
             });
         }
 
+        let a_placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 1))
+            .collect::<Vec<_>>()
+            .join(", ");
         let asql = format!(
             "SELECT anchor_id, shard_id, file_path, symbol_name, canonical_key,
                     signature_hash, fp_v1_legacy, fp_v2_ast, last_state
-             FROM memory_anchors WHERE shard_id IN ({placeholders}) ORDER BY shard_id, anchor_idx ASC"
+             FROM memory_anchors WHERE shard_id IN ({a_placeholders}) ORDER BY shard_id, anchor_idx ASC"
         );
         let mut astmt = conn.prepare(&asql)?;
         let arows = astmt.query_map(params_from_iter(chunk.iter()), |r| {
@@ -590,7 +608,7 @@ pub fn load_recall_candidate_shards(
 
         let lsql = format!(
             "SELECT src_shard_id, dst_shard_id, link_type
-             FROM memory_links WHERE src_shard_id IN ({placeholders})"
+             FROM memory_links WHERE src_shard_id IN ({a_placeholders})"
         );
         let mut lstmt = conn.prepare(&lsql)?;
         let lrows = lstmt.query_map(params_from_iter(chunk.iter()), |r| {

@@ -1048,6 +1048,7 @@ pub fn prepare_hook_response_with_platform(
 
             if host == HookHost::Antigravity
                 && event_name == "PreInvocation"
+                && meter.lifecycle_tracked
                 && meter.agy_pref_emitted_epoch != Some(meter.compact_epoch)
             {
                 agy_pref_emitted_epoch = Some(meter.compact_epoch);
@@ -1055,10 +1056,10 @@ pub fn prepare_hook_response_with_platform(
         }
 
         // Channel 2a: OWNER_PREFERENCE recall ($0) — preserved even when anchor session_id is None/conflicting (C5).
+        // Gate 1 (strictly read-only existence probes) + canonical dsig-v1: memory_seen_deliveries dedup
+        // prevent redundant same-epoch repeats without suppressing mid-epoch new or materially changed preferences.
         let should_pref_recall = event_name == "SessionStart"
-            || (host == HookHost::Antigravity
-                && event_name == "PreInvocation"
-                && (anchor_session_id.is_none() || agy_pref_emitted_epoch.is_some()));
+            || (host == HookHost::Antigravity && event_name == "PreInvocation");
         let mut committed_agy_pref_epoch = None;
         if should_pref_recall {
             let res = prepare_hook_session_recall_with_resolver(
@@ -1070,6 +1071,7 @@ pub fn prepare_hook_response_with_platform(
                 resolver,
             );
             if !res.banner.is_empty() {
+                let emitted_count = res.delivered_shards.len();
                 emit_items.push(PendingHookItem {
                     text: res.banner,
                     action: "hook_session_recall".to_string(),
@@ -1080,7 +1082,17 @@ pub fn prepare_hook_response_with_platform(
                     compact_epoch: res.compact_epoch.or(memory_delivery_epoch),
                     delivered_shards: res.delivered_shards,
                     channel: "hook_session".to_string(),
-                    meta_extra: json!({}),
+                    meta_extra: json!({
+                        "candidate_count": res.candidate_count,
+                        "selected_count": res.selected_count,
+                        "emitted_count": emitted_count,
+                        "suppressed_count": res.suppressed_count,
+                        "budget_omitted_count": res.budget_omitted_count,
+                        "rendered_utf8_bytes": res.rendered_utf8_bytes,
+                        "rendered_chars": res.rendered_chars,
+                        "estimated_tokens": res.estimated_tokens,
+                        "budget_limit_bytes": res.budget_limit_bytes,
+                    }),
                 });
                 committed_agy_pref_epoch = agy_pref_emitted_epoch;
             }
@@ -1248,6 +1260,7 @@ pub fn prepare_hook_response_with_platform(
                 resolver,
             );
             if !res.banner.is_empty() {
+                let emitted_count = res.delivered_shards.len();
                 pending_items.push(PendingHookItem {
                     text: res.banner,
                     action: "hook_file_recall".to_string(),
@@ -1258,7 +1271,17 @@ pub fn prepare_hook_response_with_platform(
                     compact_epoch: res.compact_epoch.or(post_memory_delivery_epoch),
                     delivered_shards: res.delivered_shards,
                     channel: "hook_file".to_string(),
-                    meta_extra: json!({}),
+                    meta_extra: json!({
+                        "candidate_count": res.candidate_count,
+                        "selected_count": res.selected_count,
+                        "emitted_count": emitted_count,
+                        "suppressed_count": res.suppressed_count,
+                        "budget_omitted_count": res.budget_omitted_count,
+                        "rendered_utf8_bytes": res.rendered_utf8_bytes,
+                        "rendered_chars": res.rendered_chars,
+                        "estimated_tokens": res.estimated_tokens,
+                        "budget_limit_bytes": res.budget_limit_bytes,
+                    }),
                 });
             }
         }
@@ -1473,7 +1496,7 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
         if plan.meter_commit.is_some() || plan.agy_pref_emitted_epoch.is_some() {
             let _ = update_meter_atomic(&mut cache_db, plan.platform, sid, |meter| {
                 if let Some(ep) = plan.agy_pref_emitted_epoch {
-                    if meter.compact_epoch == ep {
+                    if meter.lifecycle_tracked && meter.compact_epoch == ep {
                         meter.agy_pref_emitted_epoch = Some(ep);
                     }
                 }
@@ -1643,3 +1666,398 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
         }
     }
 }
+
+#[cfg(test)]
+mod memory_04c_tests {
+    use super::*;
+    use jev_memory::{
+        upsert_memory_shard_with_resolver, ShardKind, ShardScope, UpsertRequest,
+    };
+    use jev_storage::StoragePaths;
+    use std::io::{self, Write};
+    use std::process::Command;
+
+    struct FailingWriter;
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "synthetic broken pipe"))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::BrokenPipe, "synthetic flush failure"))
+        }
+    }
+
+    fn init_git(repo: &std::path::Path) {
+        std::fs::create_dir_all(repo).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.name", "Test"]).current_dir(repo).status().unwrap().success());
+        assert!(Command::new("git").args(["config", "user.email", "test@example.com"]).current_dir(repo).status().unwrap().success());
+        std::fs::write(repo.join("lib.rs"), "pub fn critical_fn() -> i32 { 1 }\npub fn other_fn() -> i32 { 2 }\n").unwrap();
+        assert!(Command::new("git").args(["add", "-A"]).current_dir(repo).status().unwrap().success());
+        assert!(Command::new("git").args(["commit", "-q", "-m", "init"]).current_dir(repo).status().unwrap().success());
+    }
+
+    #[test]
+    fn memory_04c_p1_p2_p3_p4_p5_p7_antigravity_preference_gate_and_queue_continuity() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let repo = tmp.path().join("repo");
+        init_git(&repo);
+        let resolver = LegacyV1Resolver::new();
+        let storage = StorageManager::from_paths(StoragePaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            backups_dir: tmp.path().join("backups"),
+            migrations_dir: tmp.path().join("migrations"),
+            graphs_dir: cache_dir.join("graphs"),
+            state_db_file: data_dir.join("state.sqlite"),
+            cache_db_file: cache_dir.join("cache.sqlite"),
+        });
+        let repo_s = repo.to_string_lossy().into_owned();
+        let skey = jev_core::git::resolve_store_context(&repo).store_key;
+
+        // Seed cache DB with a tracked Antigravity session `agy_gate_1` at compact_epoch=0, agy_pref_emitted_epoch=None
+        {
+            let init_meter = jev_anchor::meter::AdaptiveMeterState {
+                lifecycle_tracked: true,
+                ..Default::default()
+            };
+            let init_json = serde_json::to_string(&init_meter).unwrap();
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            cdb.conn()
+                .execute(
+                    "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                     VALUES ('antigravity|agy_gate_1', 'antigravity', 'agy_gate_1', 0, 1, 0.0, ?1, 1.0)",
+                    params![init_json],
+                )
+                .unwrap();
+        }
+
+        // P2: PreInvocation when state.sqlite is ABSENT -> silent AND does NOT create state.sqlite
+        let pre0 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_0_absent"
+        })
+        .to_string();
+        let mut sink0 = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre0, &storage, &resolver, Some("antigravity"), &mut sink0),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        assert_eq!(String::from_utf8(sink0).unwrap().trim(), "{}");
+
+        // P5: Even when tracked, empty/absent PreInvocation must NOT set agy_pref_emitted_epoch!
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let meter_json: String = cdb
+                .conn()
+                .query_row(
+                    "SELECT meter_json FROM anchor_meters WHERE host_session_key = 'antigravity|agy_gate_1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mv: serde_json::Value = serde_json::from_str(&meter_json).unwrap();
+            assert!(mv["agy_pref_emitted_epoch"].is_null(), "absent/empty recall must NOT consume agy_pref_emitted_epoch");
+        }
+
+        // Insert Pref-A, a file-specific HIDDEN_INVARIANT on lib.rs::critical_fn, and an unrelated COSTLY_DEAD_END on lib.rs::other_fn
+        let pref_a = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "Pref-A: always verify state mutations with compact offline tests".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+        let _inv_lib = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Hidden invariant in critical_fn requires idempotent retry guards".to_string(),
+                anchors_raw: vec![("lib.rs".to_string(), Some("critical_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+
+        // P5 Failing stdout writer: MUST return WriteFailed and record 0 receipts & 0 agy_pref_emitted_epoch
+        let pre1_fail = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_1_fail"
+        })
+        .to_string();
+        let mut fw = FailingWriter;
+        assert!(matches!(
+            dispatch_hook_to_writer_with_platform(&pre1_fail, &storage, &resolver, Some("antigravity"), &mut fw),
+            HookEmitOutcome::WriteFailed(_)
+        ));
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let cnt: i64 = cdb.conn().query_row("SELECT COUNT(*) FROM memory_seen_deliveries", [], |r| r.get(0)).unwrap();
+            assert_eq!(cnt, 0, "failed write must commit 0 delivery receipts");
+            let meter_json: String = cdb.conn().query_row(
+                "SELECT meter_json FROM anchor_meters WHERE host_session_key = 'antigravity|agy_gate_1'",
+                [],
+                |r| r.get(0),
+            ).unwrap();
+            let mv: serde_json::Value = serde_json::from_str(&meter_json).unwrap();
+            assert!(mv["agy_pref_emitted_epoch"].is_null(), "failed write must not mark agy_pref_emitted_epoch");
+        }
+
+        // P1 Immediate retry succeeds and emits Pref-A!
+        let pre1_ok = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_1_retry"
+        })
+        .to_string();
+        let mut out1 = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre1_ok, &storage, &resolver, Some("antigravity"), &mut out1),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        let out1_s = String::from_utf8(out1).unwrap();
+        assert!(out1_s.contains("Pref-A: always verify state mutations"));
+
+        // P3 Repeat PreInvocation with distinct payload in SAME epoch -> suppressed silently!
+        let pre2_repeat = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_2_repeat"
+        })
+        .to_string();
+        let mut out2 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre2_repeat, &storage, &resolver, Some("antigravity"), &mut out2);
+        assert_eq!(String::from_utf8(out2).unwrap().trim(), "{}");
+
+        // P4 Add brand-new Pref-B mid-epoch -> next PreInvocation (distinct payload) MUST emit ONLY Pref-B!
+        let _pref_b = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "Pref-B: never edit anchor runtime files during memory tasks".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+        let pre3_new = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_3_new_pref"
+        })
+        .to_string();
+        let mut out3 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre3_new, &storage, &resolver, Some("antigravity"), &mut out3);
+        let out3_s = String::from_utf8(out3).unwrap();
+        assert!(out3_s.contains("Pref-B: never edit anchor runtime"), "mid-epoch new preference must emit");
+        assert!(!out3_s.contains("Pref-A:"), "already-delivered Pref-A must stay suppressed");
+
+        // P4 Materially mutate Pref-A statement in state.sqlite -> next PreInvocation MUST emit updated Pref-A while Pref-B stays suppressed!
+        {
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn()
+                .execute(
+                    "UPDATE memory_shards SET statement = 'Pref-A-v2: always verify mutations AND schema bounds cleanly' WHERE id = ?1",
+                    params![&pref_a.shard.id],
+                )
+                .unwrap();
+        }
+        let pre4_mut = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_4_modified_pref"
+        })
+        .to_string();
+        let mut out4 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre4_mut, &storage, &resolver, Some("antigravity"), &mut out4);
+        let out4_s = String::from_utf8(out4).unwrap();
+        assert!(out4_s.contains("Pref-A-v2:"), "materially changed preference must emit");
+        assert!(!out4_s.contains("Pref-B:"), "unchanged Pref-B must stay suppressed");
+
+        // P5 Untracked Antigravity session `agy_untracked`: emits Pref-A-v2 + Pref-B cleanly, leaves agy_pref_emitted_epoch == None and 0 receipts!
+        let pre_untr = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_untracked",
+            "cwd": repo_s,
+            "prompt": "turn_untracked"
+        })
+        .to_string();
+        let mut out_u = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre_untr, &storage, &resolver, Some("antigravity"), &mut out_u);
+        let out_u_s = String::from_utf8(out_u).unwrap();
+        assert!(out_u_s.contains("Pref-A-v2:") && out_u_s.contains("Pref-B:"));
+        {
+            let scope_u = jev_core::DeliveryScope {
+                platform: Platform::Antigravity,
+                store_key: skey.clone(),
+                session_id: "agy_untracked".to_string(),
+            }
+            .scope_hash();
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let cnt: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                    params![&scope_u],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 0, "untracked session must keep fail-open with 0 receipts");
+            let m_u: Option<String> = cdb
+                .conn()
+                .query_row(
+                    "SELECT meter_json FROM anchor_meters WHERE host_session_key = 'antigravity|agy_untracked'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            if let Some(ref mj) = m_u {
+                let mv: serde_json::Value = serde_json::from_str(mj).unwrap();
+                assert!(mv["agy_pref_emitted_epoch"].is_null());
+            }
+        }
+
+        // P1 + P2 PostToolUse -> queues file-specific lib.rs invariant on accessed file; unrelated file queues nothing
+        let post_unrel = json!({
+            "hook_event_name": "AfterTool",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "tool_name": "read_file",
+            "tool_input": {"path": repo.join("unrelated.rs").to_string_lossy()}
+        })
+        .to_string();
+        let mut out_pu = Vec::new();
+        dispatch_hook_to_writer_with_platform(&post_unrel, &storage, &resolver, Some("antigravity"), &mut out_pu);
+        let post_rel = json!({
+            "hook_event_name": "AfterTool",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "tool_name": "read_file",
+            "tool_input": {"path": repo.join("lib.rs").to_string_lossy()}
+        })
+        .to_string();
+        let mut out_pr = Vec::new();
+        dispatch_hook_to_writer_with_platform(&post_rel, &storage, &resolver, Some("antigravity"), &mut out_pr);
+
+        let pre5_emit = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_5_emit_queued_file"
+        })
+        .to_string();
+        let mut out5 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre5_emit, &storage, &resolver, Some("antigravity"), &mut out5);
+        assert!(String::from_utf8(out5).unwrap().contains("idempotent retry guards"));
+
+        // P7: Queue an oversized pending Memory item (>16 refs -> hits max_queued_refs -> OmitUnavailable)
+        // alongside a genuine pending Anchor item; verify Anchor item STILL emits while oversized Memory is preserved/omitted safely!
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            let oversized_refs: Vec<DeliveredShardRef> = (0..18)
+                .map(|i| DeliveredShardRef {
+                    id: format!("mem_over_{i}"),
+                    store_key: skey.clone(),
+                    state_sig: "dsig-v1:00000000000000000000000000000000".to_string(),
+                    conflict_partners: vec![],
+                })
+                .collect();
+            let oversized_item = PendingHookItem {
+                text: "[Memory Recall] synthetic oversized item".to_string(),
+                action: "hook_file_recall".to_string(),
+                skill: "memory".to_string(),
+                repo: repo_s.clone(),
+                platform: "antigravity".to_string(),
+                session_id: Some("agy_gate_1".to_string()),
+                compact_epoch: Some(0),
+                delivered_shards: oversized_refs,
+                channel: "hook_file".to_string(),
+                meta_extra: json!({}),
+            };
+            let anchor_item = PendingHookItem {
+                text: "[Anchor Firewall] Keep logs redirected to /tmp".to_string(),
+                action: "hook_anchor_nudge".to_string(),
+                skill: "anchor".to_string(),
+                repo: repo_s.clone(),
+                platform: "antigravity".to_string(),
+                session_id: Some("agy_gate_1".to_string()),
+                compact_epoch: Some(0),
+                delivered_shards: vec![],
+                channel: "hook_nudge".to_string(),
+                meta_extra: json!({"kind": "firewall"}),
+            };
+            let snap_now = git_snapshot(&repo, false);
+            let bnd_real = AnchorScopeV2::session_private(
+                Platform::Antigravity,
+                &snap_now.repo_root,
+                &snap_now.state_key,
+                Some(&snap_now.branch),
+                "agy_gate_1",
+                None,
+                None,
+            )
+            .unwrap()
+            .boundary_digest();
+            queue_agy_pending(
+                &cdb,
+                Platform::Antigravity,
+                "agy_gate_1",
+                &bnd_real,
+                &[oversized_item, anchor_item],
+            );
+        }
+        let pre6_p7 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_gate_1",
+            "cwd": repo_s,
+            "prompt": "turn_6_overbudget_queue"
+        })
+        .to_string();
+        let mut out6 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre6_p7, &storage, &resolver, Some("antigravity"), &mut out6);
+        let out6_s = String::from_utf8(out6).unwrap();
+        assert!(out6_s.contains("[Anchor Firewall] Keep logs redirected"), "Anchor pending item must be preserved");
+        assert!(!out6_s.contains("synthetic oversized item"), "over-budget Memory item must be conservatively omitted");
+    }
+}
+

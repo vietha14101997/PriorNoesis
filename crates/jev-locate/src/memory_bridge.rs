@@ -1822,23 +1822,8 @@ pub(crate) fn enforce_memory_cap(
 ) -> Result<(), MemoryBridgeError> {
     let mut trimmed = false;
     while memory_context_logical_bytes(ctx) > limit {
-        if let Some(adv) = ctx.advisories.last_mut() {
-            if !adv.conflict_partners.is_empty() {
-                adv.conflict_partners.pop();
-                trimmed = true;
-                continue;
-            }
-            if !adv.links.is_empty() {
-                adv.links.pop();
-                trimmed = true;
-                continue;
-            }
-            if adv.anchors.len() > 1 {
-                adv.anchors.pop();
-                trimmed = true;
-                continue;
-            }
-        }
+        // Drop whole trailing advisories rather than stripping conflict_partners, links, or anchors
+        // from retained advisories so material conflict/trust qualifications remain intact (MEMORY-04C).
         if !ctx.advisories.is_empty() {
             ctx.advisories.pop();
             trimmed = true;

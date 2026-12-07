@@ -5320,4 +5320,487 @@ fn memory_04b_r1_bound_epoch_and_queued_memory_revalidation_controls() {
     }
 }
 
+#[test]
+fn memory_04c_p6_p7_proportional_queued_revalidation_and_conservative_budgets() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_04c_p6");
+    init_git_repo(&repo);
+
+    // Add 40 unrelated RevisionBound shards anchored to lib.rs + distinct extra files so full-store
+    // verification would have done 41+ anchor reads, 41+ resolver calls, and 40+ git checks.
+    std::fs::write(repo.join("lib.rs"), "pub fn anchor_fn() -> i32 { 1 }\n").unwrap();
+    for i in 0..40 {
+        let extra = format!("extra_{i:02}.rs");
+        std::fs::write(repo.join(&extra), format!("pub fn extra_fn_{i:02}() -> i32 {{ {i} }}\n")).unwrap();
+    }
+    let _ = std::process::Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "add", "-A"])
+        .output();
+    let _ = std::process::Command::new("git")
+        .args(["-C", &repo.to_string_lossy(), "commit", "-m", "add extra files"])
+        .output();
+    let head_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .args(["-C", &repo.to_string_lossy(), "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let q_res = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Preserve positive invariant alpha in anchor_fn across bounded calls".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    for i in 0..40 {
+        let extra = format!("extra_{i:02}.rs");
+        let _ = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::CostlyDeadEnd,
+                statement: format!("Unrelated technical observation {i:02} touching distinct module extra_{i:02}"),
+                anchors_raw: vec![
+                    ("lib.rs".to_string(), Some("anchor_fn".to_string())),
+                    (extra, Some(format!("extra_fn_{i:02}"))),
+                ],
+                evidence: Some(format!("commit:{head_sha}")),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+    }
+
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let recalled = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("s_04c_p6"),
+        Some("claude"),
+        false,
+    );
+    let q_ref = vec![recalled
+        .delivered_shards
+        .iter()
+        .find(|d| d.id == q_res.shard.id)
+        .expect("queued shard present")
+        .clone()];
+
+    // P6 positive: unrelated 40 RevisionBound peers are filtered out BEFORE disk/git/resolver work.
+    let rep_pos = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &q_ref,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_04c_p6"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget::default(),
+    );
+    assert_eq!(rep_pos.outcome, jev_memory::QueuedMemoryRevalidation::StillEligible);
+    assert_eq!(rep_pos.budget_exceeded, None);
+    assert_eq!(rep_pos.stats.verified_shards, 1);
+    assert_eq!(rep_pos.stats.anchor_files_read, 1);
+    assert_eq!(rep_pos.stats.resolver_calls, 1);
+    assert_eq!(rep_pos.stats.git_ancestry_checks, 0);
+    assert_eq!(rep_pos.stats.child_repo_scans, 0);
+
+    // P7 conservative over-budget failures MUST return OmitUnavailable (NEVER StillEligible).
+    let tight_cases = vec![
+        (
+            "max_queued_refs",
+            jev_memory::QueuedRevalidationBudget {
+                max_queued_refs: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_peer_scan_rows",
+            jev_memory::QueuedRevalidationBudget {
+                max_peer_scan_rows: 10,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_verified_shards",
+            jev_memory::QueuedRevalidationBudget {
+                max_verified_shards: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_anchor_files_read",
+            jev_memory::QueuedRevalidationBudget {
+                max_anchor_files_read: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_single_anchor_file_bytes",
+            jev_memory::QueuedRevalidationBudget {
+                max_single_anchor_file_bytes: 4,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_aggregate_anchor_bytes",
+            jev_memory::QueuedRevalidationBudget {
+                max_aggregate_anchor_bytes: 4,
+                ..Default::default()
+            },
+        ),
+        (
+            "max_resolver_calls",
+            jev_memory::QueuedRevalidationBudget {
+                max_resolver_calls: 0,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (label, b) in tight_cases {
+        let rep = jev_memory::revalidate_queued_memory_delivery_with_budget(
+            &storage,
+            &cdb,
+            &repo,
+            &q_ref,
+            false,
+            jev_core::Platform::Claude,
+            Some("s_04c_p6"),
+            Some(0),
+            &resolver,
+            &b,
+        );
+        assert_eq!(
+            rep.outcome,
+            jev_memory::QueuedMemoryRevalidation::OmitUnavailable,
+            "{label} over-budget must conservatively return OmitUnavailable"
+        );
+        assert!(rep.budget_exceeded.is_some(), "{label} must record budget_exceeded");
+    }
+
+    // P6 context preservation: adding a polarity-conflicting peer changes queued shard's state_sig -> OmitIneligible.
+    let _conflict_peer = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Never allow positive invariant alpha in anchor_fn; always avoid alpha".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let rep_conf = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &q_ref,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_04c_p6"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget::default(),
+    );
+    assert_eq!(rep_conf.outcome, jev_memory::QueuedMemoryRevalidation::OmitIneligible);
+    assert!(rep_conf.stats.verified_shards >= 2, "relevant conflicting peer must be included in verification");
+
+    // Verify git_ancestry_checks budget with a queued RevisionBound shard
+    let rev_q = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Revision bound queue invariant checking git ancestry budget cleanly".to_string(),
+            anchors_raw: vec![("extra_00.rs".to_string(), Some("extra_fn_00".to_string()))],
+            evidence: Some(format!("commit:{head_sha}")),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::RevisionBound),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let rev_rec = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("extra_00.rs")],
+        Some("s_04c_p6"),
+        Some("claude"),
+        false,
+    );
+    let rev_ref: Vec<_> = rev_rec
+        .delivered_shards
+        .into_iter()
+        .filter(|d| d.id == rev_q.shard.id)
+        .collect();
+    assert_eq!(rev_ref.len(), 1);
+    let rep_git_tight = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &rev_ref,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_04c_p6"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_git_ancestry_checks: 0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_git_tight.outcome, jev_memory::QueuedMemoryRevalidation::OmitUnavailable);
+    assert_eq!(rep_git_tight.budget_exceeded, Some("max_git_ancestry_checks"));
+}
+
+#[test]
+fn memory_04c_p2_p8_p9_gate1_multirepo_budget_and_atomic_conflict_omission() {
+    // 1. P2 Gate 1: absent state.sqlite never creates DB on disk and skips child scan
+    let tmp_absent = TempDir::new().unwrap();
+    let storage_absent = setup_storage(tmp_absent.path());
+    let ws_absent = tmp_absent.path().join("ws");
+    std::fs::create_dir_all(&ws_absent).unwrap();
+    let r_abs_sess = jev_memory::prepare_hook_session_recall(
+        &storage_absent,
+        &ws_absent,
+        Some("s_abs"),
+        Some("claude"),
+        true,
+    );
+    assert!(r_abs_sess.banner.is_empty());
+    assert!(!r_abs_sess.work_stats.state_db_opened_ro);
+    assert_eq!(r_abs_sess.work_stats.child_repo_scans, 0);
+    assert!(!storage_absent.paths.state_db_file.exists(), "Gate 1 must not create state.sqlite");
+
+    // 2. P2 + P8 Multi-repo child aggregation cap: 5 child repos * 4 preferences = 20 active prefs -> capped to 4
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let parent_ws = tmp.path().join("parent_ws");
+    std::fs::create_dir_all(&parent_ws).unwrap();
+    for r_idx in 0..5 {
+        let cr = parent_ws.join(format!("child_{r_idx}"));
+        init_git_repo(&cr);
+        for p_idx in 0..4 {
+            let _ = upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: cr.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("Repo {r_idx} preference rule {p_idx:02} keep changes minimal and tested"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+    }
+    let multi_res = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &parent_ws,
+        Some("s_multi"),
+        Some("claude"),
+        false,
+    );
+    assert!(multi_res.delivered_shards.len() <= jev_memory::MAX_SESSION_PREF_SHARDS);
+    assert!(multi_res.rendered_utf8_bytes <= jev_memory::MAX_HOOK_SESSION_BANNER_BYTES);
+    assert_eq!(multi_res.rendered_utf8_bytes, multi_res.banner.len());
+    assert_eq!(multi_res.rendered_chars, multi_res.banner.chars().count());
+
+    // Track session s_budget at epoch 0 to verify P9 receipts for omitted shards
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|s_budget', 'claude', 's_budget', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+
+    // 3. P8 + P9 Atomic conflict-group whole-shard byte budget & 0 receipts on omitted shards
+    let repo = tmp.path().join("repo_budget");
+    init_git_repo(&repo);
+    std::fs::write(
+        repo.join("mod_b.rs"),
+        "pub fn alpha_op() -> i32 { 1 }\npub fn beta_op() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    // Create 1 high-scoring non-conflicting shard with multi-byte UTF-8 text (~300 chars, ~450+ UTF-8 bytes)
+    let _s_keep = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: format!("Critical UTF-8 rule {} in mod_b alpha_op", "é".repeat(120)),
+            anchors_raw: vec![("mod_b.rs".to_string(), Some("alpha_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    // Create a second unrelated file access check -> Gate 1 short-circuits with 0 shards_evaluated
+    let r_unrel = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("s_budget"),
+        Some("claude"),
+        true,
+    );
+    assert!(r_unrel.banner.is_empty());
+    assert_eq!(r_unrel.work_stats.shards_evaluated, 0);
+    assert_eq!(r_unrel.work_stats.anchor_files_read, 0);
+
+    // Add a conflict pair on beta_op (lower score than alpha_op because queried via alpha_op? No, both queried together, make beta_op slightly older/unanchored-sym or query both):
+    // Actually conflict pair gets higher tie-break when conflict=true if score ties, so make s_keep match symbol and conflict pair only match file!
+    std::fs::write(
+        repo.join("mod_c.rs"),
+        "pub fn gamma_op() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let c1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Always enable feature flag X in gamma_op path cleanly".to_string(),
+            anchors_raw: vec![("mod_c.rs".to_string(), None)],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let c2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Never enable feature flag X in gamma_op path cleanly".to_string(),
+            anchors_raw: vec![("mod_c.rs".to_string(), None)],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    // Age c1 and c2 by 5 days so s_keep clearly outranks the conflict pair deterministically.
+    {
+        let older_ts = jev_core::now_unix_secs() - 5.0 * 86_400.0;
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id IN (?2, ?3)",
+                params![older_ts, &c1.shard.id, &c2.shard.id],
+            )
+            .unwrap();
+    }
+
+    // First measure size of s_keep alone (~500 bytes), then give budget that fits s_keep + 1 conflict item
+    // individually, NOT both conflict items -> conflict pair MUST be omitted atomically (2 omitted, 0 split!).
+    let keep_only = jev_memory::prepare_hook_file_recall_with_budget(
+        &storage,
+        &repo,
+        &[repo.join("mod_b.rs")],
+        Some("s_budget"),
+        Some("claude"),
+        false,
+        &resolver,
+        10_000,
+    );
+    assert_eq!(keep_only.delivered_shards.len(), 1);
+    assert!(keep_only.rendered_utf8_bytes > keep_only.rendered_chars, "multi-byte UTF-8 distinguishes bytes vs chars");
+    let tight_budget = keep_only.rendered_utf8_bytes + 180;
+
+    let res_tight = jev_memory::prepare_hook_file_recall_with_budget(
+        &storage,
+        &repo,
+        &[repo.join("mod_b.rs"), repo.join("mod_c.rs")],
+        Some("s_budget"),
+        Some("claude"),
+        true,
+        &resolver,
+        tight_budget,
+    );
+    assert!(res_tight.rendered_utf8_bytes <= tight_budget);
+    assert_eq!(res_tight.candidate_count, 3);
+    assert_eq!(res_tight.selected_count, 3);
+    assert_eq!(res_tight.delivered_shards.len(), 1, "only s_keep fits cleanly");
+    assert_eq!(res_tight.budget_omitted_count, 2, "entire conflict pair must be omitted atomically");
+    assert!(!res_tight.banner.contains(&c1.shard.statement));
+    assert!(!res_tight.banner.contains(&c2.shard.statement));
+    assert!(res_tight.banner.contains("[trust=TENTATIVE]"));
+    assert!(res_tight.banner.contains(&"é".repeat(120)));
+
+    // Verify P9: 0 receipts written for budget-omitted conflict pair; only s_keep has receipt!
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let seen_ids: Vec<String> = cdb
+        .conn()
+        .prepare("SELECT shard_id FROM memory_seen_deliveries")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(seen_ids.len(), 1);
+    assert!(!seen_ids.contains(&c1.shard.id));
+    assert!(!seen_ids.contains(&c2.shard.id));
+}
+
+
 

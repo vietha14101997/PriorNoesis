@@ -1,15 +1,18 @@
-use crate::store::load_recall_candidate_shards;
+use crate::store::{load_recall_candidate_shards, load_shards_by_ids};
 use crate::write_gate::{has_polarity_conflict, jaccard, normalize_anchor_file};
 use crate::{
     MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
-    MAX_HOOK_FILE_SHARDS, MAX_SESSION_PREF_SHARDS,
+    MAX_HOOK_FILE_BANNER_BYTES, MAX_HOOK_FILE_SHARDS, MAX_HOOK_SESSION_BANNER_BYTES,
+    MAX_SESSION_PREF_SHARDS,
 };
 use jev_core::git::{
     check_git_ancestry, discover_child_git_repos, resolve_store_context, AncestryStatus,
     StoreContext,
 };
 use jev_core::session::resolve_session_identity;
-use jev_core::{framed_blake3_hex, now_unix_secs, DeliveryScope, HostSessionKey, Platform};
+use jev_core::{
+    estimate_tokens, framed_blake3_hex, now_unix_secs, DeliveryScope, HostSessionKey, Platform,
+};
 use jev_storage::{
     open_contained_regular_file_nofollow, CacheDb, LockWaitBudget, ReadOnlyStateOpen, StateDb,
     StorageError, StorageManager,
@@ -17,9 +20,9 @@ use jev_storage::{
 use jev_symbol::{
     clean_symbol_name, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver,
 };
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,29 +41,41 @@ pub(crate) fn read_contained_anchor_bytes(
     canonical_code_root: &Path,
     rel_path: &str,
 ) -> ContainedAnchorRead {
+    read_contained_anchor_bytes_with_cap(canonical_code_root, rel_path, MAX_ANCHOR_VERIFY_BYTES)
+        .unwrap_or(ContainedAnchorRead::Unavailable {
+            platform_limited: false,
+        })
+}
+
+/// Read an anchor source buffer inside `canonical_code_root`, returning `Err(())` only when the file
+/// exceeds `max_bytes` (so callers enforcing strict verification budgets can distinguish over-budget
+/// from unavailable/missing without mutating `ContainedAnchorRead`).
+pub(crate) fn read_contained_anchor_bytes_with_cap(
+    canonical_code_root: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> Result<ContainedAnchorRead, ()> {
     match open_contained_regular_file_nofollow(canonical_code_root, rel_path) {
         Ok(file) => {
             let mut buf = Vec::new();
-            match file
-                .take((MAX_ANCHOR_VERIFY_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-            {
-                Ok(_) if buf.len() <= MAX_ANCHOR_VERIFY_BYTES => ContainedAnchorRead::Present(buf),
-                _ => ContainedAnchorRead::Unavailable {
+            match file.take((max_bytes.saturating_add(1)) as u64).read_to_end(&mut buf) {
+                Ok(_) if buf.len() <= max_bytes => Ok(ContainedAnchorRead::Present(buf)),
+                Ok(_) => Err(()),
+                Err(_) => Ok(ContainedAnchorRead::Unavailable {
                     platform_limited: false,
-                },
+                }),
             }
         }
         Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            ContainedAnchorRead::Missing
+            Ok(ContainedAnchorRead::Missing)
         }
-        Err(StorageError::UnsafePath(_)) => ContainedAnchorRead::UnsafePath,
-        Err(StorageError::UnsupportedPlatform(_)) => ContainedAnchorRead::Unavailable {
+        Err(StorageError::UnsafePath(_)) => Ok(ContainedAnchorRead::UnsafePath),
+        Err(StorageError::UnsupportedPlatform(_)) => Ok(ContainedAnchorRead::Unavailable {
             platform_limited: true,
-        },
-        Err(_) => ContainedAnchorRead::Unavailable {
+        }),
+        Err(_) => Ok(ContainedAnchorRead::Unavailable {
             platform_limited: false,
-        },
+        }),
     }
 }
 
@@ -354,12 +369,54 @@ pub fn resolve_delivery_scope_identity(
     ident.session_id.map(|sid| (ident.platform, sid))
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRecallWorkStats {
+    pub state_db_opened_ro: bool,
+    pub child_repo_scans: usize,
+    pub store_probes: usize,
+    pub shards_evaluated: usize,
+    pub anchor_files_read: usize,
+    pub git_ancestry_checks: usize,
+    pub resolver_calls: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct HookRecallResult {
     pub banner: String,
     pub delivered_shards: Vec<DeliveredShardRef>,
     pub compact_epoch: Option<i64>,
     pub suppressed_count: usize,
+    pub candidate_count: usize,
+    pub selected_count: usize,
+    pub budget_omitted_count: usize,
+    pub rendered_utf8_bytes: usize,
+    pub rendered_chars: usize,
+    pub estimated_tokens: usize,
+    pub budget_limit_bytes: usize,
+    pub work_stats: HookRecallWorkStats,
+}
+
+impl HookRecallResult {
+    fn empty(
+        compact_epoch: Option<i64>,
+        budget_limit_bytes: usize,
+        work_stats: HookRecallWorkStats,
+    ) -> Self {
+        Self {
+            banner: String::new(),
+            delivered_shards: Vec::new(),
+            compact_epoch,
+            suppressed_count: 0,
+            candidate_count: 0,
+            selected_count: 0,
+            budget_omitted_count: 0,
+            rendered_utf8_bytes: 0,
+            rendered_chars: 0,
+            estimated_tokens: 0,
+            budget_limit_bytes,
+            work_stats,
+        }
+    }
 }
 
 pub fn anchor_tag_for_state(state: AnchorState) -> &'static str {
@@ -598,6 +655,243 @@ pub fn recall_shards_with_resolver(
     evaluate_recall_candidates_on_conn(sdb.conn(), &store_ctx, query, resolver, now, false)
 }
 
+#[derive(Debug, Clone, Default)]
+struct VerificationBudgetLimits {
+    max_anchor_files_read: Option<usize>,
+    max_single_anchor_file_bytes: Option<usize>,
+    max_aggregate_anchor_bytes: Option<usize>,
+    max_git_ancestry_checks: Option<usize>,
+    max_resolver_calls: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct VerificationWorkCounters {
+    shards_evaluated: usize,
+    anchor_files_read: usize,
+    aggregate_anchor_bytes: usize,
+    git_ancestry_checks: usize,
+    resolver_calls: usize,
+}
+
+enum RecallEvalError {
+    Memory(MemoryError),
+    BudgetExceeded(&'static str),
+}
+
+impl From<MemoryError> for RecallEvalError {
+    fn from(err: MemoryError) -> Self {
+        Self::Memory(err)
+    }
+}
+
+fn check_git_ancestry_budgeted(
+    repo_root: &Path,
+    ancestor_rev: &str,
+    descendant_rev: &str,
+    ancestry_cache: &mut HashMap<(String, String), AncestryStatus>,
+    limits: &VerificationBudgetLimits,
+    counters: &mut VerificationWorkCounters,
+) -> Result<AncestryStatus, &'static str> {
+    let key = (ancestor_rev.to_string(), descendant_rev.to_string());
+    if let Some(&cached) = ancestry_cache.get(&key) {
+        return Ok(cached);
+    }
+    if limits
+        .max_git_ancestry_checks
+        .is_some_and(|max_c| counters.git_ancestry_checks >= max_c)
+    {
+        return Err("max_git_ancestry_checks");
+    }
+    counters.git_ancestry_checks += 1;
+    let st = check_git_ancestry(repo_root, ancestor_rev, descendant_rev);
+    ancestry_cache.insert(key, st);
+    Ok(st)
+}
+
+fn load_anchor_bytes_bounded<'a>(
+    canonical_root: &Path,
+    rel_f: &str,
+    file_cache: &'a mut HashMap<(PathBuf, String), ContainedAnchorRead>,
+    child_repos_cache: &mut Option<Vec<PathBuf>>,
+    limits: &VerificationBudgetLimits,
+    counters: &mut VerificationWorkCounters,
+) -> Result<&'a ContainedAnchorRead, &'static str> {
+    let primary_key = (canonical_root.to_path_buf(), rel_f.to_string());
+    let single_cap = limits
+        .max_single_anchor_file_bytes
+        .unwrap_or(MAX_ANCHOR_VERIFY_BYTES);
+
+    let need_read_primary = !file_cache.contains_key(&primary_key);
+    if need_read_primary {
+        if limits
+            .max_anchor_files_read
+            .is_some_and(|max_f| counters.anchor_files_read >= max_f)
+        {
+            return Err("max_anchor_files_read");
+        }
+        counters.anchor_files_read += 1;
+        let read_res = match read_contained_anchor_bytes_with_cap(canonical_root, rel_f, single_cap) {
+            Ok(v) => v,
+            Err(()) => return Err("max_single_anchor_file_bytes"),
+        };
+        if let ContainedAnchorRead::Present(ref b) = read_res {
+            let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
+            if limits
+                .max_aggregate_anchor_bytes
+                .is_some_and(|max_b| next_agg > max_b)
+            {
+                return Err("max_aggregate_anchor_bytes");
+            }
+            counters.aggregate_anchor_bytes = next_agg;
+        }
+        file_cache.insert(primary_key.clone(), read_res);
+    }
+
+    let is_missing = matches!(file_cache.get(&primary_key), Some(ContainedAnchorRead::Missing));
+    if is_missing && !canonical_root.join(".git").exists() {
+        let children = child_repos_cache.get_or_insert_with(|| {
+            discover_child_git_repos(canonical_root, 2)
+                .into_iter()
+                .filter_map(|(_, croot)| fs::canonicalize(&croot).ok().filter(|cp| cp.is_dir()))
+                .collect()
+        });
+        for croot in children.iter() {
+            let child_key = (croot.clone(), rel_f.to_string());
+            if !file_cache.contains_key(&child_key) {
+                if limits
+                    .max_anchor_files_read
+                    .is_some_and(|max_f| counters.anchor_files_read >= max_f)
+                {
+                    return Err("max_anchor_files_read");
+                }
+                counters.anchor_files_read += 1;
+                let read_res = match read_contained_anchor_bytes_with_cap(croot, rel_f, single_cap) {
+                    Ok(v) => v,
+                    Err(()) => return Err("max_single_anchor_file_bytes"),
+                };
+                if let ContainedAnchorRead::Present(ref b) = read_res {
+                    let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
+                    if limits
+                        .max_aggregate_anchor_bytes
+                        .is_some_and(|max_b| next_agg > max_b)
+                    {
+                        return Err("max_aggregate_anchor_bytes");
+                    }
+                    counters.aggregate_anchor_bytes = next_agg;
+                }
+                file_cache.insert(child_key.clone(), read_res);
+            }
+            if !matches!(file_cache.get(&child_key), Some(ContainedAnchorRead::Missing)) {
+                return Ok(&file_cache[&child_key]);
+            }
+        }
+    }
+
+    Ok(&file_cache[&primary_key])
+}
+
+fn verify_shard_against_disk_bounded(
+    shard: &MemoryShard,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+    file_cache: &mut HashMap<(PathBuf, String), ContainedAnchorRead>,
+    child_repos_cache: &mut Option<Vec<PathBuf>>,
+    limits: &VerificationBudgetLimits,
+    counters: &mut VerificationWorkCounters,
+) -> Result<(AnchorState, &'static str), &'static str> {
+    if shard.anchors.is_empty() {
+        return Ok((AnchorState::AnchorUnchanged, "[NO_CODE_ANCHOR]"));
+    }
+
+    let Ok(canonical_root) = fs::canonicalize(repo_root) else {
+        return Ok((
+            AnchorState::VerificationUnavailable,
+            anchor_tag_for_state(AnchorState::VerificationUnavailable),
+        ));
+    };
+    if !canonical_root.is_dir() {
+        return Ok((
+            AnchorState::VerificationUnavailable,
+            anchor_tag_for_state(AnchorState::VerificationUnavailable),
+        ));
+    }
+
+    let total_anchors = shard.anchors.len();
+    let mut removed_count = 0usize;
+    let mut any_partial_removed = false;
+    let mut any_modified = false;
+    let mut any_ambiguous = false;
+    let mut any_unavailable = false;
+
+    for anc in &shard.anchors {
+        let rel_f = anc.file_path.trim();
+        if rel_f.is_empty() {
+            any_unavailable = true;
+            continue;
+        }
+        let bytes = match load_anchor_bytes_bounded(
+            &canonical_root,
+            rel_f,
+            file_cache,
+            child_repos_cache,
+            limits,
+            counters,
+        )? {
+            ContainedAnchorRead::Present(b) => b.as_slice(),
+            ContainedAnchorRead::Missing => {
+                removed_count += 1;
+                continue;
+            }
+            ContainedAnchorRead::UnsafePath | ContainedAnchorRead::Unavailable { .. } => {
+                any_unavailable = true;
+                continue;
+            }
+        };
+        if limits
+            .max_resolver_calls
+            .is_some_and(|max_r| counters.resolver_calls >= max_r)
+        {
+            return Err("max_resolver_calls");
+        }
+        counters.resolver_calls += 1;
+        let sym = clean_symbol_name(anc.symbol_name.as_deref());
+        let sym_opt = (!sym.is_empty()).then_some(sym.as_str());
+        let input = AnchorVerifyInput {
+            rel_path: rel_f,
+            symbol_name: sym_opt,
+            canonical_key: anc.canonical_key.as_deref(),
+            signature_hash: anc.signature_hash.as_deref(),
+            fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+            fp_v2_ast: anc.fp_v2_ast.as_deref(),
+        };
+        match resolver.verify_anchor_bytes(&input, bytes).state {
+            AnchorState::AnchorUnchanged => {}
+            AnchorState::CodeModifiedSinceSaved => any_modified = true,
+            AnchorState::PartialAnchorRemoved => any_partial_removed = true,
+            AnchorState::TargetRemoved => removed_count += 1,
+            AnchorState::AmbiguousTarget => any_ambiguous = true,
+            AnchorState::VerificationUnavailable | AnchorState::RelocationCandidate => {
+                any_unavailable = true;
+            }
+        }
+    }
+
+    let state = if removed_count == total_anchors {
+        AnchorState::TargetRemoved
+    } else if removed_count > 0 || any_partial_removed {
+        AnchorState::PartialAnchorRemoved
+    } else if any_modified {
+        AnchorState::CodeModifiedSinceSaved
+    } else if any_ambiguous {
+        AnchorState::AmbiguousTarget
+    } else if any_unavailable {
+        AnchorState::VerificationUnavailable
+    } else {
+        AnchorState::AnchorUnchanged
+    };
+    Ok((state, anchor_tag_for_state(state)))
+}
+
 fn evaluate_recall_candidates_on_conn(
     conn: &Connection,
     store_ctx: &StoreContext,
@@ -605,6 +899,27 @@ fn evaluate_recall_candidates_on_conn(
     resolver: &dyn AnchorResolver,
     now: f64,
     enforce_l4_decay_prune: bool,
+) -> Result<Vec<RecalledShard>, MemoryError> {
+    let mut counters = VerificationWorkCounters::default();
+    evaluate_recall_candidates_on_conn_with_stats(
+        conn,
+        store_ctx,
+        query,
+        resolver,
+        now,
+        enforce_l4_decay_prune,
+        &mut counters,
+    )
+}
+
+fn evaluate_recall_candidates_on_conn_with_stats(
+    conn: &Connection,
+    store_ctx: &StoreContext,
+    query: &RecallQuery,
+    resolver: &dyn AnchorResolver,
+    now: f64,
+    enforce_l4_decay_prune: bool,
+    counters: &mut VerificationWorkCounters,
 ) -> Result<Vec<RecalledShard>, MemoryError> {
     let mut candidate_files: HashSet<String> = query.primary_files.keys().cloned().collect();
     candidate_files.extend(query.neighbor_files.iter().cloned());
@@ -618,7 +933,34 @@ fn evaluate_recall_candidates_on_conn(
     if shards.is_empty() {
         return Ok(Vec::new());
     }
+    let limits = VerificationBudgetLimits::default();
+    match evaluate_loaded_shards_with_budget(
+        shards,
+        store_ctx,
+        query,
+        resolver,
+        now,
+        enforce_l4_decay_prune,
+        &limits,
+        counters,
+    ) {
+        Ok(res) => Ok(res),
+        Err(RecallEvalError::Memory(e)) => Err(e),
+        Err(RecallEvalError::BudgetExceeded(_)) => unreachable!("unbounded recall has no limits"),
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_loaded_shards_with_budget(
+    shards: Vec<MemoryShard>,
+    store_ctx: &StoreContext,
+    query: &RecallQuery,
+    resolver: &dyn AnchorResolver,
+    now: f64,
+    enforce_l4_decay_prune: bool,
+    limits: &VerificationBudgetLimits,
+    counters: &mut VerificationWorkCounters,
+) -> Result<Vec<RecalledShard>, RecallEvalError> {
     struct Cand {
         shard: MemoryShard,
         anchor_state: AnchorState,
@@ -630,7 +972,7 @@ fn evaluate_recall_candidates_on_conn(
 
     let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
     let mut child_repos_cache: Option<Vec<PathBuf>> = None;
-    let mut ancestry_cache: HashMap<String, AncestryStatus> = HashMap::new();
+    let mut ancestry_cache: HashMap<(String, String), AncestryStatus> = HashMap::new();
     let mut cands = Vec::new();
     for s in shards {
         if s.status != ShardStatus::Active {
@@ -670,23 +1012,43 @@ fn evaluate_recall_candidates_on_conn(
             continue;
         }
 
-        let (anchor_state, anchor_tag) = verify_shard_against_disk_with_resolver_cached(
+        counters.shards_evaluated += 1;
+        let (anchor_state, anchor_tag) = verify_shard_against_disk_bounded(
             &s,
             &store_ctx.effective_code_root,
             resolver,
             &mut file_cache,
             &mut child_repos_cache,
-        );
+            limits,
+            counters,
+        )
+        .map_err(RecallEvalError::BudgetExceeded)?;
         if anchor_state == AnchorState::TargetRemoved {
             continue;
         }
 
-        let (app_enum, _) = evaluate_shard_applicability_cached(
-            &s,
-            anchor_state,
-            &store_ctx.effective_code_root,
-            &mut ancestry_cache,
-        );
+        let app_enum = if s.scope == ShardScope::Repository {
+            evaluate_shard_applicability(ShardScope::Repository, anchor_state, None)
+        } else {
+            let ancestry = match s
+                .source_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|sh| !sh.is_empty())
+            {
+                None => AncestryStatus::Unknown,
+                Some(sha) => check_git_ancestry_budgeted(
+                    &store_ctx.effective_code_root,
+                    sha,
+                    "HEAD",
+                    &mut ancestry_cache,
+                    limits,
+                    counters,
+                )
+                .map_err(RecallEvalError::BudgetExceeded)?,
+            };
+            evaluate_shard_applicability(ShardScope::RevisionBound, anchor_state, Some(ancestry))
+        };
         if app_enum == ShardApplicability::NotApplicable {
             continue;
         }
@@ -777,9 +1139,16 @@ fn evaluate_recall_candidates_on_conn(
                         cands[idx].shard.source_commit.as_deref(),
                         cands[t_idx].shard.source_commit.as_deref(),
                     ) {
-                        if check_git_ancestry(&store_ctx.effective_code_root, t_sha, c_sha)
-                            == AncestryStatus::Ancestor
-                        {
+                        let st = check_git_ancestry_budgeted(
+                            &store_ctx.effective_code_root,
+                            t_sha,
+                            c_sha,
+                            &mut ancestry_cache,
+                            limits,
+                            counters,
+                        )
+                        .map_err(RecallEvalError::BudgetExceeded)?;
+                        if st == AncestryStatus::Ancestor {
                             can_suppress = true;
                         }
                     }
@@ -1180,7 +1549,337 @@ impl Drop for QueuedReadTxGuard<'_> {
     }
 }
 
-/// Revalidate a queued automatic Memory delivery item at the actual emission boundary (`MEMORY-04B-R1`).
+/// Narrow proportional work budget for queued hook Memory revalidation (`MEMORY-04C`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedRevalidationBudget {
+    pub max_queued_refs: usize,
+    pub max_stores: usize,
+    pub max_peer_scan_rows: usize,
+    pub max_verified_shards: usize,
+    pub max_anchor_files_read: usize,
+    pub max_single_anchor_file_bytes: usize,
+    pub max_aggregate_anchor_bytes: usize,
+    pub max_git_ancestry_checks: usize,
+    pub max_resolver_calls: usize,
+    pub sqlite_query_work_timeout_ms: u64,
+}
+
+impl Default for QueuedRevalidationBudget {
+    fn default() -> Self {
+        Self {
+            max_queued_refs: 16,
+            max_stores: 5,
+            max_peer_scan_rows: 128,
+            max_verified_shards: 24,
+            max_anchor_files_read: 16,
+            max_single_anchor_file_bytes: 262_144,
+            max_aggregate_anchor_bytes: 1_048_576,
+            max_git_ancestry_checks: 16,
+            max_resolver_calls: 32,
+            sqlite_query_work_timeout_ms: 250,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedRevalidationStats {
+    pub stores_checked: usize,
+    pub child_repo_scans: usize,
+    pub queued_refs_checked: usize,
+    pub peer_rows_scanned: usize,
+    pub verified_shards: usize,
+    pub anchor_files_read: usize,
+    pub aggregate_anchor_bytes: usize,
+    pub git_ancestry_checks: usize,
+    pub resolver_calls: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedRevalidationReport {
+    pub outcome: QueuedMemoryRevalidation,
+    pub stats: QueuedRevalidationStats,
+    pub budget_exceeded: Option<&'static str>,
+}
+
+fn collect_bounded_peer_candidate_ids(
+    conn: &Connection,
+    store_key: &str,
+    queued_shards: &[MemoryShard],
+    include_preferences: bool,
+    max_peer_scan_rows: usize,
+) -> Result<(HashSet<String>, HashSet<String>), &'static str> {
+    let queued_ids: HashSet<String> = queued_shards.iter().map(|s| s.id.clone()).collect();
+    let mut explicit_link_ids: HashSet<String> = HashSet::new();
+    let mut peer_ids: HashSet<String> = HashSet::new();
+
+    let mut anchor_files: BTreeSet<String> = BTreeSet::new();
+    let mut any_pref = include_preferences;
+    for q in queued_shards {
+        if q.kind == ShardKind::OwnerPreference {
+            any_pref = true;
+        }
+        for cid in &q.conflicts_with {
+            if !queued_ids.contains(cid) {
+                explicit_link_ids.insert(cid.clone());
+            }
+        }
+        for tid in &q.supersedes_candidates {
+            if !queued_ids.contains(tid) {
+                explicit_link_ids.insert(tid.clone());
+            }
+        }
+        for a in &q.anchors {
+            if !a.file_path.is_empty() {
+                anchor_files.insert(a.file_path.clone());
+            }
+        }
+    }
+
+    // 1. Explicit active 1-hop conflicts_with / supersedes_candidate links touching any queued shard.
+    let q_vec: Vec<String> = queued_ids.iter().cloned().collect();
+    let link_cap = max_peer_scan_rows.saturating_add(queued_ids.len()).saturating_add(1);
+    for chunk in q_vec.chunks(200) {
+        let placeholders = (0..chunk.len())
+            .map(|i| format!("?{}", i + 2))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let limit_param = format!("?{}", chunk.len() + 2);
+        let sql_dst = format!(
+            "SELECT ml.dst_shard_id
+             FROM memory_links ml
+             JOIN memory_shards ms ON ms.id = ml.dst_shard_id
+             WHERE ms.store_key = ?1 AND ms.status = 'active'
+               AND ml.link_type IN ('conflicts_with', 'supersedes_candidate')
+               AND ml.src_shard_id IN ({placeholders})
+             LIMIT {limit_param}"
+        );
+        let mut stmt = conn.prepare(&sql_dst).map_err(|_| "sqlite_error")?;
+        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+        bind_vals.push(rusqlite::types::Value::Text(store_key.to_string()));
+        for id in chunk {
+            bind_vals.push(rusqlite::types::Value::Text(id.clone()));
+        }
+        bind_vals.push(rusqlite::types::Value::Integer(link_cap as i64));
+        let rows = stmt
+            .query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))
+            .map_err(|_| "sqlite_error")?;
+        for r in rows {
+            let pid = r.map_err(|_| "sqlite_error")?;
+            if !queued_ids.contains(&pid) {
+                explicit_link_ids.insert(pid.clone());
+                peer_ids.insert(pid);
+                if peer_ids.len() > max_peer_scan_rows {
+                    return Err("max_peer_scan_rows");
+                }
+            }
+        }
+
+        let sql_src = format!(
+            "SELECT ml.src_shard_id
+             FROM memory_links ml
+             JOIN memory_shards ms ON ms.id = ml.src_shard_id
+             WHERE ms.store_key = ?1 AND ms.status = 'active'
+               AND ml.link_type IN ('conflicts_with', 'supersedes_candidate')
+               AND ml.dst_shard_id IN ({placeholders})
+             LIMIT {limit_param}"
+        );
+        let mut stmt2 = conn.prepare(&sql_src).map_err(|_| "sqlite_error")?;
+        let rows2 = stmt2
+            .query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))
+            .map_err(|_| "sqlite_error")?;
+        for r in rows2 {
+            let pid = r.map_err(|_| "sqlite_error")?;
+            if !queued_ids.contains(&pid) {
+                explicit_link_ids.insert(pid.clone());
+                peer_ids.insert(pid);
+                if peer_ids.len() > max_peer_scan_rows {
+                    return Err("max_peer_scan_rows");
+                }
+            }
+        }
+    }
+
+    // 2. Incoming active supersedes_candidate links targeting explicit partners so partner
+    // supersession remains observable.
+    if !explicit_link_ids.is_empty() {
+        let p_vec: Vec<String> = explicit_link_ids.iter().cloned().collect();
+        for chunk in p_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_param = format!("?{}", chunk.len() + 2);
+            let sql_in = format!(
+                "SELECT ml.src_shard_id
+                 FROM memory_links ml
+                 JOIN memory_shards ms ON ms.id = ml.src_shard_id
+                 WHERE ms.store_key = ?1 AND ms.status = 'active'
+                   AND ml.link_type = 'supersedes_candidate'
+                   AND ml.dst_shard_id IN ({placeholders})
+                 LIMIT {limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql_in).map_err(|_| "sqlite_error")?;
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            bind_vals.push(rusqlite::types::Value::Text(store_key.to_string()));
+            for id in chunk {
+                bind_vals.push(rusqlite::types::Value::Text(id.clone()));
+            }
+            bind_vals.push(rusqlite::types::Value::Integer(link_cap as i64));
+            let rows = stmt
+                .query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))
+                .map_err(|_| "sqlite_error")?;
+            for r in rows {
+                let pid = r.map_err(|_| "sqlite_error")?;
+                if !queued_ids.contains(&pid) {
+                    explicit_link_ids.insert(pid.clone());
+                    peer_ids.insert(pid);
+                    if peer_ids.len() > max_peer_scan_rows {
+                        return Err("max_peer_scan_rows");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Same-anchor active peers bounded by max_peer_scan_rows + queued_ids + 1 so silent truncation is impossible.
+    if !anchor_files.is_empty() {
+        let files_vec: Vec<String> = anchor_files.into_iter().collect();
+        for chunk in files_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let limit_param = format!("?{}", chunk.len() + 2);
+            let sql = format!(
+                "SELECT DISTINCT s.id
+                 FROM memory_shards s
+                 JOIN memory_anchors a ON a.shard_id = s.id
+                 WHERE s.store_key = ?1 AND s.status = 'active' AND a.file_path IN ({placeholders})
+                 LIMIT {limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql).map_err(|_| "sqlite_error")?;
+            let mut bind_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            bind_vals.push(rusqlite::types::Value::Text(store_key.to_string()));
+            for fp in chunk {
+                bind_vals.push(rusqlite::types::Value::Text(fp.clone()));
+            }
+            bind_vals.push(rusqlite::types::Value::Integer(link_cap as i64));
+            let rows = stmt
+                .query_map(params_from_iter(bind_vals.iter()), |r| r.get::<_, String>(0))
+                .map_err(|_| "sqlite_error")?;
+            for r in rows {
+                let pid = r.map_err(|_| "sqlite_error")?;
+                if !queued_ids.contains(&pid) {
+                    peer_ids.insert(pid);
+                    if peer_ids.len() > max_peer_scan_rows {
+                        return Err("max_peer_scan_rows");
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Same-store OWNER_PREFERENCE peers when preference conflict/supersession applies.
+    if any_pref {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id FROM memory_shards
+                 WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'
+                 LIMIT ?2",
+            )
+            .map_err(|_| "sqlite_error")?;
+        let rows = stmt
+            .query_map(params![store_key, link_cap as i64], |r| r.get::<_, String>(0))
+            .map_err(|_| "sqlite_error")?;
+        for r in rows {
+            let pid = r.map_err(|_| "sqlite_error")?;
+            if !queued_ids.contains(&pid) {
+                peer_ids.insert(pid);
+                if peer_ids.len() > max_peer_scan_rows {
+                    return Err("max_peer_scan_rows");
+                }
+            }
+        }
+    }
+
+    Ok((peer_ids, explicit_link_ids))
+}
+
+fn filter_relevant_peers_for_queued(
+    queued_shards: &[MemoryShard],
+    peers: Vec<MemoryShard>,
+    explicit_link_ids: &HashSet<String>,
+) -> Vec<MemoryShard> {
+    if peers.is_empty() {
+        return Vec::new();
+    }
+    let queued_ids: HashSet<&str> = queued_shards.iter().map(|q| q.id.as_str()).collect();
+    let queued_displays: HashMap<String, Vec<(&str, Option<&str>)>> = {
+        let mut map: HashMap<String, Vec<(&str, Option<&str>)>> = HashMap::new();
+        for q in queued_shards {
+            let disp = format_anchor_display(q);
+            if disp != "repo-wide" {
+                map.entry(disp)
+                    .or_default()
+                    .push((q.statement.as_str(), q.recorded_branch.as_deref()));
+            }
+        }
+        map
+    };
+
+    let mut relevant_ids: HashSet<String> = HashSet::new();
+    for p in &peers {
+        let mut keep = explicit_link_ids.contains(&p.id)
+            || p.supersedes_candidates
+                .iter()
+                .any(|tid| queued_ids.contains(tid.as_str()))
+            || p.conflicts_with
+                .iter()
+                .any(|cid| queued_ids.contains(cid.as_str()));
+
+        if !keep {
+            for q in queued_shards {
+                if has_polarity_conflict(&p.statement, &q.statement) {
+                    keep = true;
+                    break;
+                }
+            }
+        }
+        if !keep && !queued_displays.is_empty() {
+            let disp = format_anchor_display(p);
+            if let Some(qlist) = queued_displays.get(&disp) {
+                if qlist.iter().any(|(q_stmt, q_br)| {
+                    *q_stmt != p.statement.as_str() && *q_br != p.recorded_branch.as_deref()
+                }) {
+                    keep = true;
+                }
+            }
+        }
+        if keep {
+            relevant_ids.insert(p.id.clone());
+        }
+    }
+
+    // Preserve incoming supersedes_candidates onto any relevant peer (1 extra in-memory pass).
+    if !relevant_ids.is_empty() {
+        for p in &peers {
+            if !relevant_ids.contains(&p.id)
+                && p.supersedes_candidates
+                    .iter()
+                    .any(|tid| relevant_ids.contains(tid))
+            {
+                relevant_ids.insert(p.id.clone());
+            }
+        }
+    }
+
+    peers
+        .into_iter()
+        .filter(|p| relevant_ids.contains(&p.id))
+        .collect()
+}
+
+/// Revalidate a queued automatic Memory delivery item at the actual emission boundary (`MEMORY-04B-R1` / `MEMORY-04C`).
 /// Verifies strictly read-only that every referenced shard remains active, current under disk/git checks,
 /// materially identical (`dsig-v1:` `state_sig` match), non-decayed, and not already identically delivered
 /// in the current `(scope, live_epoch)`.
@@ -1196,33 +1895,84 @@ pub fn revalidate_queued_memory_delivery(
     live_epoch: Option<i64>,
     resolver: &dyn AnchorResolver,
 ) -> QueuedMemoryRevalidation {
+    revalidate_queued_memory_delivery_with_budget(
+        storage,
+        cache_db,
+        repo_root,
+        delivered_shards,
+        include_preferences,
+        platform,
+        session_id,
+        live_epoch,
+        resolver,
+        &QueuedRevalidationBudget::default(),
+    )
+    .outcome
+}
+
+/// Bounded targeted queued Memory revalidation returning outcome plus measured work diagnostics (`MEMORY-04C`).
+/// Never treats incomplete/over-budget checks as proof of continued eligibility (`OmitUnavailable`).
+#[allow(clippy::too_many_arguments)]
+pub fn revalidate_queued_memory_delivery_with_budget(
+    storage: &StorageManager,
+    cache_db: &CacheDb,
+    repo_root: &Path,
+    delivered_shards: &[DeliveredShardRef],
+    include_preferences: bool,
+    platform: Platform,
+    session_id: Option<&str>,
+    live_epoch: Option<i64>,
+    resolver: &dyn AnchorResolver,
+    budget: &QueuedRevalidationBudget,
+) -> QueuedRevalidationReport {
+    let mut stats = QueuedRevalidationStats::default();
     if delivered_shards.is_empty() {
-        return QueuedMemoryRevalidation::OmitIneligible;
+        return QueuedRevalidationReport {
+            outcome: QueuedMemoryRevalidation::OmitIneligible,
+            stats,
+            budget_exceeded: None,
+        };
+    }
+    if delivered_shards.len() > budget.max_queued_refs {
+        return QueuedRevalidationReport {
+            outcome: QueuedMemoryRevalidation::OmitUnavailable,
+            stats,
+            budget_exceeded: Some("max_queued_refs"),
+        };
     }
 
     let ro_sdb = match StateDb::open_coordinated_wal_reader(
         &storage.paths.state_db_file,
         LockWaitBudget::DEFAULT_SILENT_HOOK,
     ) {
-        ReadOnlyStateOpen::Absent => return QueuedMemoryRevalidation::OmitIneligible,
-        ReadOnlyStateOpen::Unavailable { .. } => return QueuedMemoryRevalidation::OmitUnavailable,
+        ReadOnlyStateOpen::Absent => {
+            return QueuedRevalidationReport {
+                outcome: QueuedMemoryRevalidation::OmitIneligible,
+                stats,
+                budget_exceeded: None,
+            };
+        }
+        ReadOnlyStateOpen::Unavailable { .. } => {
+            return QueuedRevalidationReport {
+                outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                stats,
+                budget_exceeded: Some("state_db_unavailable"),
+            };
+        }
         ReadOnlyStateOpen::Opened(db) => db,
     };
-    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(
+        budget.sqlite_query_work_timeout_ms.max(1),
+    ));
     let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
-        return QueuedMemoryRevalidation::OmitUnavailable;
+        return QueuedRevalidationReport {
+            outcome: QueuedMemoryRevalidation::OmitUnavailable,
+            stats,
+            budget_exceeded: Some("sqlite_read_tx"),
+        };
     };
 
     let primary_ctx = resolve_store_context(repo_root);
-    let mut ctx_by_store: HashMap<String, StoreContext> = HashMap::new();
-    ctx_by_store.insert(primary_ctx.store_key.clone(), primary_ctx.clone());
-    if !repo_root.join(".git").exists() {
-        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
-            let ctx = resolve_store_context(&cr);
-            ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
-        }
-    }
-
     let mut grouped: HashMap<String, Vec<&DeliveredShardRef>> = HashMap::new();
     for dref in delivered_shards {
         let skey = if dref.store_key.is_empty() {
@@ -1232,73 +1982,201 @@ pub fn revalidate_queued_memory_delivery(
         };
         grouped.entry(skey).or_default().push(dref);
     }
+    if grouped.len() > budget.max_stores {
+        return QueuedRevalidationReport {
+            outcome: QueuedMemoryRevalidation::OmitUnavailable,
+            stats,
+            budget_exceeded: Some("max_stores"),
+        };
+    }
 
+    let mut ctx_by_store: HashMap<String, StoreContext> = HashMap::new();
+    ctx_by_store.insert(primary_ctx.store_key.clone(), primary_ctx.clone());
+    let needs_child_scan = !repo_root.join(".git").exists()
+        && grouped.keys().any(|k| k != &primary_ctx.store_key);
+    if needs_child_scan {
+        stats.child_repo_scans += 1;
+        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
+            let ctx = resolve_store_context(&cr);
+            ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
+        }
+    }
+
+    let limits = VerificationBudgetLimits {
+        max_anchor_files_read: Some(budget.max_anchor_files_read),
+        max_single_anchor_file_bytes: Some(budget.max_single_anchor_file_bytes),
+        max_aggregate_anchor_bytes: Some(budget.max_aggregate_anchor_bytes),
+        max_git_ancestry_checks: Some(budget.max_git_ancestry_checks),
+        max_resolver_calls: Some(budget.max_resolver_calls),
+    };
+    let mut eval_counters = VerificationWorkCounters::default();
     let now = now_unix_secs();
+
     for (skey, refs) in &grouped {
         let Some(store_ctx) = ctx_by_store.get(skey) else {
-            return QueuedMemoryRevalidation::OmitUnavailable;
+            return QueuedRevalidationReport {
+                outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                stats,
+                budget_exceeded: Some("store_context_missing"),
+            };
+        };
+        stats.stores_checked += 1;
+        stats.queued_refs_checked += refs.len();
+
+        let queued_id_list: Vec<String> = refs
+            .iter()
+            .map(|r| r.id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let Ok(queued_shards) = load_shards_by_ids(ro_sdb.conn(), skey, &queued_id_list) else {
+            return QueuedRevalidationReport {
+                outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                stats,
+                budget_exceeded: Some("sqlite_query_work"),
+            };
         };
 
+        let queued_by_id: HashMap<&str, &MemoryShard> = queued_shards
+            .iter()
+            .map(|s| (s.id.as_str(), s))
+            .collect();
         let mut primary_files: HashMap<String, HashSet<String>> = HashMap::new();
         let mut any_pref = include_preferences;
         for dref in refs {
-            let row: Result<Option<(String, String)>, _> = ro_sdb
-                .conn()
-                .query_row(
-                    "SELECT kind, status FROM memory_shards WHERE id = ?1 AND store_key = ?2",
-                    params![&dref.id, skey],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional();
-            let Ok(opt_row) = row else {
-                return QueuedMemoryRevalidation::OmitUnavailable;
+            let Some(&q) = queued_by_id.get(dref.id.as_str()) else {
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitIneligible,
+                    stats,
+                    budget_exceeded: None,
+                };
             };
-            let Some((kind_s, status_s)) = opt_row else {
-                return QueuedMemoryRevalidation::OmitIneligible;
-            };
-            if status_s != "active" {
-                return QueuedMemoryRevalidation::OmitIneligible;
+            if q.status != ShardStatus::Active {
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitIneligible,
+                    stats,
+                    budget_exceeded: None,
+                };
             }
-            if kind_s == "OWNER_PREFERENCE" {
+            if q.kind == ShardKind::OwnerPreference {
                 any_pref = true;
             }
-            let Ok(mut astmt) = ro_sdb
-                .conn()
-                .prepare("SELECT file_path FROM memory_anchors WHERE shard_id = ?1")
-            else {
-                return QueuedMemoryRevalidation::OmitUnavailable;
-            };
-            let Ok(apaths) = astmt.query_map(params![&dref.id], |r| r.get::<_, String>(0)) else {
-                return QueuedMemoryRevalidation::OmitUnavailable;
-            };
-            for ap in apaths {
-                let Ok(fp) = ap else {
-                    return QueuedMemoryRevalidation::OmitUnavailable;
-                };
-                primary_files.entry(fp).or_default();
+            for a in &q.anchors {
+                primary_files.entry(a.file_path.clone()).or_default();
             }
         }
+
+        let rem_peer_rows = budget.max_peer_scan_rows.saturating_sub(stats.peer_rows_scanned);
+        let (peer_ids, explicit_link_ids) = match collect_bounded_peer_candidate_ids(
+            ro_sdb.conn(),
+            skey,
+            &queued_shards,
+            any_pref,
+            rem_peer_rows,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                    stats,
+                    budget_exceeded: Some(reason),
+                };
+            }
+        };
+
+        stats.peer_rows_scanned += peer_ids.len();
+        let peers_loaded = if peer_ids.is_empty() {
+            Vec::new()
+        } else {
+            let p_vec: Vec<String> = peer_ids.into_iter().collect();
+            let Ok(p) = load_shards_by_ids(ro_sdb.conn(), skey, &p_vec) else {
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                    stats,
+                    budget_exceeded: Some("sqlite_query_work"),
+                };
+            };
+            p
+        };
+
+        let relevant_peers =
+            filter_relevant_peers_for_queued(&queued_shards, peers_loaded, &explicit_link_ids);
+        let mut verify_shards = queued_shards;
+        verify_shards.extend(relevant_peers);
+
+        if stats.verified_shards.saturating_add(verify_shards.len()) > budget.max_verified_shards {
+            return QueuedRevalidationReport {
+                outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                stats,
+                budget_exceeded: Some("max_verified_shards"),
+            };
+        }
+        stats.verified_shards += verify_shards.len();
 
         let query = RecallQuery {
             repo_root: store_ctx.effective_code_root.clone(),
             primary_files,
             include_preferences: any_pref,
-            limit: usize::MAX,
+            limit: verify_shards.len().max(1),
             ..Default::default()
         };
-        let Ok(live_items) =
-            evaluate_recall_candidates_on_conn(ro_sdb.conn(), store_ctx, &query, resolver, now, true)
-        else {
-            return QueuedMemoryRevalidation::OmitUnavailable;
+
+        let live_items = match evaluate_loaded_shards_with_budget(
+            verify_shards,
+            store_ctx,
+            &query,
+            resolver,
+            now,
+            true,
+            &limits,
+            &mut eval_counters,
+        ) {
+            Ok(items) => items,
+            Err(RecallEvalError::BudgetExceeded(reason)) => {
+                stats.anchor_files_read = eval_counters.anchor_files_read;
+                stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
+                stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+                stats.resolver_calls = eval_counters.resolver_calls;
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                    stats,
+                    budget_exceeded: Some(reason),
+                };
+            }
+            Err(RecallEvalError::Memory(_)) => {
+                stats.anchor_files_read = eval_counters.anchor_files_read;
+                stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
+                stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+                stats.resolver_calls = eval_counters.resolver_calls;
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitUnavailable,
+                    stats,
+                    budget_exceeded: Some("memory_eval_error"),
+                };
+            }
         };
+
+        stats.anchor_files_read = eval_counters.anchor_files_read;
+        stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
+        stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+        stats.resolver_calls = eval_counters.resolver_calls;
+
         let live_by_id: HashMap<&str, &RecalledShard> =
             live_items.iter().map(|s| (s.id.as_str(), s)).collect();
         for dref in refs {
             let Some(live) = live_by_id.get(dref.id.as_str()) else {
-                return QueuedMemoryRevalidation::OmitIneligible;
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitIneligible,
+                    stats,
+                    budget_exceeded: None,
+                };
             };
             if live.state_sig != dref.state_sig {
-                return QueuedMemoryRevalidation::OmitIneligible;
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitIneligible,
+                    stats,
+                    budget_exceeded: None,
+                };
             }
         }
     }
@@ -1346,12 +2224,20 @@ pub fn revalidate_queued_memory_delivery(
                 }
             }
             if all_seen {
-                return QueuedMemoryRevalidation::OmitAlreadyDelivered;
+                return QueuedRevalidationReport {
+                    outcome: QueuedMemoryRevalidation::OmitAlreadyDelivered,
+                    stats,
+                    budget_exceeded: None,
+                };
             }
         }
     }
 
-    QueuedMemoryRevalidation::StillEligible
+    QueuedRevalidationReport {
+        outcome: QueuedMemoryRevalidation::StillEligible,
+        stats,
+        budget_exceeded: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1525,6 +2411,247 @@ pub fn prepare_hook_session_recall(
     )
 }
 
+fn cap_recalled_with_conflict_partners(
+    ordered: &[RecalledShard],
+    by_id: &HashMap<String, RecalledShard>,
+    max_shards: usize,
+) -> Vec<RecalledShard> {
+    let mut short = Vec::new();
+    let mut short_ids = HashSet::new();
+    for item in ordered {
+        if short.len() >= max_shards {
+            break;
+        }
+        if !short_ids.insert(item.id.clone()) {
+            continue;
+        }
+        short.push(item.clone());
+        for pid in &item.conflict_partners {
+            if let Some(partner) = by_id.get(pid) {
+                if short_ids.insert(pid.clone()) {
+                    short.push(partner.clone());
+                }
+            }
+        }
+    }
+    short
+}
+
+fn collect_atomic_conflict_units(unseen: &[RecalledShard]) -> Vec<Vec<usize>> {
+    let idx_by_id: HashMap<&str, usize> = unseen
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); unseen.len()];
+    for (i, s) in unseen.iter().enumerate() {
+        for pid in &s.conflict_partners {
+            if let Some(&j) = idx_by_id.get(pid.as_str()) {
+                if i != j {
+                    adj[i].insert(j);
+                    adj[j].insert(i);
+                }
+            }
+        }
+    }
+    let mut visited = vec![false; unseen.len()];
+    let mut units = Vec::new();
+    for start in 0..unseen.len() {
+        if visited[start] {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        visited[start] = true;
+        q.push_back(start);
+        while let Some(cur) = q.pop_front() {
+            comp.push(cur);
+            for &nxt in &adj[cur] {
+                if !visited[nxt] {
+                    visited[nxt] = true;
+                    q.push_back(nxt);
+                }
+            }
+        }
+        comp.sort_unstable();
+        units.push(comp);
+    }
+    units
+}
+
+fn select_atomic_units_within_byte_budget<F>(
+    unseen: &[RecalledShard],
+    max_banner_bytes: usize,
+    render_fn: F,
+) -> (Vec<usize>, String, usize)
+where
+    F: Fn(&[&RecalledShard]) -> String,
+{
+    let units = collect_atomic_conflict_units(unseen);
+    let mut chosen_indices: Vec<usize> = Vec::new();
+    let mut current_banner = String::new();
+    let mut budget_omitted_count = 0usize;
+
+    for unit in units {
+        let mut trial_indices = chosen_indices.clone();
+        trial_indices.extend_from_slice(&unit);
+        trial_indices.sort_unstable();
+        let trial_refs: Vec<&RecalledShard> = trial_indices.iter().map(|&i| &unseen[i]).collect();
+        let trial_banner = render_fn(&trial_refs);
+        if trial_banner.len() <= max_banner_bytes {
+            chosen_indices = trial_indices;
+            current_banner = trial_banner;
+        } else {
+            budget_omitted_count += unit.len();
+        }
+    }
+
+    (chosen_indices, current_banner, budget_omitted_count)
+}
+
+fn render_session_pref_banner(chosen: &[&RecalledShard]) -> String {
+    if chosen.is_empty() {
+        return String::new();
+    }
+    let all_owner = chosen
+        .iter()
+        .all(|s| s.verified_l5_authority && s.trust == TrustTier::OwnerConfirmed && !s.conflict);
+    let header = if all_owner {
+        "[Memory Sidecar — Active Owner Preferences]"
+    } else {
+        "[Memory Sidecar — Recorded Preferences (check trust & conflict labels; tentative items are unverified)]"
+    };
+    let mut lines = vec![header.to_string()];
+    for s in chosen {
+        lines.push(format!("- {}: {}", s.verification_tag, s.statement));
+    }
+    lines.join("\n")
+}
+
+fn render_file_recall_banner(chosen: &[&RecalledShard]) -> String {
+    if chosen.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec!["[Memory Recall — Known Invariants & Dead-Ends for Accessed File(s)]".to_string()];
+    for h in chosen {
+        lines.push(format!(
+            "- `{}` {} (`{}`): {}",
+            h.kind.as_str(),
+            h.verification_tag,
+            h.anchor_display,
+            h.statement
+        ));
+    }
+    lines.join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_hook_recall_result(
+    storage: &StorageManager,
+    repo_root: &Path,
+    cache_db: Option<&CacheDb>,
+    scope_platform: Platform,
+    scope_sid: Option<&str>,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    epoch: Option<i64>,
+    channel: &str,
+    mark_seen: bool,
+    candidate_count: usize,
+    short: Vec<RecalledShard>,
+    max_banner_bytes: usize,
+    work_stats: HookRecallWorkStats,
+    render_fn: fn(&[&RecalledShard]) -> String,
+) -> HookRecallResult {
+    let selected_count = short.len();
+    let mut visible_ids = HashSet::new();
+    if let Some(cdb) = cache_db {
+        let mut by_store: HashMap<String, Vec<RecalledShard>> = HashMap::new();
+        for h in &short {
+            by_store.entry(h.store_key.clone()).or_default().push(h.clone());
+        }
+        for (skey, grp) in by_store {
+            visible_ids.extend(filter_unseen_items(
+                cdb,
+                scope_platform,
+                &skey,
+                scope_sid,
+                &grp,
+                channel,
+                false,
+                epoch,
+            ));
+        }
+    } else {
+        visible_ids.extend(short.iter().map(|h| h.id.clone()));
+    }
+
+    let unseen: Vec<RecalledShard> = short
+        .into_iter()
+        .filter(|h| visible_ids.contains(&h.id))
+        .collect();
+    let suppressed_count = selected_count.saturating_sub(unseen.len());
+    if unseen.is_empty() {
+        return HookRecallResult {
+            suppressed_count,
+            candidate_count,
+            selected_count,
+            ..HookRecallResult::empty(epoch, max_banner_bytes, work_stats)
+        };
+    }
+
+    let (chosen_indices, banner, budget_omitted_count) =
+        select_atomic_units_within_byte_budget(&unseen, max_banner_bytes, render_fn);
+
+    let delivered: Vec<DeliveredShardRef> = chosen_indices
+        .iter()
+        .map(|&i| {
+            let s = &unseen[i];
+            DeliveredShardRef {
+                id: s.id.clone(),
+                store_key: s.store_key.clone(),
+                state_sig: s.state_sig.clone(),
+                conflict_partners: s.conflict_partners.clone(),
+            }
+        })
+        .collect();
+
+    if mark_seen && !delivered.is_empty() {
+        let _ = mark_shards_delivered(
+            storage,
+            repo_root,
+            &delivered,
+            session_id,
+            platform,
+            channel,
+            epoch,
+        );
+    }
+
+    let rendered_utf8_bytes = banner.len();
+    let rendered_chars = banner.chars().count();
+    let estimated_tokens = if banner.is_empty() {
+        0
+    } else {
+        estimate_tokens(&banner)
+    };
+
+    HookRecallResult {
+        banner,
+        delivered_shards: delivered,
+        compact_epoch: epoch,
+        suppressed_count,
+        candidate_count,
+        selected_count,
+        budget_omitted_count,
+        rendered_utf8_bytes,
+        rendered_chars,
+        estimated_tokens,
+        budget_limit_bytes: max_banner_bytes,
+        work_stats,
+    }
+}
+
 pub fn prepare_hook_session_recall_with_resolver(
     storage: &StorageManager,
     repo_root: &Path,
@@ -1532,6 +2659,26 @@ pub fn prepare_hook_session_recall_with_resolver(
     platform: Option<&str>,
     mark_seen: bool,
     resolver: &dyn AnchorResolver,
+) -> HookRecallResult {
+    prepare_hook_session_recall_with_budget(
+        storage,
+        repo_root,
+        session_id,
+        platform,
+        mark_seen,
+        resolver,
+        MAX_HOOK_SESSION_BANNER_BYTES,
+    )
+}
+
+pub fn prepare_hook_session_recall_with_budget(
+    storage: &StorageManager,
+    repo_root: &Path,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+    max_banner_bytes: usize,
 ) -> HookRecallResult {
     let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
     let scope_platform = scope_ident
@@ -1544,114 +2691,139 @@ pub fn prepare_hook_session_recall_with_resolver(
         .as_ref()
         .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid));
 
+    let mut work_stats = HookRecallWorkStats::default();
+    let ro_sdb = match StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_SILENT_HOOK,
+    ) {
+        ReadOnlyStateOpen::Opened(db) => db,
+        ReadOnlyStateOpen::Absent | ReadOnlyStateOpen::Unavailable { .. } => {
+            return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+        }
+    };
+    work_stats.state_db_opened_ro = true;
+    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    };
+
+    // Gate 1 cheap index check: avoid child-repo discovery and candidate loading when zero active
+    // OWNER_PREFERENCE shards exist anywhere in state.sqlite.
+    let any_active_pref: bool = ro_sdb
+        .conn()
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE status = 'active' AND kind = 'OWNER_PREFERENCE')",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|v| v != 0)
+        .unwrap_or(false);
+    if !any_active_pref {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    }
+
     let mut stores_to_check = vec![repo_root.to_path_buf()];
     if !repo_root.join(".git").exists() {
+        work_stats.child_repo_scans += 1;
         for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(4) {
             stores_to_check.push(cr);
         }
     }
 
+    let now = now_unix_secs();
     let mut seen_store_keys = HashSet::new();
-    let mut seen_ids = HashSet::new();
-    let mut prefs = Vec::new();
+    let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
+    let mut eval_counters = VerificationWorkCounters::default();
 
     for cand_root in stores_to_check {
         let ctx = resolve_store_context(&cand_root);
         if !seen_store_keys.insert(ctx.store_key.clone()) {
             continue;
         }
+        work_stats.store_probes += 1;
+        let has_store_pref = ro_sdb
+            .conn()
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM memory_shards
+                    WHERE store_key = ?1 AND status = 'active' AND kind = 'OWNER_PREFERENCE'
+                 )",
+                params![&ctx.store_key],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(|v| v != 0)
+            .unwrap_or(false);
+        if !has_store_pref {
+            continue;
+        }
+
         let q = RecallQuery {
-            repo_root: ctx.effective_code_root,
+            repo_root: ctx.effective_code_root.clone(),
             include_preferences: true,
             limit: MAX_SESSION_PREF_SHARDS,
             ..Default::default()
         };
-        if let Ok(recalled) = recall_shards_with_resolver(storage, &q, resolver) {
+        if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
+            ro_sdb.conn(),
+            &ctx,
+            &q,
+            resolver,
+            now,
+            false,
+            &mut eval_counters,
+        ) {
             for item in recalled {
-                if item.kind == ShardKind::OwnerPreference && seen_ids.insert(item.id.clone()) {
-                    prefs.push(item);
+                if item.kind == ShardKind::OwnerPreference {
+                    let replace = hits_by_id
+                        .get(&item.id)
+                        .map(|prev| item.score > prev.score)
+                        .unwrap_or(true);
+                    if replace {
+                        hits_by_id.insert(item.id.clone(), item);
+                    }
                 }
             }
         }
     }
 
-    if prefs.is_empty() {
-        return HookRecallResult {
-            banner: String::new(),
-            delivered_shards: Vec::new(),
-            compact_epoch: epoch,
-            suppressed_count: 0,
-        };
+    work_stats.shards_evaluated = eval_counters.shards_evaluated;
+    work_stats.anchor_files_read = eval_counters.anchor_files_read;
+    work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+    work_stats.resolver_calls = eval_counters.resolver_calls;
+
+    if hits_by_id.is_empty() {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     }
 
-    prefs.sort_by(|a, b| {
+    let mut ordered: Vec<RecalledShard> = hits_by_id.values().cloned().collect();
+    ordered.sort_by(|a, b| {
         b.score
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.conflict.cmp(&a.conflict))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut by_store: HashMap<String, Vec<RecalledShard>> = HashMap::new();
-    for p in &prefs {
-        by_store.entry(p.store_key.clone()).or_default().push(p.clone());
-    }
+    let candidate_count = ordered.len();
+    let short = cap_recalled_with_conflict_partners(&ordered, &hits_by_id, MAX_SESSION_PREF_SHARDS);
 
-    let mut visible_ids = HashSet::new();
-    if let Some(ref cdb) = cache_db {
-        for (skey, grp) in by_store {
-            visible_ids.extend(filter_unseen_items(
-                cdb,
-                scope_platform,
-                &skey,
-                scope_sid,
-                &grp,
-                "hook_session",
-                mark_seen,
-                epoch,
-            ));
-        }
-    } else {
-        visible_ids.extend(prefs.iter().map(|p| p.id.clone()));
-    }
-
-    let chosen: Vec<&RecalledShard> = prefs.iter().filter(|s| visible_ids.contains(&s.id)).collect();
-    let suppressed_count = prefs.len().saturating_sub(chosen.len());
-    if chosen.is_empty() {
-        return HookRecallResult {
-            banner: String::new(),
-            delivered_shards: Vec::new(),
-            compact_epoch: epoch,
-            suppressed_count,
-        };
-    }
-
-    let all_owner = chosen
-        .iter()
-        .all(|s| s.verified_l5_authority && s.trust == TrustTier::OwnerConfirmed && !s.conflict);
-    let header = if all_owner {
-        "[Memory Sidecar — Active Owner Preferences]"
-    } else {
-        "[Memory Sidecar — Recorded Preferences (check trust & conflict labels; tentative items are unverified)]"
-    };
-    let mut lines = vec![header.to_string()];
-    for s in &chosen {
-        lines.push(format!("- {}: {}", s.verification_tag, s.statement));
-    }
-    let delivered = chosen
-        .iter()
-        .map(|s| DeliveredShardRef {
-            id: s.id.clone(),
-            store_key: s.store_key.clone(),
-            state_sig: s.state_sig.clone(),
-            conflict_partners: s.conflict_partners.clone(),
-        })
-        .collect();
-
-    HookRecallResult {
-        banner: lines.join("\n"),
-        delivered_shards: delivered,
-        compact_epoch: epoch,
-        suppressed_count,
-    }
+    finalize_hook_recall_result(
+        storage,
+        repo_root,
+        cache_db.as_ref(),
+        scope_platform,
+        scope_sid,
+        session_id,
+        platform,
+        epoch,
+        "hook_session",
+        mark_seen,
+        candidate_count,
+        short,
+        max_banner_bytes,
+        work_stats,
+        render_session_pref_banner,
+    )
 }
 
 pub fn prepare_hook_file_recall(
@@ -1677,6 +2849,29 @@ pub fn prepare_hook_file_recall_with_resolver(
     mark_seen: bool,
     resolver: &dyn AnchorResolver,
 ) -> HookRecallResult {
+    prepare_hook_file_recall_with_budget(
+        storage,
+        repo_root,
+        file_paths,
+        session_id,
+        platform,
+        mark_seen,
+        resolver,
+        MAX_HOOK_FILE_BANNER_BYTES,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_hook_file_recall_with_budget(
+    storage: &StorageManager,
+    repo_root: &Path,
+    file_paths: &[PathBuf],
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+    max_banner_bytes: usize,
+) -> HookRecallResult {
     let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
     let scope_platform = scope_ident
         .as_ref()
@@ -1688,32 +2883,96 @@ pub fn prepare_hook_file_recall_with_resolver(
         .as_ref()
         .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid));
 
-    let mut grouped: HashMap<String, (PathBuf, HashSet<String>)> = HashMap::new();
+    let mut work_stats = HookRecallWorkStats::default();
+    if file_paths.is_empty() {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    }
+
+    let ro_sdb = match StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_SILENT_HOOK,
+    ) {
+        ReadOnlyStateOpen::Opened(db) => db,
+        ReadOnlyStateOpen::Absent | ReadOnlyStateOpen::Unavailable { .. } => {
+            return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+        }
+    };
+    work_stats.state_db_opened_ro = true;
+    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    };
+
+    let mut grouped: HashMap<String, (StoreContext, HashSet<String>)> = HashMap::new();
     for fp in file_paths {
         let (eff_r, rel_f, abs_p) = normalize_anchor_file(repo_root, &fp.to_string_lossy());
         let ctx_path = if abs_p.exists() { &abs_p } else { &eff_r };
         let ctx = resolve_store_context(ctx_path);
         grouped
-            .entry(ctx.store_key)
-            .or_insert_with(|| (ctx.effective_code_root, HashSet::new()))
+            .entry(ctx.store_key.clone())
+            .or_insert_with(|| (ctx, HashSet::new()))
             .1
             .insert(rel_f);
     }
 
+    let now = now_unix_secs();
     let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
-    for (code_root, rel_set) in grouped.into_values() {
+    let mut eval_counters = VerificationWorkCounters::default();
+
+    for (store_ctx, rel_set) in grouped.into_values() {
+        work_stats.store_probes += 1;
+        let files_vec: Vec<String> = rel_set.iter().cloned().collect();
+        let mut any_match = false;
+        for chunk in files_vec.chunks(200) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT EXISTS(
+                    SELECT 1 FROM memory_shards s
+                    JOIN memory_anchors a ON a.shard_id = s.id
+                    WHERE s.store_key = ?1 AND s.status = 'active' AND a.file_path IN ({placeholders})
+                 )"
+            );
+            if let Ok(mut stmt) = ro_sdb.conn().prepare(&sql) {
+                let mut bind_vals: Vec<String> = Vec::with_capacity(chunk.len() + 1);
+                bind_vals.push(store_ctx.store_key.clone());
+                bind_vals.extend(chunk.iter().cloned());
+                if stmt
+                    .query_row(params_from_iter(bind_vals.iter()), |r| r.get::<_, i64>(0))
+                    .map(|v| v != 0)
+                    .unwrap_or(false)
+                {
+                    any_match = true;
+                    break;
+                }
+            }
+        }
+        if !any_match {
+            continue;
+        }
+
         let mut prim_map = HashMap::new();
         for rf in rel_set {
             prim_map.insert(rf, HashSet::new());
         }
         let q = RecallQuery {
-            repo_root: code_root,
+            repo_root: store_ctx.effective_code_root.clone(),
             primary_files: prim_map,
             include_preferences: false,
             limit: MAX_HOOK_FILE_SHARDS,
             ..Default::default()
         };
-        if let Ok(recalled) = recall_shards_with_resolver(storage, &q, resolver) {
+        if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
+            ro_sdb.conn(),
+            &store_ctx,
+            &q,
+            resolver,
+            now,
+            false,
+            &mut eval_counters,
+        ) {
             for h in recalled {
                 let replace = hits_by_id
                     .get(&h.id)
@@ -1726,13 +2985,13 @@ pub fn prepare_hook_file_recall_with_resolver(
         }
     }
 
+    work_stats.shards_evaluated = eval_counters.shards_evaluated;
+    work_stats.anchor_files_read = eval_counters.anchor_files_read;
+    work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+    work_stats.resolver_calls = eval_counters.resolver_calls;
+
     if hits_by_id.is_empty() {
-        return HookRecallResult {
-            banner: String::new(),
-            delivered_shards: Vec::new(),
-            compact_epoch: epoch,
-            suppressed_count: 0,
-        };
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     }
 
     let mut ordered: Vec<RecalledShard> = hits_by_id.values().cloned().collect();
@@ -1741,86 +3000,29 @@ pub fn prepare_hook_file_recall_with_resolver(
             .partial_cmp(&a.score)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| b.conflict.cmp(&a.conflict))
+            .then_with(|| a.id.cmp(&b.id))
     });
 
-    let mut short = Vec::new();
-    let mut short_ids = HashSet::new();
-    for h in &ordered {
-        if short.len() >= MAX_HOOK_FILE_SHARDS {
-            break;
-        }
-        if !short_ids.insert(h.id.clone()) {
-            continue;
-        }
-        short.push(h.clone());
-        for pid in &h.conflict_partners {
-            if let Some(partner) = hits_by_id.get(pid) {
-                if short_ids.insert(pid.clone()) {
-                    short.push(partner.clone());
-                }
-            }
-        }
-    }
+    let candidate_count = ordered.len();
+    let short = cap_recalled_with_conflict_partners(&ordered, &hits_by_id, MAX_HOOK_FILE_SHARDS);
 
-    let mut by_store: HashMap<String, Vec<RecalledShard>> = HashMap::new();
-    for h in &short {
-        by_store.entry(h.store_key.clone()).or_default().push(h.clone());
-    }
-    let mut visible_ids = HashSet::new();
-    if let Some(ref cdb) = cache_db {
-        for (skey, grp) in by_store {
-            visible_ids.extend(filter_unseen_items(
-                cdb,
-                scope_platform,
-                &skey,
-                scope_sid,
-                &grp,
-                "hook_file",
-                mark_seen,
-                epoch,
-            ));
-        }
-    } else {
-        visible_ids.extend(short.iter().map(|h| h.id.clone()));
-    }
-
-    let chosen: Vec<&RecalledShard> = short.iter().filter(|h| visible_ids.contains(&h.id)).collect();
-    let suppressed_count = short.len().saturating_sub(chosen.len());
-    if chosen.is_empty() {
-        return HookRecallResult {
-            banner: String::new(),
-            delivered_shards: Vec::new(),
-            compact_epoch: epoch,
-            suppressed_count,
-        };
-    }
-
-    let mut lines = vec!["[Memory Recall — Known Invariants & Dead-Ends for Accessed File(s)]".to_string()];
-    for h in &chosen {
-        lines.push(format!(
-            "- `{}` {} (`{}`): {}",
-            h.kind.as_str(),
-            h.verification_tag,
-            h.anchor_display,
-            h.statement
-        ));
-    }
-    let delivered = chosen
-        .iter()
-        .map(|s| DeliveredShardRef {
-            id: s.id.clone(),
-            store_key: s.store_key.clone(),
-            state_sig: s.state_sig.clone(),
-            conflict_partners: s.conflict_partners.clone(),
-        })
-        .collect();
-
-    HookRecallResult {
-        banner: lines.join("\n"),
-        delivered_shards: delivered,
-        compact_epoch: epoch,
-        suppressed_count,
-    }
+    finalize_hook_recall_result(
+        storage,
+        repo_root,
+        cache_db.as_ref(),
+        scope_platform,
+        scope_sid,
+        session_id,
+        platform,
+        epoch,
+        "hook_file",
+        mark_seen,
+        candidate_count,
+        short,
+        max_banner_bytes,
+        work_stats,
+        render_file_recall_banner,
+    )
 }
 
 pub const L4_DECAY_HALF_LIFE_DAYS: f64 = 14.0;
