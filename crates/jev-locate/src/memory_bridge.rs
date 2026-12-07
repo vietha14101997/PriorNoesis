@@ -5,7 +5,7 @@ use jev_graph::{
 };
 use jev_memory::{
     classify_l4_authority, compute_l4_conservative_decay, evaluate_shard_applicability,
-    load_recall_candidate_shards_bounded_readonly, BoundedMemoryLoadDiagnostics,
+    load_recall_candidate_shards_bounded_readonly_with_fingerprint, BoundedMemoryLoadDiagnostics,
     BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
     HumanAuthorityStrength, L4ConservativeDecayResult, LoadedMemoryLink, LoadedShardRaw,
     MemoryRevisionObservation, ShardApplicability, ShardScope, TechnicalEvidenceStrength,
@@ -1076,7 +1076,7 @@ pub(crate) fn evaluate_memory_context(
     };
 
     let ro_budgets = policy.to_readonly_budgets();
-    let loaded = match load_recall_candidate_shards_bounded_readonly(
+    let loaded = match load_recall_candidate_shards_bounded_readonly_with_fingerprint(
         &db,
         store_key,
         candidate_files,

@@ -453,11 +453,14 @@ pub fn handle_memory(
                         ExitCode::Ok
                     } else {
                         if compact {
-                            let replay_suffix = if summary.skipped_forgotten_replay > 0 {
+                            let mut replay_suffix = if summary.skipped_forgotten_replay > 0 {
                                 format!(" skipped_forgotten_replay={}", summary.skipped_forgotten_replay)
                             } else {
                                 String::new()
                             };
+                            if summary.forgotten_replay_history_truncated {
+                                replay_suffix.push_str(" forgotten_replay_history_truncated=true");
+                            }
                             println!(
                                 "MEMORY_DISTILLED | saved={} duplicate_idempotent={} corroborated={} rejected={} evaluated={}{} | status={}",
                                 summary.saved,

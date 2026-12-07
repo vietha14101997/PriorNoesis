@@ -122,6 +122,8 @@ pub struct DistillSummary {
     pub corroborated: usize,
     #[serde(default)]
     pub skipped_forgotten_replay: usize,
+    #[serde(default)]
+    pub forgotten_replay_history_truncated: bool,
     pub failed: usize,
     pub skipped: usize,
     pub status: String,
@@ -144,6 +146,7 @@ fn withheld_summary(evaluated: usize, status: &str, reason: String) -> DistillSu
         duplicate_idempotent: 0,
         corroborated: 0,
         skipped_forgotten_replay: 0,
+        forgotten_replay_history_truncated: false,
         failed: 0,
         skipped: evaluated,
         status: status.to_string(),
@@ -357,6 +360,7 @@ pub fn distill_capsule_with_provenance_and_resolver(
             duplicate_idempotent: 0,
             corroborated: 0,
             skipped_forgotten_replay: 0,
+            forgotten_replay_history_truncated: false,
             failed: 0,
             skipped: 0,
             status: "empty".to_string(),
@@ -464,6 +468,7 @@ pub fn distill_capsule_with_provenance_and_resolver(
             duplicate_idempotent: 0,
             corroborated: 0,
             skipped_forgotten_replay: 0,
+            forgotten_replay_history_truncated: false,
             failed: 0,
             skipped: rejected,
             status: "jev_rejected_all".to_string(),
@@ -493,6 +498,7 @@ pub fn distill_capsule_with_provenance_and_resolver(
     let mut duplicate_idempotent = 0usize;
     let mut corroborated = 0usize;
     let mut skipped_forgotten_replay = 0usize;
+    let mut forgotten_replay_history_truncated = false;
     let mut failed = 0usize;
     let mut items = Vec::new();
     let mut failures = Vec::new();
@@ -522,6 +528,7 @@ pub fn distill_capsule_with_provenance_and_resolver(
             Some(&distill_prov),
         ) {
             Ok(res) => {
+                forgotten_replay_history_truncated |= res.forgotten_replay_history_truncated;
                 let item_distill_status = match res.action.as_str() {
                     "created" => {
                         saved += 1;
@@ -583,6 +590,7 @@ pub fn distill_capsule_with_provenance_and_resolver(
         duplicate_idempotent,
         corroborated,
         skipped_forgotten_replay,
+        forgotten_replay_history_truncated,
         failed,
         skipped: rejected + failed + skipped_forgotten_replay,
         status: status.to_string(),

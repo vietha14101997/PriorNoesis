@@ -8403,6 +8403,464 @@ fn memory_05b_c1_c7_exact_distill_replay_after_forgetting() {
     );
 }
 
+#[test]
+fn memory_05b_r1_a1_a7_hook_work_isolation_and_locate_snapshot_coherence() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_05b_r1_a");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("mod_iso.rs"), "pub fn target_iso_fn() {}\npub fn other_fn() {}\n").unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["commit", "-m", "add mod_iso"]).current_dir(&repo).output().unwrap();
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let target_sh = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "mod_iso.rs:target_iso_fn — Isolate hook work from snapshot digest".to_string(),
+            anchors_raw: vec![("mod_iso.rs".to_string(), Some("target_iso_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let pref_sh = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always keep hook recall strictly bounded in work".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Seed 400 unrelated shards (20 active + 380 forgotten, including one >64KiB forgotten metadata shard)
+    // so the namespace is large while active shards stay within default HookRecallWorkBudget (`max_loaded_shards=64`).
+    {
+        let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let tx = sdb.conn_mut().transaction().unwrap();
+        let big_meta = format!("{{\"pad\":\"{}\"}}", "z".repeat(70_000));
+        let mut ins_s = tx.prepare(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+             VALUES (?1, ?2, 'HIDDEN_INVARIANT', ?3, 'repository', 'TENTATIVE', ?4, 'manual', ?5, 1, 1, 100.0, 100.0)",
+        ).unwrap();
+        let mut ins_a = tx.prepare(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+             VALUES (?1, ?2, 0, 'mod_iso.rs', 'other_fn', 'ANCHOR_UNCHANGED')",
+        ).unwrap();
+        for i in 0..400 {
+            let sid = format!("sh_unrel_{i:04}");
+            let meta = if i == 0 { &big_meta } else { "{}" };
+            let status = if (1..=20).contains(&i) { "active" } else { "forgotten" };
+            ins_s.execute(params![&sid, &ctx.store_key, format!("Unrelated shard #{i} for other_fn"), status, meta]).unwrap();
+            ins_a.execute(params![format!("anc_unrel_{i:04}"), &sid]).unwrap();
+        }
+        drop(ins_s);
+        drop(ins_a);
+        tx.commit().unwrap();
+    }
+
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let budget = jev_memory::HookRecallWorkBudget::default();
+
+    // A1, A2, A3: Session + file hook recall emit knowledge cleanly while invoking ZERO snapshot fingerprint passes!
+    jev_memory::reset_thread_fingerprint_work_stats();
+    let before = jev_memory::read_thread_fingerprint_work_stats();
+    let sess = jev_memory::prepare_hook_session_recall_with_work_budget(
+        &storage,
+        &repo,
+        Some("sess_05b_r1"),
+        Some("codex"),
+        false,
+        &resolver,
+        4096,
+        &budget,
+    );
+    let file_res = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &repo,
+        &[repo.join("mod_iso.rs")],
+        Some("sess_05b_r1"),
+        Some("codex"),
+        false,
+        &resolver,
+        4096,
+        &budget,
+    );
+    let after = jev_memory::read_thread_fingerprint_work_stats();
+    assert_eq!(after.fingerprint_passes_started - before.fingerprint_passes_started, 0);
+    assert_eq!(after.precheck_rows_inspected - before.precheck_rows_inspected, 0);
+    assert_eq!(after.payload_rows_fetched - before.payload_rows_fetched, 0);
+    assert!(sess.delivered_shards.iter().any(|s| s.id == pref_sh.shard.id));
+    assert!(file_res.delivered_shards.iter().any(|s| s.id == target_sh.shard.id));
+    assert!(file_res.work_stats.shards_evaluated <= budget.max_verified_shards);
+
+    // A4: observe_memory_revision_readonly also executes 0 fingerprint passes
+    let bef_a4 = jev_memory::read_thread_fingerprint_work_stats();
+    let rev_obs = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    );
+    let aft_a4 = jev_memory::read_thread_fingerprint_work_stats();
+    assert_eq!(
+        rev_obs,
+        jev_memory::MemoryRevisionReadResult::Observed(jev_memory::MemoryRevisionObservation::Present { revision: 2 })
+    );
+    assert_eq!(aft_a4.fingerprint_passes_started - bef_a4.fingerprint_passes_started, 0);
+
+    // Remove the 70KB row so Locate fingerprint is clean & deterministic for A5/A7 concurrent snapshot test
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn().execute("DELETE FROM memory_anchors WHERE shard_id = 'sh_unrel_0000'", []).unwrap();
+        sdb.conn().execute("DELETE FROM memory_shards WHERE id = 'sh_unrel_0000'", []).unwrap();
+    }
+
+    // A5 & A7: Locate opt-in fingerprint binds candidate data + revision + fingerprint inside one MVCC snapshot
+    // even if a concurrent writer commits mid-transaction!
+    let db_snap = match jev_storage::StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_RECALL,
+    ) {
+        jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+        _ => panic!("expected Opened"),
+    };
+    db_snap.conn().execute_batch("BEGIN DEFERRED;").unwrap();
+    // Anchor SQLite read snapshot via a read inside the deferred tx BEFORE concurrent writer commits
+    let pre_rev: i64 = db_snap
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            params![&ctx.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(pre_rev, 2);
+
+    // Commit a new shard from a concurrent writer while `db_snap` holds its pre-commit MVCC snapshot
+    let conc_write = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "mod_iso.rs:target_iso_fn — Concurrent rev 3 write after snap".to_string(),
+            anchors_raw: vec![("mod_iso.rs".to_string(), Some("target_iso_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(conc_write.action, "created");
+
+    let loaded_pinned = jev_memory::load_recall_candidate_shards_bounded_readonly_with_fingerprint(
+        &db_snap,
+        &ctx.store_key,
+        &["mod_iso.rs".to_string()],
+        true,
+        &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+    )
+    .unwrap();
+    db_snap.conn().execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(
+        loaded_pinned.observed_revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 2 }
+    );
+    assert!(loaded_pinned
+        .shards
+        .iter()
+        .all(|s| s.shard.id != conc_write.shard.id));
+    let pinned_fp = loaded_pinned.observed_state_fingerprint.clone().unwrap();
+
+    // Fresh reader sees post-commit revision = 3, concurrent shard present, and distinct fingerprint!
+    let db_fresh = match jev_storage::StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_RECALL,
+    ) {
+        jev_storage::ReadOnlyStateOpen::Opened(d) => d,
+        _ => panic!("expected Opened"),
+    };
+    let loaded_fresh = jev_memory::load_recall_candidate_shards_bounded_readonly_with_fingerprint(
+        &db_fresh,
+        &ctx.store_key,
+        &["mod_iso.rs".to_string()],
+        true,
+        &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        loaded_fresh.observed_revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 3 }
+    );
+    assert!(loaded_fresh
+        .shards
+        .iter()
+        .any(|s| s.shard.id == conc_write.shard.id));
+    assert_ne!(loaded_fresh.observed_state_fingerprint.as_deref(), Some(pinned_fp.as_str()));
+}
+
+#[test]
+fn memory_05b_r1_c1_c10_bounded_replay_provenance_and_import_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_05b_r1_c");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("mod_c10.rs"), "pub fn c10_fn() {}\n").unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["commit", "-m", "add mod_c10"]).current_dir(&repo).output().unwrap();
+
+    struct ApproveAllDurableBackend;
+    impl DecisionBackend for ApproveAllDurableBackend {
+        fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                let score = if k.starts_with("durable_") { 0.95 } else { 0.05 };
+                ans.insert(k.clone(), json!({"type": "noul", "noul": score}));
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }
+    }
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let cap = json!({
+        "dead_ends": ["mod_c10.rs:c10_fn — Keep replay provenance bounded to 16"]
+    });
+
+    // C10: Unavailable backend withholds admission
+    let w = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_0", None, &resolver, None,
+    ).unwrap();
+    assert_eq!(w.saved, 0);
+    assert!(w.withheld >= 1);
+
+    // C1: Valid first distill admits shard #1
+    let d1 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(d1.saved, 1);
+    let sh_id = d1.items[0].id.clone();
+
+    // C2: Exact repeat while active is idempotent without bumping revision
+    let d2 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(d2.duplicate_idempotent, 1);
+    assert_eq!(d2.saved, 0);
+
+    // C3 & C4: Attach 17 more distinct wrapper nonces (total 18 distinct replay events on the same active shard).
+    // Keys 1..=16 are retained; key #17 triggers `distill_replay_keys_truncated = true`; key #18 is a truthful no-op after truncation.
+    for i in 2..=18 {
+        let wp = jev_memory::DistillWrapperProvenance {
+            checkpoint_id: Some(format!("chk_{i:02}")),
+            save_nonce: Some(format!("nonce_{i:02}")),
+        };
+        let rep = jev_memory::distill_capsule_with_provenance_and_resolver(
+            &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, Some(&wp),
+        ).unwrap();
+        assert_eq!(rep.duplicate_idempotent, 1);
+    }
+
+    let sh_loaded = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == sh_id)
+        .unwrap();
+    assert_eq!(
+        sh_loaded.evidence_meta.get("distill_replay_provenance").and_then(|v| v.as_str()),
+        Some("local_v1")
+    );
+    assert_eq!(
+        sh_loaded.evidence_meta.get("distill_replay_keys").and_then(|v| v.as_array()).map(|a| a.len()),
+        Some(MAX_EVIDENCE_OBSERVATIONS)
+    );
+    assert_eq!(
+        sh_loaded.evidence_meta.get("distill_replay_keys_truncated").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    // Forget shard `sh_id`
+    jev_memory::forget_shard(&storage, &repo, &sh_id).unwrap();
+
+    // C1: Replaying retained key #1 (no wrapper) and key #16 (chk_16/nonce_16) stays suppressed!
+    let r_k1 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(r_k1.status, "skipped_forgotten_replay");
+    assert_eq!(r_k1.skipped_forgotten_replay, 1);
+    assert_eq!(r_k1.saved, 0);
+
+    let wp16 = jev_memory::DistillWrapperProvenance {
+        checkpoint_id: Some("chk_16".to_string()),
+        save_nonce: Some("nonce_16".to_string()),
+    };
+    let r_k16 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, Some(&wp16),
+    ).unwrap();
+    assert_eq!(r_k16.status, "skipped_forgotten_replay");
+
+    // C5: Unretained overflow key #17 exceeds bounded capacity -> cannot match the forgotten record's retained set,
+    // admits a new TENTATIVE shard AND sets `forgotten_replay_history_truncated = true`!
+    let wp17 = jev_memory::DistillWrapperProvenance {
+        checkpoint_id: Some("chk_17".to_string()),
+        save_nonce: Some("nonce_17".to_string()),
+    };
+    let r_k17 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, Some(&wp17),
+    ).unwrap();
+    assert_eq!(r_k17.saved, 1);
+    assert!(r_k17.forgotten_replay_history_truncated, "must report incomplete truncated replay history");
+    jev_memory::forget_shard(&storage, &repo, &r_k17.items[0].id).unwrap();
+
+    // C6: Pre-05B legacy forgotten record without replay provenance is not falsely described as protected
+    upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "mod_c10.rs:c10_fn — Legacy forgotten invariant with no distill provenance".to_string(),
+            anchors_raw: vec![("mod_c10.rs".to_string(), Some("c10_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    ).unwrap();
+    let leg_id = export_shards(&storage, &repo, true).unwrap().into_iter().find(|s| s.statement.contains("Legacy forgotten invariant")).unwrap().id;
+    jev_memory::forget_shard(&storage, &repo, &leg_id).unwrap();
+    let cap_leg = json!({"pinned_locations": ["mod_c10.rs:c10_fn — Legacy forgotten invariant with no distill provenance"]});
+    let r_leg = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap_leg, "manual_ev_leg", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(r_leg.saved, 1);
+    assert_eq!(r_leg.skipped_forgotten_replay, 0);
+    jev_memory::forget_shard(&storage, &repo, &r_leg.items[0].id).unwrap();
+
+    // C7: Imported JSONL carrying external replay metadata is stripped (`imported_replay_metadata_stripped = true`),
+    // AND forged/rebound `distill_replay_store_key` mismatch in SQLite cannot suppress local admission!
+    let mut forged_import = sh_loaded.clone();
+    forged_import.id = "mem_imported_forged_c7".to_string();
+    forged_import.statement = "mod_c10.rs:c10_fn — Imported forged replay invariant".to_string();
+    forged_import.status = ShardStatus::Forgotten;
+    forged_import.anchors.clear();
+    let imp_line = serde_json::to_string(&forged_import).unwrap();
+    let parsed_imp = parse_import_jsonl(&imp_line).unwrap();
+    let imp_rep = import_shards_detailed_with_resolver(&storage, &repo, &parsed_imp, &resolver).unwrap();
+    assert_eq!(imp_rep.imported_new, 1);
+    let stored_imp = export_shards(&storage, &repo, true).unwrap().into_iter().find(|s| s.id == "mem_imported_forged_c7").unwrap();
+    assert_eq!(stored_imp.evidence_meta.get("imported_replay_metadata_stripped").and_then(|v| v.as_bool()), Some(true));
+    assert!(stored_imp.evidence_meta.get("distill_replay_key").is_none());
+
+    // Even if SQLite row carries foreign `distill_replay_store_key` with matching key from `sh_id`, it must NOT suppress!
+    let cap_forged = json!({"dead_ends": ["mod_c10.rs:c10_fn — Imported forged replay invariant"]});
+    let foreign_key = sh_loaded.evidence_meta.get("distill_replay_key").unwrap().as_str().unwrap();
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let meta_foreign = json!({
+            "distill_replay_provenance": "local_v1",
+            "distill_replay_store_key": "git::/tmp/foreign_ns/.git",
+            "distill_replay_key": foreign_key
+        }).to_string();
+        sdb.conn().execute(
+            "UPDATE memory_shards SET evidence_meta_json = ?1 WHERE id = 'mem_imported_forged_c7'",
+            params![meta_foreign],
+        ).unwrap();
+    }
+    let r_c7 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap_forged, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(r_c7.saved, 1);
+
+    // Matching provenance & store_key, but malformed hex `distill_replay_key` + non-string `distill_replay_keys`
+    // must be ignored fail-safe and must not suppress local distillation or error.
+    let mut mal_import = sh_loaded.clone();
+    mal_import.id = "mem_malformed_replay_c7".to_string();
+    mal_import.statement = "mod_c10.rs:c10_fn — Malformed replay metadata check".to_string();
+    mal_import.status = ShardStatus::Forgotten;
+    mal_import.anchors.clear();
+    let imp_mal = import_shards_detailed_with_resolver(&storage, &repo, &[mal_import], &resolver).unwrap();
+    assert_eq!(imp_mal.imported_new, 1);
+    let mal_meta = json!({
+        "distill_replay_provenance": "local_v1",
+        "distill_replay_store_key": ctx.store_key,
+        "distill_replay_key": "not_64_hex_chars",
+        "distill_replay_keys": [123, "ZZZZ_not_hex"]
+    }).to_string();
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn().execute(
+            "UPDATE memory_shards SET evidence_meta_json = ?1 WHERE id = 'mem_malformed_replay_c7'",
+            params![mal_meta],
+        ).unwrap();
+    }
+    let cap_mal = json!({"dead_ends": ["mod_c10.rs:c10_fn — Malformed replay metadata check"]});
+    let r_c7_mal = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap_mal, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(r_c7_mal.saved, 1);
+
+    // C8: Explicit remember & materially distinct distill remain admissible
+    let c8_rem = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "mod_c10.rs:c10_fn — Keep replay provenance bounded to 16".to_string(),
+            anchors_raw: vec![("mod_c10.rs".to_string(), Some("c10_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    ).unwrap();
+    assert_eq!(c8_rem.action, "created");
+
+    // C9: Purging forgotten shard `sh_id` leaves zero hidden tombstones -> exact cap re-distill succeeds cleanly
+    let purged = jev_memory::purge_shards_scoped(
+        &storage, &repo, jev_memory::PurgeScope::SingleId(&sh_id), false,
+    ).unwrap();
+    assert_eq!(purged.deleted_shards, 1);
+    // Also forget active c8_rem so exact cap isn't active duplicate, and purge r_k17/active shards?
+    // Check `sh_id` is gone and no hidden tombstone suppresses re-distill once `sh_id` + `c8_rem` are gone!
+    jev_memory::purge_shards_scoped(
+        &storage, &repo, jev_memory::PurgeScope::SingleId(&c8_rem.shard.id), false,
+    ).unwrap();
+    jev_memory::purge_shards_scoped(
+        &storage, &repo, jev_memory::PurgeScope::SingleId(&r_k17.items[0].id), false,
+    ).unwrap();
+    let after_purge = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage, &repo, &cap, "manual_ev_1", Some(&ApproveAllDurableBackend), &resolver, None,
+    ).unwrap();
+    assert_eq!(after_purge.saved, 1, "Physical purge must not leave hidden tombstones");
+}
+
+
 
 
 

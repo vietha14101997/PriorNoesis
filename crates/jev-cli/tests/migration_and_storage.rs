@@ -1525,3 +1525,97 @@ fn memory_05b_b1_b6_legacy_migration_revision_binding_and_freshness() {
     );
 }
 
+#[test]
+fn memory_05b_r1_c7_v1_migration_strips_unverified_replay_meta() {
+    use rusqlite::{params, Connection};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cache_dir = tmp.path().join("cache");
+    let data_dir = tmp.path().join("data");
+    let v1_mem = tmp.path().join("v1_mem_05b_r1");
+    let v1_anc = tmp.path().join("v1_anc_05b_r1");
+    let repo = tmp.path().join("repo_05b_r1_c7");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    jev_core::paths::ensure_private_dir(&data_dir).unwrap();
+    fs::create_dir_all(&v1_mem).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    Command::new("git").args(["init"]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["config", "user.email", "test@jev.local"]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["config", "user.name", "JEV Test"]).current_dir(&repo).output().unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn v1_replay_fn() {}\n").unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output().unwrap();
+
+    let canonical_repo = fs::canonicalize(&repo).unwrap();
+    let ctx = jev_core::git::resolve_store_context(&canonical_repo);
+    let prefix = if ctx.store_key.starts_with("git::") { "repo_" } else { "dir_" };
+    let mapped_mem_dir = v1_mem.join(format!("{prefix}{}", ctx.store_digest));
+    fs::create_dir_all(&mapped_mem_dir).unwrap();
+
+    let forged_key = "a".repeat(64);
+    let v1_jsonl = format!(
+        "{}\n",
+        json!({
+            "id": "sh_v1_forged_replay_01",
+            "kind": "COSTLY_DEAD_END",
+            "statement": "Legacy forgotten dead end carrying caller-supplied replay keys",
+            "scope": "repository",
+            "trust": "TENTATIVE",
+            "status": "forgotten",
+            "evidence": "legacy_user",
+            "evidence_meta": {
+                "distill_replay_provenance": "local_v1",
+                "distill_replay_store_key": ctx.store_key,
+                "distill_replay_key": forged_key,
+                "distill_replay_keys": [forged_key],
+                "distill_replay_keys_truncated": true,
+                "distill_source_capsule_blake3": "b".repeat(64),
+                "safe_custom_key": "preserve_me"
+            },
+            "anchors": [],
+            "created_at": 101.0,
+            "updated_at": 102.0
+        })
+    );
+    fs::write(mapped_mem_dir.join("shards.jsonl"), &v1_jsonl).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+    let mig = Command::new(bin)
+        .env("JEV_CONFIG_DIR", &cfg_dir)
+        .env("JEV_DATA_DIR", &data_dir)
+        .env("JEV_CACHE_DIR", &cache_dir)
+        .args([
+            "--offline", "migrate", "--from-v1", "--repo", &repo.to_string_lossy(),
+            "--v1-memory-dir", &v1_mem.to_string_lossy(), "--v1-anchor-dir", &v1_anc.to_string_lossy(),
+            "--no-python-bridge",
+        ])
+        .output()
+        .unwrap();
+    assert!(mig.status.success(), "{}", String::from_utf8_lossy(&mig.stderr));
+
+    let c = Connection::open(data_dir.join("state.sqlite")).unwrap();
+    let meta_str: String = c
+        .query_row(
+            "SELECT evidence_meta_json FROM memory_shards WHERE id = 'sh_v1_forged_replay_01' AND store_key = ?1",
+            params![&ctx.store_key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let meta: serde_json::Value = serde_json::from_str(&meta_str).unwrap();
+    assert_eq!(meta["safe_custom_key"], "preserve_me");
+    assert!(meta.get("distill_replay_provenance").is_none());
+    assert!(meta.get("distill_replay_store_key").is_none());
+    assert!(meta.get("distill_replay_key").is_none());
+    assert!(meta.get("distill_replay_keys").is_none());
+    assert!(meta.get("distill_replay_keys_truncated").is_none());
+    assert!(meta.get("distill_source_capsule_blake3").is_none());
+    let quarantined = meta.get("migrated_unverified_replay_meta").expect("must quarantine unverified replay meta");
+    assert_eq!(quarantined["distill_replay_key"], forged_key);
+    assert_eq!(quarantined["distill_replay_provenance"], "local_v1");
+}
+
+

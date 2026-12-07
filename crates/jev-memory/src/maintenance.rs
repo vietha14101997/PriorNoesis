@@ -677,6 +677,7 @@ struct ValidatedImportShard {
     superseded_by: Option<String>,
     created_at: f64,
     anchors: Vec<ValidatedImportAnchor>,
+    had_imported_replay_meta: bool,
     within_batch_duplicates: usize,
 }
 
@@ -853,6 +854,10 @@ fn validate_import_batch(
             superseded_by: clean_opt(inc.superseded_by.as_deref()),
             created_at: inc.created_at,
             anchors: val_anchors,
+            had_imported_replay_meta: inc.evidence_meta.as_object().is_some_and(|m| {
+                m.keys()
+                    .any(|k| k.starts_with("distill_replay_") || k == "distill_source_capsule_blake3")
+            }),
             within_batch_duplicates: 0,
         };
 
@@ -1037,6 +1042,12 @@ pub fn import_shards_detailed_with_resolver(
             );
             if let Some(obj) = re_meta.as_object_mut() {
                 obj.insert("imported".to_string(), serde_json::Value::Bool(true));
+                if inc.had_imported_replay_meta {
+                    obj.insert(
+                        "imported_replay_metadata_stripped".to_string(),
+                        serde_json::Value::Bool(true),
+                    );
+                }
                 if reverified_trust != inc.claimed_trust {
                     obj.insert(
                         "imported_original_trust".to_string(),

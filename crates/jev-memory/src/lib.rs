@@ -40,13 +40,18 @@ pub use recall::{
 };
 pub use store::{
     has_legacy_protected_authority, has_verified_l5_authority,
-    load_recall_candidate_shards_bounded_readonly, observe_memory_freshness_readonly,
-    observe_memory_revision_readonly, upsert_memory_shard, upsert_memory_shard_with_resolver,
+    load_recall_candidate_shards_bounded_readonly,
+    load_recall_candidate_shards_bounded_readonly_with_fingerprint,
+    observe_memory_freshness_readonly, observe_memory_freshness_readonly_with_stats,
+    observe_memory_revision_readonly, read_thread_fingerprint_work_stats,
+    reset_thread_fingerprint_work_stats, upsert_memory_shard, upsert_memory_shard_with_resolver,
     BoundedLoadedMemory, BoundedMemoryLoadDiagnostics, BoundedReadOnlyLoadError,
-    BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary, LoadedMemoryLink, LoadedShardRaw,
-    MemoryFreshnessObservation, MemoryFreshnessReadResult, MemoryRevisionObservation,
-    MemoryRevisionReadResult, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
-    MEMORY_STATE_FINGERPRINT_PREFIX,
+    BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary, FreshnessFingerprintWorkStats,
+    LoadedMemoryLink, LoadedShardRaw, MemoryFreshnessObservation, MemoryFreshnessReadResult,
+    MemoryRevisionObservation, MemoryRevisionReadResult, UpsertOutcome, UpsertRequest,
+    MAX_EVIDENCE_OBSERVATIONS, MAX_FRESHNESS_ANCHOR_FIELD_BYTES,
+    MAX_FRESHNESS_EVIDENCE_META_BYTES, MAX_FRESHNESS_EVIDENCE_RAW_BYTES,
+    MAX_FRESHNESS_ID_FIELD_BYTES, MAX_FRESHNESS_STATEMENT_BYTES, MEMORY_STATE_FINGERPRINT_PREFIX,
 };
 
 pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};

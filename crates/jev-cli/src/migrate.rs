@@ -1269,7 +1269,32 @@ fn run_migrate_inner(
                             .and_then(|v| v.as_str())
                             .unwrap_or("migrated_v1"),
                         obj.get("evidence_meta")
-                            .map(|v| v.to_string())
+                            .map(|v| {
+                                let mut cleaned = v.clone();
+                                if let Some(m) = cleaned.as_object_mut() {
+                                    let keys: Vec<String> = m
+                                        .keys()
+                                        .filter(|k| {
+                                            k.starts_with("distill_replay_")
+                                                || k.as_str() == "distill_source_capsule_blake3"
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    if !keys.is_empty() {
+                                        let mut archived = serde_json::Map::new();
+                                        for k in keys {
+                                            if let Some(removed) = m.remove(&k) {
+                                                archived.insert(k, removed);
+                                            }
+                                        }
+                                        m.insert(
+                                            "migrated_unverified_replay_meta".to_string(),
+                                            Value::Object(archived),
+                                        );
+                                    }
+                                }
+                                cleaned.to_string()
+                            })
                             .unwrap_or_else(|| "{}".to_string()),
                         corr,
                         obj.get("superseded_by").and_then(|v| v.as_str()),

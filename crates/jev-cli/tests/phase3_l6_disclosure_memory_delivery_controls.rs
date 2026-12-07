@@ -5213,3 +5213,65 @@ fn memory_05b_cli_a1_a7_aba_restore_legacy_v1_and_c1_c7_distill_replay() {
     );
 }
 
+#[test]
+fn memory_05b_r1_cli_a5_a6_b2_b6_locate_expand_fingerprint_isolation_and_oversize_fail_closed() {
+    use rusqlite::{params, Connection};
+
+    let env = V44Env::new("m05b_r1_cli_b");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let canary_ok = "CANARY_05B_R1_OK keep snapshot work isolated";
+    assert!(env.run(&[
+        "--offline", "memory", "remember", "--repo", &repo_s, "--kind", "HIDDEN_INVARIANT",
+        "--file", "src/cache_store.rs", "--symbol", "warm_slot", "--statement", canary_ok,
+    ]).status.success());
+
+    // A5 / B6: Locate computes consistent binding_version=2 + nsfp-v1:...; expand succeeds
+    let loc_ok = env.run(&[
+        "--offline", "locate", "--repo", &repo_s, "--goal", "warm_slot", "--terms", "warm_slot", "--no-jev", "--json",
+    ]);
+    assert!(loc_ok.status.success());
+    let rid_ok = serde_json::from_slice::<Value>(&loc_ok.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(env.run(&["locate", "expand", &rid_ok, "--repo", &repo_s, "--section", "memory", "--json"]).status.success());
+
+    // B2: Insert an unrelated shard carrying an oversized (> 65536B) evidence_meta_json field directly in state.sqlite.
+    // `locate expand --section memory|full` fails closed as MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE (exit 12, zero Memory leak)
+    // while graph-only `--section impact` remains functional!
+    {
+        let c = Connection::open(env.data.join("state.sqlite")).unwrap();
+        let sk = jev_core::git::resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+        let oversized_meta = format!("{{\"pad\":\"{}\"}}", "w".repeat(70_000));
+        c.execute(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+             VALUES ('sh_oversize_cli', ?1, 'HIDDEN_INVARIANT', 'oversized unrelated', 'repository', 'TENTATIVE', 'active', 'manual', ?2, 1, 1, 100.0, 100.0)",
+            params![&sk, &oversized_meta],
+        ).unwrap();
+    }
+    for sec in ["memory", "full"] {
+        let exp_fail = env.run(&["locate", "expand", &rid_ok, "--repo", &repo_s, "--section", sec, "--allow-stale", "--json"]);
+        assert_eq!(exp_fail.status.code(), Some(12), "section={sec}");
+        let ej: Value = serde_json::from_slice(&exp_fail.stdout).unwrap();
+        assert_eq!(ej["error_code"], "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE");
+        assert!(!String::from_utf8_lossy(&exp_fail.stdout).contains(canary_ok));
+    }
+    assert!(env.run(&["locate", "expand", &rid_ok, "--repo", &repo_s, "--section", "impact", "--json"]).status.success());
+
+    // A6: Replacing state.sqlite with fresh DB at revision=1 rejects old `rid_ok` as MEMORY_ARTIFACT_STALE
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(format!("{}{suffix}", env.data.join("state.sqlite").display()));
+    }
+    assert!(env.run(&[
+        "--offline", "memory", "remember", "--repo", &repo_s, "--kind", "HIDDEN_INVARIANT",
+        "--file", "src/cache_store.rs", "--symbol", "warm_slot", "--statement", "CANARY_05B_R1_REPL replaced db rev 1",
+    ]).status.success());
+    let exp_repl = env.run(&["locate", "expand", &rid_ok, "--repo", &repo_s, "--section", "memory", "--json"]);
+    assert_eq!(exp_repl.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_repl.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+}
+
+

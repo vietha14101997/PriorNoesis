@@ -3189,6 +3189,7 @@ fn evaluate_hook_store_bounded(
         &store_ctx.store_key,
         cand_files,
         query.include_preferences,
+        false,
         &ro_budgets,
     ) {
         Ok(l) => l,

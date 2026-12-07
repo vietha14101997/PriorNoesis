@@ -15,12 +15,13 @@ use jev_storage::{
     SqliteQueryWorkGuard, StateDb, StorageError, StorageManager,
 };
 use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
-use rusqlite::types::Value as SqlValue;
+use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -197,8 +198,13 @@ fn compute_distill_replay_key(
     hasher.finalize().to_hex().to_string()
 }
 
+fn is_valid_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn append_distill_replay_key_bounded(
     meta: &mut Value,
+    store_key: &str,
     capsule_digest: &str,
     replay_key: &str,
 ) -> bool {
@@ -206,10 +212,37 @@ fn append_distill_replay_key_bounded(
         *meta = Value::Object(Default::default());
     }
     let obj = meta.as_object_mut().expect("object guaranteed");
+    let has_matching_local_prov = obj.get("distill_replay_provenance").and_then(Value::as_str)
+        == Some("local_v1")
+        && obj.get("distill_replay_store_key").and_then(Value::as_str) == Some(store_key);
+
+    if !has_matching_local_prov {
+        obj.insert(
+            "distill_replay_provenance".to_string(),
+            Value::String("local_v1".to_string()),
+        );
+        obj.insert(
+            "distill_replay_store_key".to_string(),
+            Value::String(store_key.to_string()),
+        );
+        obj.insert(
+            "distill_source_capsule_blake3".to_string(),
+            Value::String(capsule_digest.to_string()),
+        );
+        obj.insert(
+            "distill_replay_key".to_string(),
+            Value::String(replay_key.to_string()),
+        );
+        obj.insert(
+            "distill_replay_keys".to_string(),
+            Value::Array(vec![Value::String(replay_key.to_string())]),
+        );
+        obj.remove("distill_replay_keys_truncated");
+        return true;
+    }
+
     let mut changed = false;
-    if obj.get("distill_source_capsule_blake3").and_then(Value::as_str) != Some(capsule_digest)
-        && !obj.contains_key("distill_source_capsule_blake3")
-    {
+    if !obj.contains_key("distill_source_capsule_blake3") {
         obj.insert(
             "distill_source_capsule_blake3".to_string(),
             Value::String(capsule_digest.to_string()),
@@ -248,16 +281,43 @@ fn append_distill_replay_key_bounded(
     changed
 }
 
-fn meta_has_distill_replay_key(meta: &Value, replay_key: &str) -> bool {
-    let Some(obj) = meta.as_object() else {
-        return false;
-    };
-    if obj.get("distill_replay_key").and_then(Value::as_str) == Some(replay_key) {
-        return true;
+fn meta_has_local_distill_replay_key(
+    meta: &Value,
+    store_key: &str,
+    replay_key: &str,
+) -> (bool, bool) {
+    if !is_valid_blake3_hex(replay_key) {
+        return (false, false);
     }
-    obj.get("distill_replay_keys")
+    let Some(obj) = meta.as_object() else {
+        return (false, false);
+    };
+    if obj.get("distill_replay_provenance").and_then(Value::as_str) != Some("local_v1") {
+        return (false, false);
+    }
+    if obj.get("distill_replay_store_key").and_then(Value::as_str) != Some(store_key) {
+        return (false, false);
+    }
+    let truncated = obj
+        .get("distill_replay_keys_truncated")
+        .and_then(Value::as_bool)
+        == Some(true);
+    let primary_match = obj
+        .get("distill_replay_key")
+        .and_then(Value::as_str)
+        .is_some_and(|k| is_valid_blake3_hex(k) && k == replay_key);
+    if primary_match {
+        return (true, truncated);
+    }
+    let list_match = obj
+        .get("distill_replay_keys")
         .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(replay_key)))
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|k| is_valid_blake3_hex(k) && k == replay_key)
+        });
+    (list_match, truncated)
 }
 
 fn find_forgotten_distill_replay_in_tx(
@@ -265,7 +325,7 @@ fn find_forgotten_distill_replay_in_tx(
     store_key: &str,
     kind: ShardKind,
     replay_key: &str,
-) -> Result<Option<MemoryShard>, MemoryError> {
+) -> Result<(Option<MemoryShard>, bool), MemoryError> {
     let mut stmt = conn.prepare(
         "SELECT id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
                 evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by,
@@ -296,6 +356,7 @@ fn find_forgotten_distill_replay_in_tx(
     })?;
 
     let mut matched: Option<MemoryShard> = None;
+    let mut any_truncated = false;
     for row in rows {
         let (
             id,
@@ -317,7 +378,10 @@ fn find_forgotten_distill_replay_in_tx(
         ) = row?;
         let ev_meta: Value =
             serde_json::from_str(&ev_meta_s).unwrap_or(Value::Object(Default::default()));
-        if meta_has_distill_replay_key(&ev_meta, replay_key) {
+        let (has_match, row_trunc) =
+            meta_has_local_distill_replay_key(&ev_meta, store_key, replay_key);
+        any_truncated |= row_trunc;
+        if has_match {
             matched = Some(MemoryShard {
                 id,
                 store_key: sk,
@@ -346,7 +410,7 @@ fn find_forgotten_distill_replay_in_tx(
     drop(stmt);
 
     let Some(mut shard) = matched else {
-        return Ok(None);
+        return Ok((None, any_truncated));
     };
     let mut astmt = conn.prepare(
         "SELECT anchor_id, file_path, symbol_name, canonical_key,
@@ -380,7 +444,7 @@ fn find_forgotten_distill_replay_in_tx(
             last_state: state,
         });
     }
-    Ok(Some(shard))
+    Ok((Some(shard), any_truncated))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -479,6 +543,8 @@ pub struct UpsertOutcome {
     pub cas_retries: u32,
     #[serde(default)]
     pub jev_calls: u32,
+    #[serde(default)]
+    pub forgotten_replay_history_truncated: bool,
 }
 
 pub fn load_store_shards(conn: &Connection, store_key: &str) -> Result<Vec<MemoryShard>, MemoryError> {
@@ -1439,7 +1505,7 @@ fn upsert_memory_shard_inner(
             eff_scope,
             &built_anchors,
         );
-        append_distill_replay_key_bounded(&mut ev_meta, &prov.capsule_digest, &rk);
+        append_distill_replay_key_bounded(&mut ev_meta, &store_ctx.store_key, &prov.capsule_digest, &rk);
         (prov.capsule_digest.clone(), rk)
     });
 
@@ -1702,6 +1768,7 @@ fn upsert_memory_shard_inner(
                             .is_some_and(|(cap_d, rk)| {
                                 append_distill_replay_key_bounded(
                                     &mut existing.evidence_meta,
+                                    &store_ctx.store_key,
                                     cap_d,
                                     rk,
                                 )
@@ -1733,19 +1800,23 @@ fn upsert_memory_shard_inner(
                             code_root: eff_root.to_string_lossy().into_owned(),
                             cas_retries: cas_attempt as u32,
                             jev_calls: telemetry.jev_calls,
+                            forgotten_replay_history_truncated: false,
                         });
                         break;
                     }
                 }
             }
 
+            let mut any_forgotten_replay_history_truncated = false;
             if let Some((_, ref replay_key)) = incoming_distill_replay {
-                if let Some(forgotten_match) = find_forgotten_distill_replay_in_tx(
+                let (forgotten_opt, hist_trunc) = find_forgotten_distill_replay_in_tx(
                     &tx,
                     &store_ctx.store_key,
                     req.kind,
                     replay_key,
-                )? {
+                )?;
+                any_forgotten_replay_history_truncated = hist_trunc;
+                if let Some(forgotten_match) = forgotten_opt {
                     drop(tx);
                     telemetry.committed_rev = Some(current_rev);
                     telemetry.snapshot_age_at_commit =
@@ -1761,6 +1832,7 @@ fn upsert_memory_shard_inner(
                         code_root: eff_root.to_string_lossy().into_owned(),
                         cas_retries: cas_attempt as u32,
                         jev_calls: telemetry.jev_calls,
+                        forgotten_replay_history_truncated: false,
                     });
                     break;
                 }
@@ -1943,6 +2015,7 @@ fn upsert_memory_shard_inner(
                 code_root: eff_root.to_string_lossy().into_owned(),
                 cas_retries: cas_attempt as u32,
                 jev_calls: telemetry.jev_calls,
+                forgotten_replay_history_truncated: any_forgotten_replay_history_truncated,
             });
             break;
         }
@@ -2141,7 +2214,70 @@ pub const MAX_FRESHNESS_DIGEST_SHARDS: usize = 4_096;
 pub const MAX_FRESHNESS_DIGEST_ANCHORS: usize = 16_384;
 pub const MAX_FRESHNESS_DIGEST_LINKS: usize = 16_384;
 pub const MAX_FRESHNESS_DIGEST_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_FRESHNESS_ID_FIELD_BYTES: usize = 1_024;
+pub const MAX_FRESHNESS_STATEMENT_BYTES: usize = 16_384;
+pub const MAX_FRESHNESS_EVIDENCE_RAW_BYTES: usize = 16_384;
+pub const MAX_FRESHNESS_EVIDENCE_META_BYTES: usize = 65_536;
+pub const MAX_FRESHNESS_ANCHOR_FIELD_BYTES: usize = 16_384;
 pub const MEMORY_STATE_FINGERPRINT_PREFIX: &str = "nsfp-v1:";
+
+/// Work and bounded-materialization instrumentation for `nsfp-v1:` snapshot fingerprint checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreshnessFingerprintWorkStats {
+    pub fingerprint_passes_started: usize,
+    pub precheck_rows_inspected: usize,
+    pub precheck_rejected: bool,
+    pub payload_rows_fetched: usize,
+    pub payload_text_bytes_loaded: usize,
+}
+
+thread_local! {
+    static THREAD_FINGERPRINT_WORK_STATS: RefCell<FreshnessFingerprintWorkStats> =
+        RefCell::new(FreshnessFingerprintWorkStats::default());
+    static THREAD_FINGERPRINT_PRECHECK_REJECTIONS: RefCell<usize> = const { RefCell::new(0) };
+}
+
+pub fn reset_thread_fingerprint_work_stats() {
+    THREAD_FINGERPRINT_WORK_STATS.with(|cell| {
+        *cell.borrow_mut() = FreshnessFingerprintWorkStats::default();
+    });
+    THREAD_FINGERPRINT_PRECHECK_REJECTIONS.with(|cell| {
+        *cell.borrow_mut() = 0;
+    });
+}
+
+pub fn read_thread_fingerprint_work_stats() -> FreshnessFingerprintWorkStats {
+    THREAD_FINGERPRINT_WORK_STATS.with(|cell| *cell.borrow())
+}
+
+fn read_thread_fingerprint_rejection_count() -> usize {
+    THREAD_FINGERPRINT_PRECHECK_REJECTIONS.with(|cell| *cell.borrow())
+}
+
+fn record_thread_fingerprint_work(stats: &FreshnessFingerprintWorkStats) {
+    THREAD_FINGERPRINT_WORK_STATS.with(|cell| {
+        let mut s = cell.borrow_mut();
+        s.fingerprint_passes_started = s
+            .fingerprint_passes_started
+            .saturating_add(stats.fingerprint_passes_started);
+        s.precheck_rows_inspected = s
+            .precheck_rows_inspected
+            .saturating_add(stats.precheck_rows_inspected);
+        s.precheck_rejected |= stats.precheck_rejected;
+        s.payload_rows_fetched = s
+            .payload_rows_fetched
+            .saturating_add(stats.payload_rows_fetched);
+        s.payload_text_bytes_loaded = s
+            .payload_text_bytes_loaded
+            .saturating_add(stats.payload_text_bytes_loaded);
+    });
+    if stats.precheck_rejected {
+        THREAD_FINGERPRINT_PRECHECK_REJECTIONS.with(|cell| {
+            let mut cnt = cell.borrow_mut();
+            *cnt = cnt.saturating_add(1);
+        });
+    }
+}
 
 /// Bounded snapshot-consistent Memory freshness observation binding both integer revision
 /// and cryptographic namespace state fingerprint (`nsfp-v1:<64 hex>`) across database generations.
@@ -2232,42 +2368,46 @@ fn feed_framed_tag(hasher: &mut blake3::Hasher, used: &mut usize, tag: u8) -> Re
     Ok(())
 }
 
-fn feed_sql_req_text(
+fn feed_valref_req_text(
     hasher: &mut blake3::Hasher,
     used: &mut usize,
-    val: &SqlValue,
+    text_bytes_loaded: &mut usize,
+    val: ValueRef<'_>,
 ) -> Result<(), ()> {
     match val {
-        SqlValue::Text(s) if !s.as_bytes().contains(&0) => {
+        ValueRef::Text(bytes) if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() => {
+            *text_bytes_loaded = text_bytes_loaded.saturating_add(bytes.len());
             feed_framed_tag(hasher, used, 1)?;
-            feed_framed_bytes(hasher, used, s.as_bytes())
+            feed_framed_bytes(hasher, used, bytes)
         }
         _ => Err(()),
     }
 }
 
-fn feed_sql_opt_text(
+fn feed_valref_opt_text(
     hasher: &mut blake3::Hasher,
     used: &mut usize,
-    val: &SqlValue,
+    text_bytes_loaded: &mut usize,
+    val: ValueRef<'_>,
 ) -> Result<(), ()> {
     match val {
-        SqlValue::Null => feed_framed_tag(hasher, used, 0),
-        SqlValue::Text(s) if !s.as_bytes().contains(&0) => {
+        ValueRef::Null => feed_framed_tag(hasher, used, 0),
+        ValueRef::Text(bytes) if !bytes.contains(&0) && std::str::from_utf8(bytes).is_ok() => {
+            *text_bytes_loaded = text_bytes_loaded.saturating_add(bytes.len());
             feed_framed_tag(hasher, used, 1)?;
-            feed_framed_bytes(hasher, used, s.as_bytes())
+            feed_framed_bytes(hasher, used, bytes)
         }
         _ => Err(()),
     }
 }
 
-fn feed_sql_int(
+fn feed_valref_int(
     hasher: &mut blake3::Hasher,
     used: &mut usize,
-    val: &SqlValue,
+    val: ValueRef<'_>,
 ) -> Result<(), ()> {
     match val {
-        SqlValue::Integer(n) => {
+        ValueRef::Integer(n) => {
             feed_framed_tag(hasher, used, 2)?;
             feed_framed_bytes(hasher, used, &n.to_le_bytes())
         }
@@ -2275,14 +2415,14 @@ fn feed_sql_int(
     }
 }
 
-fn feed_sql_float_bits(
+fn feed_valref_float_bits(
     hasher: &mut blake3::Hasher,
     used: &mut usize,
-    val: &SqlValue,
+    val: ValueRef<'_>,
 ) -> Result<(), ()> {
     let f = match val {
-        SqlValue::Real(v) if v.is_finite() => *v,
-        SqlValue::Integer(n) => *n as f64,
+        ValueRef::Real(v) if v.is_finite() => v,
+        ValueRef::Integer(n) => n as f64,
         _ => return Err(()),
     };
     let norm = if f == 0.0 { 0.0 } else { f };
@@ -2300,6 +2440,57 @@ fn canonical_f64_bits_from_sql(val: &SqlValue) -> Option<u64> {
     Some(norm.to_bits())
 }
 
+fn precheck_req_len_expr(col: &str, cap_param: usize) -> String {
+    format!(
+        "CASE WHEN typeof({col}) = 'text' AND LENGTH(CAST({col} AS BLOB)) <= ?{cap_param} \
+         AND INSTR(CAST({col} AS BLOB), X'00') = 0 THEN LENGTH(CAST({col} AS BLOB)) ELSE -1 END"
+    )
+}
+
+fn precheck_opt_len_expr(col: &str, cap_param: usize) -> String {
+    format!(
+        "CASE WHEN {col} IS NULL THEN -2 WHEN typeof({col}) = 'text' \
+         AND LENGTH(CAST({col} AS BLOB)) <= ?{cap_param} \
+         AND INSTR(CAST({col} AS BLOB), X'00') = 0 THEN LENGTH(CAST({col} AS BLOB)) ELSE -1 END"
+    )
+}
+
+fn charge_precheck_bytes(used: &mut usize, add: usize) -> bool {
+    let Some(next) = used.checked_add(add) else {
+        return false;
+    };
+    if next > MAX_FRESHNESS_DIGEST_BYTES {
+        return false;
+    }
+    *used = next;
+    true
+}
+
+fn charge_precheck_req_text(used: &mut usize, len_or_err: i64, max_cap: usize) -> bool {
+    if len_or_err < 0 || (len_or_err as usize) > max_cap {
+        return false;
+    }
+    charge_precheck_bytes(used, 9 + (len_or_err as usize))
+}
+
+fn charge_precheck_opt_text(used: &mut usize, len_or_err: i64, max_cap: usize) -> bool {
+    if len_or_err == -2 {
+        return charge_precheck_bytes(used, 1);
+    }
+    if len_or_err < 0 || (len_or_err as usize) > max_cap {
+        return false;
+    }
+    charge_precheck_bytes(used, 9 + (len_or_err as usize))
+}
+
+fn valref_is_finite_float(val: ValueRef<'_>) -> bool {
+    match val {
+        ValueRef::Real(v) => v.is_finite(),
+        ValueRef::Integer(_) => true,
+        _ => false,
+    }
+}
+
 fn compute_namespace_state_fingerprint_in_tx(
     conn: &Connection,
     guard: &SqliteQueryWorkGuard,
@@ -2307,14 +2498,22 @@ fn compute_namespace_state_fingerprint_in_tx(
     revision: i64,
     rev_updated_at_bits: u64,
 ) -> Result<Option<String>, BoundedReadOnlyLoadError> {
-    let mut hasher = blake3::Hasher::new();
-    let mut used: usize = 0;
+    let mut stats = FreshnessFingerprintWorkStats {
+        fingerprint_passes_started: 1,
+        ..Default::default()
+    };
 
-    if feed_framed_bytes(&mut hasher, &mut used, b"jev_mem_ns_snapshot_v1").is_err()
-        || feed_framed_bytes(&mut hasher, &mut used, store_key.as_bytes()).is_err()
-        || feed_framed_bytes(&mut hasher, &mut used, &revision.to_le_bytes()).is_err()
-        || feed_framed_bytes(&mut hasher, &mut used, &rev_updated_at_bits.to_le_bytes()).is_err()
+    // Pass 1: Zero-payload SQL scalar pre-check (validates field caps, NULs, scalar types,
+    // row counts, and 8 MiB aggregate framed budget BEFORE streaming variable-length payloads).
+    let mut precheck_used: usize = 0;
+    if !charge_precheck_bytes(&mut precheck_used, 8 + 22)
+        || !charge_precheck_bytes(&mut precheck_used, 8 + store_key.len())
+        || !charge_precheck_bytes(&mut precheck_used, 8 + 8)
+        || !charge_precheck_bytes(&mut precheck_used, 8 + 8)
+        || !charge_precheck_bytes(&mut precheck_used, 8 + 8)
     {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
 
@@ -2326,35 +2525,262 @@ fn compute_namespace_state_fingerprint_in_tx(
             |r| r.get(0),
         )
         .map_err(map_ro_sqlite_err)?;
-    if feed_framed_bytes(&mut hasher, &mut used, &has_schema_mig.to_le_bytes()).is_err() {
+    if has_schema_mig == 1 {
+        check_guard(guard)?;
+        let mut sm_pre_stmt = conn
+            .prepare("SELECT typeof(version), version, applied_at FROM schema_migrations ORDER BY version ASC LIMIT 65")
+            .map_err(map_ro_sqlite_err)?;
+        check_guard(guard)?;
+        let mut sm_rows = sm_pre_stmt.query([]).map_err(map_ro_sqlite_err)?;
+        let mut sm_cnt = 0usize;
+        while let Some(r) = sm_rows.next().map_err(map_ro_sqlite_err)? {
+            check_guard(guard)?;
+            sm_cnt += 1;
+            if sm_cnt > 64
+                || r.get::<_, String>(0).map_err(map_ro_sqlite_err)? != "integer"
+                || !valref_is_finite_float(r.get_ref(2).map_err(map_ro_sqlite_err)?)
+                || !charge_precheck_bytes(&mut precheck_used, 34)
+            {
+                stats.precheck_rejected = true;
+                record_thread_fingerprint_work(&stats);
+                return Ok(None);
+            }
+            stats.precheck_rows_inspected += 1;
+        }
+        if !charge_precheck_bytes(&mut precheck_used, 16) {
+            stats.precheck_rejected = true;
+            record_thread_fingerprint_work(&stats);
+            return Ok(None);
+        }
+    }
+
+    // Pass 1 Section 1: SHARDS metadata lengths only (no String allocation)
+    check_guard(guard)?;
+    if !charge_precheck_bytes(&mut precheck_used, 8 + b"SHARDS".len()) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
+    let shard_limit = (MAX_FRESHNESS_DIGEST_SHARDS + 1) as i64;
+    let shard_pre_sql = format!(
+        "SELECT {id}, {kind}, {stmt}, {scope}, {trust}, {status}, {sc}, {rb}, {evr}, {evm}, \
+         CASE WHEN typeof(corroboration_count) = 'integer' THEN 1 ELSE 0 END, \
+         CASE WHEN typeof(version) = 'integer' THEN 1 ELSE 0 END, \
+         {sup}, created_at, updated_at \
+         FROM memory_shards WHERE store_key = ?1 ORDER BY id ASC LIMIT ?2",
+        id = precheck_req_len_expr("id", 3),
+        kind = precheck_req_len_expr("kind", 3),
+        stmt = precheck_req_len_expr("statement", 4),
+        scope = precheck_req_len_expr("scope", 3),
+        trust = precheck_req_len_expr("trust", 3),
+        status = precheck_req_len_expr("status", 3),
+        sc = precheck_opt_len_expr("source_commit", 3),
+        rb = precheck_opt_len_expr("recorded_branch", 3),
+        evr = precheck_opt_len_expr("evidence_raw", 5),
+        evm = precheck_req_len_expr("evidence_meta_json", 6),
+        sup = precheck_opt_len_expr("superseded_by", 3),
+    );
+    let mut sh_pre_stmt = conn.prepare(&shard_pre_sql).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut sh_pre_rows = sh_pre_stmt
+        .query(params![
+            store_key,
+            shard_limit,
+            MAX_FRESHNESS_ID_FIELD_BYTES as i64,
+            MAX_FRESHNESS_STATEMENT_BYTES as i64,
+            MAX_FRESHNESS_EVIDENCE_RAW_BYTES as i64,
+            MAX_FRESHNESS_EVIDENCE_META_BYTES as i64,
+        ])
+        .map_err(map_ro_sqlite_err)?;
+    let mut sh_pre_cnt = 0usize;
+    while let Some(r) = sh_pre_rows.next().map_err(map_ro_sqlite_err)? {
+        if sh_pre_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        sh_pre_cnt += 1;
+        stats.precheck_rows_inspected += 1;
+        let ok = sh_pre_cnt <= MAX_FRESHNESS_DIGEST_SHARDS
+            && charge_precheck_req_text(&mut precheck_used, r.get(0).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(1).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(2).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_STATEMENT_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(3).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(4).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(5).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(6).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(7).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(8).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_EVIDENCE_RAW_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(9).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_EVIDENCE_META_BYTES)
+            && r.get::<_, i64>(10).map_err(map_ro_sqlite_err)? == 1
+            && charge_precheck_bytes(&mut precheck_used, 17)
+            && r.get::<_, i64>(11).map_err(map_ro_sqlite_err)? == 1
+            && charge_precheck_bytes(&mut precheck_used, 17)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(12).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && valref_is_finite_float(r.get_ref(13).map_err(map_ro_sqlite_err)?)
+            && charge_precheck_bytes(&mut precheck_used, 17)
+            && valref_is_finite_float(r.get_ref(14).map_err(map_ro_sqlite_err)?)
+            && charge_precheck_bytes(&mut precheck_used, 17);
+        if !ok {
+            stats.precheck_rejected = true;
+            record_thread_fingerprint_work(&stats);
+            return Ok(None);
+        }
+    }
+    drop(sh_pre_rows);
+    drop(sh_pre_stmt);
+    if !charge_precheck_bytes(&mut precheck_used, 16) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+
+    // Pass 1 Section 2: ANCHORS metadata lengths only
+    check_guard(guard)?;
+    if !charge_precheck_bytes(&mut precheck_used, 8 + b"ANCHORS".len()) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+    let anc_limit = (MAX_FRESHNESS_DIGEST_ANCHORS + 1) as i64;
+    let anc_pre_sql = format!(
+        "SELECT {sid}, CASE WHEN typeof(ma.anchor_idx) = 'integer' THEN 1 ELSE 0 END, \
+         {aid}, {fp}, {sym}, {ck}, {sig}, {fp1}, {fp2}, {ls} \
+         FROM memory_anchors ma JOIN memory_shards ms ON ms.id = ma.shard_id \
+         WHERE ms.store_key = ?1 ORDER BY ma.shard_id ASC, ma.anchor_idx ASC, ma.anchor_id ASC LIMIT ?2",
+        sid = precheck_req_len_expr("ma.shard_id", 3),
+        aid = precheck_req_len_expr("ma.anchor_id", 3),
+        fp = precheck_req_len_expr("ma.file_path", 4),
+        sym = precheck_opt_len_expr("ma.symbol_name", 4),
+        ck = precheck_opt_len_expr("ma.canonical_key", 4),
+        sig = precheck_opt_len_expr("ma.signature_hash", 4),
+        fp1 = precheck_opt_len_expr("ma.fp_v1_legacy", 4),
+        fp2 = precheck_opt_len_expr("ma.fp_v2_ast", 4),
+        ls = precheck_req_len_expr("ma.last_state", 3),
+    );
+    let mut anc_pre_stmt = conn.prepare(&anc_pre_sql).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut anc_pre_rows = anc_pre_stmt
+        .query(params![
+            store_key,
+            anc_limit,
+            MAX_FRESHNESS_ID_FIELD_BYTES as i64,
+            MAX_FRESHNESS_ANCHOR_FIELD_BYTES as i64,
+        ])
+        .map_err(map_ro_sqlite_err)?;
+    let mut anc_pre_cnt = 0usize;
+    while let Some(r) = anc_pre_rows.next().map_err(map_ro_sqlite_err)? {
+        if anc_pre_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        anc_pre_cnt += 1;
+        stats.precheck_rows_inspected += 1;
+        let ok = anc_pre_cnt <= MAX_FRESHNESS_DIGEST_ANCHORS
+            && charge_precheck_req_text(&mut precheck_used, r.get(0).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && r.get::<_, i64>(1).map_err(map_ro_sqlite_err)? == 1
+            && charge_precheck_bytes(&mut precheck_used, 17)
+            && charge_precheck_req_text(&mut precheck_used, r.get(2).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(3).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(4).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(5).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(6).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(7).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_opt_text(&mut precheck_used, r.get(8).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ANCHOR_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(9).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES);
+        if !ok {
+            stats.precheck_rejected = true;
+            record_thread_fingerprint_work(&stats);
+            return Ok(None);
+        }
+    }
+    drop(anc_pre_rows);
+    drop(anc_pre_stmt);
+    if !charge_precheck_bytes(&mut precheck_used, 16) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+
+    // Pass 1 Section 3: LINKS metadata lengths only
+    check_guard(guard)?;
+    if !charge_precheck_bytes(&mut precheck_used, 8 + b"LINKS".len()) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+    let lnk_limit = (MAX_FRESHNESS_DIGEST_LINKS + 1) as i64;
+    let lnk_pre_sql = format!(
+        "SELECT {src}, {dst}, {lt} \
+         FROM memory_links ml JOIN memory_shards ms ON ms.id = ml.src_shard_id \
+         WHERE ms.store_key = ?1 ORDER BY ml.src_shard_id ASC, ml.dst_shard_id ASC, ml.link_type ASC LIMIT ?2",
+        src = precheck_req_len_expr("ml.src_shard_id", 3),
+        dst = precheck_req_len_expr("ml.dst_shard_id", 3),
+        lt = precheck_req_len_expr("ml.link_type", 3),
+    );
+    let mut lnk_pre_stmt = conn.prepare(&lnk_pre_sql).map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut lnk_pre_rows = lnk_pre_stmt
+        .query(params![store_key, lnk_limit, MAX_FRESHNESS_ID_FIELD_BYTES as i64])
+        .map_err(map_ro_sqlite_err)?;
+    let mut lnk_pre_cnt = 0usize;
+    while let Some(r) = lnk_pre_rows.next().map_err(map_ro_sqlite_err)? {
+        if lnk_pre_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        lnk_pre_cnt += 1;
+        stats.precheck_rows_inspected += 1;
+        let ok = lnk_pre_cnt <= MAX_FRESHNESS_DIGEST_LINKS
+            && charge_precheck_req_text(&mut precheck_used, r.get(0).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(1).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES)
+            && charge_precheck_req_text(&mut precheck_used, r.get(2).map_err(map_ro_sqlite_err)?, MAX_FRESHNESS_ID_FIELD_BYTES);
+        if !ok {
+            stats.precheck_rejected = true;
+            record_thread_fingerprint_work(&stats);
+            return Ok(None);
+        }
+    }
+    drop(lnk_pre_rows);
+    drop(lnk_pre_stmt);
+    if !charge_precheck_bytes(&mut precheck_used, 16) {
+        stats.precheck_rejected = true;
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+
+    // Pass 2: Zero-copy ValueRef<'_> streaming into BLAKE3 hasher inside the same MVCC read tx
+    let mut hasher = blake3::Hasher::new();
+    let mut used: usize = 0;
+
+    if feed_framed_bytes(&mut hasher, &mut used, b"jev_mem_ns_snapshot_v1").is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, store_key.as_bytes()).is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, &revision.to_le_bytes()).is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, &rev_updated_at_bits.to_le_bytes()).is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, &has_schema_mig.to_le_bytes()).is_err()
+    {
+        record_thread_fingerprint_work(&stats);
+        return Ok(None);
+    }
+
     if has_schema_mig == 1 {
         check_guard(guard)?;
         let mut sm_stmt = conn
             .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC LIMIT 65")
             .map_err(map_ro_sqlite_err)?;
         check_guard(guard)?;
-        let mut sm_rows = sm_stmt
-            .query_map([], |r| {
-                Ok((r.get::<_, SqlValue>(0)?, r.get::<_, SqlValue>(1)?))
-            })
-            .map_err(map_ro_sqlite_err)?;
+        let mut sm_rows = sm_stmt.query([]).map_err(map_ro_sqlite_err)?;
         let mut sm_cnt = 0usize;
-        for row_res in sm_rows.by_ref() {
+        while let Some(r) = sm_rows.next().map_err(map_ro_sqlite_err)? {
             check_guard(guard)?;
-            let (ver_v, app_v) = row_res.map_err(map_ro_sqlite_err)?;
             sm_cnt += 1;
-            if sm_cnt > 64 {
-                return Ok(None);
-            }
-            if feed_sql_int(&mut hasher, &mut used, &ver_v).is_err()
-                || feed_sql_float_bits(&mut hasher, &mut used, &app_v).is_err()
+            stats.payload_rows_fetched += 1;
+            if sm_cnt > 64
+                || feed_valref_int(&mut hasher, &mut used, r.get_ref(0).map_err(map_ro_sqlite_err)?).is_err()
+                || feed_valref_float_bits(&mut hasher, &mut used, r.get_ref(1).map_err(map_ro_sqlite_err)?).is_err()
             {
+                record_thread_fingerprint_work(&stats);
                 return Ok(None);
             }
         }
         if feed_framed_bytes(&mut hasher, &mut used, &(sm_cnt as u64).to_le_bytes()).is_err() {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
     }
@@ -2362,9 +2788,9 @@ fn compute_namespace_state_fingerprint_in_tx(
     // Section 1: Namespace shards ordered deterministically by primary key `id`
     check_guard(guard)?;
     if feed_framed_bytes(&mut hasher, &mut used, b"SHARDS").is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
-    let shard_limit = (MAX_FRESHNESS_DIGEST_SHARDS + 1) as i64;
     let mut sh_stmt = conn
         .prepare(
             "SELECT id, kind, statement, scope, trust, status, source_commit, recorded_branch,
@@ -2378,53 +2804,50 @@ fn compute_namespace_state_fingerprint_in_tx(
         .map_err(map_ro_sqlite_err)?;
     check_guard(guard)?;
     let mut sh_rows = sh_stmt
-        .query_map(params![store_key, shard_limit], |r| {
-            let mut cols = Vec::with_capacity(15);
-            for idx in 0..15 {
-                cols.push(r.get::<_, SqlValue>(idx)?);
-            }
-            Ok(cols)
-        })
+        .query(params![store_key, shard_limit])
         .map_err(map_ro_sqlite_err)?;
     let mut shard_cnt = 0usize;
-    for row_res in sh_rows.by_ref() {
+    while let Some(r) = sh_rows.next().map_err(map_ro_sqlite_err)? {
         if shard_cnt % 64 == 0 {
             check_guard(guard)?;
         }
-        let cols = row_res.map_err(map_ro_sqlite_err)?;
         shard_cnt += 1;
+        stats.payload_rows_fetched += 1;
         if shard_cnt > MAX_FRESHNESS_DIGEST_SHARDS {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
-        let ok = feed_sql_req_text(&mut hasher, &mut used, &cols[0]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[1]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[2]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[3]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[4]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[5]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[6]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[7]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[8]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[9]).is_ok()
-            && feed_sql_int(&mut hasher, &mut used, &cols[10]).is_ok()
-            && feed_sql_int(&mut hasher, &mut used, &cols[11]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[12]).is_ok()
-            && feed_sql_float_bits(&mut hasher, &mut used, &cols[13]).is_ok()
-            && feed_sql_float_bits(&mut hasher, &mut used, &cols[14]).is_ok();
+        let ok = feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(0).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(1).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(2).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(3).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(4).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(5).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(6).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(7).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(8).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(9).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_int(&mut hasher, &mut used, r.get_ref(10).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_int(&mut hasher, &mut used, r.get_ref(11).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(12).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_float_bits(&mut hasher, &mut used, r.get_ref(13).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_float_bits(&mut hasher, &mut used, r.get_ref(14).map_err(map_ro_sqlite_err)?).is_ok();
         if !ok {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
     }
     if feed_framed_bytes(&mut hasher, &mut used, &(shard_cnt as u64).to_le_bytes()).is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
 
     // Section 2: Namespace anchors ordered deterministically
     check_guard(guard)?;
     if feed_framed_bytes(&mut hasher, &mut used, b"ANCHORS").is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
-    let anc_limit = (MAX_FRESHNESS_DIGEST_ANCHORS + 1) as i64;
     let mut anc_stmt = conn
         .prepare(
             "SELECT ma.shard_id, ma.anchor_idx, ma.anchor_id, ma.file_path, ma.symbol_name,
@@ -2438,48 +2861,45 @@ fn compute_namespace_state_fingerprint_in_tx(
         .map_err(map_ro_sqlite_err)?;
     check_guard(guard)?;
     let mut anc_rows = anc_stmt
-        .query_map(params![store_key, anc_limit], |r| {
-            let mut cols = Vec::with_capacity(10);
-            for idx in 0..10 {
-                cols.push(r.get::<_, SqlValue>(idx)?);
-            }
-            Ok(cols)
-        })
+        .query(params![store_key, anc_limit])
         .map_err(map_ro_sqlite_err)?;
     let mut anc_cnt = 0usize;
-    for row_res in anc_rows.by_ref() {
+    while let Some(r) = anc_rows.next().map_err(map_ro_sqlite_err)? {
         if anc_cnt % 64 == 0 {
             check_guard(guard)?;
         }
-        let cols = row_res.map_err(map_ro_sqlite_err)?;
         anc_cnt += 1;
+        stats.payload_rows_fetched += 1;
         if anc_cnt > MAX_FRESHNESS_DIGEST_ANCHORS {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
-        let ok = feed_sql_req_text(&mut hasher, &mut used, &cols[0]).is_ok()
-            && feed_sql_int(&mut hasher, &mut used, &cols[1]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[2]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[3]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[4]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[5]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[6]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[7]).is_ok()
-            && feed_sql_opt_text(&mut hasher, &mut used, &cols[8]).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &cols[9]).is_ok();
+        let ok = feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(0).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_int(&mut hasher, &mut used, r.get_ref(1).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(2).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(3).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(4).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(5).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(6).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(7).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_opt_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(8).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(9).map_err(map_ro_sqlite_err)?).is_ok();
         if !ok {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
     }
     if feed_framed_bytes(&mut hasher, &mut used, &(anc_cnt as u64).to_le_bytes()).is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
 
     // Section 3: Namespace links ordered deterministically
     check_guard(guard)?;
     if feed_framed_bytes(&mut hasher, &mut used, b"LINKS").is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
-    let lnk_limit = (MAX_FRESHNESS_DIGEST_LINKS + 1) as i64;
     let mut lnk_stmt = conn
         .prepare(
             "SELECT ml.src_shard_id, ml.dst_shard_id, ml.link_type
@@ -2492,46 +2912,44 @@ fn compute_namespace_state_fingerprint_in_tx(
         .map_err(map_ro_sqlite_err)?;
     check_guard(guard)?;
     let mut lnk_rows = lnk_stmt
-        .query_map(params![store_key, lnk_limit], |r| {
-            Ok((
-                r.get::<_, SqlValue>(0)?,
-                r.get::<_, SqlValue>(1)?,
-                r.get::<_, SqlValue>(2)?,
-            ))
-        })
+        .query(params![store_key, lnk_limit])
         .map_err(map_ro_sqlite_err)?;
     let mut lnk_cnt = 0usize;
-    for row_res in lnk_rows.by_ref() {
+    while let Some(r) = lnk_rows.next().map_err(map_ro_sqlite_err)? {
         if lnk_cnt % 64 == 0 {
             check_guard(guard)?;
         }
-        let (src_v, dst_v, lt_v) = row_res.map_err(map_ro_sqlite_err)?;
         lnk_cnt += 1;
+        stats.payload_rows_fetched += 1;
         if lnk_cnt > MAX_FRESHNESS_DIGEST_LINKS {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
-        let ok = feed_sql_req_text(&mut hasher, &mut used, &src_v).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &dst_v).is_ok()
-            && feed_sql_req_text(&mut hasher, &mut used, &lt_v).is_ok();
+        let ok = feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(0).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(1).map_err(map_ro_sqlite_err)?).is_ok()
+            && feed_valref_req_text(&mut hasher, &mut used, &mut stats.payload_text_bytes_loaded, r.get_ref(2).map_err(map_ro_sqlite_err)?).is_ok();
         if !ok {
+            record_thread_fingerprint_work(&stats);
             return Ok(None);
         }
     }
     if feed_framed_bytes(&mut hasher, &mut used, &(lnk_cnt as u64).to_le_bytes()).is_err() {
+        record_thread_fingerprint_work(&stats);
         return Ok(None);
     }
 
+    record_thread_fingerprint_work(&stats);
     Ok(Some(format!(
         "{MEMORY_STATE_FINGERPRINT_PREFIX}{}",
         hasher.finalize().to_hex()
     )))
 }
 
-fn query_namespace_freshness_in_tx(
+fn query_namespace_revision_row_in_tx(
     conn: &Connection,
     guard: &SqliteQueryWorkGuard,
     store_key: &str,
-) -> Result<MemoryFreshnessObservation, BoundedReadOnlyLoadError> {
+) -> Result<(MemoryRevisionObservation, Option<u64>), BoundedReadOnlyLoadError> {
     check_guard(guard)?;
     let row: Option<(String, SqlValue, SqlValue)> = conn
         .query_row(
@@ -2547,11 +2965,50 @@ fn query_namespace_freshness_in_tx(
             if rev_ty == "integer" && rev >= 0 =>
         {
             let Some(updated_bits) = canonical_f64_bits_from_sql(&updated_at_val) else {
-                return Ok(MemoryFreshnessObservation {
-                    revision: MemoryRevisionObservation::Unestablished,
-                    state_fingerprint: None,
-                });
+                return Ok((MemoryRevisionObservation::Unestablished, None));
             };
+            Ok((
+                MemoryRevisionObservation::Present { revision: rev },
+                Some(updated_bits),
+            ))
+        }
+        Some(_) => Ok((MemoryRevisionObservation::Unestablished, None)),
+        None => {
+            check_guard(guard)?;
+            let has_shards: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1 LIMIT 1)",
+                    params![store_key],
+                    |r| r.get(0),
+                )
+                .map_err(map_ro_sqlite_err)?;
+            Ok((
+                MemoryRevisionObservation::RevisionRowAbsent {
+                    namespace_has_shards: has_shards != 0,
+                },
+                None,
+            ))
+        }
+    }
+}
+
+fn query_namespace_revision_in_tx(
+    conn: &Connection,
+    guard: &SqliteQueryWorkGuard,
+    store_key: &str,
+) -> Result<MemoryRevisionObservation, BoundedReadOnlyLoadError> {
+    let (rev, _) = query_namespace_revision_row_in_tx(conn, guard, store_key)?;
+    Ok(rev)
+}
+
+fn query_namespace_freshness_in_tx(
+    conn: &Connection,
+    guard: &SqliteQueryWorkGuard,
+    store_key: &str,
+) -> Result<MemoryFreshnessObservation, BoundedReadOnlyLoadError> {
+    let (revision, updated_bits_opt) = query_namespace_revision_row_in_tx(conn, guard, store_key)?;
+    match (revision, updated_bits_opt) {
+        (MemoryRevisionObservation::Present { revision: rev }, Some(updated_bits)) => {
             let state_fingerprint = compute_namespace_state_fingerprint_in_tx(
                 conn,
                 guard,
@@ -2564,27 +3021,42 @@ fn query_namespace_freshness_in_tx(
                 state_fingerprint,
             })
         }
-        Some(_) => Ok(MemoryFreshnessObservation {
-            revision: MemoryRevisionObservation::Unestablished,
+        (rev_obs, _) => Ok(MemoryFreshnessObservation {
+            revision: rev_obs,
             state_fingerprint: None,
         }),
-        None => {
-            check_guard(guard)?;
-            let has_shards: i64 = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1 LIMIT 1)",
-                    params![store_key],
-                    |r| r.get(0),
-                )
-                .map_err(map_ro_sqlite_err)?;
-            Ok(MemoryFreshnessObservation {
-                revision: MemoryRevisionObservation::RevisionRowAbsent {
-                    namespace_has_shards: has_shards != 0,
-                },
-                state_fingerprint: None,
-            })
-        }
     }
+}
+
+/// Strictly non-creating, non-mutating freshness observation (revision + `nsfp-v1:` snapshot digest)
+/// via coordinated read-only WAL/rollback opener, also returning work telemetry delta.
+pub fn observe_memory_freshness_readonly_with_stats(
+    db_path: &Path,
+    store_key: &str,
+    budget: LockWaitBudget,
+    query_timeout_ms: u64,
+) -> (MemoryFreshnessReadResult, FreshnessFingerprintWorkStats) {
+    let before = read_thread_fingerprint_work_stats();
+    let before_rej = read_thread_fingerprint_rejection_count();
+    let res = observe_memory_freshness_readonly(db_path, store_key, budget, query_timeout_ms);
+    let after = read_thread_fingerprint_work_stats();
+    let after_rej = read_thread_fingerprint_rejection_count();
+    let delta = FreshnessFingerprintWorkStats {
+        fingerprint_passes_started: after
+            .fingerprint_passes_started
+            .saturating_sub(before.fingerprint_passes_started),
+        precheck_rows_inspected: after
+            .precheck_rows_inspected
+            .saturating_sub(before.precheck_rows_inspected),
+        precheck_rejected: after_rej > before_rej,
+        payload_rows_fetched: after
+            .payload_rows_fetched
+            .saturating_sub(before.payload_rows_fetched),
+        payload_text_bytes_loaded: after
+            .payload_text_bytes_loaded
+            .saturating_sub(before.payload_text_bytes_loaded),
+    };
+    (res, delta)
 }
 
 /// Strictly non-creating, non-mutating freshness observation (revision + `nsfp-v1:` snapshot digest)
@@ -2645,21 +3117,58 @@ pub fn observe_memory_freshness_readonly(
     }
 }
 
-/// Strictly non-creating, non-mutating revision observation via coordinated read-only WAL/rollback opener.
+/// Strictly non-creating, non-mutating revision observation via coordinated read-only WAL/rollback opener
+/// without triggering a namespace-wide state fingerprint pass.
 pub fn observe_memory_revision_readonly(
     db_path: &Path,
     store_key: &str,
     budget: LockWaitBudget,
     query_timeout_ms: u64,
 ) -> MemoryRevisionReadResult {
-    match observe_memory_freshness_readonly(db_path, store_key, budget, query_timeout_ms) {
-        MemoryFreshnessReadResult::Observed(obs) => {
-            MemoryRevisionReadResult::Observed(obs.revision)
+    match StateDb::open_coordinated_wal_reader(db_path, budget) {
+        ReadOnlyStateOpen::Absent => {
+            MemoryRevisionReadResult::Observed(MemoryRevisionObservation::StoreAbsent)
         }
-        MemoryFreshnessReadResult::Unavailable { reason, detail } => {
+        ReadOnlyStateOpen::Unavailable { reason, detail } => {
             MemoryRevisionReadResult::Unavailable { reason, detail }
         }
-        MemoryFreshnessReadResult::Error(msg) => MemoryRevisionReadResult::Error(msg),
+        ReadOnlyStateOpen::Opened(db) => {
+            let guard = db.arm_query_work_guard(Duration::from_millis(query_timeout_ms.max(1)));
+            let _read_tx = match ReadTxGuard::begin_if_autocommit(db.conn(), &guard) {
+                Ok(tx) => tx,
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    return MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded opening read transaction"
+                            .to_string(),
+                    };
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    return MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    };
+                }
+                Err(e) => return MemoryRevisionReadResult::Error(e.to_string()),
+            };
+            match query_namespace_revision_in_tx(db.conn(), &guard, store_key) {
+                Ok(obs) => MemoryRevisionReadResult::Observed(obs),
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded querying namespace revision"
+                            .to_string(),
+                    }
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    }
+                }
+                Err(e) => MemoryRevisionReadResult::Error(e.to_string()),
+            }
+        }
     }
 }
 
@@ -2776,7 +3285,7 @@ fn charge_intermediate_bytes(
     Ok(())
 }
 
-/// Strict Phase 3-L4 bounded read-only recall candidate loader (`L4-RC04`).
+/// Strict Phase 3-L4 bounded read-only recall candidate loader (`L4-RC04`) — revision-only default.
 pub fn load_recall_candidate_shards_bounded_readonly(
     db: &ReadOnlyStateDb,
     store_key: &str,
@@ -2792,6 +3301,29 @@ pub fn load_recall_candidate_shards_bounded_readonly(
         store_key,
         candidate_files,
         include_preferences,
+        false,
+        budgets,
+    )
+}
+
+/// Bounded read-only recall candidate loader that also computes the snapshot-consistent
+/// `nsfp-v1:` namespace state fingerprint inside the same `BEGIN DEFERRED` transaction (used by Locate).
+pub fn load_recall_candidate_shards_bounded_readonly_with_fingerprint(
+    db: &ReadOnlyStateDb,
+    store_key: &str,
+    candidate_files: &[String],
+    include_preferences: bool,
+    budgets: &BoundedReadOnlyMemoryBudgets,
+) -> Result<BoundedLoadedMemory, BoundedReadOnlyLoadError> {
+    budgets.validate()?;
+    let guard = db.arm_query_work_guard(Duration::from_millis(budgets.sqlite_query_work_timeout_ms));
+    load_recall_candidate_shards_with_guard(
+        db.conn(),
+        &guard,
+        store_key,
+        candidate_files,
+        include_preferences,
+        true,
         budgets,
     )
 }
@@ -2802,14 +3334,21 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
     store_key: &str,
     candidate_files: &[String],
     include_preferences: bool,
+    include_state_fingerprint: bool,
     budgets: &BoundedReadOnlyMemoryBudgets,
 ) -> Result<BoundedLoadedMemory, BoundedReadOnlyLoadError> {
     budgets.validate()?;
     // Pin a single consistent SQLite MVCC read snapshot before reading revision and candidates.
     let _read_tx = ReadTxGuard::begin_if_autocommit(conn, guard)?;
-    let freshness_obs = query_namespace_freshness_in_tx(conn, guard, store_key)?;
-    let observed_revision = freshness_obs.revision;
-    let observed_state_fingerprint = freshness_obs.state_fingerprint;
+    let (observed_revision, observed_state_fingerprint) = if include_state_fingerprint {
+        let freshness_obs = query_namespace_freshness_in_tx(conn, guard, store_key)?;
+        (freshness_obs.revision, freshness_obs.state_fingerprint)
+    } else {
+        (
+            query_namespace_revision_in_tx(conn, guard, store_key)?,
+            None,
+        )
+    };
     let mut diag = BoundedMemoryLoadDiagnostics::default();
 
     let mut unique_cands: Vec<String> = candidate_files
@@ -3877,6 +4416,7 @@ mod tests {
             "repo:any",
             &["src/a.py".to_string()],
             false,
+            false,
             &BoundedReadOnlyMemoryBudgets::default(),
         )
         .unwrap_err();
@@ -4099,5 +4639,169 @@ mod tests {
         };
         assert_eq!(obs_over.revision, MemoryRevisionObservation::Present { revision: 1 });
         assert_eq!(obs_over.state_fingerprint, None);
+    }
+
+    #[test]
+    fn memory_05b_r1_b1_b6_materialization_precheck_and_a4_revision_only_isolation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let sk = "git::/tmp/repo_05b_r1_b/.git";
+
+        // B1 / B6: Small valid namespace runs Pass 1 + Pass 2 and produces nsfp-v1:...
+        let db_ok = setup_rollback_delete_db(&tmp.path().join("ok"));
+        {
+            let conn = Connection::open(&db_ok).unwrap();
+            conn.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 100.0)",
+                params![sk],
+            )
+            .unwrap();
+            insert_shard_row(&conn, "sh_ok", sk, "HIDDEN_INVARIANT", "Valid invariant", "TENTATIVE", 10.0);
+            insert_anchor_row(&conn, "anc_ok", "sh_ok", 0, "src/lib.rs", "fn_ok");
+        }
+        let (res_ok, st_ok) = observe_memory_freshness_readonly_with_stats(
+            &db_ok,
+            sk,
+            LockWaitBudget::DEFAULT_RECALL,
+            500,
+        );
+        match res_ok {
+            MemoryFreshnessReadResult::Observed(obs) => {
+                assert_eq!(obs.revision, MemoryRevisionObservation::Present { revision: 1 });
+                assert!(obs.state_fingerprint.as_deref().is_some_and(|s| s.starts_with(MEMORY_STATE_FINGERPRINT_PREFIX)));
+            }
+            other => panic!("unexpected res_ok: {other:?}"),
+        }
+        assert_eq!(st_ok.fingerprint_passes_started, 1);
+        assert!(!st_ok.precheck_rejected);
+        assert!(st_ok.payload_rows_fetched >= 2);
+        assert!(st_ok.payload_text_bytes_loaded > 0);
+
+        // A4: observe_memory_revision_readonly does NOT start a fingerprint pass
+        let before_a4 = read_thread_fingerprint_work_stats();
+        let rev_only = observe_memory_revision_readonly(&db_ok, sk, LockWaitBudget::DEFAULT_RECALL, 500);
+        assert_eq!(
+            rev_only,
+            MemoryRevisionReadResult::Observed(MemoryRevisionObservation::Present { revision: 1 })
+        );
+        let after_a4 = read_thread_fingerprint_work_stats();
+        assert_eq!(
+            after_a4.fingerprint_passes_started.saturating_sub(before_a4.fingerprint_passes_started),
+            0
+        );
+
+        // B2 & B5: Single oversized statement (> 16 KiB), oversized evidence_raw (> 16 KiB),
+        // or oversized evidence_meta_json (> 64 KiB) is rejected in Pass 1 with payload_rows_fetched == 0
+        for (case_name, sql_update) in [
+            ("oversized_statement", format!("UPDATE memory_shards SET statement = '{}' WHERE id = 'sh_bad'", "s".repeat(MAX_FRESHNESS_STATEMENT_BYTES + 1))),
+            ("oversized_evidence_raw", format!("UPDATE memory_shards SET evidence_raw = '{}' WHERE id = 'sh_bad'", "e".repeat(MAX_FRESHNESS_EVIDENCE_RAW_BYTES + 1))),
+            ("oversized_evidence_meta", format!("UPDATE memory_shards SET evidence_meta_json = '{}' WHERE id = 'sh_bad'", "m".repeat(MAX_FRESHNESS_EVIDENCE_META_BYTES + 1))),
+        ] {
+            let db_b2 = setup_rollback_delete_db(&tmp.path().join(case_name));
+            {
+                let conn = Connection::open(&db_b2).unwrap();
+                conn.execute(
+                    "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 100.0)",
+                    params![sk],
+                )
+                .unwrap();
+                insert_shard_row(&conn, "sh_bad", sk, "HIDDEN_INVARIANT", "normal stmt", "TENTATIVE", 10.0);
+                conn.execute(&sql_update, []).unwrap();
+            }
+            let (res_b2, st_b2) = observe_memory_freshness_readonly_with_stats(
+                &db_b2,
+                sk,
+                LockWaitBudget::DEFAULT_RECALL,
+                500,
+            );
+            match res_b2 {
+                MemoryFreshnessReadResult::Observed(obs) => {
+                    assert_eq!(obs.revision, MemoryRevisionObservation::Present { revision: 1 }, "{case_name}");
+                    assert_eq!(obs.state_fingerprint, None, "{case_name}");
+                }
+                other => panic!("{case_name}: unexpected {other:?}"),
+            }
+            assert_eq!(st_b2.fingerprint_passes_started, 1, "{case_name}");
+            assert!(st_b2.precheck_rejected, "{case_name}");
+            assert_eq!(st_b2.payload_rows_fetched, 0, "{case_name}: Pass 2 must NOT run");
+            assert_eq!(st_b2.payload_text_bytes_loaded, 0, "{case_name}: 0 payload text loaded");
+        }
+
+        // B3: Multiple individually acceptable shards whose combined framed size exceeds 8 MiB
+        // fail closed in Pass 1 before Pass 2 materializes any payload row
+        let db_b3 = setup_rollback_delete_db(&tmp.path().join("b3_aggregate"));
+        {
+            let mut conn = Connection::open(&db_b3).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 100.0)",
+                params![sk],
+            )
+            .unwrap();
+            let meta_60k = format!("{{\"pad\":\"{}\"}}", "x".repeat(60_000));
+            assert!(meta_60k.len() <= MAX_FRESHNESS_EVIDENCE_META_BYTES);
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                     VALUES (?1, ?2, 'HIDDEN_INVARIANT', 'acceptable individual shard', 'repository', 'TENTATIVE', 'active', 'manual', ?3, 1, 1, 10.0, 10.0)",
+                )
+                .unwrap();
+            // 150 rows * ~60KB > 8 MiB aggregate budget (and < 4096 shard count limit)
+            for i in 0..150 {
+                ins.execute(params![format!("sh_agg_{i:04}"), sk, &meta_60k]).unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+        let (res_b3, st_b3) = observe_memory_freshness_readonly_with_stats(
+            &db_b3,
+            sk,
+            LockWaitBudget::DEFAULT_RECALL,
+            2000,
+        );
+        match res_b3 {
+            MemoryFreshnessReadResult::Observed(obs) => assert_eq!(obs.state_fingerprint, None),
+            other => panic!("b3 unexpected: {other:?}"),
+        }
+        assert!(st_b3.precheck_rejected);
+        assert_eq!(st_b3.payload_rows_fetched, 0);
+        assert_eq!(st_b3.payload_text_bytes_loaded, 0);
+
+        // B4: Oversized anchor field (> 16 KiB) and oversized link field (> 1 KiB) fail closed in Pass 1
+        let db_anc = setup_rollback_delete_db(&tmp.path().join("b4_anc"));
+        {
+            let conn = Connection::open(&db_anc).unwrap();
+            conn.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 100.0)",
+                params![sk],
+            )
+            .unwrap();
+            insert_shard_row(&conn, "sh_b4", sk, "HIDDEN_INVARIANT", "Valid shard", "TENTATIVE", 10.0);
+            insert_anchor_row(&conn, "anc_b4", "sh_b4", 0, &"p".repeat(MAX_FRESHNESS_ANCHOR_FIELD_BYTES + 1), "sym");
+        }
+        let (res_anc, st_anc) = observe_memory_freshness_readonly_with_stats(&db_anc, sk, LockWaitBudget::DEFAULT_RECALL, 500);
+        assert!(matches!(res_anc, MemoryFreshnessReadResult::Observed(o) if o.state_fingerprint.is_none()));
+        assert!(st_anc.precheck_rejected);
+        assert_eq!(st_anc.payload_rows_fetched, 0);
+
+        let db_lnk = setup_rollback_delete_db(&tmp.path().join("b4_lnk"));
+        {
+            let conn = Connection::open(&db_lnk).unwrap();
+            conn.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 100.0)",
+                params![sk],
+            )
+            .unwrap();
+            insert_shard_row(&conn, "sh_b4l", sk, "HIDDEN_INVARIANT", "Valid shard", "TENTATIVE", 10.0);
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+            conn.execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES ('sh_b4l', ?1, 'conflicts_with')",
+                params![&"d".repeat(MAX_FRESHNESS_ID_FIELD_BYTES + 1)],
+            )
+            .unwrap();
+        }
+        let (res_lnk, st_lnk) = observe_memory_freshness_readonly_with_stats(&db_lnk, sk, LockWaitBudget::DEFAULT_RECALL, 500);
+        assert!(matches!(res_lnk, MemoryFreshnessReadResult::Observed(o) if o.state_fingerprint.is_none()));
+        assert!(st_lnk.precheck_rejected);
+        assert_eq!(st_lnk.payload_rows_fetched, 0);
     }
 }
