@@ -10,7 +10,7 @@
 | `python3 locate.py expand <id>` | `jev locate expand <id> --section <sec>` | `<sec>`: `impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full` |
 | `python3 anchor.py save\|quick-save\|show\|status\|clear\|telemetry` | `jev anchor save\|quick-save\|show\|status\|clear\|telemetry` | Thêm `--verify-pins` (bật mặc định ở v2.0) |
 | `python3 anchor.py hook` | `jev hook` | Đọc stdin JSON, xuất stdout theo host adapter, luôn exit `0` |
-| `python3 memory.py remember\|distill\|recall\|list\|status\|forget\|prune\|export\|import` | `jev memory ...` + `purge [--secure]` + `doctor` | `doctor` chạy relocation candidate check |
+| `python3 memory.py remember\|distill\|recall\|list\|status\|forget\|prune\|export\|import` | `jev memory ...` + `purge (--id <ID> \| --all) [--secure]` + `doctor` | `doctor` chạy relocation candidate check |
 | `python3 jev_client.py verify\|lint\|decide\|batch\|policy` | `jev verify\|lint\|decide\|batch\|policy` | `lint` chạy trên cả `jev-offline` |
 | *(Mới)* | `jev index build\|update\|status\|inspect` | Quản trị `jev-graph` & generation snapshots |
 | *(Mới)* | `jev doctor`, `jev migrate`, `jev benchmark`, `jev install\|uninstall`, `jev key status\|set` | Chẩn đoán, nâng cấp, benchmark, cài đặt native (P4-I1), quản lý API key cục bộ |

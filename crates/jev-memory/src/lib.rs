@@ -9,11 +9,12 @@ pub use distill::{
 };
 pub use maintenance::{
     doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
-    import_shards, import_shards_detailed_with_resolver, import_shards_with_resolver, list_shards,
-    list_shards_with_applicability_with_resolver, list_shards_with_resolver, parse_import_jsonl,
-    prune_shards, prune_shards_with_resolver, purge_shards, relocate_anchor_file, status_summary,
+    forget_shard_detailed, import_shards, import_shards_detailed_with_resolver,
+    import_shards_with_resolver, list_shards, list_shards_with_applicability_with_resolver,
+    list_shards_with_resolver, parse_import_jsonl, prune_shards, prune_shards_with_resolver,
+    purge_shards, purge_shards_scoped, relocate_anchor_file, status_summary,
     status_summary_with_resolver, upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate,
-    ImportReport, MemoryStatusSummary, PurgeReport,
+    ForgetOutcome, ForgetReport, ImportReport, MemoryStatusSummary, PurgeReport, PurgeScope,
 };
 pub use recall::{
     classify_l4_authority, compute_l4_conservative_decay, evaluate_shard_applicability,

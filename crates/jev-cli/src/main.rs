@@ -241,7 +241,13 @@ fn dispatch_memory(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
-    if offline || matches!(&args.cmd, memory_cmd::MemoryCommands::Distill { no_jev: true, .. }) {
+    let needs_semantic_backend = !offline
+        && matches!(
+            &args.cmd,
+            memory_cmd::MemoryCommands::Remember { no_jev: false, .. }
+                | memory_cmd::MemoryCommands::Distill { no_jev: false, .. }
+        );
+    if !needs_semantic_backend {
         memory_cmd::handle_memory(args, None)
     } else {
         let storage = jev_storage::StorageManager::new(None);

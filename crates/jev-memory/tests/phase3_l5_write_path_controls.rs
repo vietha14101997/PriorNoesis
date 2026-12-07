@@ -631,9 +631,47 @@ fn l5_legacy_recall_and_maintenance_conservatively_downgrade_unproven_tiers() {
         hook.banner
     );
 
-    // maintenance::prune_shards uses effective_prune_decay_weight and archives expired unproven row
+    // maintenance::prune_shards archives aged unproven HIDDEN_INVARIANT on 14d curve
+    // while retaining active OWNER_PREFERENCE across age decay (MEMORY-03B Correction C).
+    {
+        let sdb_inv = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb_inv
+            .conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_old_leg_inv', ?1, 'HIDDEN_INVARIANT',
+                         'Legacy old unproven OWNER_CONFIRMED invariant stored 60 days ago',
+                         'repository', 'OWNER_CONFIRMED', 'active', 'owner_confirmed',
+                         '{\"owner_provenance\": true}', 10, 1, ?2, ?2)",
+                params![&ctx.store_key, old_ts],
+            )
+            .unwrap();
+        sdb_inv
+            .conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+                 VALUES ('anc_old_leg_inv', 'mem_old_leg_inv', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+    }
     let pruned = prune_shards(&storage, &repo).unwrap();
     assert_eq!(pruned, 1);
+    let sdb_chk2 = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let st_inv: String = sdb_chk2
+        .conn()
+        .query_row("SELECT status FROM memory_shards WHERE id = 'mem_old_leg_inv'", [], |r| r.get(0))
+        .unwrap();
+    let st_pref: String = sdb_chk2
+        .conn()
+        .query_row("SELECT status FROM memory_shards WHERE id = 'mem_old_leg'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(st_inv, "archived");
+    assert_eq!(st_pref, "active");
 }
 
 #[test]
@@ -897,31 +935,46 @@ fn memory_02a_legacy_evidence_verified_mutation_protection_conflict_and_prune_pr
         )
         .unwrap();
 
-    // 2. 60d legacy EVIDENCE_VERIFIED with empty evidence_raw (not protected; pruned on 14d curve)
+    // 2. 60d legacy EVIDENCE_VERIFIED with empty evidence_raw (not protected; pruned on 14d curve;
+    //    anchored to present lib.rs so archival triggers via decay rather than OWNER_PREFERENCE retention)
     sdb.conn()
         .execute(
             "INSERT INTO memory_shards
              (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
               corroboration_count, version, created_at, updated_at)
-             VALUES ('mem_leg_ev_empty', ?1, 'OWNER_PREFERENCE',
+             VALUES ('mem_leg_ev_empty', ?1, 'HIDDEN_INVARIANT',
                      'Legacy EVIDENCE_VERIFIED row missing evidence_raw text',
                      'repository', 'EVIDENCE_VERIFIED', 'active', '',
                      '{}', 1, 1, ?2, ?2)",
             params![&ctx.store_key, old_ts],
         )
         .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_leg_ev_empty', 'mem_leg_ev_empty', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
 
-    // 3. 60d unproven OWNER_CONFIRMED (negative control: still pruned on 14d curve)
+    // 3. 60d unproven OWNER_CONFIRMED (negative control: still pruned on 14d curve via HIDDEN_INVARIANT + present lib.rs)
     sdb.conn()
         .execute(
             "INSERT INTO memory_shards
              (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
               corroboration_count, version, created_at, updated_at)
-             VALUES ('mem_leg_own_unproven', ?1, 'OWNER_PREFERENCE',
+             VALUES ('mem_leg_own_unproven', ?1, 'HIDDEN_INVARIANT',
                      'Legacy unproven OWNER_CONFIRMED negative control for prune',
                      'repository', 'OWNER_CONFIRMED', 'active', 'owner_confirmed',
                      '{\"owner_provenance\":true}', 1, 1, ?2, ?2)",
             params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_leg_own_unproven', 'mem_leg_own_unproven', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
         )
         .unwrap();
 
@@ -3591,6 +3644,715 @@ fn memory_03a_r1_prune_separates_currentness_from_archival_eligibility() {
     let extra_pruned =
         jev_memory::prune_shards_with_resolver(&storage, &repo, &resolver_unavail).unwrap();
     assert_eq!(extra_pruned, 0);
+}
+
+#[test]
+fn memory_03b_purge_scoped_isolation_cascade_and_secure_vacuum() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    let sk_a = jev_core::git::resolve_store_context(&repo_a).store_key;
+    let sk_b = jev_core::git::resolve_store_context(&repo_b).store_key;
+    assert_ne!(sk_a, sk_b);
+
+    // 1. Blank SingleId is rejected BEFORE opening/creating state.sqlite
+    let state_path = tmp.path().join("data/state.sqlite");
+    assert!(!state_path.exists());
+    let err_blank = jev_memory::purge_shards_scoped(
+        &storage,
+        &repo_a,
+        jev_memory::PurgeScope::SingleId("   "),
+        false,
+    )
+    .unwrap_err();
+    assert!(err_blank.to_string().contains("non-empty"));
+    assert!(!state_path.exists(), "blank SingleId must reject before state.sqlite creation");
+
+    // 2. Seed Repo A (two anchored shards + link + preference) and Repo B (one anchored shard)
+    let r_a1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Keep retry backoff bounded before lookup in repo A".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let r_a2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "Never retry backoff inside unbounded lock loop in repo A".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let r_a_pref = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always isolate namespace purges per git common dir".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let r_b1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_b.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Repo B must survive repo A purge untouched".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Insert an explicit memory_link touching r_a1 to verify ON DELETE CASCADE
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type)
+                 VALUES (?1, ?2, 'conflicts_with')",
+                params![&r_a1.shard.id, &r_a2.shard.id],
+            )
+            .unwrap();
+    }
+
+    // 3. Purging missing or foreign ID deletes 0 and does not bump revision
+    let rev_before = {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let rev: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        rev
+    };
+    let miss_rep = jev_memory::purge_shards_scoped(
+        &storage,
+        &repo_a,
+        jev_memory::PurgeScope::SingleId(&r_b1.shard.id),
+        false,
+    )
+    .unwrap();
+    assert_eq!(miss_rep.deleted_shards, 0);
+    assert_eq!(miss_rep.scope, "single_id");
+    assert!(miss_rep.warning.is_none());
+
+    // 4. SingleId purge deletes r_a1 + cascades memory_anchors & memory_links, leaving sibling & Repo B intact
+    let single_rep = jev_memory::purge_shards_scoped(
+        &storage,
+        &repo_a,
+        jev_memory::PurgeScope::SingleId(&r_a1.shard.id),
+        false,
+    )
+    .unwrap();
+    assert_eq!(single_rep.deleted_shards, 1);
+    assert_eq!(single_rep.scope, "single_id");
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let rev_after: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_after, rev_before + 1);
+        let anc_left: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_anchors WHERE shard_id = ?1",
+                params![&r_a1.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let link_left: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_links WHERE src_shard_id = ?1 OR dst_shard_id = ?1",
+                params![&r_a1.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(anc_left, 0);
+        assert_eq!(link_left, 0);
+        assert_eq!(export_shards(&storage, &repo_a, true).unwrap().len(), 2);
+        assert_eq!(export_shards(&storage, &repo_b, true).unwrap().len(), 1);
+    }
+
+    // 5. AllNamespace + secure_delete cleans Repo A completely with disclaimer while Repo B remains intact
+    let all_rep = jev_memory::purge_shards_scoped(
+        &storage,
+        &repo_a,
+        jev_memory::PurgeScope::AllNamespace,
+        true,
+    )
+    .unwrap();
+    assert_eq!(all_rep.deleted_shards, 2);
+    assert_eq!(all_rep.scope, "all_namespace");
+    assert!(all_rep.secure);
+    let warn = all_rep.warning.unwrap();
+    assert!(warn.contains("SSD wear-leveling"));
+    assert!(warn.contains("cannot be forensically guaranteed"));
+    assert_eq!(export_shards(&storage, &repo_a, true).unwrap().len(), 0);
+    let b_shards = export_shards(&storage, &repo_b, true).unwrap();
+    assert_eq!(b_shards.len(), 1);
+    assert_eq!(b_shards[0].id, r_b1.shard.id);
+    assert_ne!(r_a_pref.shard.id, b_shards[0].id);
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    assert!(sdb.integrity_check().unwrap());
+}
+
+#[test]
+fn memory_03b_forget_detailed_outcomes_isolation_and_history_preservation() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo_a = tmp.path().join("repo_fa");
+    let repo_b = tmp.path().join("repo_fb");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    let sk_a = jev_core::git::resolve_store_context(&repo_a).store_key;
+    let state_path = tmp.path().join("data/state.sqlite");
+
+    // 1. Blank ID rejected before creating state.sqlite
+    assert!(!state_path.exists());
+    let err_blank = jev_memory::forget_shard_detailed(&storage, &repo_a, "  \t ").unwrap_err();
+    assert!(err_blank.to_string().contains("non-empty"));
+    assert!(!state_path.exists());
+    assert!(!jev_memory::forget_shard(&storage, &repo_a, "  ").unwrap());
+
+    // 2. Seed Repo A and Repo B
+    let ra = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Repo A shard preserves provenance across explicit forget".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let rb = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_b.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Repo B shard must remain active when Repo A tries its ID".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let rev_0: i64 = {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        sdb.conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // 3. Missing & foreign IDs return NotFoundInNamespace with ZERO revision bump and leave Repo B untouched
+    for bad_id in ["mem_nonexistent_03b", rb.shard.id.as_str()] {
+        let rep = jev_memory::forget_shard_detailed(&storage, &repo_a, bad_id).unwrap();
+        assert_eq!(rep.outcome, jev_memory::ForgetOutcome::NotFoundInNamespace);
+        assert!(!rep.forgotten);
+        assert!(rep.previous_status.is_none());
+        assert!(rep.current_status.is_none());
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let rev: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev, rev_0);
+    }
+    assert_eq!(
+        export_shards(&storage, &repo_b, false).unwrap()[0].status,
+        ShardStatus::Active
+    );
+
+    // 4. First forget succeeds, bumps revision once, and preserves row + anchors + evidence
+    let rep1 = jev_memory::forget_shard_detailed(&storage, &repo_a, &ra.shard.id).unwrap();
+    assert_eq!(rep1.outcome, jev_memory::ForgetOutcome::Forgotten);
+    assert!(rep1.forgotten);
+    assert_eq!(rep1.previous_status, Some(ShardStatus::Active));
+    assert_eq!(rep1.current_status, Some(ShardStatus::Forgotten));
+    let rev_1: i64 = {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        sdb.conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rev_1, rev_0 + 1);
+
+    // 5. Repeat forget is idempotent (AlreadyForgotten, forgotten=false, zero extra revision bump)
+    let rep2 = jev_memory::forget_shard_detailed(&storage, &repo_a, &ra.shard.id).unwrap();
+    assert_eq!(rep2.outcome, jev_memory::ForgetOutcome::AlreadyForgotten);
+    assert!(!rep2.forgotten);
+    assert_eq!(rep2.previous_status, Some(ShardStatus::Forgotten));
+    assert_eq!(rep2.current_status, Some(ShardStatus::Forgotten));
+    let rev_2: i64 = {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        sdb.conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rev_2, rev_1);
+
+    let all = export_shards(&storage, &repo_a, true).unwrap();
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].status, ShardStatus::Forgotten);
+    assert_eq!(all[0].evidence_raw, "user_explicit");
+    assert_eq!(all[0].anchors.len(), 1);
+}
+
+#[test]
+fn memory_03b_non_active_exclusion_and_no_unintended_resurrection() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_non_active");
+    init_git_repo(&repo);
+    std::fs::write(
+        repo.join("mod_a.rs"),
+        "pub fn alpha_fn() -> i32 { 1 }\npub fn beta_fn() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success());
+    };
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "add mod_a"]);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    // Seed 3 shards, then retire each into forgotten / archived / superseded (with active replacement)
+    let stmt_forg = "Keep alpha_fn input sanitized before lookup";
+    let s_forg = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: stmt_forg.to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let pre_forget_export = export_shards(&storage, &repo, false).unwrap();
+    assert!(jev_memory::forget_shard(&storage, &repo, &s_forg.shard.id).unwrap());
+
+    let s_arch = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "Never recurse alpha_fn inside retry handler".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s_old_sup = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Legacy beta_fn requires pre-warm step v1".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("beta_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s_new_act = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Updated beta_fn validates caller token on entry".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("beta_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![s_old_sup.shard.id.clone()],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET status = 'archived' WHERE id = ?1",
+                params![&s_arch.shard.id],
+            )
+            .unwrap();
+    }
+    let s_pref_forg = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Forgotten owner preference must never surface in hooks".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(jev_memory::forget_shard(&storage, &repo, &s_pref_forg.shard.id).unwrap());
+
+    // 1. Recall, hook session, hook file, and bounded Locate read-only loader exclude ALL non-active statuses
+    let mut primary_files = HashMap::new();
+    let mut syms = HashSet::new();
+    syms.insert("alpha_fn".to_string());
+    syms.insert("beta_fn".to_string());
+    primary_files.insert("mod_a.rs".to_string(), syms);
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files,
+            neighbor_files: HashSet::new(),
+            community_files: HashSet::new(),
+            goal_text: "alpha_fn beta_fn".to_string(),
+            include_preferences: true,
+            limit: 10,
+        },
+    )
+    .unwrap();
+    let rec_ids: HashSet<String> = recalled.iter().map(|r| r.id.clone()).collect();
+    assert!(!rec_ids.contains(&s_forg.shard.id));
+    assert!(!rec_ids.contains(&s_arch.shard.id));
+    assert!(!rec_ids.contains(&s_old_sup.shard.id));
+    assert!(!rec_ids.contains(&s_pref_forg.shard.id));
+    assert!(rec_ids.contains(&s_new_act.shard.id));
+
+    let sess_hook =
+        prepare_hook_session_recall(&storage, &repo, Some("s-03b-1"), Some("codex"), true);
+    assert!(
+        sess_hook.delivered_shards.is_empty(),
+        "forgotten OWNER_PREFERENCE must stay excluded from session hook"
+    );
+    let file_hook = prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("mod_a.rs")],
+        Some("s-03b-1"),
+        Some("codex"),
+        true,
+    );
+    let hook_ids: HashSet<String> = file_hook.delivered_shards.into_iter().map(|d| d.id).collect();
+    assert!(!hook_ids.contains(&s_forg.shard.id));
+    assert!(!hook_ids.contains(&s_arch.shard.id));
+    assert!(!hook_ids.contains(&s_old_sup.shard.id));
+    assert!(hook_ids.contains(&s_new_act.shard.id));
+
+    {
+        let ro_db = match jev_storage::StateDb::open_coordinated_wal_reader(
+            &storage.paths.state_db_file,
+            LockWaitBudget::DEFAULT_RECALL,
+        ) {
+            jev_storage::ReadOnlyStateOpen::Opened(db) => db,
+            jev_storage::ReadOnlyStateOpen::Absent => panic!("unexpected readonly open: absent"),
+            jev_storage::ReadOnlyStateOpen::Unavailable { reason, detail } => {
+                panic!("unexpected readonly open: {reason:?} ({detail})")
+            }
+        };
+        let ro = jev_memory::load_recall_candidate_shards_bounded_readonly(
+            &ro_db,
+            &ctx.store_key,
+            &["mod_a.rs".to_string()],
+            true,
+            &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+        )
+        .unwrap();
+        let ro_ids: HashSet<String> = ro.shards.iter().map(|r| r.shard.id.clone()).collect();
+        assert!(!ro_ids.contains(&s_forg.shard.id));
+        assert!(!ro_ids.contains(&s_arch.shard.id));
+        assert!(!ro_ids.contains(&s_old_sup.shard.id));
+        assert!(!ro_ids.contains(&s_pref_forg.shard.id));
+        assert!(ro_ids.contains(&s_new_act.shard.id));
+    }
+
+    // 2. list --all, export --all, and status.by_status expose historical statuses
+    let active_list = jev_memory::list_shards(&storage, &repo, false).unwrap();
+    assert_eq!(active_list.len(), 1);
+    let all_list = jev_memory::list_shards(&storage, &repo, true).unwrap();
+    assert_eq!(all_list.len(), 5);
+    let st = jev_memory::status_summary(&storage, &repo).unwrap();
+    assert_eq!(st.by_status.get("active").copied(), Some(1));
+    assert_eq!(st.by_status.get("forgotten").copied(), Some(2));
+    assert_eq!(st.by_status.get("archived").copied(), Some(1));
+    assert_eq!(st.by_status.get("superseded").copied(), Some(1));
+
+    // 3. Re-importing the pre-forget `active` JSONL snapshot goes to skipped_divergent_existing (never resurrects)
+    let imp_active = import_shards_detailed_with_resolver(
+        &storage,
+        &repo,
+        &pre_forget_export,
+        &jev_memory::LegacyV1Resolver::new(),
+    )
+    .unwrap();
+    assert_eq!(imp_active.imported_new, 0);
+    assert_eq!(imp_active.skipped_divergent_existing, 1);
+    assert_eq!(imp_active.skipped_duplicates, 0);
+    // Identical forgotten snapshot goes to skipped_duplicates
+    let forg_export: Vec<MemoryShard> = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.id == s_forg.shard.id)
+        .collect();
+    let imp_same = import_shards_detailed_with_resolver(
+        &storage,
+        &repo,
+        &forg_export,
+        &jev_memory::LegacyV1Resolver::new(),
+    )
+    .unwrap();
+    assert_eq!(imp_same.imported_new, 0);
+    assert_eq!(imp_same.skipped_duplicates, 1);
+    assert_eq!(imp_same.skipped_divergent_existing, 0);
+
+    // 4. Remember & Distill never reactivate retired records (new explicit write allocates fresh TENTATIVE ID)
+    let rem_new = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: stmt_forg.to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_ne!(rem_new.shard.id, s_forg.shard.id);
+    assert_eq!(rem_new.shard.status, ShardStatus::Active);
+    assert_eq!(rem_new.shard.trust, TrustTier::Tentative);
+
+    let distill_cap = json!({
+        "user_constraints": [],
+        "pinned_locations": [],
+        "dead_ends": ["mod_a.rs:alpha_fn — Never recurse alpha_fn inside retry handler"]
+    });
+    struct AcceptFirstDurableBackend;
+    impl DecisionBackend for AcceptFirstDurableBackend {
+        fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                let score = if k.starts_with("durable_") { 0.95 } else { 0.05 };
+                ans.insert(k.clone(), json!({"type": "noul", "noul": score}));
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }
+    }
+    let dist_summary = distill_capsule(
+        &storage,
+        &repo,
+        &distill_cap,
+        "manual_distill",
+        Some(&AcceptFirstDurableBackend),
+    )
+    .unwrap();
+    assert_eq!(dist_summary.saved, 1);
+    let after_all: HashMap<String, ShardStatus> = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s.status))
+        .collect();
+    assert_eq!(after_all.get(&s_forg.shard.id), Some(&ShardStatus::Forgotten));
+    assert_eq!(after_all.get(&s_arch.shard.id), Some(&ShardStatus::Archived));
+    assert_eq!(after_all.get(&s_old_sup.shard.id), Some(&ShardStatus::Superseded));
+    assert_eq!(after_all.get(&s_pref_forg.shard.id), Some(&ShardStatus::Forgotten));
+}
+
+#[test]
+fn memory_03b_owner_preference_prune_retention_vs_decay_and_explicit_retirement() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_pref_ret");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    let now = jev_core::now_unix_secs();
+    let ts_180d = now - 180.0 * 86_400.0;
+    let ts_60d = now - 60.0 * 86_400.0;
+    let ts_300d = now - 300.0 * 86_400.0;
+
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute_batch(&format!(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES
+                 ('pref_180d', '{sk}', 'OWNER_PREFERENCE', 'Keep generated artifacts outside tracked files', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {ts_180d}, {ts_180d}),
+                 ('inv_180d', '{sk}', 'HIDDEN_INVARIANT', 'Aged tentative invariant should archive below 0.12', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {ts_180d}, {ts_180d}),
+                 ('dead_180d', '{sk}', 'COSTLY_DEAD_END', 'Aged tentative dead-end should archive below 0.12', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {ts_180d}, {ts_180d}),
+                 ('leg_60d', '{sk}', 'HIDDEN_INVARIANT', 'Legacy EVIDENCE_VERIFIED 60d stays retained by 90d curve', 'repository', 'EVIDENCE_VERIFIED', 'active', 'test:ok', '{{}}', 1, 1, {ts_60d}, {ts_60d}),
+                 ('leg_300d', '{sk}', 'HIDDEN_INVARIANT', 'Legacy EVIDENCE_VERIFIED 300d decays below 0.12 and archives', 'repository', 'EVIDENCE_VERIFIED', 'active', 'test:ok', '{{}}', 1, 1, {ts_300d}, {ts_300d});
+
+                 INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+                 VALUES
+                 ('anc_inv_180', 'inv_180d', 0, 'lib.rs', 'anchor_fn', 'ANCHOR_UNCHANGED'),
+                 ('anc_dead_180', 'dead_180d', 0, 'lib.rs', 'anchor_fn', 'ANCHOR_UNCHANGED'),
+                 ('anc_leg_60', 'leg_60d', 0, 'lib.rs', 'anchor_fn', 'ANCHOR_UNCHANGED'),
+                 ('anc_leg_300', 'leg_300d', 0, 'lib.rs', 'anchor_fn', 'ANCHOR_UNCHANGED');",
+                sk = ctx.store_key
+            ))
+            .unwrap();
+    }
+
+    let pruned = prune_shards(&storage, &repo).unwrap();
+    assert_eq!(pruned, 3, "inv_180d, dead_180d, and leg_300d should archive");
+
+    let by_id: HashMap<String, MemoryShard> = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id.clone(), s))
+        .collect();
+    let pref = by_id.get("pref_180d").unwrap();
+    assert_eq!(pref.status, ShardStatus::Active);
+    assert_eq!(pref.trust, TrustTier::Tentative);
+    assert!((pref.updated_at - ts_180d).abs() < 1e-3, "prune must not refresh timestamps");
+    assert_eq!(by_id.get("leg_60d").unwrap().status, ShardStatus::Active);
+    assert_eq!(by_id.get("inv_180d").unwrap().status, ShardStatus::Archived);
+    assert_eq!(by_id.get("dead_180d").unwrap().status, ShardStatus::Archived);
+    assert_eq!(by_id.get("leg_300d").unwrap().status, ShardStatus::Archived);
+
+    // Consumer retrieval decay still applies conservatively to aged OWNER_PREFERENCE (retention != active eligibility)
+    let w_consumer = effective_consumer_decay_weight(pref, now);
+    let l4_decay = compute_l4_conservative_decay(pref.created_at, pref.updated_at, now, pref.corroboration_count);
+    assert!(w_consumer < 0.01);
+    assert!(l4_decay.below_threshold);
+
+    // OWNER_PREFERENCE remains explicitly supersedable and explicitly forgettable
+    let sup_rep = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Store generated indexes and sidecars under XDG cache directory".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec!["pref_180d".to_string()],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(sup_rep.shard.status, ShardStatus::Active);
+    let after_sup: HashMap<String, ShardStatus> = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s.status))
+        .collect();
+    assert_eq!(after_sup.get("pref_180d"), Some(&ShardStatus::Superseded));
+
+    let forg = jev_memory::forget_shard_detailed(&storage, &repo, &sup_rep.shard.id).unwrap();
+    assert_eq!(forg.outcome, jev_memory::ForgetOutcome::Forgotten);
 }
 
 

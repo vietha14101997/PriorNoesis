@@ -2836,3 +2836,490 @@ fn memory_03a_cli_end_to_end_recall_list_status_and_locate_applicability_parity(
         "compact text missing currentness/applicability marker: {lc_txt}"
     );
 }
+
+fn init_sibling_repo(dir: &Path) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    run_git(dir, &["init", "-b", "main"]);
+    run_git(dir, &["config", "user.email", "sib@jev.local"]);
+    run_git(dir, &["config", "user.name", "JEV Sibling"]);
+    fs::write(
+        dir.join("src/retry_policy.rs"),
+        "pub fn retry_backoff(attempt: u32) -> u64 { 1u64 << attempt.min(4) }\n",
+    )
+    .unwrap();
+    run_git(dir, &["add", "."]);
+    run_git(dir, &["commit", "-m", "sibling repo"]);
+}
+
+#[test]
+fn memory_03b_cli_purge_explicit_scope_pre_storage_rejection_and_secure_isolation() {
+    let env = V44Env::new("m03b_purge_a");
+    let repo_a = env.repo.to_string_lossy().into_owned();
+    let repo_b_dir = env._tmp.path().join("m03b_purge_b");
+    init_sibling_repo(&repo_b_dir);
+    let repo_b = repo_b_dir.to_string_lossy().into_owned();
+    let state_db = env.data.join("state.sqlite");
+
+    // 1. Rejection BEFORE storage / JevClient initialization (run WITHOUT --offline)
+    assert!(!state_db.exists());
+    let invalid_invocations: Vec<Vec<String>> = vec![
+        vec!["memory".into(), "purge".into(), "--repo".into(), repo_a.clone()],
+        vec!["memory".into(), "purge".into(), "--repo".into(), repo_a.clone(), "--secure".into()],
+        vec!["memory".into(), "purge".into(), "--repo".into(), repo_a.clone(), "--id".into(), "".into()],
+        vec!["memory".into(), "purge".into(), "--repo".into(), repo_a.clone(), "--id".into(), "   ".into()],
+        vec!["memory".into(), "purge".into(), "--repo".into(), repo_a.clone(), "--id".into(), "mem_x".into(), "--all".into()],
+    ];
+    for args in &invalid_invocations {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = env.run(&arg_refs);
+        assert_eq!(out.status.code(), Some(12), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let ev: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(ev["ok"], false);
+        assert_eq!(ev["error_code"], "INVALID_PURGE_SCOPE");
+        assert!(!state_db.exists(), "invalid purge {args:?} must reject before state.sqlite creation");
+    }
+
+    // 2. Seed two shards in Repo A and one shard in Repo B
+    let [pref_a, inv_a] = seed_two_shards(&env);
+    let b_seed = upsert_memory_shard(
+        &env.storage,
+        &UpsertRequest {
+            repo_root: repo_b_dir.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Sibling Repo B shard must never be purged by Repo A".into(),
+            anchors_raw: vec![("src/retry_policy.rs".into(), None)],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Invalid invocations still delete 0 shards once state.sqlite exists
+    for args in &invalid_invocations {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = env.run(&arg_refs);
+        assert_eq!(out.status.code(), Some(12));
+    }
+    assert_eq!(jev_memory::export_shards(&env.storage, &env.repo, true).unwrap().len(), 2);
+    assert_eq!(jev_memory::export_shards(&env.storage, &repo_b_dir, true).unwrap().len(), 1);
+
+    // 3. Explicit --id purge deletes only target shard in Repo A
+    let single_out = env.run(&["memory", "purge", "--repo", &repo_a, "--id", &inv_a]);
+    assert!(single_out.status.success(), "{}", String::from_utf8_lossy(&single_out.stderr));
+    let sv: Value = serde_json::from_slice(&single_out.stdout).unwrap();
+    assert_eq!(sv["ok"], true);
+    assert_eq!(sv["scope"], "single_id");
+    assert_eq!(sv["deleted_shards"], 1);
+    let rem_a = jev_memory::export_shards(&env.storage, &env.repo, true).unwrap();
+    assert_eq!(rem_a.len(), 1);
+    assert_eq!(rem_a[0].id, pref_a);
+    assert_eq!(jev_memory::export_shards(&env.storage, &repo_b_dir, true).unwrap().len(), 1);
+
+    // 4. Explicit --all --secure deletes remaining Repo A shards with honest disclaimer, preserving Repo B
+    let all_out = env.run(&["memory", "purge", "--repo", &repo_a, "--all", "--secure"]);
+    assert!(all_out.status.success(), "{}", String::from_utf8_lossy(&all_out.stderr));
+    let av: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(av["ok"], true);
+    assert_eq!(av["scope"], "all_namespace");
+    assert_eq!(av["deleted_shards"], 1);
+    assert_eq!(av["secure"], true);
+    let warn = av["warning"].as_str().unwrap();
+    assert!(warn.contains("SSD wear-leveling"));
+    assert!(warn.contains("cannot be forensically guaranteed"));
+    assert_eq!(jev_memory::export_shards(&env.storage, &env.repo, true).unwrap().len(), 0);
+
+    let list_b = env.run(&["--offline", "memory", "list", "--repo", &repo_b, "--all", "--json"]);
+    assert!(list_b.status.success());
+    let lb: Value = serde_json::from_slice(&list_b.stdout).unwrap();
+    let b_arr = lb["shards"].as_array().unwrap();
+    assert_eq!(b_arr.len(), 1);
+    assert_eq!(b_arr[0]["shard"]["id"], b_seed.shard.id);
+    let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    assert!(sdb.integrity_check().unwrap());
+}
+
+#[test]
+fn memory_03b_cli_forget_outcomes_non_active_exclusion_and_expand_snapshot_contract() {
+    let env = V44Env::new("m03b_forg_a");
+    let repo_a = env.repo.to_string_lossy().into_owned();
+    let repo_b_dir = env._tmp.path().join("m03b_forg_b");
+    init_sibling_repo(&repo_b_dir);
+    let state_db = env.data.join("state.sqlite");
+
+    // 1. Blank ID rejected before storage initialization (run WITHOUT --offline)
+    assert!(!state_db.exists());
+    let blank_out = env.run(&["memory", "forget", "--repo", &repo_a, "--id", "   "]);
+    assert_eq!(blank_out.status.code(), Some(12));
+    let bev: Value = serde_json::from_slice(&blank_out.stderr).unwrap();
+    assert_eq!(bev["error_code"], "INVALID_SHARD_ID");
+    assert!(!state_db.exists(), "blank forget --id must reject before creating state.sqlite");
+
+    // 2. Seed shards in Repo A and Repo B + capture pre-forget export & Locate result_id
+    let [pref_a, inv_a] = seed_two_shards(&env);
+    let b_seed = upsert_memory_shard(
+        &env.storage,
+        &UpsertRequest {
+            repo_root: repo_b_dir.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Sibling B shard ID must reject from Repo A forget".into(),
+            anchors_raw: vec![("src/retry_policy.rs".into(), None)],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let pre_export_path = env._tmp.path().join("pre_forget_a.jsonl");
+    let exp_out = env.run(&[
+        "--offline",
+        "memory",
+        "export",
+        "--repo",
+        &repo_a,
+        "--output",
+        pre_export_path.to_str().unwrap(),
+    ]);
+    assert!(exp_out.status.success());
+
+    let pre_loc = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_a,
+        "--goal",
+        "warm_slot retry_backoff",
+        "--terms",
+        "warm_slot,retry_backoff",
+        "--no-jev",
+        "--detail",
+        "brief",
+        "--json",
+    ]);
+    assert!(pre_loc.status.success(), "{}", String::from_utf8_lossy(&pre_loc.stderr));
+    let pre_loc_v: Value = serde_json::from_slice(&pre_loc.stdout).unwrap();
+    let cached_result_id = pre_loc_v["result_id"].as_str().unwrap().to_string();
+    assert!(pre_loc_v["memory"]["advisory_count"].as_u64().unwrap() >= 2);
+
+    // 3. Missing & foreign IDs fail with exit 12 SHARD_NOT_FOUND without bumping revision
+    let sk_a = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+    let rev_before: i64 = {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        sdb.conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    for bad_id in ["mem_missing_03b", b_seed.shard.id.as_str()] {
+        let nf = env.run(&["memory", "forget", "--repo", &repo_a, "--id", bad_id]);
+        assert_eq!(nf.status.code(), Some(12));
+        let nfv: Value = serde_json::from_slice(&nf.stderr).unwrap();
+        assert_eq!(nfv["ok"], false);
+        assert_eq!(nfv["error_code"], "SHARD_NOT_FOUND");
+        assert_eq!(nfv["forgotten"], false);
+        assert_eq!(nfv["outcome"], "not_found_in_namespace");
+    }
+    let rev_check: i64 = {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        sdb.conn()
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&sk_a],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(rev_check, rev_before);
+    assert_eq!(jev_memory::export_shards(&env.storage, &repo_b_dir, true).unwrap()[0].status, jev_memory::ShardStatus::Active);
+
+    // 4. Forget both Repo A shards, then verify idempotent repeated forget
+    for target in [&inv_a, &pref_a] {
+        let f1 = env.run(&["memory", "forget", "--repo", &repo_a, "--id", target]);
+        assert!(f1.status.success());
+        let f1v: Value = serde_json::from_slice(&f1.stdout).unwrap();
+        assert_eq!(f1v["ok"], true);
+        assert_eq!(f1v["forgotten"], true);
+        assert_eq!(f1v["outcome"], "forgotten");
+        assert_eq!(f1v["previous_status"], "active");
+        assert_eq!(f1v["current_status"], "forgotten");
+
+        let f2 = env.run(&["memory", "forget", "--repo", &repo_a, "--id", target]);
+        assert!(f2.status.success());
+        let f2v: Value = serde_json::from_slice(&f2.stdout).unwrap();
+        assert_eq!(f2v["ok"], true);
+        assert_eq!(f2v["forgotten"], false);
+        assert_eq!(f2v["outcome"], "already_forgotten");
+        assert_eq!(f2v["current_status"], "forgotten");
+    }
+
+    // 5. Recall, Hooks (PreInvocation + PostToolUse), and fresh Locate exclude forgotten shards
+    let rec = env.run(&[
+        "--offline",
+        "memory",
+        "recall",
+        "--repo",
+        &repo_a,
+        "--file",
+        "src/cache_store.rs",
+        "--include-preferences",
+        "--json",
+    ]);
+    assert!(rec.status.success());
+    let recv: Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert_eq!(recv["shards"].as_array().unwrap().len(), 0);
+
+    for (ev_name, extra_input) in [
+        ("PreInvocation", json!({})),
+        ("PostToolUse", json!({"Path": "src/cache_store.rs"})),
+    ] {
+        let h_in = json!({
+            "hook_event_name": ev_name,
+            "session_id": "codex-m03b-sess",
+            "cwd": env.repo,
+            "tool_name": "read_file",
+            "tool_input": extra_input,
+            "tool_response": {"stdout": "ok"}
+        })
+        .to_string();
+        let mut hcmd = env.cmd(&["hook", "--platform", "codex"]);
+        hcmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = hcmd.spawn().unwrap();
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(h_in.as_bytes()).unwrap();
+        let hout = child.wait_with_output().unwrap();
+        assert!(hout.status.success());
+        let hv: Value = serde_json::from_slice(&hout.stdout).unwrap();
+        let ctx_str = hv["hookSpecificOutput"]["additionalContext"].as_str().unwrap_or("");
+        assert!(!ctx_str.contains(&inv_a), "hook leaked forgotten {inv_a}: {ctx_str}");
+        assert!(!ctx_str.contains(&pref_a), "hook leaked forgotten {pref_a}: {ctx_str}");
+    }
+
+    let post_loc = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_a,
+        "--goal",
+        "warm_slot retry_backoff",
+        "--terms",
+        "warm_slot,retry_backoff",
+        "--no-jev",
+        "--detail",
+        "brief",
+        "--json",
+    ]);
+    assert!(post_loc.status.success());
+    let post_loc_v: Value = serde_json::from_slice(&post_loc.stdout).unwrap();
+    assert_eq!(post_loc_v["memory"]["advisory_count"], 0);
+
+    // Historical list --all, export --all, and status preserve forgotten records
+    let list_all = env.run(&["--offline", "memory", "list", "--repo", &repo_a, "--all", "--json"]);
+    assert!(list_all.status.success());
+    let lav: Value = serde_json::from_slice(&list_all.stdout).unwrap();
+    assert_eq!(lav["shards"].as_array().unwrap().len(), 2);
+    let st = env.run(&["--offline", "memory", "status", "--repo", &repo_a]);
+    assert!(st.status.success());
+    let stv: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(stv["by_status"]["forgotten"], 2);
+
+    // Documented 24h snapshot contract: locate expand returns cached historical snapshot without mutating state.sqlite
+    let exp_snap = env.run(&[
+        "--offline",
+        "locate",
+        "expand",
+        &cached_result_id,
+        "--repo",
+        &repo_a,
+        "--section",
+        "memory",
+        "--json",
+    ]);
+    assert!(exp_snap.status.success(), "{}", String::from_utf8_lossy(&exp_snap.stderr));
+    let esv: Value = serde_json::from_slice(&exp_snap.stdout).unwrap();
+    assert_eq!(esv["result_id"], cached_result_id);
+    assert!(esv["data"]["advisories"].as_array().unwrap().len() >= 2);
+    assert_eq!(
+        jev_memory::list_shards(&env.storage, &env.repo, false).unwrap().len(),
+        0,
+        "locate expand must never mutate state.sqlite or resurrect forgotten shards"
+    );
+
+    // 6. Re-importing pre-forget active export goes to skipped_divergent_existing (never resurrects)
+    let imp = env.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &repo_a,
+        "--input",
+        pre_export_path.to_str().unwrap(),
+    ]);
+    assert!(imp.status.success(), "{}", String::from_utf8_lossy(&imp.stderr));
+    let impv: Value = serde_json::from_slice(&imp.stdout).unwrap();
+    assert_eq!(impv["imported_new"], 0);
+    assert_eq!(impv["skipped_divergent_existing"], 2);
+
+    // Explicit remember with same statement creates a NEW active TENTATIVE shard ID while forgotten rows stay forgotten
+    let rem = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_a,
+        "--kind",
+        "HIDDEN_INVARIANT",
+        "--file",
+        "src/cache_store.rs",
+        "--statement",
+        "cache_store warm_slot delegates directly to retry_backoff",
+    ]);
+    assert!(rem.status.success());
+    let remv: Value = serde_json::from_slice(&rem.stdout).unwrap();
+    let new_id = remv["shard"]["id"].as_str().unwrap();
+    assert_ne!(new_id, inv_a);
+    let statuses: BTreeMap<String, String> = jev_memory::export_shards(&env.storage, &env.repo, true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s.status.as_str().to_string()))
+        .collect();
+    assert_eq!(statuses.get(&inv_a).map(String::as_str), Some("forgotten"));
+    assert_eq!(statuses.get(&pref_a).map(String::as_str), Some("forgotten"));
+    assert_eq!(statuses.get(new_id).map(String::as_str), Some("active"));
+}
+
+#[test]
+fn memory_03b_cli_owner_preference_prune_retention_supersession_and_docs_alignment() {
+    let env = V44Env::new("m03b_pref_cli");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let sk = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+    let old_ts = now_unix_secs() - 180.0 * 86_400.0;
+
+    {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute_batch(&format!(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES
+                 ('cli_pref_180d', '{sk}', 'OWNER_PREFERENCE', 'Always keep generated cache files outside repo working tree', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {old_ts}, {old_ts}),
+                 ('cli_inv_180d', '{sk}', 'HIDDEN_INVARIANT', 'Aged retry invariant should archive under 0.12 prune curve', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {old_ts}, {old_ts});
+                 INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+                 VALUES ('anc_cli_inv', 'cli_inv_180d', 0, 'src/retry_policy.rs', 'retry_backoff', 'ANCHOR_UNCHANGED');",
+            ))
+            .unwrap();
+    }
+
+    // 1. Prune archives only cli_inv_180d and retains cli_pref_180d
+    let pr_out = env.run(&["memory", "prune", "--repo", &repo_s]);
+    assert!(pr_out.status.success(), "{}", String::from_utf8_lossy(&pr_out.stderr));
+    let prv: Value = serde_json::from_slice(&pr_out.stdout).unwrap();
+    assert_eq!(prv["archived_count"], 1);
+
+    let list_act = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--json"]);
+    assert!(list_act.status.success());
+    let lav: Value = serde_json::from_slice(&list_act.stdout).unwrap();
+    let act_arr = lav["shards"].as_array().unwrap();
+    assert_eq!(act_arr.len(), 1);
+    assert_eq!(act_arr[0]["shard"]["id"], "cli_pref_180d");
+    assert_eq!(act_arr[0]["shard"]["status"], "active");
+
+    // 2. Retained 180d OWNER_PREFERENCE is still suppressed by L4 consumer decay in Locate (retention != active eligibility)
+    let loc_out = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--terms",
+        "retry_backoff",
+        "--no-jev",
+        "--detail",
+        "brief",
+        "--json",
+    ]);
+    assert!(loc_out.status.success());
+    let lv: Value = serde_json::from_slice(&loc_out.stdout).unwrap();
+    let pref_adv = lv["memory"]["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["shard_id"] == "cli_pref_180d")
+        .unwrap();
+    assert_eq!(pref_adv["validation"]["influence_state"], "SuppressedStaleDecay");
+
+    // 3. Explicit supersession and explicit forget still work on retained OWNER_PREFERENCE
+    let sup_out = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "OWNER_PREFERENCE",
+        "--supersedes",
+        "cli_pref_180d",
+        "--statement",
+        "Keep generated artifacts in XDG cache outside repository root",
+    ]);
+    assert!(sup_out.status.success(), "{}", String::from_utf8_lossy(&sup_out.stderr));
+    let supv: Value = serde_json::from_slice(&sup_out.stdout).unwrap();
+    let new_pref_id = supv["shard"]["id"].as_str().unwrap();
+
+    let forg_out = env.run(&["memory", "forget", "--repo", &repo_s, "--id", new_pref_id]);
+    assert!(forg_out.status.success());
+
+    let statuses: BTreeMap<String, String> = jev_memory::export_shards(&env.storage, &env.repo, true)
+        .unwrap()
+        .into_iter()
+        .map(|s| (s.id, s.status.as_str().to_string()))
+        .collect();
+    assert_eq!(statuses.get("cli_inv_180d").map(String::as_str), Some("archived"));
+    assert_eq!(statuses.get("cli_pref_180d").map(String::as_str), Some("superseded"));
+    assert_eq!(statuses.get(new_pref_id).map(String::as_str), Some("forgotten"));
+
+    // 4. Help output & directly affected docs/assets alignment
+    let help_purge = env.run(&["memory", "purge", "--help"]);
+    assert!(help_purge.status.success());
+    let hp_txt = String::from_utf8_lossy(&help_purge.stdout);
+    assert!(hp_txt.contains("--id"));
+    assert!(hp_txt.contains("--all"));
+    assert!(hp_txt.contains("--secure"));
+
+    let help_forget = env.run(&["memory", "forget", "--help"]);
+    assert!(help_forget.status.success());
+    assert!(String::from_utf8_lossy(&help_forget.stdout).contains("resolved namespace"));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let contract_md = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    let cli_md = fs::read_to_string(root.join("docs/contracts/cli.md")).unwrap();
+    let skill_md = fs::read_to_string(root.join("crates/jev-cli/assets/skills/memory/SKILL.md")).unwrap();
+    let arch_md = fs::read_to_string(
+        root.join("crates/jev-cli/assets/skills/memory/references/memory-architecture.md"),
+    )
+    .unwrap();
+    assert!(contract_md.contains("INVALID_PURGE_SCOPE"));
+    assert!(contract_md.contains("SHARD_NOT_FOUND"));
+    assert!(contract_md.contains("MEMORY-03B"));
+    assert!(cli_md.contains("purge (--id <ID> \\| --all) [--secure]"));
+    assert!(skill_md.contains("memory purge --repo . --all [--secure]"));
+    assert!(arch_md.contains("MEMORY-03B"));
+}

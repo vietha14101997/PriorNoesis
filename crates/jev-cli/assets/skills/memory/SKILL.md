@@ -60,9 +60,14 @@ Never save temporary progress or speculative guesses.
 {{JEV_CMD}} memory recall --repo . --file "src/app.py" --symbol "run"
 {{JEV_CMD}} memory forget --repo . --id mem_xxxxxxxxxx
 {{JEV_CMD}} memory purge --repo . --id mem_xxxxxxxxxx [--secure]
+{{JEV_CMD}} memory purge --repo . --all [--secure]
 {{JEV_CMD}} memory prune --repo .
 {{JEV_CMD}} memory doctor --repo .
 ```
+
+- `purge` requires an explicit `--id <ID>` or `--all` scope (`--secure` enables `secure_delete` + WAL `TRUNCATE` + `VACUUM` but does not select scope and cannot guarantee forensic SSD/backup erasure).
+- `forget` soft-deletes an existing shard in the resolved namespace (`outcome=forgotten|already_forgotten`; missing, foreign, or blank IDs fail non-zero with `SHARD_NOT_FOUND` / `INVALID_SHARD_ID`).
+- `prune` archives active shards whose anchored files are missing or (for `HIDDEN_INVARIANT` / `COSTLY_DEAD_END`) decayed below threshold, while retaining active `OWNER_PREFERENCE` shards across age decay without inflating retrieval eligibility.
 
 ---
 

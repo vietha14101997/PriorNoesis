@@ -15,7 +15,7 @@ use jev_storage::{LockWaitBudget, StorageManager};
 use jev_symbol::{
     AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver, SymbolKey,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -44,9 +44,34 @@ pub struct MemoryStatusSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PurgeReport {
     pub ok: bool,
+    #[serde(default)]
+    pub scope: String,
     pub deleted_shards: usize,
     pub secure: bool,
     pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PurgeScope<'a> {
+    SingleId(&'a str),
+    AllNamespace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForgetOutcome {
+    Forgotten,
+    AlreadyForgotten,
+    NotFoundInNamespace,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ForgetReport {
+    pub id: String,
+    pub outcome: ForgetOutcome,
+    pub forgotten: bool,
+    pub previous_status: Option<ShardStatus>,
+    pub current_status: Option<ShardStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,37 +253,126 @@ pub fn status_summary_with_resolver(
     })
 }
 
-pub fn forget_shard(
+pub fn forget_shard_detailed(
     storage: &StorageManager,
     repo_root: &Path,
     shard_id: &str,
-) -> Result<bool, MemoryError> {
+) -> Result<ForgetReport, MemoryError> {
+    let sid = shard_id.trim().to_string();
+    if sid.is_empty() {
+        return Err(MemoryError::InvalidInput(
+            "forget --id requires a non-empty shard ID".to_string(),
+        ));
+    }
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
-    let sid = shard_id.trim().to_string();
     with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT status FROM memory_shards WHERE id = ?1 AND store_key = ?2",
+                params![&sid, &ctx.store_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(status_str) = existing else {
+            return Ok((
+                ForgetReport {
+                    id: sid.clone(),
+                    outcome: ForgetOutcome::NotFoundInNamespace,
+                    forgotten: false,
+                    previous_status: None,
+                    current_status: None,
+                },
+                false,
+            ));
+        };
+        let prev = match status_str.trim() {
+            "active" => ShardStatus::Active,
+            "superseded" => ShardStatus::Superseded,
+            "archived" => ShardStatus::Archived,
+            "forgotten" => ShardStatus::Forgotten,
+            other => {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Unexpected shard status '{other}' for shard '{sid}'"
+                )));
+            }
+        };
+        if prev == ShardStatus::Forgotten {
+            return Ok((
+                ForgetReport {
+                    id: sid.clone(),
+                    outcome: ForgetOutcome::AlreadyForgotten,
+                    forgotten: false,
+                    previous_status: Some(ShardStatus::Forgotten),
+                    current_status: Some(ShardStatus::Forgotten),
+                },
+                false,
+            ));
+        }
         let changed = tx.execute(
             "UPDATE memory_shards SET status = 'forgotten', updated_at = ?3
              WHERE id = ?1 AND store_key = ?2 AND status != 'forgotten'",
             params![&sid, &ctx.store_key, now],
         )?;
-        Ok((changed > 0, changed > 0))
+        Ok((
+            ForgetReport {
+                id: sid.clone(),
+                outcome: ForgetOutcome::Forgotten,
+                forgotten: changed > 0,
+                previous_status: Some(prev),
+                current_status: Some(ShardStatus::Forgotten),
+            },
+            changed > 0,
+        ))
     })
 }
 
-pub fn purge_shards(
+pub fn forget_shard(
     storage: &StorageManager,
     repo_root: &Path,
-    shard_id: Option<&str>,
+    shard_id: &str,
+) -> Result<bool, MemoryError> {
+    if shard_id.trim().is_empty() {
+        return Ok(false);
+    }
+    Ok(forget_shard_detailed(storage, repo_root, shard_id)?.forgotten)
+}
+
+pub fn purge_shards_scoped(
+    storage: &StorageManager,
+    repo_root: &Path,
+    scope: PurgeScope<'_>,
     secure: bool,
 ) -> Result<PurgeReport, MemoryError> {
+    let trimmed_id = match scope {
+        PurgeScope::SingleId(raw) => {
+            let sid = raw.trim();
+            if sid.is_empty() {
+                return Err(MemoryError::InvalidInput(
+                    "purge --id requires a non-empty shard ID".to_string(),
+                ));
+            }
+            Some(sid.to_string())
+        }
+        PurgeScope::AllNamespace => None,
+    };
+    let scope_label = if trimmed_id.is_some() {
+        "single_id".to_string()
+    } else {
+        "all_namespace".to_string()
+    };
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
+    if secure {
+        sdb.conn()
+            .execute_batch("PRAGMA secure_delete = ON;")
+            .map_err(jev_storage::StorageError::from)?;
+    }
     let deleted = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, _now| {
-        let count = if let Some(sid) = shard_id {
+        let count = if let Some(ref sid) = trimmed_id {
             tx.execute(
                 "DELETE FROM memory_shards WHERE id = ?1 AND store_key = ?2",
-                params![sid.trim(), &ctx.store_key],
+                params![sid, &ctx.store_key],
             )?
         } else {
             tx.execute(
@@ -281,10 +395,24 @@ pub fn purge_shards(
 
     Ok(PurgeReport {
         ok: true,
+        scope: scope_label,
         deleted_shards: deleted,
         secure,
         warning,
     })
+}
+
+pub fn purge_shards(
+    storage: &StorageManager,
+    repo_root: &Path,
+    shard_id: Option<&str>,
+    secure: bool,
+) -> Result<PurgeReport, MemoryError> {
+    let scope = match shard_id {
+        Some(sid) => PurgeScope::SingleId(sid),
+        None => PurgeScope::AllNamespace,
+    };
+    purge_shards_scoped(storage, repo_root, scope, secure)
 }
 
 pub fn prune_shards(storage: &StorageManager, repo_root: &Path) -> Result<usize, MemoryError> {
@@ -317,10 +445,12 @@ pub fn prune_shards_with_resolver(
         );
         // Archival eligibility requires genuinely missing anchored files (not merely
         // symbol-level TargetRemoved on a present file or VerificationUnavailable/Partial)
-        // or decay weight below the established 0.12 threshold.
-        if obs.all_anchor_files_absent
-            || crate::effective_prune_decay_weight(s, now) < 0.12
-        {
+        // or, for non-OWNER_PREFERENCE kinds, decay weight below the established 0.12 threshold.
+        // Active OWNER_PREFERENCE shards remain durable across age decay until explicitly
+        // forgotten, explicitly superseded, or purged (consumer retrieval decay still applies).
+        let decay_eligible = s.kind != ShardKind::OwnerPreference
+            && crate::effective_prune_decay_weight(s, now) < 0.12;
+        if obs.all_anchor_files_absent || decay_eligible {
             to_archive.push(s.id.clone());
         }
     }

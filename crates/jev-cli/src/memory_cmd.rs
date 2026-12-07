@@ -3,10 +3,10 @@ use jev_core::ExitCode;
 use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
 use jev_memory::maintenance::{
-    doctor_relocations_with_resolver, export_shards, forget_shard,
+    doctor_relocations_with_resolver, export_shards, forget_shard_detailed,
     import_shards_detailed_with_resolver, list_shards_with_applicability_with_resolver,
-    parse_import_jsonl, prune_shards_with_resolver, purge_shards, status_summary_with_resolver,
-    upgrade_legacy_anchors,
+    parse_import_jsonl, prune_shards_with_resolver, purge_shards_scoped,
+    status_summary_with_resolver, upgrade_legacy_anchors, ForgetOutcome, PurgeScope,
 };
 use jev_memory::recall::{format_anchor_display, recall_shards_with_resolver, RecallQuery};
 use jev_memory::store::{upsert_memory_shard_with_resolver, UpsertRequest};
@@ -95,23 +95,28 @@ pub enum MemoryCommands {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
     },
-    /// Mark a shard ID as forgotten (soft delete)
+    /// Mark an existing shard ID in the resolved namespace as forgotten (soft delete; rejects blank/missing/foreign IDs)
     Forget {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
         #[arg(long)]
         id: String,
     },
-    /// Hard-delete shards from state.sqlite (with optional --secure vacuum)
+    /// Hard-delete shards from state.sqlite (requires explicit --id ID or --all; optional --secure)
     Purge {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
+        /// Hard-delete a single shard ID in the resolved repository namespace (mutually exclusive with --all)
         #[arg(long)]
         id: Option<String>,
+        /// Explicitly hard-delete all shards in the resolved repository namespace (mutually exclusive with --id)
+        #[arg(long)]
+        all: bool,
+        /// Best-effort SQLite secure_delete + WAL TRUNCATE + VACUUM (does not imply scope or guarantee SSD/backup erasure)
         #[arg(long)]
         secure: bool,
     },
-    /// Archive shards whose target files were deleted or decayed past threshold
+    /// Archive active shards whose target files are absent or (for non-OWNER_PREFERENCE kinds) decayed past threshold
     Prune {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -564,21 +569,122 @@ pub fn handle_memory(
             }
         }
         MemoryCommands::Forget { repo, id } => {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error_code": "INVALID_SHARD_ID",
+                        "message": "forget --id requires a non-empty shard ID"
+                    })
+                );
+                return ExitCode::BadRequest;
+            }
             let storage = StorageManager::new(Some(&repo));
-            match forget_shard(&storage, &repo, &id) {
-                Ok(removed) => {
-                    println!("{}", json!({"ok": true, "id": id, "forgotten": removed}));
-                    ExitCode::Ok
-                }
+            match forget_shard_detailed(&storage, &repo, trimmed) {
+                Ok(rep) => match rep.outcome {
+                    ForgetOutcome::Forgotten => {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "id": rep.id,
+                                "forgotten": true,
+                                "outcome": "forgotten",
+                                "previous_status": rep.previous_status.map(|s| s.as_str()),
+                                "current_status": "forgotten"
+                            })
+                        );
+                        ExitCode::Ok
+                    }
+                    ForgetOutcome::AlreadyForgotten => {
+                        println!(
+                            "{}",
+                            json!({
+                                "ok": true,
+                                "id": rep.id,
+                                "forgotten": false,
+                                "outcome": "already_forgotten",
+                                "previous_status": "forgotten",
+                                "current_status": "forgotten"
+                            })
+                        );
+                        ExitCode::Ok
+                    }
+                    ForgetOutcome::NotFoundInNamespace => {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "ok": false,
+                                "error_code": "SHARD_NOT_FOUND",
+                                "id": rep.id,
+                                "forgotten": false,
+                                "outcome": "not_found_in_namespace",
+                                "message": "Shard ID not found in resolved repository namespace"
+                            })
+                        );
+                        ExitCode::BadRequest
+                    }
+                },
                 Err(e) => {
                     eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
                     ExitCode::BadRequest
                 }
             }
         }
-        MemoryCommands::Purge { repo, id, secure } => {
+        MemoryCommands::Purge {
+            repo,
+            id,
+            all,
+            secure,
+        } => {
+            let single_id_owned: Option<String> = match (id, all) {
+                (Some(_), true) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "error_code": "INVALID_PURGE_SCOPE",
+                            "message": "Conflicting purge scope: specify either --id <ID> or --all, not both."
+                        })
+                    );
+                    return ExitCode::BadRequest;
+                }
+                (None, false) => {
+                    eprintln!(
+                        "{}",
+                        json!({
+                            "ok": false,
+                            "error_code": "INVALID_PURGE_SCOPE",
+                            "message": "Missing explicit purge scope: specify --id <ID> for a single shard or --all for the resolved namespace (--secure does not imply deletion scope)."
+                        })
+                    );
+                    return ExitCode::BadRequest;
+                }
+                (Some(raw), false) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "ok": false,
+                                "error_code": "INVALID_PURGE_SCOPE",
+                                "message": "Invalid purge scope: --id requires a non-empty shard ID."
+                            })
+                        );
+                        return ExitCode::BadRequest;
+                    }
+                    Some(trimmed)
+                }
+                (None, true) => None,
+            };
+            let scope = match single_id_owned.as_deref() {
+                Some(sid) => PurgeScope::SingleId(sid),
+                None => PurgeScope::AllNamespace,
+            };
             let storage = StorageManager::new(Some(&repo));
-            match purge_shards(&storage, &repo, id.as_deref(), secure) {
+            match purge_shards_scoped(&storage, &repo, scope, secure) {
                 Ok(rep) => {
                     println!("{}", serde_json::to_string_pretty(&rep).unwrap_or_default());
                     ExitCode::Ok
