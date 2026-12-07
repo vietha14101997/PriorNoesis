@@ -26,7 +26,7 @@ git worktrees in `JEV_DATA_DIR/state.sqlite` without touching repository files.
 Only record non-obvious verified facts:
 1. `OWNER_PREFERENCE` — Durable architectural/workflow rules explicitly stated by the user (`--scope repository`, omit `--file`).
 2. `HIDDEN_INVARIANT` — Non-obvious cross-module, schema, or state-machine invariants anchored to `--file` (and `--symbol` when applicable).
-3. `COSTLY_DEAD_END` — Plausible approaches proven to fail or cause regressions, anchored to `--file` (`--symbol`). Pass a Git commit SHA in `--evidence` once committed for `REFERENCE_CONFIRMED`.
+3. `COSTLY_DEAD_END` — Plausible approaches proven to fail or cause regressions, anchored to `--file` (`--symbol`). Pass a Git commit SHA in `--evidence` when available to record a commit-file provenance link (`weak_commit_file_association`, not independent technical verification; ordinary writes store `TENTATIVE`).
 
 Never save temporary progress or speculative guesses.
 
@@ -35,7 +35,7 @@ Never save temporary progress or speculative guesses.
 ## 2. Core Native Commands (`jev memory`)
 
 ```bash
-# Save a verified hidden invariant or dead-end anchored to a symbol
+# Save a non-obvious hidden invariant or dead-end anchored to a symbol (stored as TENTATIVE)
 {{JEV_CMD}} memory remember --compact \
   --repo . \
   --kind HIDDEN_INVARIANT \
@@ -51,7 +51,7 @@ Never save temporary progress or speculative guesses.
   --evidence "user_explicit" \
   --statement "Keep generated indexes outside tracked repository files."
 
-# Distill verified items when closing an Anchor Capsule
+# Distill candidate items when closing an Anchor Capsule (stored as TENTATIVE; unverified fallback when offline/blocked)
 {{JEV_CMD}} anchor clear --repo . --distill --evidence "<commit_sha>"
 
 # Inspect, query, forget, purge, prune, or check relocations
@@ -71,4 +71,4 @@ Never save temporary progress or speculative guesses.
 1. **Channel 1 (`jev locate` Stage 3):** Joins active shards across shortlisted files, 1-hop AST neighbors, and communities (default on; opt out via `--no-memory`).
 2. **Channel 2 (`jev hook`):** `SessionStart` / `PreInvocation` surfaces active `OWNER_PREFERENCE` shards once per compaction epoch; `PostToolUse` surfaces file-anchored shards once per session epoch.
 
-Shards carry `[ANCHOR_UNCHANGED]`, `[CODE_MODIFIED_SINCE_SAVED]`, `[PARTIAL_ANCHOR_REMOVED]`, `[TARGET_REMOVED]`, or `[UNRESOLVED_CONFLICT]`. Always verify live source code before relying on any historical shard. Architecture details: [references/memory-architecture.md](./references/memory-architecture.md).
+Shards carry `[ANCHOR_UNCHANGED]`, `[CODE_MODIFIED_SINCE_SAVED]`, `[PARTIAL_ANCHOR_REMOVED]`, `[TARGET_REMOVED]`, or `[UNRESOLVED_CONFLICT]`. Legacy stored trust labels (`EVIDENCE_VERIFIED`, `OWNER_CONFIRMED`, `REFERENCE_CONFIRMED`) are historical claims evaluated conservatively (`effective_trust=TENTATIVE` unless backed by verified L5 provenance), not independently established authority. Always verify live source code before relying on any historical shard. Architecture details: [references/memory-architecture.md](./references/memory-architecture.md).

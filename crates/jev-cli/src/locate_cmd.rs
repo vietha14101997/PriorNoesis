@@ -1810,7 +1810,22 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         if effective_memory && !l4_res.memory.advisories.is_empty() {
             lines.push(format!("  memory_advisories ({}):", l4_res.memory.advisories.len()));
             for adv in &l4_res.memory.advisories {
-                lines.push(format!("    memory[{}|{}]: {}", adv.shard_id, adv.trust_raw, adv.statement));
+                let is_malformed = adv
+                    .validation
+                    .reason_codes
+                    .contains(&jev_locate::MemoryReasonCode::MalformedOrUnverifiedMetadata);
+                let qual = if adv.trust_raw != "TENTATIVE" || is_malformed {
+                    format!(
+                        "|effective=TENTATIVE|{:?}|non_binding",
+                        adv.validation.technical_evidence
+                    )
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "    memory[{}|{}{qual}]: {}",
+                    adv.shard_id, adv.trust_raw, adv.statement
+                ));
             }
         }
         if matches!(args.detail, LocateDetail::Impact | LocateDetail::Full) {

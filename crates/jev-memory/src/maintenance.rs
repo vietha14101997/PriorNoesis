@@ -231,7 +231,7 @@ pub fn prune_shards_with_resolver(
         let (vst, _) =
             verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
         if vst == AnchorState::TargetRemoved
-            || crate::effective_consumer_decay_weight(s, now) < 0.12
+            || crate::effective_prune_decay_weight(s, now) < 0.12
         {
             to_archive.push(s.id.clone());
         }

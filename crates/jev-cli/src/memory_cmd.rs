@@ -25,7 +25,7 @@ pub struct MemoryArgs {
 
 #[derive(Subcommand)]
 pub enum MemoryCommands {
-    /// Save, corroborate, or supersede a long-term MemoryShard
+    /// Save, idempotently match, or supersede a long-term MemoryShard (ordinary writes store TENTATIVE)
     Remember {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -50,7 +50,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         compact: bool,
     },
-    /// Distill verified durable items from an Anchor Capsule JSON
+    /// Distill candidate durable items from an Anchor Capsule JSON (stores TENTATIVE; unverified fallback when offline)
     Distill {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -124,7 +124,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Import shards from a JSONL backup (re-verifies provenance)
+    /// Import shards from a JSONL backup (re-evaluates evidence conservatively as TENTATIVE)
     Import {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,

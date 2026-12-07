@@ -1426,3 +1426,223 @@ fn l6_a4_57_memory_unavailable_preserves_valid_ranking_and_impact_results() {
     assert_eq!(v["memory"]["advisories"].as_array().unwrap().len(), 0);
     assert_ne!(v["memory"]["diagnostics"]["status"], "available");
 }
+
+#[test]
+fn memory_02a_cross_consumer_locate_recall_hook_and_docs_consistency() {
+    let env = V44Env::new("m02a_e2e_repo");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+
+    // P6: ordinary commit-touching write & --owner-confirmed write remain TENTATIVE
+    let head_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&env.repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let wr_commit = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "costly_dead_end",
+        "--file",
+        "src/retry_policy.rs",
+        "--evidence",
+        &head_sha,
+        "--statement",
+        "Never exceed attempt 4 shift in retry_backoff helper",
+    ]);
+    assert!(wr_commit.status.success(), "{}", String::from_utf8_lossy(&wr_commit.stderr));
+    let wr_v: Value = serde_json::from_slice(&wr_commit.stdout).unwrap();
+    assert_eq!(wr_v["shard"]["trust"], "TENTATIVE");
+    assert_eq!(
+        wr_v["shard"]["evidence_meta"]["evidence_classification"],
+        "weak_commit_file_association"
+    );
+    assert_eq!(wr_v["shard"]["evidence_meta"]["technical_verification"], false);
+
+    // Seed a 60d legacy EVIDENCE_VERIFIED shard anchored to src/retry_policy.rs + a foreign store_key shard (P10)
+    let old_ts = now_unix_secs() - (60.0 * 86_400.0);
+    {
+        let sdb = env
+            .storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_m02a_ev', ?1, 'HIDDEN_INVARIANT',
+                         'Legacy EVIDENCE_VERIFIED retry invariant for src/retry_policy.rs',
+                         'repository', 'EVIDENCE_VERIFIED', 'active', 'test:retry_backoff_ok',
+                         '{\"test_passed\":true}', 8, 1, ?2, ?2)",
+                params![&store_key, old_ts],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+                 VALUES ('anc_m02a_ev', 'mem_m02a_ev', 0, 'src/retry_policy.rs', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_foreign_iso', 'git::/nonexistent/foreign/repo', 'HIDDEN_INVARIANT',
+                         'Foreign repository shard that must remain isolated',
+                         'repository', 'EVIDENCE_VERIFIED', 'active', 'test:foreign',
+                         '{\"test_passed\":true}', 1, 1, ?1, ?1)",
+                params![now_unix_secs()],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+                 VALUES ('anc_foreign_iso', 'mem_foreign_iso', 0, 'src/retry_policy.rs', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // Snapshot raw DB row and raw state.sqlite bytes before Locate (P5 + P10 RO preservation)
+    let state_bytes_before = fs::read(&env.storage.paths.state_db_file).unwrap();
+
+    // P1, P3, P4, P9, P10: Locate compact text + JSON qualify unreplayed EVIDENCE_VERIFIED, enforce 14d decay & non-binding
+    let loc_txt = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--no-jev",
+    ]);
+    assert!(loc_txt.status.success(), "{}", String::from_utf8_lossy(&loc_txt.stderr));
+    let txt_s = String::from_utf8_lossy(&loc_txt.stdout);
+    assert!(
+        txt_s.contains("mem_m02a_ev|EVIDENCE_VERIFIED|effective=TENTATIVE|StoredVerificationClaimUnreplayed|non_binding"),
+        "Locate compact text must qualify unreplayed EVIDENCE_VERIFIED: {txt_s}"
+    );
+    assert!(!txt_s.contains("mem_foreign_iso"), "foreign store_key shard leaked");
+
+    let loc_json = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc_json.status.success());
+    let jv: Value = serde_json::from_slice(&loc_json.stdout).unwrap();
+    let adv = jv["memory"]["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["shard_id"] == "mem_m02a_ev")
+        .expect("mem_m02a_ev advisory missing");
+    assert_eq!(adv["trust_raw"], "EVIDENCE_VERIFIED");
+    assert_eq!(adv["validation"]["technical_evidence"], "StoredVerificationClaimUnreplayed");
+    assert_eq!(adv["validation"]["binding_authority_granted"], false);
+    assert_eq!(adv["validation"]["may_override_graph"], false);
+    assert_eq!(adv["validation"]["decay"]["below_threshold"], true);
+    assert_eq!(adv["validation"]["influence_state"], "SuppressedStaleDecay");
+    assert_eq!(fs::read(&env.storage.paths.state_db_file).unwrap(), state_bytes_before);
+
+    // P3, P5, P9: Explicit CLI recall & Codex PostToolUse hook apply compatible non-verified interpretation
+    let rec_json = env.run(&[
+        "--offline",
+        "memory",
+        "recall",
+        "--repo",
+        &repo_s,
+        "--file",
+        "src/retry_policy.rs",
+        "--json",
+    ]);
+    assert!(rec_json.status.success(), "{}", String::from_utf8_lossy(&rec_json.stderr));
+    let rv: Value = serde_json::from_slice(&rec_json.stdout).unwrap();
+    let rs = rv["shards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == "mem_m02a_ev")
+        .unwrap();
+    assert_eq!(rs["trust"], "EVIDENCE_VERIFIED");
+    assert_eq!(rs["effective_trust"], "TENTATIVE");
+    assert_eq!(rs["verified_l5_authority"], false);
+    assert!(rs["verification_tag"]
+        .as_str()
+        .unwrap()
+        .contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+
+    let hook_in = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "codex-m02a-sess",
+        "cwd": env.repo,
+        "tool_name": "read_file",
+        "tool_input": {"Path": "src/retry_policy.rs"},
+        "tool_response": {"stdout": "ok"}
+    })
+    .to_string();
+    let mut hook_cmd = env.cmd(&["hook", "--platform", "codex"]);
+    hook_cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = hook_cmd.spawn().unwrap();
+    use std::io::Write;
+    child.stdin.as_mut().unwrap().write_all(hook_in.as_bytes()).unwrap();
+    let hook_out = child.wait_with_output().unwrap();
+    assert!(hook_out.status.success());
+    let hv: Value = serde_json::from_slice(&hook_out.stdout).unwrap();
+    let hook_ctx = hv["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+    assert!(hook_ctx.contains("[trust=EVIDENCE_VERIFIED] [stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+
+    // Verify raw DB trust and metadata preserved byte-for-byte
+    {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let (tr, er, em, ua): (String, String, String, f64) = sdb
+            .conn()
+            .query_row(
+                "SELECT trust, evidence_raw, evidence_meta_json, updated_at FROM memory_shards WHERE id = 'mem_m02a_ev'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(tr, "EVIDENCE_VERIFIED");
+        assert_eq!(er, "test:retry_backoff_ok");
+        assert_eq!(em, "{\"test_passed\":true}");
+        assert_eq!(ua, old_ts);
+    }
+
+    // P11: CLI help & directly affected docs/skills match implemented semantics
+    let help_mem = env.run(&["memory", "--help"]);
+    let help_s = String::from_utf8_lossy(&help_mem.stdout);
+    assert!(help_s.contains("ordinary writes store TENTATIVE"));
+    assert!(help_s.contains("unverified fallback when offline"));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let skill_md = fs::read_to_string(root.join("crates/jev-cli/assets/skills/memory/SKILL.md")).unwrap();
+    let wf_md = fs::read_to_string(root.join("crates/jev-cli/assets/antigravity/workflows/memory.md")).unwrap();
+    let contract_md = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    assert!(!skill_md.contains("once committed for `REFERENCE_CONFIRMED`"));
+    assert!(skill_md.contains("weak_commit_file_association"));
+    assert!(wf_md.contains("weak_commit_file_association"));
+    assert!(contract_md.contains("effective_trust = TENTATIVE"));
+    assert!(contract_md.contains("weak_commit_file_association"));
+    assert!(contract_md.contains("maintenance::prune_shards"));
+}

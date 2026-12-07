@@ -1,7 +1,10 @@
 use jev_judgment::{DecisionBackend, DecisionRequest, DecisionResponse, JudgmentError};
 use jev_memory::{
-    distill_capsule, effective_consumer_decay_weight, has_verified_l5_authority, prune_shards,
-    recall_shards, upsert_memory_shard, RecallQuery, ShardKind, ShardScope, TrustTier, UpsertRequest,
+    classify_l4_authority, compute_l4_conservative_decay, distill_capsule,
+    effective_consumer_decay_weight, effective_consumer_trust, effective_prune_decay_weight,
+    has_legacy_protected_authority, has_verified_l5_authority, prepare_hook_file_recall,
+    prepare_hook_session_recall, prune_shards, recall_shards, upsert_memory_shard, RecallQuery,
+    ShardKind, ShardScope, TechnicalEvidenceStrength, TrustTier, UpsertRequest,
     MAX_EVIDENCE_OBSERVATIONS,
 };
 use jev_storage::{LockWaitBudget, StorageManager, StoragePaths};
@@ -620,7 +623,406 @@ fn l5_legacy_recall_and_maintenance_conservatively_downgrade_unproven_tiers() {
         hook.banner
     );
 
-    // maintenance::prune_shards uses effective_consumer_decay_weight and archives expired unproven row
+    // maintenance::prune_shards uses effective_prune_decay_weight and archives expired unproven row
     let pruned = prune_shards(&storage, &repo).unwrap();
     assert_eq!(pruned, 1);
+}
+
+#[test]
+fn memory_02a_unreplayed_evidence_verified_consumer_downgrade_and_positive_controls() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    let now = jev_core::now_unix_secs();
+    let old_ts = now - (60.0 * 86_400.0);
+    let fresh_ts = now;
+    let sdb = storage
+        .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+
+    // 1. 60d unreplayed EVIDENCE_VERIFIED with non-empty evidence_raw & high corroboration
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_ev_old', ?1, 'HIDDEN_INVARIANT',
+                     'Legacy unreplayed EVIDENCE_VERIFIED claim older than 43 days',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', 'test:cargo_test_passed',
+                     '{\"test_passed\":true}', 10, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_ev_old', 'mem_ev_old', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+
+    // 2. Fresh (0d) unreplayed EVIDENCE_VERIFIED OWNER_PREFERENCE
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_ev_pref', ?1, 'OWNER_PREFERENCE',
+                     'Legacy fresh EVIDENCE_VERIFIED preference claim',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', 'test:pref_suite',
+                     '{\"test_passed\":true}', 5, 1, ?2, ?2)",
+            params![&ctx.store_key, fresh_ts],
+        )
+        .unwrap();
+
+    // 3. Empty evidence_raw and malformed evidence_meta_json (P2)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_ev_empty', ?1, 'HIDDEN_INVARIANT',
+                     'Legacy EVIDENCE_VERIFIED row with whitespace evidence_raw',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', '   ',
+                     '{\"test_passed\":true}', 3, 1, ?2, ?2)",
+            params![&ctx.store_key, fresh_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_ev_empty', 'mem_ev_empty', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_ev_malformed', ?1, 'HIDDEN_INVARIANT',
+                     'Legacy EVIDENCE_VERIFIED row with malformed json metadata',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', 'test:malformed',
+                     '{not_json', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, fresh_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_ev_mal', 'mem_ev_malformed', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+
+    // 4. Positive controls (60d verified L5 OWNER_CONFIRMED and REFERENCE_CONFIRMED rows)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_pos_owner', ?1, 'OWNER_PREFERENCE',
+                     'Verified L5 owner preference positive control',
+                     'repository', 'OWNER_CONFIRMED', 'active', 'verified_owner_sig',
+                     '{\"verified_owner_provenance\":true}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_pos_ref', ?1, 'HIDDEN_INVARIANT',
+                     'Verified L5 technical verification reference positive control',
+                     'repository', 'REFERENCE_CONFIRMED', 'active', 'verified_ref_sig',
+                     '{\"technical_verification\":true}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_pos_ref', 'mem_pos_ref', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+    drop(sdb);
+
+    let sdb_chk = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let shards = jev_memory::store::load_store_shards(sdb_chk.conn(), &ctx.store_key).unwrap();
+    let find = |id: &str| shards.iter().find(|s| s.id == id).unwrap().clone();
+
+    let ev_old = find("mem_ev_old");
+    let ev_pref = find("mem_ev_pref");
+    let ev_empty = find("mem_ev_empty");
+    let ev_mal = find("mem_ev_malformed");
+    let pos_owner = find("mem_pos_owner");
+    let pos_ref = find("mem_pos_ref");
+
+    // P1 & P2: unreplayed/empty/malformed EVIDENCE_VERIFIED -> no L5 consumer authority, effective Tentative
+    for s in [&ev_old, &ev_pref, &ev_empty, &ev_mal] {
+        assert!(!has_verified_l5_authority(s), "unexpected L5 authority for {}", s.id);
+        assert_eq!(effective_consumer_trust(s), TrustTier::Tentative);
+    }
+    // Positive controls retain verified L5 authority and 90d decay (> 0.6 at 60 days)
+    assert!(has_verified_l5_authority(&pos_owner));
+    assert_eq!(effective_consumer_trust(&pos_owner), TrustTier::OwnerConfirmed);
+    assert!(effective_consumer_decay_weight(&pos_owner, now) > 0.6);
+    assert!(has_verified_l5_authority(&pos_ref));
+    assert_eq!(effective_consumer_trust(&pos_ref), TrustTier::ReferenceConfirmed);
+    assert!(effective_consumer_decay_weight(&pos_ref, now) > 0.6);
+
+    // P4: 60d unreplayed EVIDENCE_VERIFIED decays on strict 14d curve (< 0.12) matching L4 decay
+    let w_old = effective_consumer_decay_weight(&ev_old, now);
+    let l4_old = compute_l4_conservative_decay(old_ts, old_ts, now, ev_old.corroboration_count);
+    assert!(w_old < 0.12 && l4_old.below_threshold);
+    assert!((w_old - l4_old.raw_weight).abs() < 1e-6);
+
+    // P2 + P3: classify_l4_authority classifies empty EVIDENCE_VERIFIED / REFERENCE_CONFIRMED as UnverifiedAssertion
+    let a_empty = classify_l4_authority("EVIDENCE_VERIFIED", "   ", "{\"test_passed\":true}");
+    assert_eq!(a_empty.technical_evidence, TechnicalEvidenceStrength::UnverifiedAssertion);
+    assert!(!a_empty.binding_authority_granted);
+    let a_ref_empty = classify_l4_authority("REFERENCE_CONFIRMED", "", "{}");
+    assert_eq!(a_ref_empty.technical_evidence, TechnicalEvidenceStrength::UnverifiedAssertion);
+    assert!(!a_ref_empty.binding_authority_granted);
+    let a_ev_valid = classify_l4_authority("EVIDENCE_VERIFIED", "test:cargo_test_passed", "{\"test_passed\":true}");
+    assert_eq!(
+        a_ev_valid.technical_evidence,
+        TechnicalEvidenceStrength::StoredVerificationClaimUnreplayed
+    );
+    assert!(!a_ev_valid.binding_authority_granted);
+
+    // P3 & P9: explicit recall and hooks carry non-misleading qualification while preserving stored trust
+    let mut prim = HashMap::new();
+    prim.insert("lib.rs".to_string(), HashSet::new());
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: prim,
+            include_preferences: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let r_old = recalled.iter().find(|r| r.id == "mem_ev_old").unwrap();
+    assert_eq!(r_old.trust, TrustTier::EvidenceVerified);
+    assert_eq!(r_old.effective_trust, TrustTier::Tentative);
+    assert!(!r_old.verified_l5_authority);
+    assert!(r_old.verification_tag.contains("[trust=EVIDENCE_VERIFIED]"));
+    assert!(r_old
+        .verification_tag
+        .contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+
+    let hook_file = prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("sess_ev"),
+        Some("codex"),
+        false,
+    );
+    assert!(hook_file
+        .banner
+        .contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+
+    let hook_sess = prepare_hook_session_recall(&storage, &repo, Some("sess_ev"), Some("codex"), false);
+    assert!(!hook_sess.banner.contains("Active Owner Preferences"));
+    assert!(hook_sess
+        .banner
+        .contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+
+    // P5: raw stored trust, evidence_raw, meta, corroboration_count, updated_at preserved byte-for-byte
+    let (tr, er, em, cc, ua): (String, String, String, u32, f64) = sdb_chk
+        .conn()
+        .query_row(
+            "SELECT trust, evidence_raw, evidence_meta_json, corroboration_count, updated_at
+             FROM memory_shards WHERE id = 'mem_ev_old'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    assert_eq!(tr, "EVIDENCE_VERIFIED");
+    assert_eq!(er, "test:cargo_test_passed");
+    assert_eq!(em, "{\"test_passed\":true}");
+    assert_eq!(cc, 10);
+    assert_eq!(ua, old_ts);
+}
+
+#[test]
+fn memory_02a_legacy_evidence_verified_mutation_protection_conflict_and_prune_preserved() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    let now = jev_core::now_unix_secs();
+    let old_ts = now - (60.0 * 86_400.0);
+    let sdb = storage
+        .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+
+    // 1. 60d legacy EVIDENCE_VERIFIED with non-empty evidence_raw (must stay protected & survive prune)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_leg_ev_prot', ?1, 'HIDDEN_INVARIANT',
+                     'Legacy protected EVIDENCE_VERIFIED invariant surviving 60d',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', 'test:suite_green',
+                     '{\"test_passed\":true}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_leg_ev_prot', 'mem_leg_ev_prot', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+
+    // 2. 60d legacy EVIDENCE_VERIFIED with empty evidence_raw (not protected; pruned on 14d curve)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_leg_ev_empty', ?1, 'OWNER_PREFERENCE',
+                     'Legacy EVIDENCE_VERIFIED row missing evidence_raw text',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', '',
+                     '{}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+
+    // 3. 60d unproven OWNER_CONFIRMED (negative control: still pruned on 14d curve)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_leg_own_unproven', ?1, 'OWNER_PREFERENCE',
+                     'Legacy unproven OWNER_CONFIRMED negative control for prune',
+                     'repository', 'OWNER_CONFIRMED', 'active', 'owner_confirmed',
+                     '{\"owner_provenance\":true}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, old_ts],
+        )
+        .unwrap();
+
+    // 4. Legacy EVIDENCE_VERIFIED with removed target file (TargetRemoved still pruned)
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_shards
+             (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+              corroboration_count, version, created_at, updated_at)
+             VALUES ('mem_leg_ev_missing', ?1, 'HIDDEN_INVARIANT',
+                     'Legacy EVIDENCE_VERIFIED shard whose target file was removed',
+                     'repository', 'EVIDENCE_VERIFIED', 'active', 'test:removed_file',
+                     '{\"test_passed\":true}', 1, 1, ?2, ?2)",
+            params![&ctx.store_key, now],
+        )
+        .unwrap();
+    sdb.conn()
+        .execute(
+            "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+             VALUES ('anc_leg_ev_miss', 'mem_leg_ev_missing', 0, 'deleted.rs', 'ANCHOR_UNCHANGED')",
+            [],
+        )
+        .unwrap();
+    drop(sdb);
+
+    // P7: Incoming TENTATIVE write with --supersedes targeting protected legacy EVIDENCE_VERIFIED is BLOCKED
+    let attempt = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "New tentative shard attempting to supersede protected EVIDENCE_VERIFIED".into(),
+            anchors_raw: vec![("lib.rs".into(), Some("anchor_fn".into()))],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec!["mem_leg_ev_prot".into()],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(
+        !attempt.superseded_ids.contains(&"mem_leg_ev_prot".to_string()),
+        "Tentative write must NOT supersede protected legacy EVIDENCE_VERIFIED"
+    );
+    assert!(attempt.conflicts_with.contains(&"mem_leg_ev_prot".to_string()));
+
+    // Verify in-DB status stays active + bidirectional conflicts_with preserved, and recall cannot suppress it
+    let sdb_mid = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let shards_mid = jev_memory::store::load_store_shards(sdb_mid.conn(), &ctx.store_key).unwrap();
+    let leg_prot = shards_mid.iter().find(|s| s.id == "mem_leg_ev_prot").unwrap();
+    assert!(has_legacy_protected_authority(leg_prot));
+    assert!(!has_verified_l5_authority(leg_prot));
+    assert!(effective_prune_decay_weight(leg_prot, now) > 0.6);
+    assert_eq!(leg_prot.status, jev_memory::ShardStatus::Active);
+    assert_eq!(leg_prot.trust, TrustTier::EvidenceVerified);
+    assert!(leg_prot.superseded_by.is_none());
+
+    // Simulate supersedes_candidate link from a Tentative shard -> recall keeps both in conflict
+    drop(sdb_mid);
+    let sdb_link = storage
+        .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    sdb_link
+        .conn()
+        .execute(
+            "INSERT OR IGNORE INTO memory_links (src_shard_id, dst_shard_id, link_type)
+             VALUES (?1, 'mem_leg_ev_prot', 'supersedes_candidate')",
+            params![&attempt.shard.id],
+        )
+        .unwrap();
+    drop(sdb_link);
+
+    let mut prim = HashMap::new();
+    prim.insert("lib.rs".to_string(), HashSet::new());
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: prim,
+            include_preferences: true,
+            limit: 5,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let rec_leg = recalled
+        .iter()
+        .find(|r| r.id == "mem_leg_ev_prot")
+        .expect("protected legacy EVIDENCE_VERIFIED must not be suppressed by Tentative recall candidate");
+    assert!(rec_leg.conflict);
+    assert!(rec_leg.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+
+    // P8: prune_shards preserves 60d legacy EVIDENCE_VERIFIED (non-empty evidence_raw),
+    // while archiving 60d unproven OWNER_CONFIRMED, 60d empty-evidence EVIDENCE_VERIFIED, and TargetRemoved.
+    let pruned = prune_shards(&storage, &repo).unwrap();
+    assert_eq!(pruned, 3, "only the 3 non-protected/missing shards should be pruned");
+
+    let sdb_end = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let status_of = |id: &str| -> String {
+        sdb_end
+            .conn()
+            .query_row("SELECT status FROM memory_shards WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap()
+    };
+    assert_eq!(status_of("mem_leg_ev_prot"), "active");
+    assert_eq!(status_of("mem_leg_ev_empty"), "archived");
+    assert_eq!(status_of("mem_leg_own_unproven"), "archived");
+    assert_eq!(status_of("mem_leg_ev_missing"), "archived");
 }

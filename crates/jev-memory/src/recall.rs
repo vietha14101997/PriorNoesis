@@ -32,12 +32,18 @@ pub struct RecallQuery {
     pub limit: usize,
 }
 
+fn default_tentative_trust() -> TrustTier {
+    TrustTier::Tentative
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecalledShard {
     pub id: String,
     pub kind: ShardKind,
     pub statement: String,
     pub trust: TrustTier,
+    #[serde(default = "default_tentative_trust")]
+    pub effective_trust: TrustTier,
     pub scope: ShardScope,
     pub applicability: String,
     pub conflict: bool,
@@ -385,14 +391,14 @@ pub fn recall_shards_with_resolver(
                     .shard
                     .conflicts_with
                     .contains(&cands[idx].shard.id);
-            let eff_rank = |sh: &MemoryShard| {
-                if crate::has_verified_l5_authority(sh) {
-                    sh.trust.authority_rank()
+            let suppressor_rank = crate::effective_consumer_trust(&cands[idx].shard).authority_rank();
+            let target_protection_rank =
+                if crate::has_legacy_protected_authority(&cands[t_idx].shard) {
+                    cands[t_idx].shard.trust.authority_rank()
                 } else {
                     TrustTier::Tentative.authority_rank()
-                }
-            };
-            if in_conflict || eff_rank(&cands[idx].shard) < eff_rank(&cands[t_idx].shard) {
+                };
+            if in_conflict || suppressor_rank < target_protection_rank {
                 cands[idx].conflict = true;
                 cands[t_idx].conflict = true;
                 continue;
@@ -547,12 +553,26 @@ pub fn recall_shards_with_resolver(
     let mut out = Vec::with_capacity(selected_indices.len());
     for i in selected_indices {
         let item = &remaining[i];
+        let verified_l5_authority = crate::has_verified_l5_authority(&item.shard);
+        let effective_trust = crate::effective_consumer_trust(&item.shard);
         let mut tags = Vec::new();
         if item.conflict {
             tags.push("[UNRESOLVED_CONFLICT]".to_string());
         }
         tags.push(item.anchor_tag.to_string());
         tags.push(format!("[trust={}]", item.shard.trust.as_str()));
+        if !verified_l5_authority && item.shard.trust != TrustTier::Tentative {
+            let qual = match item.shard.trust {
+                TrustTier::EvidenceVerified => {
+                    "[stored_claim_unreplayed; effective_trust=TENTATIVE]"
+                }
+                TrustTier::OwnerConfirmed | TrustTier::ReferenceConfirmed => {
+                    "[unverified_stored_claim; effective_trust=TENTATIVE]"
+                }
+                TrustTier::Tentative => unreachable!(),
+            };
+            tags.push(qual.to_string());
+        }
         if item.applicability != "APPLICABLE" {
             tags.push(format!("[applicability={}]", item.applicability));
         }
@@ -595,6 +615,7 @@ pub fn recall_shards_with_resolver(
             kind: item.shard.kind,
             statement: item.shard.statement.clone(),
             trust: item.shard.trust,
+            effective_trust,
             scope: item.shard.scope,
             applicability: item.applicability.to_string(),
             conflict: item.conflict,
@@ -605,7 +626,7 @@ pub fn recall_shards_with_resolver(
             score: item.score,
             state_sig,
             store_key: store_ctx.store_key.clone(),
-            verified_l5_authority: crate::has_verified_l5_authority(&item.shard),
+            verified_l5_authority,
         });
     }
 
@@ -1256,12 +1277,17 @@ pub fn classify_l4_authority(
             HumanAuthorityStrength::None
         };
 
-    let technical_evidence = if evidence_raw.starts_with("test:")
-        || (trust_raw == "EVIDENCE_VERIFIED" && human_authority == HumanAuthorityStrength::None)
+    let ev_trimmed = evidence_raw.trim();
+    let technical_evidence = if ev_trimmed.starts_with("test:")
+        || (trust_raw == "EVIDENCE_VERIFIED"
+            && !ev_trimmed.is_empty()
+            && human_authority == HumanAuthorityStrength::None)
     {
         TechnicalEvidenceStrength::StoredVerificationClaimUnreplayed
-    } else if evidence_raw.starts_with("commit:")
-        || (trust_raw == "REFERENCE_CONFIRMED" && human_authority == HumanAuthorityStrength::None)
+    } else if ev_trimmed.starts_with("commit:")
+        || (trust_raw == "REFERENCE_CONFIRMED"
+            && !ev_trimmed.is_empty()
+            && human_authority == HumanAuthorityStrength::None)
     {
         TechnicalEvidenceStrength::WeakCommitAssociation
     } else {

@@ -23,7 +23,8 @@ pub use recall::{
     L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD, L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
 };
 pub use store::{
-    has_verified_l5_authority, load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
+    has_legacy_protected_authority, has_verified_l5_authority,
+    load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
     upsert_memory_shard_with_resolver, BoundedLoadedMemory, BoundedMemoryLoadDiagnostics,
     BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
     LoadedMemoryLink, LoadedShardRaw, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
@@ -229,11 +230,40 @@ pub fn decay_weight(trust: TrustTier, age_days: f64, corroboration_count: u32) -
     (corr_boost * (0.5_f64).powf(age / trust.half_life_days())).min(1.2)
 }
 
-/// Phase 3-L5 conservative decay for consumers (`recall.rs`, `maintenance.rs`):
-/// Downgrades unverified/legacy `OWNER_CONFIRMED` and `REFERENCE_CONFIRMED` shards lacking
-/// verified L5 provenance to strict Tentative 14-day decay (`min(created_at, updated_at)` age).
+/// Effective consumer trust for retrieval and presentation:
+/// preserves `shard.trust` only when `has_verified_l5_authority(shard)` holds;
+/// otherwise evaluates conservatively as `TrustTier::Tentative` (including unreplayed
+/// legacy `EVIDENCE_VERIFIED` claims).
+pub fn effective_consumer_trust(shard: &MemoryShard) -> TrustTier {
+    if has_verified_l5_authority(shard) {
+        shard.trust
+    } else {
+        TrustTier::Tentative
+    }
+}
+
+/// Phase 3-L5 + MEMORY-02A conservative decay for consumers (`recall.rs`):
+/// Downgrades unverified/legacy `OWNER_CONFIRMED`, `REFERENCE_CONFIRMED`, and unreplayed
+/// `EVIDENCE_VERIFIED` shards lacking verified L5 provenance to strict Tentative 14-day
+/// decay (`min(created_at, updated_at)` age, `c=1`).
 pub fn effective_consumer_decay_weight(shard: &MemoryShard, now_secs: f64) -> f64 {
     if has_verified_l5_authority(shard) {
+        let age_days = ((now_secs - shard.updated_at).max(0.0)) / 86_400.0;
+        decay_weight(shard.trust, age_days, shard.corroboration_count)
+    } else {
+        let conservative_ts = shard.created_at.min(shard.updated_at);
+        let age_days = ((now_secs - conservative_ts).max(0.0)) / 86_400.0;
+        decay_weight(TrustTier::Tentative, age_days, 1)
+    }
+}
+
+/// Decay weight for explicit `maintenance::prune_shards` retention:
+/// preserves existing 90-day archival retention for verified L5 shards and protected
+/// legacy `EVIDENCE_VERIFIED` records carrying non-empty `evidence_raw`, while
+/// pruning unverified `OWNER_CONFIRMED` / `REFERENCE_CONFIRMED` and `TENTATIVE` shards
+/// on the 14-day curve.
+pub fn effective_prune_decay_weight(shard: &MemoryShard, now_secs: f64) -> f64 {
+    if has_legacy_protected_authority(shard) {
         let age_days = ((now_secs - shard.updated_at).max(0.0)) / 86_400.0;
         decay_weight(shard.trust, age_days, shard.corroboration_count)
     } else {

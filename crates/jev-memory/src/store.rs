@@ -33,34 +33,44 @@ const MAX_IN_TX_REVALIDATION_LINKS: usize = 1024;
 pub const MAX_EVIDENCE_OBSERVATIONS: usize = 16;
 static NEXT_SHARD_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Phase 3-L5 (`WP-MEM-01`/`03` + legacy protection): only shards backed by verified L5
-/// provenance/verification hold elevated authority. Unauthenticated legacy `OWNER_CONFIRMED` /
-/// `REFERENCE_CONFIRMED` rows and caller-asserted/weak-commit rows evaluate as unverified `Tentative`.
-pub fn has_verified_l5_authority(shard: &MemoryShard) -> bool {
+fn has_negative_l5_authority_markers(shard: &MemoryShard) -> bool {
     let meta = shard.evidence_meta.as_object();
     if meta
         .and_then(|m| m.get("caller_asserted_owner_flag"))
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return false;
+        return true;
     }
     if meta
         .and_then(|m| m.get("technical_verification"))
         .and_then(Value::as_bool)
         == Some(false)
     {
-        return false;
+        return true;
     }
     if meta
         .and_then(|m| m.get("evidence_classification"))
         .and_then(Value::as_str)
         == Some("weak_commit_file_association")
     {
+        return true;
+    }
+    false
+}
+
+/// Phase 3-L5 + MEMORY-02A (`WP-MEM-01`/`03` + legacy protection): only shards backed by
+/// verified L5 provenance/verification hold elevated consumer retrieval authority.
+/// Unauthenticated legacy `OWNER_CONFIRMED` / `REFERENCE_CONFIRMED` rows, unreplayed legacy
+/// `EVIDENCE_VERIFIED` claims, and caller-asserted/weak-commit rows evaluate conservatively
+/// as unverified `Tentative`.
+pub fn has_verified_l5_authority(shard: &MemoryShard) -> bool {
+    if has_negative_l5_authority_markers(shard) {
         return false;
     }
+    let meta = shard.evidence_meta.as_object();
     match shard.trust {
-        TrustTier::Tentative => false,
+        TrustTier::Tentative | TrustTier::EvidenceVerified => false,
         TrustTier::OwnerConfirmed => {
             meta.and_then(|m| m.get("verified_owner_provenance"))
                 .and_then(Value::as_bool)
@@ -71,8 +81,21 @@ pub fn has_verified_l5_authority(shard: &MemoryShard) -> bool {
                 .and_then(Value::as_bool)
                 == Some(true)
         }
-        TrustTier::EvidenceVerified => !shard.evidence_raw.trim().is_empty(),
     }
+}
+
+/// Preserves pre-MEMORY-02A durable mutation/supersession protection and explicit
+/// maintenance prune retention without granting elevated retrieval authority:
+/// returns `true` for shards with verified L5 authority OR legacy `EVIDENCE_VERIFIED`
+/// records carrying non-empty `evidence_raw` (without negative L5 provenance markers).
+pub fn has_legacy_protected_authority(shard: &MemoryShard) -> bool {
+    if has_verified_l5_authority(shard) {
+        return true;
+    }
+    if has_negative_l5_authority_markers(shard) {
+        return false;
+    }
+    shard.trust == TrustTier::EvidenceVerified && !shard.evidence_raw.trim().is_empty()
 }
 
 fn compute_observation_key(
@@ -1477,9 +1500,10 @@ fn upsert_memory_shard_inner(
                 if !active_sup_set.contains(&s.id) {
                     continue;
                 }
-                // R2-20 & L5 Legacy Protection: Do not allow unverified legacy OWNER_CONFIRMED /
-                // REFERENCE_CONFIRMED rows to assert priority over incoming writes.
-                let s_eff_rank = if has_verified_l5_authority(s) {
+                // R2-20 & L5/MEMORY-02A Legacy Protection: Do not allow unverified legacy OWNER_CONFIRMED /
+                // REFERENCE_CONFIRMED rows to assert priority over incoming writes, while preserving
+                // mutation/supersession protection for legacy EVIDENCE_VERIFIED rows carrying evidence.
+                let s_eff_rank = if has_legacy_protected_authority(s) {
                     s.trust.authority_rank()
                 } else {
                     TrustTier::Tentative.authority_rank()
