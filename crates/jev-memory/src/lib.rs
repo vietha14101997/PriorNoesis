@@ -54,6 +54,8 @@ pub const MAX_STATEMENT_CHARS: usize = 320;
 pub const MAX_LOCATE_SHARDS: usize = 5;
 pub const MAX_HOOK_FILE_SHARDS: usize = 3;
 pub const MAX_SESSION_PREF_SHARDS: usize = 4;
+pub const MAX_HOOK_SESSION_CANDIDATES: usize = 32;
+pub const MAX_HOOK_FILE_CANDIDATES: usize = 32;
 pub const MAX_HOOK_SESSION_BANNER_BYTES: usize = 2_048;
 pub const MAX_HOOK_FILE_BANNER_BYTES: usize = 2_048;
 

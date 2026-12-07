@@ -5368,6 +5368,20 @@ fn memory_04c_p6_p7_proportional_queued_revalidation_and_conservative_budgets() 
         None,
     )
     .unwrap();
+    let recalled_q = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("lib.rs")],
+        Some("s_04c_p6"),
+        Some("claude"),
+        false,
+    );
+    let q_ref = vec![recalled_q
+        .delivered_shards
+        .iter()
+        .find(|d| d.id == q_res.shard.id)
+        .expect("queued shard present")
+        .clone()];
 
     for i in 0..40 {
         let extra = format!("extra_{i:02}.rs");
@@ -5394,20 +5408,6 @@ fn memory_04c_p6_p7_proportional_queued_revalidation_and_conservative_budgets() 
     }
 
     let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
-    let recalled = jev_memory::prepare_hook_file_recall(
-        &storage,
-        &repo,
-        &[repo.join("lib.rs")],
-        Some("s_04c_p6"),
-        Some("claude"),
-        false,
-    );
-    let q_ref = vec![recalled
-        .delivered_shards
-        .iter()
-        .find(|d| d.id == q_res.shard.id)
-        .expect("queued shard present")
-        .clone()];
 
     // P6 positive: unrelated 40 RevisionBound peers are filtered out BEFORE disk/git/resolver work.
     let rep_pos = jev_memory::revalidate_queued_memory_delivery_with_budget(
@@ -5641,6 +5641,8 @@ fn memory_04c_p2_p8_p9_gate1_multirepo_budget_and_atomic_conflict_omission() {
         Some("claude"),
         false,
     );
+    assert!(!multi_res.banner.is_empty(), "B7 multi-repo aggregation must emit positive non-empty banner");
+    assert!(!multi_res.delivered_shards.is_empty(), "B7 multi-repo aggregation must emit positive shards");
     assert!(multi_res.delivered_shards.len() <= jev_memory::MAX_SESSION_PREF_SHARDS);
     assert!(multi_res.rendered_utf8_bytes <= jev_memory::MAX_HOOK_SESSION_BANNER_BYTES);
     assert_eq!(multi_res.rendered_utf8_bytes, multi_res.banner.len());
@@ -5800,6 +5802,1100 @@ fn memory_04c_p2_p8_p9_gate1_multirepo_budget_and_atomic_conflict_omission() {
     assert_eq!(seen_ids.len(), 1);
     assert!(!seen_ids.contains(&c1.shard.id));
     assert!(!seen_ids.contains(&c2.shard.id));
+}
+
+#[test]
+fn memory_04c_r1_correction_a_dedup_aware_saturated_session_and_file_pools() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_cor_a");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("sat_mod.rs"), "pub fn sat_fn() -> i32 { 1 }\n").unwrap();
+
+    // Seed tracked session `s_cor_a` at epoch 0
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|s_cor_a', 'claude', 's_cor_a', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+
+    // 1. Session pool saturated with 4 higher-ranked delivered OWNER_PREFERENCE shards
+    let mut top4 = Vec::new();
+    for i in 0..4 {
+        let r = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: format!("Session rule alpha_{i:02} keep diff strictly minimal"),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+        top4.push(r.shard.id);
+    }
+    let first_emit = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(first_emit.delivered_shards.len(), 4);
+    let rep_idle = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert!(rep_idle.banner.is_empty());
+    assert_eq!(rep_idle.suppressed_count, 4);
+
+    // Add 5th lower-ranked eligible unseen preference (aged 3 days so p1..p4 strictly outrank it)
+    let p5 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Session rule beta_05 run targeted regression checks".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let older_ts = jev_core::now_unix_secs() - 3.0 * 86_400.0;
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![older_ts, &p5.shard.id],
+            )
+            .unwrap();
+    }
+
+    let emit_p5 = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(emit_p5.candidate_count, 5);
+    assert_eq!(emit_p5.suppressed_count, 4);
+    assert_eq!(emit_p5.delivered_shards.len(), 1);
+    assert_eq!(emit_p5.delivered_shards[0].id, p5.shard.id);
+    assert!(emit_p5.banner.contains("beta_05"));
+    assert!(!emit_p5.banner.contains("alpha_00"));
+
+    // Unchanged repeat suppresses all 5
+    let rep_all_5 = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert!(rep_all_5.banner.is_empty());
+    assert_eq!(rep_all_5.suppressed_count, 5);
+
+    // Material change to top4[1] alters dsig-v1 and re-emits only top4[1]
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET statement = 'Session rule alpha_01 UPDATED enforce zero warnings' WHERE id = ?1",
+                params![&top4[1]],
+            )
+            .unwrap();
+    }
+    let emit_changed = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &repo,
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(emit_changed.delivered_shards.len(), 1);
+    assert_eq!(emit_changed.delivered_shards[0].id, top4[1]);
+    assert_eq!(emit_changed.suppressed_count, 4);
+    assert!(emit_changed.banner.contains("alpha_01 UPDATED"));
+
+    // Explicit recall_shards stays unaffected and returns all 5
+    let explicit_all = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            include_preferences: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit_all.len(), 5);
+
+    // 2. Saturated file recall pool: 3 already delivered + 1 lower-ranked unseen -> 4th emits cleanly
+    for i in 0..3 {
+        let _ = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: format!("File invariant sat_{i:02} must check overflow in sat_fn"),
+                anchors_raw: vec![("sat_mod.rs".to_string(), Some("sat_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let file_first = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("sat_mod.rs")],
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(file_first.delivered_shards.len(), 3);
+
+    let f4 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "File dead-end sat_04 avoid blocking I/O inside sat_fn".to_string(),
+            anchors_raw: vec![("sat_mod.rs".to_string(), Some("sat_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let older_ts = jev_core::now_unix_secs() - 3.0 * 86_400.0;
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![older_ts, &f4.shard.id],
+            )
+            .unwrap();
+    }
+    let file_f4 = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("sat_mod.rs")],
+        Some("s_cor_a"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(file_f4.candidate_count, 4);
+    assert_eq!(file_f4.suppressed_count, 3);
+    assert_eq!(file_f4.delivered_shards.len(), 1);
+    assert_eq!(file_f4.delivered_shards[0].id, f4.shard.id);
+    assert!(file_f4.banner.contains("sat_04"));
+}
+
+#[test]
+fn memory_04c_r1_correction_b_whole_unit_shard_and_byte_ceilings() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let repo = tmp.path().join("repo_cor_b");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("b1.rs"), "pub fn b1_op() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("b3.rs"), "pub fn b3_op() -> i32 { 3 }\n").unwrap();
+    std::fs::write(repo.join("b6.rs"), "pub fn b6_op() -> i32 { 6 }\n").unwrap();
+
+    // Seed tracked sessions
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        for sid in ["s_b1", "s_b3", "s_b5", "s_b6"] {
+            cdb.conn()
+                .execute(
+                    "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                     VALUES (?1, 'claude', ?2, 0, 1, 0.0, '{}', 1.0)",
+                    params![format!("claude|{sid}"), sid],
+                )
+                .unwrap();
+        }
+    }
+
+    // B1 + B2: non-conflicting + fitting conflict unit
+    let _b1_a = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Always keep B1 cache keys canonicalized before lookup".to_string(),
+            anchors_raw: vec![("b1.rs".to_string(), Some("b1_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let b1_res = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("b1.rs")],
+        Some("s_b1"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(b1_res.delivered_shards.len(), 1);
+
+    // B3: 2 higher-ranked non-conflicting shards + 1 2-shard conflict unit under MAX_HOOK_FILE_SHARDS=3
+    let keep1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Invariant B3_KEEP_1 verify lock hierarchy first".to_string(),
+            anchors_raw: vec![("b3.rs".to_string(), Some("b3_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let keep2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "Dead-end B3_KEEP_2 never spawn threads in b3_op".to_string(),
+            anchors_raw: vec![("b3.rs".to_string(), Some("b3_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let cp1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Always enable mode Z in b3_op execution path".to_string(),
+            anchors_raw: vec![("b3.rs".to_string(), Some("b3_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let cp2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Never enable mode Z in b3_op execution path".to_string(),
+            anchors_raw: vec![("b3.rs".to_string(), Some("b3_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let older_ts = jev_core::now_unix_secs() - 4.0 * 86_400.0;
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id IN (?2, ?3)",
+                params![older_ts, &cp1.shard.id, &cp2.shard.id],
+            )
+            .unwrap();
+    }
+    let b3_res = jev_memory::prepare_hook_file_recall_with_budget(
+        &storage,
+        &repo,
+        &[repo.join("b3.rs")],
+        Some("s_b3"),
+        Some("claude"),
+        true,
+        &resolver,
+        10_000,
+    );
+    assert_eq!(b3_res.delivered_shards.len(), 2, "B3 must emit only keep1+keep2, never >3");
+    assert_eq!(b3_res.budget_omitted_count, 2, "B3 entire conflict pair must be omitted whole when remaining shard slots = 1");
+    assert!(b3_res.banner.contains("B3_KEEP_1") && b3_res.banner.contains("B3_KEEP_2"));
+    assert!(!b3_res.banner.contains("mode Z"));
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let count_cp: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE shard_id IN (?1, ?2)",
+                params![&cp1.shard.id, &cp2.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_cp, 0, "B3 omitted conflict pair must have 0 receipts");
+        assert!(b3_res.delivered_shards.iter().any(|d| d.id == keep1.shard.id));
+        assert!(b3_res.delivered_shards.iter().any(|d| d.id == keep2.shard.id));
+    }
+
+    // B5: Relevant conflict partner outside top-4 ranked preferences (#1 conflicts with #6)
+    let p_repo = tmp.path().join("repo_b5_prefs");
+    init_git_repo(&p_repo);
+    let r1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: p_repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always format dates in RFC3339 UTC".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let mut mid_ids = Vec::new();
+    for i in 2..=5 {
+        let rm = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: p_repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: format!("Preference mid_{i:02} keep functions concise"),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+        mid_ids.push(rm.shard.id);
+    }
+    let r6 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: p_repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Never format dates in RFC3339 UTC".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    {
+        let older_ts = jev_core::now_unix_secs() - 8.0 * 86_400.0;
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                params![older_ts, &r6.shard.id],
+            )
+            .unwrap();
+    }
+    let b5_res = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &p_repo,
+        Some("s_b5"),
+        Some("claude"),
+        false,
+    );
+    assert!(b5_res.delivered_shards.len() <= jev_memory::MAX_SESSION_PREF_SHARDS);
+    let b5_ids: HashSet<String> = b5_res.delivered_shards.iter().map(|d| d.id.clone()).collect();
+    assert!(b5_ids.contains(&r1.shard.id) && b5_ids.contains(&r6.shard.id), "B5 atomic partner outside top-K must stay attached to r1");
+    assert!(b5_res.banner.contains("[UNRESOLVED_CONFLICT]"));
+
+    // B6: Mixed seen/unseen conflict unit -> emit complete when fitting, omit complete under tight budget
+    let pa = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Always acquire reader lock on b6_op before metrics snapshot".to_string(),
+            anchors_raw: vec![("b6.rs".to_string(), Some("b6_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let first_b6 = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("b6.rs")],
+        Some("s_b6"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(first_b6.delivered_shards.len(), 1);
+    assert_eq!(first_b6.delivered_shards[0].id, pa.shard.id);
+
+    // Add newly conflicting pb -> pa was previously seen in epoch 0, pb is unseen -> unit (pa, pb) has unseen pb + state_sig shift on pa
+    let pb = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Never acquire reader lock on b6_op before metrics snapshot".to_string(),
+            anchors_raw: vec![("b6.rs".to_string(), Some("b6_op".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // First verify tight byte budget omits BOTH pa and pb atomically with 0 receipt for pb
+    let b6_tight = jev_memory::prepare_hook_file_recall_with_budget(
+        &storage,
+        &repo,
+        &[repo.join("b6.rs")],
+        Some("s_b6"),
+        Some("claude"),
+        true,
+        &resolver,
+        120,
+    );
+    assert!(b6_tight.banner.is_empty());
+    assert_eq!(b6_tight.budget_omitted_count, 2);
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let pb_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE shard_id = ?1",
+                params![&pb.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pb_cnt, 0, "omitted mixed unit must write 0 receipts for unseen partner");
+    }
+
+    // Now verify normal budget emits complete conflict unit (pa, pb)
+    let b6_full = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("b6.rs")],
+        Some("s_b6"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(b6_full.delivered_shards.len(), 2);
+    let b6_ids: HashSet<String> = b6_full.delivered_shards.iter().map(|d| d.id.clone()).collect();
+    assert!(b6_ids.contains(&pa.shard.id) && b6_ids.contains(&pb.shard.id));
+    assert!(b6_full.banner.contains("[UNRESOLVED_CONFLICT]"));
+    assert!(b6_full.banner.contains("Always acquire reader lock") && b6_full.banner.contains("Never acquire reader lock"));
+
+    // Pure mixed seen/unseen even when pa's conflict state_sig is ALREADY recorded and unchanged:
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "DELETE FROM memory_seen_deliveries WHERE shard_id = ?1",
+                params![&pb.shard.id],
+            )
+            .unwrap();
+    }
+    let b6_mixed = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("b6.rs")],
+        Some("s_b6"),
+        Some("claude"),
+        true,
+    );
+    assert_eq!(b6_mixed.delivered_shards.len(), 2, "seen pa must still accompany unseen pb in conflict unit");
+    let b6_mixed_ids: HashSet<String> = b6_mixed.delivered_shards.iter().map(|d| d.id.clone()).collect();
+    assert!(b6_mixed_ids.contains(&pa.shard.id) && b6_mixed_ids.contains(&pb.shard.id));
+    assert!(b6_mixed.banner.contains("[UNRESOLVED_CONFLICT]"));
+
+    // B7: Multi-repo aggregation (5 child repos x 4 prefs = 20 prefs including conflict pairs) -> positive non-empty emission within both ceilings
+    let parent_ws = tmp.path().join("b7_parent_ws");
+    std::fs::create_dir_all(&parent_ws).unwrap();
+    for r_idx in 0..5 {
+        let cr = parent_ws.join(format!("child_{r_idx}"));
+        init_git_repo(&cr);
+        let stmt0 = if r_idx == 0 {
+            "Always enforce B7 strict offline builds".to_string()
+        } else {
+            format!("B7 repo {r_idx} pref 0 keep code clean")
+        };
+        let stmt1 = if r_idx == 0 {
+            "Never enforce B7 strict offline builds".to_string()
+        } else {
+            format!("B7 repo {r_idx} pref 1 verify unit checks")
+        };
+        for (p_idx, stmt) in [(0, stmt0), (1, stmt1), (2, format!("B7 repo {r_idx} pref 2 preserve tests")), (3, format!("B7 repo {r_idx} pref 3 keep diff small"))] {
+            let _ = upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: cr.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("{stmt} ({p_idx})"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+    }
+    let b7_res = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &parent_ws,
+        Some("s_b7"),
+        Some("claude"),
+        false,
+    );
+    assert!(!b7_res.banner.is_empty(), "B7 multi-repo aggregation must produce positive non-empty banner");
+    assert!(!b7_res.delivered_shards.is_empty(), "B7 multi-repo aggregation must emit positive shards");
+    assert!(b7_res.delivered_shards.len() <= jev_memory::MAX_SESSION_PREF_SHARDS);
+    assert!(b7_res.rendered_utf8_bytes <= jev_memory::MAX_HOOK_SESSION_BANNER_BYTES);
+    let b7_ids: HashSet<String> = b7_res.delivered_shards.iter().map(|d| d.id.clone()).collect();
+    for d in &b7_res.delivered_shards {
+        for pid in &d.conflict_partners {
+            assert!(b7_ids.contains(pid), "B7 emitted conflict partner {pid} must stay attached");
+        }
+    }
+}
+
+#[test]
+fn memory_04c_r1_correction_c_oversized_contained_anchor_file_safety() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let repo = tmp.path().join("repo_cor_c");
+    init_git_repo(&repo);
+
+    std::fs::write(repo.join("normal_file.rs"), "pub fn ok_fn() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("big_file.rs"), "pub fn big_fn() -> i32 { 2 }\n").unwrap();
+
+    let s_big = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Oversized contained anchor file must degrade safely without panicking".to_string(),
+            anchors_raw: vec![("big_file.rs".to_string(), Some("big_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s_norm = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Normal file invariant remains cleanly verified and applicable".to_string(),
+            anchors_raw: vec![("normal_file.rs".to_string(), Some("ok_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Grow contained big_file.rs just over 16 MiB (16 MiB + 64 bytes)
+    {
+        let mut f = std::fs::File::create(repo.join("big_file.rs")).unwrap();
+        let mut content = b"pub fn big_fn() -> i32 { 2 }\n// ".to_vec();
+        content.resize(16 * 1024 * 1024 + 64, b'x');
+        std::io::Write::write_all(&mut f, &content).unwrap();
+    }
+
+    // C1: Ordinary explicit recall succeeds WITHOUT panicking -> VerificationUnavailable + UNCERTAIN
+    let c1 = jev_memory::recall_shards_with_resolver(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: HashMap::from([("big_file.rs".to_string(), HashSet::from(["big_fn".to_string()]))]),
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(c1.len(), 1);
+    assert_eq!(c1[0].id, s_big.shard.id);
+    assert_eq!(c1[0].verification_state, jev_symbol::AnchorState::VerificationUnavailable);
+    assert!(c1[0].verification_tag.contains("[VERIFICATION_UNAVAILABLE]"));
+    assert_eq!(c1[0].applicability, "UNCERTAIN");
+
+    // C2: Automatic hook file recall succeeds WITHOUT panicking -> qualified [VERIFICATION_UNAVAILABLE] banner
+    let c2 = jev_memory::prepare_hook_file_recall_with_resolver(
+        &storage,
+        &repo,
+        &[repo.join("big_file.rs")],
+        Some("s_cor_c"),
+        Some("claude"),
+        false,
+        &resolver,
+    );
+    assert_eq!(c2.delivered_shards.len(), 1);
+    assert!(c2.banner.contains("[VERIFICATION_UNAVAILABLE]"));
+    assert!(c2.banner.contains("[applicability=UNCERTAIN]"));
+
+    // C3: Strict queued revalidation with explicit byte limit still fails closed -> OmitUnavailable
+    let norm_rec = jev_memory::prepare_hook_file_recall_with_resolver(
+        &storage,
+        &repo,
+        &[repo.join("normal_file.rs")],
+        Some("s_cor_c"),
+        Some("claude"),
+        false,
+        &resolver,
+    );
+    assert_eq!(norm_rec.delivered_shards.len(), 1);
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let rep_c3 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &norm_rec.delivered_shards,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_c"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_single_anchor_file_bytes: 16,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_c3.outcome, jev_memory::QueuedMemoryRevalidation::OmitUnavailable);
+    assert_eq!(rep_c3.budget_exceeded, Some("max_single_anchor_file_bytes"));
+
+    // C4: Normal <16 MiB verification remains AnchorUnchanged + APPLICABLE
+    let c4 = jev_memory::recall_shards_with_resolver(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: HashMap::from([("normal_file.rs".to_string(), HashSet::from(["ok_fn".to_string()]))]),
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(c4.len(), 1);
+    assert_eq!(c4[0].id, s_norm.shard.id);
+    assert_eq!(c4[0].verification_state, jev_symbol::AnchorState::AnchorUnchanged);
+    assert_eq!(c4[0].applicability, "APPLICABLE");
+}
+
+#[test]
+fn memory_04c_r1_correction_d_bounded_peer_completeness() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let repo = tmp.path().join("repo_cor_d");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("d_lib.rs"), "pub fn d_fn() -> i32 { 1 }\n").unwrap();
+    std::fs::write(repo.join("d_other.rs"), "pub fn other_op() -> i32 { 2 }\n").unwrap();
+    std::fs::write(repo.join("d5_file.rs"), "pub fn d5_fn() -> i32 { 5 }\n").unwrap();
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    // Seed two queued shards q1, q2 on d_lib.rs
+    let q1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Queued invariant D_Q1 must validate d_fn bounds".to_string(),
+            anchors_raw: vec![("d_lib.rs".to_string(), Some("d_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let q2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "Queued dead-end D_Q2 avoid redundant lock in d_fn".to_string(),
+            anchors_raw: vec![("d_lib.rs".to_string(), Some("d_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let q_rec = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("d_lib.rs")],
+        Some("s_cor_d"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(q_rec.delivered_shards.len(), 2);
+
+    // Seed 2 distinct active peers anchored to d_lib.rs::d_fn (matching primary_files) with duplicate links
+    // exceeding link_cap = max_peer_scan_rows(3) + queued(2) + 1 = 6:
+    // Both q1 and q2 get both 'conflicts_with' and 'supersedes_candidate' to a_peer_1 & b_peer_2 (8 duplicate rows!).
+    let now = jev_core::now_unix_secs();
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        for pid in ["a_peer_1", "b_peer_2"] {
+            sdb.conn()
+                .execute(
+                    "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                     VALUES (?1, ?2, 'HIDDEN_INVARIANT', ?3, 'repository', 'TENTATIVE', 'active', 'user_explicit', '{}', 1, 1, ?4, ?4)",
+                    params![pid, &ctx.store_key, format!("Peer rule {pid} unique statement"), now],
+                )
+                .unwrap();
+            sdb.conn()
+                .execute(
+                    "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+                     VALUES (?1, ?2, 0, 'd_lib.rs', 'd_fn', 'ANCHOR_UNCHANGED')",
+                    params![format!("anc_{pid}"), pid],
+                )
+                .unwrap();
+        }
+        for qid in [&q1.shard.id, &q2.shard.id] {
+            for pid in ["a_peer_1", "b_peer_2"] {
+                for ltype in ["conflicts_with", "supersedes_candidate"] {
+                    sdb.conn()
+                        .execute(
+                            "INSERT OR IGNORE INTO memory_links (src_shard_id, dst_shard_id, link_type)
+                             VALUES (?1, ?2, ?3)",
+                            params![qid, pid, ltype],
+                        )
+                        .unwrap();
+                }
+            }
+        }
+    }
+
+    // Capture DeliveredShardRefs for q1 and q2 whose state_sig reflects a_peer_1 & b_peer_2
+    let recalled_ab = jev_memory::recall_shards_with_resolver(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: HashMap::from([("d_lib.rs".to_string(), HashSet::from(["d_fn".to_string()]))]),
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+        &resolver,
+    )
+    .unwrap();
+    let queued_with_ab: Vec<jev_memory::DeliveredShardRef> = recalled_ab
+        .into_iter()
+        .filter(|s| s.id == q1.shard.id || s.id == q2.shard.id)
+        .map(|s| jev_memory::DeliveredShardRef {
+            id: s.id,
+            store_key: s.store_key,
+            state_sig: s.state_sig,
+            conflict_partners: s.conflict_partners,
+        })
+        .collect();
+    assert_eq!(queued_with_ab.len(), 2);
+
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    // D1: 8 duplicate link rows (> link_cap=6) with only 2 distinct peers <= max_peer_scan_rows(3) -> StillEligible!
+    let rep_d1 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &queued_with_ab,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_d"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_peer_scan_rows: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_d1.outcome, jev_memory::QueuedMemoryRevalidation::StillEligible);
+    assert_eq!(rep_d1.budget_exceeded, None);
+
+    // D2: Insert z_peer_3 + 1 link (9 rows > link_cap=6, 3 distinct peers <= max_peer_scan_rows=3);
+    // without DISTINCT raw LIMIT 6 cuts off z_peer_3, with DISTINCT z_peer_3 MUST be observed -> OmitIneligible!
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES ('z_peer_3', ?1, 'HIDDEN_INVARIANT', 'Peer rule z_peer_3 unique statement', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{}', 1, 1, ?2, ?2)",
+                params![&ctx.store_key, now],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+                 VALUES ('anc_z_peer_3', 'z_peer_3', 0, 'd_lib.rs', 'd_fn', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type)
+                 VALUES (?1, 'z_peer_3', 'conflicts_with')",
+                params![&q1.shard.id],
+            )
+            .unwrap();
+    }
+    let rep_d2 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &queued_with_ab,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_d"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_peer_scan_rows: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_d2.outcome, jev_memory::QueuedMemoryRevalidation::OmitIneligible);
+    assert_eq!(rep_d2.budget_exceeded, None);
+
+    // D3: Genuine distinct peer overflow (4 > max_peer_scan_rows=3) -> OmitUnavailable(max_peer_scan_rows)
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES ('z_peer_4', ?1, 'HIDDEN_INVARIANT', 'Peer rule z_peer_4 triggers real overflow', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{}', 1, 1, ?2, ?2)",
+                params![&ctx.store_key, now],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type)
+                 VALUES (?1, 'z_peer_4', 'conflicts_with')",
+                params![&q1.shard.id],
+            )
+            .unwrap();
+    }
+    let rep_d3 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &queued_with_ab,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_d"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_peer_scan_rows: 3,
+            ..Default::default()
+        },
+    );
+    assert_eq!(rep_d3.outcome, jev_memory::QueuedMemoryRevalidation::OmitUnavailable);
+    assert_eq!(rep_d3.budget_exceeded, Some("max_peer_scan_rows"));
+
+    // D4 & D5: Isolated d5_file.rs shard with unrelated same-file peers keeps exact minimal work; superseding peer yields OmitIneligible
+    let q_d5 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Preserve d5_fn atomicity invariant cleanly".to_string(),
+            anchors_raw: vec![("d5_file.rs".to_string(), Some("d5_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let d5_rec = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("d5_file.rs")],
+        Some("s_cor_d5"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(d5_rec.delivered_shards.len(), 1);
+    for i in 0..10 {
+        std::fs::write(repo.join(format!("d5_extra_{i}.rs")), format!("pub fn ex_{i}() {{}}\n")).unwrap();
+    }
+    let _ = std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "add", "-A"]).output();
+    let _ = std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "commit", "-q", "-m", "d5 peers"]).output();
+    let head_sha = String::from_utf8_lossy(
+        &std::process::Command::new("git").args(["-C", &repo.to_string_lossy(), "rev-parse", "HEAD"]).output().unwrap().stdout,
+    ).trim().to_string();
+    for i in 0..10 {
+        let _ = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::CostlyDeadEnd,
+                statement: format!("Unrelated observation {i} on d5_extra_{i}"),
+                anchors_raw: vec![
+                    ("d5_file.rs".to_string(), Some("d5_fn".to_string())),
+                    (format!("d5_extra_{i}.rs"), Some(format!("ex_{i}"))),
+                ],
+                evidence: Some(format!("commit:{head_sha}")),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::RevisionBound),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+    }
+    let rep_d5 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &d5_rec.delivered_shards,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_d5"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget::default(),
+    );
+    assert_eq!(rep_d5.outcome, jev_memory::QueuedMemoryRevalidation::StillEligible);
+    assert_eq!(rep_d5.stats.verified_shards, 1);
+    assert_eq!(rep_d5.stats.anchor_files_read, 1);
+    assert_eq!(rep_d5.stats.resolver_calls, 1);
+    assert_eq!(rep_d5.stats.git_ancestry_checks, 0);
+
+    // D4: Explicit supersession peer supersedes q_d5 -> OmitIneligible
+    let _sup = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Updated d5_fn atomicity invariant supersedes older rule".to_string(),
+            anchors_raw: vec![("d5_file.rs".to_string(), Some("d5_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![q_d5.shard.id],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let rep_d4 = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &d5_rec.delivered_shards,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_cor_d5"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget::default(),
+    );
+    assert_eq!(rep_d4.outcome, jev_memory::QueuedMemoryRevalidation::OmitIneligible);
 }
 
 

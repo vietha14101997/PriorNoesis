@@ -2059,5 +2059,168 @@ mod memory_04c_tests {
         assert!(out6_s.contains("[Anchor Firewall] Keep logs redirected"), "Anchor pending item must be preserved");
         assert!(!out6_s.contains("synthetic oversized item"), "over-budget Memory item must be conservatively omitted");
     }
+
+    #[test]
+    fn memory_04c_r1_antigravity_saturated_pref_pool_distinct_callback_payload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let repo = tmp.path().join("repo");
+        init_git(&repo);
+        let resolver = LegacyV1Resolver::new();
+        let storage = StorageManager::from_paths(StoragePaths {
+            config_dir: tmp.path().join("config"),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            backups_dir: tmp.path().join("backups"),
+            migrations_dir: tmp.path().join("migrations"),
+            graphs_dir: cache_dir.join("graphs"),
+            state_db_file: data_dir.join("state.sqlite"),
+            cache_db_file: cache_dir.join("cache.sqlite"),
+        });
+        let repo_s = repo.to_string_lossy().into_owned();
+
+        // Seed tracked Antigravity session `agy_sat_1` at compact_epoch=0
+        {
+            let init_meter = jev_anchor::meter::AdaptiveMeterState {
+                lifecycle_tracked: true,
+                ..Default::default()
+            };
+            let init_json = serde_json::to_string(&init_meter).unwrap();
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            cdb.conn()
+                .execute(
+                    "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                     VALUES ('antigravity|agy_sat_1', 'antigravity', 'agy_sat_1', 0, 1, 0.0, ?1, 1.0)",
+                    params![init_json],
+                )
+                .unwrap();
+        }
+
+        // Insert 4 higher-ranked OWNER_PREFERENCE shards
+        for i in 0..4 {
+            upsert_memory_shard_with_resolver(
+                &storage,
+                &UpsertRequest {
+                    repo_root: repo.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("AGY-Pref-Top-{i:02}: always enforce locked offline builds"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+                &resolver,
+            )
+            .unwrap();
+        }
+
+        // Turn 1: emits initial 4 preferences (payload #1) and writes 4 receipts
+        let pre1 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_sat_1",
+            "cwd": repo_s,
+            "prompt": "turn_1_emit_top4"
+        })
+        .to_string();
+        let mut out1 = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre1, &storage, &resolver, Some("antigravity"), &mut out1),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        let payload1 = String::from_utf8(out1).unwrap();
+        assert!(payload1.contains("AGY-Pref-Top-00"));
+        assert!(payload1.contains("AGY-Pref-Top-03"));
+
+        // Turn 2: unchanged repeat is silent `{}`
+        let pre2 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_sat_1",
+            "cwd": repo_s,
+            "prompt": "turn_2_repeat"
+        })
+        .to_string();
+        let mut out2 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre2, &storage, &resolver, Some("antigravity"), &mut out2);
+        assert_eq!(String::from_utf8(out2).unwrap().trim(), "{}");
+
+        // Add 5th lower-ranked eligible unseen preference (aged 3 days so top 4 outrank it)
+        let p5 = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::OwnerPreference,
+                statement: "AGY-Pref-5th-Unseen: preserve conflict group atomicity".to_string(),
+                anchors_raw: vec![],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+        {
+            let older_ts = jev_core::now_unix_secs() - 3.0 * 86_400.0;
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn()
+                .execute(
+                    "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![older_ts, &p5.shard.id],
+                )
+                .unwrap();
+        }
+
+        // Turn 3: MUST emit distinct payload #2 containing ONLY the unseen 5th pref + record its receipt
+        let pre3 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_sat_1",
+            "cwd": repo_s,
+            "prompt": "turn_3_emit_5th"
+        })
+        .to_string();
+        let mut out3 = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre3, &storage, &resolver, Some("antigravity"), &mut out3),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        let payload3 = String::from_utf8(out3).unwrap();
+        assert_ne!(payload3, payload1, "saturated pool must emit a distinct Antigravity callback payload");
+        assert!(payload3.contains("AGY-Pref-5th-Unseen"));
+        assert!(!payload3.contains("AGY-Pref-Top-00"));
+
+        // Verify 5 receipts recorded and Turn 4 is silent again `{}`
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let rec_cnt: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE shard_id = ?1",
+                    params![&p5.shard.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rec_cnt, 1, "5th unseen pref must record 1 delivery receipt");
+        }
+        let pre4 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_sat_1",
+            "cwd": repo_s,
+            "prompt": "turn_4_silent"
+        })
+        .to_string();
+        let mut out4 = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre4, &storage, &resolver, Some("antigravity"), &mut out4);
+        assert_eq!(String::from_utf8(out4).unwrap().trim(), "{}");
+    }
 }
 

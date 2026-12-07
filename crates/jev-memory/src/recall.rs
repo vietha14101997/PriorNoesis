@@ -2,8 +2,8 @@ use crate::store::{load_recall_candidate_shards, load_shards_by_ids};
 use crate::write_gate::{has_polarity_conflict, jaccard, normalize_anchor_file};
 use crate::{
     MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
-    MAX_HOOK_FILE_BANNER_BYTES, MAX_HOOK_FILE_SHARDS, MAX_HOOK_SESSION_BANNER_BYTES,
-    MAX_SESSION_PREF_SHARDS,
+    MAX_HOOK_FILE_BANNER_BYTES, MAX_HOOK_FILE_CANDIDATES, MAX_HOOK_FILE_SHARDS,
+    MAX_HOOK_SESSION_BANNER_BYTES, MAX_HOOK_SESSION_CANDIDATES, MAX_SESSION_PREF_SHARDS,
 };
 use jev_core::git::{
     check_git_ancestry, discover_child_git_repos, resolve_store_context, AncestryStatus,
@@ -732,7 +732,14 @@ fn load_anchor_bytes_bounded<'a>(
         counters.anchor_files_read += 1;
         let read_res = match read_contained_anchor_bytes_with_cap(canonical_root, rel_f, single_cap) {
             Ok(v) => v,
-            Err(()) => return Err("max_single_anchor_file_bytes"),
+            Err(()) => {
+                if limits.max_single_anchor_file_bytes.is_some() {
+                    return Err("max_single_anchor_file_bytes");
+                }
+                ContainedAnchorRead::Unavailable {
+                    platform_limited: false,
+                }
+            }
         };
         if let ContainedAnchorRead::Present(ref b) = read_res {
             let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
@@ -767,7 +774,14 @@ fn load_anchor_bytes_bounded<'a>(
                 counters.anchor_files_read += 1;
                 let read_res = match read_contained_anchor_bytes_with_cap(croot, rel_f, single_cap) {
                     Ok(v) => v,
-                    Err(()) => return Err("max_single_anchor_file_bytes"),
+                    Err(()) => {
+                        if limits.max_single_anchor_file_bytes.is_some() {
+                            return Err("max_single_anchor_file_bytes");
+                        }
+                        ContainedAnchorRead::Unavailable {
+                            platform_limited: false,
+                        }
+                    }
                 };
                 if let ContainedAnchorRead::Present(ref b) = read_res {
                     let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
@@ -946,7 +960,9 @@ fn evaluate_recall_candidates_on_conn_with_stats(
     ) {
         Ok(res) => Ok(res),
         Err(RecallEvalError::Memory(e)) => Err(e),
-        Err(RecallEvalError::BudgetExceeded(_)) => unreachable!("unbounded recall has no limits"),
+        Err(RecallEvalError::BudgetExceeded(reason)) => Err(MemoryError::InvalidInput(format!(
+            "unexpected recall verification budget limit: {reason}"
+        ))),
     }
 }
 
@@ -1645,12 +1661,13 @@ fn collect_bounded_peer_candidate_ids(
             .join(", ");
         let limit_param = format!("?{}", chunk.len() + 2);
         let sql_dst = format!(
-            "SELECT ml.dst_shard_id
+            "SELECT DISTINCT ml.dst_shard_id
              FROM memory_links ml
              JOIN memory_shards ms ON ms.id = ml.dst_shard_id
              WHERE ms.store_key = ?1 AND ms.status = 'active'
                AND ml.link_type IN ('conflicts_with', 'supersedes_candidate')
                AND ml.src_shard_id IN ({placeholders})
+             ORDER BY 1 ASC
              LIMIT {limit_param}"
         );
         let mut stmt = conn.prepare(&sql_dst).map_err(|_| "sqlite_error")?;
@@ -1675,12 +1692,13 @@ fn collect_bounded_peer_candidate_ids(
         }
 
         let sql_src = format!(
-            "SELECT ml.src_shard_id
+            "SELECT DISTINCT ml.src_shard_id
              FROM memory_links ml
              JOIN memory_shards ms ON ms.id = ml.src_shard_id
              WHERE ms.store_key = ?1 AND ms.status = 'active'
                AND ml.link_type IN ('conflicts_with', 'supersedes_candidate')
                AND ml.dst_shard_id IN ({placeholders})
+             ORDER BY 1 ASC
              LIMIT {limit_param}"
         );
         let mut stmt2 = conn.prepare(&sql_src).map_err(|_| "sqlite_error")?;
@@ -1710,12 +1728,13 @@ fn collect_bounded_peer_candidate_ids(
                 .join(", ");
             let limit_param = format!("?{}", chunk.len() + 2);
             let sql_in = format!(
-                "SELECT ml.src_shard_id
+                "SELECT DISTINCT ml.src_shard_id
                  FROM memory_links ml
                  JOIN memory_shards ms ON ms.id = ml.src_shard_id
                  WHERE ms.store_key = ?1 AND ms.status = 'active'
                    AND ml.link_type = 'supersedes_candidate'
                    AND ml.dst_shard_id IN ({placeholders})
+                 ORDER BY 1 ASC
                  LIMIT {limit_param}"
             );
             let mut stmt = conn.prepare(&sql_in).map_err(|_| "sqlite_error")?;
@@ -2411,40 +2430,14 @@ pub fn prepare_hook_session_recall(
     )
 }
 
-fn cap_recalled_with_conflict_partners(
-    ordered: &[RecalledShard],
-    by_id: &HashMap<String, RecalledShard>,
-    max_shards: usize,
-) -> Vec<RecalledShard> {
-    let mut short = Vec::new();
-    let mut short_ids = HashSet::new();
-    for item in ordered {
-        if short.len() >= max_shards {
-            break;
-        }
-        if !short_ids.insert(item.id.clone()) {
-            continue;
-        }
-        short.push(item.clone());
-        for pid in &item.conflict_partners {
-            if let Some(partner) = by_id.get(pid) {
-                if short_ids.insert(pid.clone()) {
-                    short.push(partner.clone());
-                }
-            }
-        }
-    }
-    short
-}
-
-fn collect_atomic_conflict_units(unseen: &[RecalledShard]) -> Vec<Vec<usize>> {
-    let idx_by_id: HashMap<&str, usize> = unseen
+fn collect_atomic_conflict_units(ordered: &[RecalledShard]) -> Vec<Vec<usize>> {
+    let idx_by_id: HashMap<&str, usize> = ordered
         .iter()
         .enumerate()
         .map(|(i, s)| (s.id.as_str(), i))
         .collect();
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); unseen.len()];
-    for (i, s) in unseen.iter().enumerate() {
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); ordered.len()];
+    for (i, s) in ordered.iter().enumerate() {
         for pid in &s.conflict_partners {
             if let Some(&j) = idx_by_id.get(pid.as_str()) {
                 if i != j {
@@ -2454,9 +2447,9 @@ fn collect_atomic_conflict_units(unseen: &[RecalledShard]) -> Vec<Vec<usize>> {
             }
         }
     }
-    let mut visited = vec![false; unseen.len()];
+    let mut visited = vec![false; ordered.len()];
     let mut units = Vec::new();
-    for start in 0..unseen.len() {
+    for start in 0..ordered.len() {
         if visited[start] {
             continue;
         }
@@ -2479,24 +2472,29 @@ fn collect_atomic_conflict_units(unseen: &[RecalledShard]) -> Vec<Vec<usize>> {
     units
 }
 
-fn select_atomic_units_within_byte_budget<F>(
-    unseen: &[RecalledShard],
+fn select_atomic_units_within_budgets<F>(
+    ordered: &[RecalledShard],
+    eligible_units: &[Vec<usize>],
+    max_emit_shards: usize,
     max_banner_bytes: usize,
     render_fn: F,
 ) -> (Vec<usize>, String, usize)
 where
     F: Fn(&[&RecalledShard]) -> String,
 {
-    let units = collect_atomic_conflict_units(unseen);
     let mut chosen_indices: Vec<usize> = Vec::new();
     let mut current_banner = String::new();
     let mut budget_omitted_count = 0usize;
 
-    for unit in units {
+    for unit in eligible_units {
+        if chosen_indices.len().saturating_add(unit.len()) > max_emit_shards {
+            budget_omitted_count += unit.len();
+            continue;
+        }
         let mut trial_indices = chosen_indices.clone();
-        trial_indices.extend_from_slice(&unit);
+        trial_indices.extend_from_slice(unit);
         trial_indices.sort_unstable();
-        let trial_refs: Vec<&RecalledShard> = trial_indices.iter().map(|&i| &unseen[i]).collect();
+        let trial_refs: Vec<&RecalledShard> = trial_indices.iter().map(|&i| &ordered[i]).collect();
         let trial_banner = render_fn(&trial_refs);
         if trial_banner.len() <= max_banner_bytes {
             chosen_indices = trial_indices;
@@ -2557,17 +2555,24 @@ fn finalize_hook_recall_result(
     epoch: Option<i64>,
     channel: &str,
     mark_seen: bool,
-    candidate_count: usize,
-    short: Vec<RecalledShard>,
+    ordered: Vec<RecalledShard>,
+    max_emit_shards: usize,
     max_banner_bytes: usize,
     work_stats: HookRecallWorkStats,
     render_fn: fn(&[&RecalledShard]) -> String,
 ) -> HookRecallResult {
-    let selected_count = short.len();
+    let candidate_count = ordered.len();
+    let idx_by_id: HashMap<&str, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.id.as_str(), i))
+        .collect();
+    let units = collect_atomic_conflict_units(&ordered);
+
     let mut visible_ids = HashSet::new();
     if let Some(cdb) = cache_db {
         let mut by_store: HashMap<String, Vec<RecalledShard>> = HashMap::new();
-        for h in &short {
+        for h in &ordered {
             by_store.entry(h.store_key.clone()).or_default().push(h.clone());
         }
         for (skey, grp) in by_store {
@@ -2583,30 +2588,59 @@ fn finalize_hook_recall_result(
             ));
         }
     } else {
-        visible_ids.extend(short.iter().map(|h| h.id.clone()));
+        visible_ids.extend(ordered.iter().map(|h| h.id.clone()));
     }
 
-    let unseen: Vec<RecalledShard> = short
-        .into_iter()
-        .filter(|h| visible_ids.contains(&h.id))
-        .collect();
-    let suppressed_count = selected_count.saturating_sub(unseen.len());
-    if unseen.is_empty() {
+    let mut suppressed_count = 0usize;
+    let mut incomplete_omitted_count = 0usize;
+    let mut selected_count = 0usize;
+    let mut eligible_units: Vec<Vec<usize>> = Vec::new();
+    for unit in units {
+        let unit_complete = unit.iter().all(|&i| {
+            ordered[i]
+                .conflict_partners
+                .iter()
+                .all(|pid| idx_by_id.contains_key(pid.as_str()))
+        });
+        if !unit_complete {
+            incomplete_omitted_count += unit.len();
+            continue;
+        }
+        // An atomic conflict unit is emitted complete when at least one partner is unseen
+        // (preserving mixed seen/unseen conflict qualification), and suppressed only when
+        // every member of the unit has already been delivered in the active epoch.
+        let any_unseen = unit.iter().any(|&i| visible_ids.contains(&ordered[i].id));
+        if !any_unseen {
+            suppressed_count += unit.len();
+            continue;
+        }
+        selected_count += unit.len();
+        eligible_units.push(unit);
+    }
+
+    if eligible_units.is_empty() {
         return HookRecallResult {
             suppressed_count,
             candidate_count,
-            selected_count,
+            selected_count: 0,
+            budget_omitted_count: incomplete_omitted_count,
             ..HookRecallResult::empty(epoch, max_banner_bytes, work_stats)
         };
     }
 
-    let (chosen_indices, banner, budget_omitted_count) =
-        select_atomic_units_within_byte_budget(&unseen, max_banner_bytes, render_fn);
+    let (chosen_indices, banner, unit_budget_omitted) = select_atomic_units_within_budgets(
+        &ordered,
+        &eligible_units,
+        max_emit_shards,
+        max_banner_bytes,
+        render_fn,
+    );
+    let budget_omitted_count = incomplete_omitted_count.saturating_add(unit_budget_omitted);
 
     let delivered: Vec<DeliveredShardRef> = chosen_indices
         .iter()
         .map(|&i| {
-            let s = &unseen[i];
+            let s = &ordered[i];
             DeliveredShardRef {
                 id: s.id.clone(),
                 store_key: s.store_key.clone(),
@@ -2760,7 +2794,7 @@ pub fn prepare_hook_session_recall_with_budget(
         let q = RecallQuery {
             repo_root: ctx.effective_code_root.clone(),
             include_preferences: true,
-            limit: MAX_SESSION_PREF_SHARDS,
+            limit: MAX_HOOK_SESSION_CANDIDATES,
             ..Default::default()
         };
         if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
@@ -2804,9 +2838,6 @@ pub fn prepare_hook_session_recall_with_budget(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let candidate_count = ordered.len();
-    let short = cap_recalled_with_conflict_partners(&ordered, &hits_by_id, MAX_SESSION_PREF_SHARDS);
-
     finalize_hook_recall_result(
         storage,
         repo_root,
@@ -2818,8 +2849,8 @@ pub fn prepare_hook_session_recall_with_budget(
         epoch,
         "hook_session",
         mark_seen,
-        candidate_count,
-        short,
+        ordered,
+        MAX_SESSION_PREF_SHARDS,
         max_banner_bytes,
         work_stats,
         render_session_pref_banner,
@@ -2961,7 +2992,7 @@ pub fn prepare_hook_file_recall_with_budget(
             repo_root: store_ctx.effective_code_root.clone(),
             primary_files: prim_map,
             include_preferences: false,
-            limit: MAX_HOOK_FILE_SHARDS,
+            limit: MAX_HOOK_FILE_CANDIDATES,
             ..Default::default()
         };
         if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
@@ -3003,9 +3034,6 @@ pub fn prepare_hook_file_recall_with_budget(
             .then_with(|| a.id.cmp(&b.id))
     });
 
-    let candidate_count = ordered.len();
-    let short = cap_recalled_with_conflict_partners(&ordered, &hits_by_id, MAX_HOOK_FILE_SHARDS);
-
     finalize_hook_recall_result(
         storage,
         repo_root,
@@ -3017,8 +3045,8 @@ pub fn prepare_hook_file_recall_with_budget(
         epoch,
         "hook_file",
         mark_seen,
-        candidate_count,
-        short,
+        ordered,
+        MAX_HOOK_FILE_SHARDS,
         max_banner_bytes,
         work_stats,
         render_file_recall_banner,
@@ -3403,5 +3431,165 @@ mod tests {
             ..base
         });
         assert_ne!(f1, f2);
+    }
+
+    #[test]
+    fn memory_04c_r1_correction_d_collect_bounded_peers_distinct_sql_all_three_queries() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE memory_shards (
+                id TEXT PRIMARY KEY,
+                store_key TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                status TEXT NOT NULL
+             );
+             CREATE TABLE memory_anchors (
+                shard_id TEXT NOT NULL,
+                file_path TEXT NOT NULL
+             );
+             CREATE TABLE memory_links (
+                src_shard_id TEXT NOT NULL,
+                dst_shard_id TEXT NOT NULL,
+                link_type TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+
+        let make_q = |id: &str| MemoryShard {
+            id: id.to_string(),
+            store_key: "sk_d".to_string(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Queued rule".to_string(),
+            scope: ShardScope::Repository,
+            trust: TrustTier::Tentative,
+            status: ShardStatus::Active,
+            source_commit: None,
+            recorded_branch: None,
+            evidence_raw: "user_explicit".to_string(),
+            evidence_meta: serde_json::json!({}),
+            corroboration_count: 1,
+            version: 1,
+            superseded_by: None,
+            created_at: 100.0,
+            updated_at: 100.0,
+            anchors: vec![],
+            conflicts_with: vec![],
+            supersedes_candidates: vec![],
+            supersedes: vec![],
+        };
+
+        let reset_db = |ids: &[&str], links: &[(&str, &str, &str)]| {
+            conn.execute_batch("DELETE FROM memory_links; DELETE FROM memory_anchors; DELETE FROM memory_shards;")
+                .unwrap();
+            for q in ["q1", "q2"] {
+                conn.execute(
+                    "INSERT INTO memory_shards (id, store_key, kind, status) VALUES (?1, 'sk_d', 'HIDDEN_INVARIANT', 'active')",
+                    params![q],
+                )
+                .unwrap();
+            }
+            for id in ids {
+                conn.execute(
+                    "INSERT INTO memory_shards (id, store_key, kind, status) VALUES (?1, 'sk_d', 'HIDDEN_INVARIANT', 'active')",
+                    params![id],
+                )
+                .unwrap();
+            }
+            for (s, d, t) in links {
+                conn.execute(
+                    "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES (?1, ?2, ?3)",
+                    params![s, d, t],
+                )
+                .unwrap();
+            }
+        };
+
+        let queued = vec![make_q("q1"), make_q("q2")];
+
+        // 1. sql_dst: 8 duplicate outgoing links to a_peer_1 & b_peer_2 (> link_cap=6) + 1 outgoing link to z_peer_3
+        reset_db(
+            &["a_peer_1", "b_peer_2", "z_peer_3"],
+            &[
+                ("q1", "a_peer_1", "conflicts_with"),
+                ("q1", "a_peer_1", "supersedes_candidate"),
+                ("q1", "b_peer_2", "conflicts_with"),
+                ("q1", "b_peer_2", "supersedes_candidate"),
+                ("q2", "a_peer_1", "conflicts_with"),
+                ("q2", "a_peer_1", "supersedes_candidate"),
+                ("q2", "b_peer_2", "conflicts_with"),
+                ("q2", "b_peer_2", "supersedes_candidate"),
+                ("q1", "z_peer_3", "conflicts_with"),
+            ],
+        );
+        let (peers_dst, _) =
+            collect_bounded_peer_candidate_ids(&conn, "sk_d", &queued, false, 3).unwrap();
+        assert_eq!(
+            peers_dst,
+            HashSet::from(["a_peer_1".into(), "b_peer_2".into(), "z_peer_3".into()])
+        );
+
+        // 2. sql_src: 8 duplicate incoming links from a_in_1 & b_in_2 + 1 incoming link from z_in_3
+        reset_db(
+            &["a_in_1", "b_in_2", "z_in_3"],
+            &[
+                ("a_in_1", "q1", "conflicts_with"),
+                ("a_in_1", "q1", "supersedes_candidate"),
+                ("b_in_2", "q1", "conflicts_with"),
+                ("b_in_2", "q1", "supersedes_candidate"),
+                ("a_in_1", "q2", "conflicts_with"),
+                ("a_in_1", "q2", "supersedes_candidate"),
+                ("b_in_2", "q2", "conflicts_with"),
+                ("b_in_2", "q2", "supersedes_candidate"),
+                ("z_in_3", "q1", "conflicts_with"),
+            ],
+        );
+        let (peers_src, _) =
+            collect_bounded_peer_candidate_ids(&conn, "sk_d", &queued, false, 3).unwrap();
+        assert_eq!(
+            peers_src,
+            HashSet::from(["a_in_1".into(), "b_in_2".into(), "z_in_3".into()])
+        );
+
+        // 3. sql_in: 2 explicit partners (p1, p2) receiving duplicate incoming supersedes_candidate links + z_sup_3
+        // Note: total distinct peers = 3 (p1, p2, z_sup_3) <= max_peer_scan_rows(4); without DISTINCT on sql_in,
+        // duplicate rows from (p1, p2, a_sup? no, let p1, p2 have > link_cap incoming rows from p1, p2, q1, q2 + z_sup_3):
+        reset_db(
+            &["p1", "p2", "z_sup_3"],
+            &[
+                ("q1", "p1", "conflicts_with"),
+                ("q1", "p2", "conflicts_with"),
+                ("p1", "p1", "supersedes_candidate"),
+                ("p1", "p2", "supersedes_candidate"),
+                ("p2", "p1", "supersedes_candidate"),
+                ("p2", "p2", "supersedes_candidate"),
+                ("q1", "p1", "supersedes_candidate"),
+                ("q1", "p2", "supersedes_candidate"),
+                ("q2", "p1", "supersedes_candidate"),
+                ("q2", "p2", "supersedes_candidate"),
+                ("z_sup_3", "p1", "supersedes_candidate"),
+            ],
+        );
+        let (peers_in, _) =
+            collect_bounded_peer_candidate_ids(&conn, "sk_d", &queued, false, 3).unwrap();
+        assert_eq!(
+            peers_in,
+            HashSet::from(["p1".into(), "p2".into(), "z_sup_3".into()])
+        );
+
+        // 4. Adding a 4th distinct peer beyond max_peer_scan_rows=3 returns Err("max_peer_scan_rows")
+        conn.execute(
+            "INSERT INTO memory_shards (id, store_key, kind, status) VALUES ('z_over_4', 'sk_d', 'HIDDEN_INVARIANT', 'active')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type) VALUES ('z_over_4', 'p1', 'supersedes_candidate')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            collect_bounded_peer_candidate_ids(&conn, "sk_d", &queued, false, 3),
+            Err("max_peer_scan_rows")
+        );
     }
 }
