@@ -3257,7 +3257,8 @@ fn memory_03a_multi_anchor_and_resolver_target_removed_aggregation_parity() {
     let (st4, _) = jev_memory::verify_shard_against_disk_with_resolver(&s2, &repo, &r_amb);
     assert_eq!(st4, AnchorState::AmbiguousTarget);
 
-    // 5. Prune archives s1 (TargetRemoved) via resolver, preserves 1-of-2 PartialAnchorRemoved
+    // 5. Prune must preserve BOTH present-file symbol-level TargetRemoved (sh_single_rem)
+    //    and 1-of-2 PartialAnchorRemoved while their anchored files still exist on disk.
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
     let now = jev_core::now_unix_secs();
     sdb.conn()
@@ -3275,11 +3276,13 @@ fn memory_03a_multi_anchor_and_resolver_target_removed_aggregation_parity() {
     drop(sdb);
 
     let pruned = jev_memory::prune_shards_with_resolver(&storage, &repo, &r_mix).unwrap();
-    assert_eq!(pruned, 1);
+    assert_eq!(pruned, 0, "fresh TargetRemoved shard with present file must not be archived");
     let rem_active = jev_memory::list_shards_with_resolver(&storage, &repo, false, &r_mix).unwrap();
-    assert_eq!(rem_active.len(), 1);
-    assert_eq!(rem_active[0].0.id, "sh_partial");
-    assert_eq!(rem_active[0].1, AnchorState::PartialAnchorRemoved);
+    assert_eq!(rem_active.len(), 2);
+    let states_by_id: HashMap<String, AnchorState> =
+        rem_active.iter().map(|(s, st, _)| (s.id.clone(), *st)).collect();
+    assert_eq!(states_by_id.get("sh_single_rem"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(states_by_id.get("sh_partial"), Some(&AnchorState::PartialAnchorRemoved));
 }
 
 #[test]
@@ -3400,6 +3403,194 @@ fn memory_03a_applicability_matrix_recall_hook_list_status_consistency() {
     let app_unch: HashMap<String, ShardApplicability> =
         listed_unch.iter().map(|(s, _, _, app)| (s.id.clone(), *app)).collect();
     assert_eq!(app_unch.get(&r_rev.shard.id), Some(&ShardApplicability::Uncertain));
+}
+
+#[test]
+fn memory_03a_r1_prune_separates_currentness_from_archival_eligibility() {
+    use jev_symbol::{
+        AnchorResolver, AnchorVerification, AnchorVerifyInput, Fingerprint, ResolveError,
+        ResolvedAnchorSpec, ResolvedSymbol, SymbolKey, SymbolResolver,
+    };
+
+    struct MapResolver(HashMap<String, AnchorState>);
+    impl SymbolResolver for MapResolver {
+        fn resolve(&self, _code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
+            Err(ResolveError::NotFound(key.to_canonical_string()))
+        }
+        fn fingerprint(&self, _key: &SymbolKey, _bytes: &[u8]) -> Result<Fingerprint, ResolveError> {
+            Err(ResolveError::Unavailable("map".into()))
+        }
+    }
+    impl AnchorResolver for MapResolver {
+        fn build_anchor_from_bytes(
+            &self,
+            _rel_path: &str,
+            _bytes: &[u8],
+            _hint: Option<&str>,
+        ) -> Result<ResolvedAnchorSpec, ResolveError> {
+            Err(ResolveError::Unavailable("map".into()))
+        }
+        fn verify_anchor_bytes(
+            &self,
+            anchor: &AnchorVerifyInput<'_>,
+            _bytes: &[u8],
+        ) -> AnchorVerification {
+            let st = self
+                .0
+                .get(anchor.rel_path)
+                .copied()
+                .unwrap_or(AnchorState::AnchorUnchanged);
+            AnchorVerification {
+                state: st,
+                upgrade: None,
+            }
+        }
+        fn is_ast_v2_compatible(&self, _raw: &str) -> bool {
+            true
+        }
+        fn matches_relocation_candidate(
+            &self,
+            _input: &AnchorVerifyInput<'_>,
+            _rel: &str,
+            _bytes: &[u8],
+        ) -> Option<Option<String>> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let outside = tmp.path().join("outside_secret.rs");
+    std::fs::write(&outside, "pub fn secret() {}\n").unwrap();
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("present_a.rs"), "pub fn fa() {}\n").unwrap();
+    std::fs::write(repo.join("present_b.rs"), "pub fn fb() {}\n").unwrap();
+    std::fs::write(repo.join("present_c.rs"), "pub fn fc() {}\n").unwrap();
+    std::fs::create_dir_all(repo.join("sub_dir")).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, repo.join("escape_link.rs")).unwrap();
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let now = jev_core::now_unix_secs();
+    let aged_60d = now - (60.0 * 86_400.0);
+
+    let sdb = storage
+        .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    sdb.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('a1_absent_1', '{sk}', 'HIDDEN_INVARIANT', 'A1 single absent file', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a1_absent_2', '{sk}', 'HIDDEN_INVARIANT', 'A1 two absent files', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a2_pres_1', '{sk}', 'HIDDEN_INVARIANT', 'A2 present file removed sym 1', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a2_pres_2', '{sk}', 'HIDDEN_INVARIANT', 'A2 present files removed syms 2', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a2_mix_abs_pres', '{sk}', 'HIDDEN_INVARIANT', 'A2 1 absent + 1 present removed sym', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a3_partial', '{sk}', 'HIDDEN_INVARIANT', 'A3 1 absent + 1 present unchanged', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a4_unsafe_sym', '{sk}', 'HIDDEN_INVARIANT', 'A4 escaping symlink target', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a4_dir_target', '{sk}', 'HIDDEN_INVARIANT', 'A4 directory non-regular target', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a4_resolver_unavail', '{sk}', 'HIDDEN_INVARIANT', 'A4 resolver unavailable', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('a5_aged_tentative', '{sk}', 'HIDDEN_INVARIANT', 'A5 aged tentative past threshold', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {aged_60d}, {aged_60d}),
+             ('a5_aged_legacy_prot', '{sk}', 'HIDDEN_INVARIANT', 'A5 aged legacy protected evidence', 'repository', 'EVIDENCE_VERIFIED', 'active', 'commit:deadbeef', '{{}}', 1, 1, {aged_60d}, {aged_60d}),
+             ('a5_pref_unanchored', '{sk}', 'OWNER_PREFERENCE', 'A5 fresh unanchored preference', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now});
+
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('anc_a1_1', 'a1_absent_1', 0, 'gone1.rs', 'f1', 'ANCHOR_UNCHANGED'),
+             ('anc_a1_2a', 'a1_absent_2', 0, 'gone1.rs', 'f1', 'ANCHOR_UNCHANGED'),
+             ('anc_a1_2b', 'a1_absent_2', 1, 'gone2.rs', 'f2', 'ANCHOR_UNCHANGED'),
+             ('anc_a2_1', 'a2_pres_1', 0, 'present_a.rs', 'removed_sym', 'ANCHOR_UNCHANGED'),
+             ('anc_a2_2a', 'a2_pres_2', 0, 'present_a.rs', 'removed_sym', 'ANCHOR_UNCHANGED'),
+             ('anc_a2_2b', 'a2_pres_2', 1, 'present_c.rs', 'removed_sym', 'ANCHOR_UNCHANGED'),
+             ('anc_a2_ma', 'a2_mix_abs_pres', 0, 'gone1.rs', 'f1', 'ANCHOR_UNCHANGED'),
+             ('anc_a2_mb', 'a2_mix_abs_pres', 1, 'present_a.rs', 'removed_sym', 'ANCHOR_UNCHANGED'),
+             ('anc_a3_a', 'a3_partial', 0, 'gone1.rs', 'f1', 'ANCHOR_UNCHANGED'),
+             ('anc_a3_b', 'a3_partial', 1, 'present_b.rs', 'fb', 'ANCHOR_UNCHANGED'),
+             ('anc_a4_sym', 'a4_unsafe_sym', 0, 'escape_link.rs', 'secret', 'ANCHOR_UNCHANGED'),
+             ('anc_a4_dir', 'a4_dir_target', 0, 'sub_dir', 'x', 'ANCHOR_UNCHANGED'),
+             ('anc_a4_run', 'a4_resolver_unavail', 0, 'present_b.rs', 'unavail', 'ANCHOR_UNCHANGED'),
+             ('anc_a5_ten', 'a5_aged_tentative', 0, 'present_b.rs', 'fb', 'ANCHOR_UNCHANGED'),
+             ('anc_a5_leg', 'a5_aged_legacy_prot', 0, 'present_b.rs', 'fb', 'ANCHOR_UNCHANGED');",
+            sk = ctx.store_key
+        ))
+        .unwrap();
+    drop(sdb);
+
+    let mut rmap = HashMap::new();
+    rmap.insert("present_a.rs".to_string(), AnchorState::TargetRemoved);
+    rmap.insert("present_c.rs".to_string(), AnchorState::TargetRemoved);
+    rmap.insert("present_b.rs".to_string(), AnchorState::AnchorUnchanged);
+    let mut rmap_unavail = rmap.clone();
+    // Distinguish a4_resolver_unavail via a dedicated sub-test or verify VerificationUnavailable on escape/dir
+    let resolver = MapResolver(rmap);
+
+    // Pre-prune currentness must report TargetRemoved accurately for A1 & A2, Partial for A3, Unavailable for A4
+    let listed_pre =
+        jev_memory::list_shards_with_resolver(&storage, &repo, false, &resolver).unwrap();
+    let st_pre: HashMap<String, AnchorState> = listed_pre
+        .iter()
+        .map(|(s, st, _)| (s.id.clone(), *st))
+        .collect();
+    assert_eq!(st_pre.get("a1_absent_1"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(st_pre.get("a1_absent_2"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(st_pre.get("a2_pres_1"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(st_pre.get("a2_pres_2"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(st_pre.get("a2_mix_abs_pres"), Some(&AnchorState::TargetRemoved));
+    assert_eq!(st_pre.get("a3_partial"), Some(&AnchorState::PartialAnchorRemoved));
+    assert_eq!(st_pre.get("a4_unsafe_sym"), Some(&AnchorState::VerificationUnavailable));
+    assert_eq!(st_pre.get("a4_dir_target"), Some(&AnchorState::VerificationUnavailable));
+
+    // Also confirm resolver returning VerificationUnavailable preserves VerificationUnavailable and is NOT archived
+    rmap_unavail.insert("present_b.rs".to_string(), AnchorState::VerificationUnavailable);
+    let resolver_unavail = MapResolver(rmap_unavail);
+    let listed_unavail =
+        jev_memory::list_shards_with_resolver(&storage, &repo, false, &resolver_unavail).unwrap();
+    let a4_unavail_st = listed_unavail
+        .iter()
+        .find(|(s, _, _)| s.id == "a4_resolver_unavail")
+        .map(|(_, st, _)| *st);
+    assert_eq!(a4_unavail_st, Some(AnchorState::VerificationUnavailable));
+
+    // Prune with `resolver` (while `a4_resolver_unavail` has present `present_b.rs`)
+    let archived_cnt = jev_memory::prune_shards_with_resolver(&storage, &repo, &resolver).unwrap();
+    // Expect ONLY 3 archived: a1_absent_1, a1_absent_2, a5_aged_tentative
+    assert_eq!(archived_cnt, 3);
+
+    let all_after =
+        jev_memory::list_shards_with_resolver(&storage, &repo, true, &resolver).unwrap();
+    let status_after: HashMap<String, ShardStatus> = all_after
+        .iter()
+        .map(|(s, _, _)| (s.id.clone(), s.status))
+        .collect();
+
+    // Archived (A1 absent files & A5 aged tentative)
+    assert_eq!(status_after.get("a1_absent_1"), Some(&ShardStatus::Archived));
+    assert_eq!(status_after.get("a1_absent_2"), Some(&ShardStatus::Archived));
+    assert_eq!(status_after.get("a5_aged_tentative"), Some(&ShardStatus::Archived));
+
+    // Preserved Active (A2 present-file removed symbols, A3 partial, A4 unsafe/unavailable, A5 legacy/pref)
+    assert_eq!(status_after.get("a2_pres_1"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a2_pres_2"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a2_mix_abs_pres"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a3_partial"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a4_unsafe_sym"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a4_dir_target"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a4_resolver_unavail"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a5_aged_legacy_prot"), Some(&ShardStatus::Active));
+    assert_eq!(status_after.get("a5_pref_unanchored"), Some(&ShardStatus::Active));
+
+    // Confirm TargetRemoved currentness remains visible for A2 active shards in list & status_summary
+    let summary = jev_memory::status_summary_with_resolver(&storage, &repo, &resolver).unwrap();
+    assert_eq!(summary.missing_target_shards, 3, "only the 3 active A2 shards remain TargetRemoved");
+    assert_eq!(summary.verification_unavailable_shards, 2);
+
+    // Confirm resolver returning VerificationUnavailable also does not archive anything extra
+    let extra_pruned =
+        jev_memory::prune_shards_with_resolver(&storage, &repo, &resolver_unavail).unwrap();
+    assert_eq!(extra_pruned, 0);
 }
 
 

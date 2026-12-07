@@ -1,5 +1,6 @@
 use crate::recall::{
-    evaluate_shard_applicability_cached, format_anchor_display, read_contained_anchor_bytes,
+    evaluate_shard_applicability_cached, format_anchor_display,
+    observe_shard_against_disk_with_resolver_cached, read_contained_anchor_bytes,
     verify_shard_against_disk_with_resolver_cached, ContainedAnchorRead, ShardApplicability,
 };
 use crate::store::{load_store_shards, with_namespace_write_tx};
@@ -307,14 +308,17 @@ pub fn prune_shards_with_resolver(
         if s.status != ShardStatus::Active {
             continue;
         }
-        let (vst, _) = verify_shard_against_disk_with_resolver_cached(
+        let obs = observe_shard_against_disk_with_resolver_cached(
             s,
             &ctx.effective_code_root,
             resolver,
             &mut file_cache,
             &mut child_repos_cache,
         );
-        if vst == AnchorState::TargetRemoved
+        // Archival eligibility requires genuinely missing anchored files (not merely
+        // symbol-level TargetRemoved on a present file or VerificationUnavailable/Partial)
+        // or decay weight below the established 0.12 threshold.
+        if obs.all_anchor_files_absent
             || crate::effective_prune_decay_weight(s, now) < 0.12
         {
             to_archive.push(s.id.clone());

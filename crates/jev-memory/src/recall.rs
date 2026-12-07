@@ -286,6 +286,13 @@ fn load_anchor_bytes_with_child_fallback<'a>(
     &file_cache[&primary_key]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskVerificationObservation {
+    pub state: AnchorState,
+    pub tag: &'static str,
+    pub all_anchor_files_absent: bool,
+}
+
 pub(crate) fn verify_shard_against_disk_with_resolver_cached(
     shard: &MemoryShard,
     repo_root: &Path,
@@ -293,24 +300,48 @@ pub(crate) fn verify_shard_against_disk_with_resolver_cached(
     file_cache: &mut HashMap<(PathBuf, String), ContainedAnchorRead>,
     child_repos_cache: &mut Option<Vec<PathBuf>>,
 ) -> (AnchorState, &'static str) {
+    let obs = observe_shard_against_disk_with_resolver_cached(
+        shard,
+        repo_root,
+        resolver,
+        file_cache,
+        child_repos_cache,
+    );
+    (obs.state, obs.tag)
+}
+
+pub(crate) fn observe_shard_against_disk_with_resolver_cached(
+    shard: &MemoryShard,
+    repo_root: &Path,
+    resolver: &dyn AnchorResolver,
+    file_cache: &mut HashMap<(PathBuf, String), ContainedAnchorRead>,
+    child_repos_cache: &mut Option<Vec<PathBuf>>,
+) -> DiskVerificationObservation {
     if shard.anchors.is_empty() {
-        return (AnchorState::AnchorUnchanged, "[NO_CODE_ANCHOR]");
+        return DiskVerificationObservation {
+            state: AnchorState::AnchorUnchanged,
+            tag: "[NO_CODE_ANCHOR]",
+            all_anchor_files_absent: false,
+        };
     }
 
     let Ok(canonical_root) = fs::canonicalize(repo_root) else {
-        return (
-            AnchorState::VerificationUnavailable,
-            anchor_tag_for_state(AnchorState::VerificationUnavailable),
-        );
+        return DiskVerificationObservation {
+            state: AnchorState::VerificationUnavailable,
+            tag: anchor_tag_for_state(AnchorState::VerificationUnavailable),
+            all_anchor_files_absent: false,
+        };
     };
     if !canonical_root.is_dir() {
-        return (
-            AnchorState::VerificationUnavailable,
-            anchor_tag_for_state(AnchorState::VerificationUnavailable),
-        );
+        return DiskVerificationObservation {
+            state: AnchorState::VerificationUnavailable,
+            tag: anchor_tag_for_state(AnchorState::VerificationUnavailable),
+            all_anchor_files_absent: false,
+        };
     }
 
     let total_anchors = shard.anchors.len();
+    let mut missing_file_count = 0usize;
     let mut removed_count = 0usize;
     let mut any_partial_removed = false;
     let mut any_modified = false;
@@ -331,6 +362,7 @@ pub(crate) fn verify_shard_against_disk_with_resolver_cached(
         ) {
             ContainedAnchorRead::Present(b) => b.as_slice(),
             ContainedAnchorRead::Missing => {
+                missing_file_count += 1;
                 removed_count += 1;
                 continue;
             }
@@ -374,7 +406,11 @@ pub(crate) fn verify_shard_against_disk_with_resolver_cached(
     } else {
         AnchorState::AnchorUnchanged
     };
-    (state, anchor_tag_for_state(state))
+    DiskVerificationObservation {
+        state,
+        tag: anchor_tag_for_state(state),
+        all_anchor_files_absent: total_anchors > 0 && missing_file_count == total_anchors,
+    }
 }
 
 pub fn format_anchor_display(shard: &MemoryShard) -> String {

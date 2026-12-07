@@ -7,7 +7,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::LazyLock;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
+};
 use std::time::{Duration, Instant};
 
 static SKIP_SCAN_DIRS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -602,6 +605,75 @@ pub fn verify_commit_reference(
     }
 }
 
+fn run_command_bounded_stdout(
+    cmd: &mut Command,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> Option<(Option<i32>, Vec<u8>)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let cap = max_stdout_bytes.max(1);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let overflowed_bg = Arc::clone(&overflowed);
+
+    // Concurrently drain bounded stdout on a worker thread while stderr is /dev/null
+    // so neither output pipe can stall the child at the OS pipe buffer boundary.
+    let reader = std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stdout.read(&mut chunk)?;
+            if n == 0 {
+                return Ok((buf, false));
+            }
+            if buf.len().saturating_add(n) > cap {
+                overflowed_bg.store(true, Ordering::Release);
+                return Ok((buf, true));
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+    });
+
+    let start = Instant::now();
+    let deadline = timeout_ms.map(Duration::from_millis);
+    let status = loop {
+        if overflowed.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return None;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if let Some(limit) = deadline {
+                    if start.elapsed() >= limit {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        drop(reader);
+                        return None;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader);
+                return None;
+            }
+        }
+    };
+
+    match reader.join() {
+        Ok(Ok((buf, false))) => Some((status.code(), buf)),
+        _ => None,
+    }
+}
+
 fn run_git_bounded_stdout(
     repo_root: &Path,
     args: &[&str],
@@ -609,48 +681,13 @@ fn run_git_bounded_stdout(
     max_stdout_bytes: usize,
 ) -> Option<(Option<i32>, Vec<u8>)> {
     let mut cmd = Command::new("git");
-    cmd.arg("-C").arg(repo_root).args(args);
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().ok()?;
-    let cap = max_stdout_bytes.max(1);
-    match timeout_ms {
-        None => {
-            let status = child.wait().ok()?;
-            let mut buf = Vec::new();
-            if let Some(out) = child.stdout.take() {
-                let _ = out.take(cap as u64).read_to_end(&mut buf);
-            }
-            Some((status.code(), buf))
-        }
-        Some(ms) => {
-            let start = Instant::now();
-            let deadline = Duration::from_millis(ms);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let mut buf = Vec::new();
-                        if let Some(out) = child.stdout.take() {
-                            let _ = out.take(cap as u64).read_to_end(&mut buf);
-                        }
-                        return Some((status.code(), buf));
-                    }
-                    Ok(None) => {
-                        if start.elapsed() >= deadline {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return None;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return None;
-                    }
-                }
-            }
-        }
-    }
+    cmd.env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo_root)
+        .args(args);
+    run_command_bounded_stdout(&mut cmd, timeout_ms, max_stdout_bytes)
 }
 
 fn is_shallow_git_repo_bounded(
@@ -682,13 +719,17 @@ fn eval_git_ancestry_impl(
     max_stdout_bytes: usize,
 ) -> AncestryStatus {
     let trimmed = commit_sha.trim();
-    if !COMMIT_SHA_RE.is_match(trimmed) {
+    let target_trimmed = target_ref.trim();
+    if !COMMIT_SHA_RE.is_match(trimmed)
+        || target_trimmed.is_empty()
+        || target_trimmed.starts_with('-')
+    {
         return AncestryStatus::Unknown;
     }
     let start = Instant::now();
     let Some((code, _)) = run_git_bounded_stdout(
         repo_root,
-        &["merge-base", "--is-ancestor", trimmed, target_ref],
+        &["merge-base", "--is-ancestor", trimmed, target_trimmed],
         timeout_ms,
         max_stdout_bytes,
     ) else {
@@ -697,11 +738,17 @@ fn eval_git_ancestry_impl(
     match code {
         Some(0) => AncestryStatus::Ancestor,
         Some(1) => {
-            let shallow_timeout = timeout_ms.map(|ms| {
-                let elapsed = start.elapsed().as_millis() as u64;
-                ms.saturating_sub(elapsed).max(10)
-            });
-            match is_shallow_git_repo_bounded(repo_root, shallow_timeout, max_stdout_bytes.max(64))
+            let shallow_timeout = match timeout_ms {
+                Some(ms) => {
+                    let rem = ms.saturating_sub(start.elapsed().as_millis() as u64);
+                    if rem == 0 {
+                        return AncestryStatus::Unknown;
+                    }
+                    Some(rem)
+                }
+                None => None,
+            };
+            match is_shallow_git_repo_bounded(repo_root, shallow_timeout, max_stdout_bytes.max(16))
             {
                 Some(false) => AncestryStatus::NonAncestor,
                 _ => AncestryStatus::Unknown,
@@ -1255,5 +1302,115 @@ mod tests {
             check_git_ancestry_bounded(&shallow_dir, &feat_b_head, "HEAD", 500, 4096),
             AncestryStatus::Unknown
         );
+    }
+
+    #[test]
+    fn memory_03a_r1_git_bounded_pipes_timeout_and_partial_clone_no_lazy_fetch() {
+        // 1. Large stderr (>256 KiB, exceeding 64 KiB OS pipe buffer) must NOT deadlock
+        for timeout in [None, Some(2000)] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "head -c 262144 /dev/zero | tr '\\0' 'e' >&2; printf 'ok\\n'",
+            ]);
+            let res = run_command_bounded_stdout(&mut cmd, timeout, 64);
+            assert_eq!(res, Some((Some(0), b"ok\n".to_vec())));
+        }
+
+        // 2. Large stdout (>256 KiB) exceeding cap=64 must terminate via overflow and return None
+        for timeout in [None, Some(2000)] {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "head -c 262144 /dev/zero | tr '\\0' 'o'"]);
+            let res = run_command_bounded_stdout(&mut cmd, timeout, 64);
+            assert_eq!(res, None, "stdout overflow must yield None");
+        }
+
+        // 3. Timeout kills slow child and returns None quickly
+        let t0 = Instant::now();
+        let mut slow_cmd = Command::new("/bin/sh");
+        slow_cmd.args(["-c", "sleep 5"]);
+        let slow_res = run_command_bounded_stdout(&mut slow_cmd, Some(50), 64);
+        assert_eq!(slow_res, None);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+
+        // 4. Isolated synthetic single-branch partial clone (`--filter=blob:none`) + GIT_NO_LAZY_FETCH=1
+        let tmp = TempDir::new().unwrap();
+        let upstream = tmp.path().join("upstream");
+        fs::create_dir_all(&upstream).unwrap();
+        run_git(&upstream, &["init", "-b", "main"]);
+        run_git(&upstream, &["config", "user.email", "t@e.com"]);
+        run_git(&upstream, &["config", "user.name", "T"]);
+        run_git(&upstream, &["config", "uploadpack.allowfilter", "true"]);
+        fs::write(upstream.join("a.txt"), "1\n").unwrap();
+        run_git(&upstream, &["add", "a.txt"]);
+        run_git(&upstream, &["commit", "-m", "c1"]);
+        let c1 = String::from_utf8_lossy(&run_git(&upstream, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        run_git(&upstream, &["checkout", "-b", "other"]);
+        fs::write(upstream.join("a.txt"), "other\n").unwrap();
+        run_git(&upstream, &["add", "a.txt"]);
+        run_git(&upstream, &["commit", "-m", "c_other"]);
+        let c_other = String::from_utf8_lossy(&run_git(&upstream, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        run_git(&upstream, &["checkout", "main"]);
+        fs::write(upstream.join("a.txt"), "2\n").unwrap();
+        run_git(&upstream, &["add", "a.txt"]);
+        run_git(&upstream, &["commit", "-m", "c2"]);
+
+        let partial = tmp.path().join("partial");
+        let up_canon = fs::canonicalize(&upstream).unwrap();
+        let file_url = format!("file://{}", up_canon.display());
+        let clone_out = Command::new("git")
+            .args([
+                "clone",
+                "--filter=blob:none",
+                "--single-branch",
+                "--branch",
+                "main",
+                &file_url,
+                &partial.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(clone_out.status.success(), "{:?}", clone_out);
+
+        // Configure remote.origin.uploadpack to record any promisor lazy-fetch attempt
+        let marker = tmp.path().join("lazy_fetch_attempted");
+        let hook = tmp.path().join("fake_upload_pack.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch {}\nexit 99\n", marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook, perms).unwrap();
+        }
+        run_git(&partial, &["config", "remote.origin.uploadpack", &hook.to_string_lossy()]);
+
+        // Option-like target_ref is safely rejected
+        assert_eq!(check_git_ancestry(&partial, &c1, "--help"), AncestryStatus::Unknown);
+
+        // Ancestor commit succeeds without promisor fetch
+        assert_eq!(check_git_ancestry(&partial, &c1, "HEAD"), AncestryStatus::Ancestor);
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &c1, "HEAD", 500, 64),
+            AncestryStatus::Ancestor
+        );
+
+        // Missing unfetched commit returns Unknown WITHOUT triggering promisor lazy fetch
+        assert_eq!(check_git_ancestry(&partial, &c_other, "HEAD"), AncestryStatus::Unknown);
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &c_other, "HEAD", 500, 64),
+            AncestryStatus::Unknown
+        );
+        assert!(!marker.exists(), "promisor lazy fetch must never be triggered");
     }
 }
