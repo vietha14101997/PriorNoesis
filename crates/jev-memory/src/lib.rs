@@ -4,7 +4,9 @@ pub mod recall;
 pub mod store;
 pub mod write_gate;
 
-pub use distill::{distill_capsule, distill_capsule_with_resolver, DistillItem, DistillSummary};
+pub use distill::{
+    distill_capsule, distill_capsule_with_resolver, DistillFailure, DistillItem, DistillSummary,
+};
 pub use maintenance::{
     doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
     import_shards, import_shards_detailed_with_resolver, import_shards_with_resolver, list_shards,

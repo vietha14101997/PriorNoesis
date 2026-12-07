@@ -31,7 +31,7 @@ via a **5-slot Anchor Capsule (`2,200`-char ceiling, `~550` est. tokens)** store
 - **When to Use / When Not to Use Anchor:**
   - Save only at clean phase boundaries when useful unresolved working memory exists (active constraints, verified `file:L#` invariants, ruled-out dead ends, or unfinished next steps) before compaction or resume.
   - `[Anchor Meter]` context pressure alone is not checkpoint value — do not create or inject a checkpoint when no useful unresolved working memory exists.
-  - Clear finished tasks via `{{JEV_CMD}} anchor clear --repo .` (or `--distill --evidence <sha>`) so completed work is never resurrected by a stale checkpoint.
+  - Clear finished tasks via `{{JEV_CMD}} anchor clear --repo .` (after recording any reusable invariants separately via `{{JEV_CMD}} memory remember` or `{{JEV_CMD}} memory distill --input <capsule.json>`) so completed work is never resurrected by a stale checkpoint.
   - Runs 100% standalone offline (`quick-save`, `save --no-jev`, or `--offline`) without external orchestration, Bridge, or API keys.
 - **Automatic Shadow Safety Net (`[AUTO_SHADOW_ANCHOR]`):** If host compaction fires before a manual save on an eligible session, `{{JEV_CMD}} hook` injects an honestly labeled historical shadow summary (`$0`).
 
@@ -85,11 +85,8 @@ Full schema & hook mechanics: [references/anchor-schema.md](./references/anchor-
 # Check accumulated raw tool-output tokens & context meter state
 {{JEV_CMD}} anchor status --repo .
 
-# Clear active Anchor Capsule when task completes
+# Clear active Anchor Capsule when task completes (after separate /memory admission if needed; `--distill` is retired)
 {{JEV_CMD}} anchor clear --repo .
-
-# Or distill verified durable invariants into /memory before clearing
-{{JEV_CMD}} anchor clear --repo . --distill --evidence "<commit_sha_or_test_cmd>"
 
 # Inspect exact invocation telemetry
 {{JEV_CMD}} anchor telemetry --since-hours 12

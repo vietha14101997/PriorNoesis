@@ -18,7 +18,6 @@ use jev_core::session::{resolve_session_identity, SessionIdentity};
 use jev_core::{estimate_tokens, now_unix_secs, AnchorScopeKind, ExitCode, Platform};
 use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
-use jev_memory::distill_capsule_with_resolver;
 use jev_storage::{LockWaitBudget, StorageManager};
 use serde_json::json;
 use std::io::Read;
@@ -28,6 +27,10 @@ use std::path::{Path, PathBuf};
 pub struct AnchorArgs {
     #[command(subcommand)]
     pub cmd: AnchorCommands,
+}
+
+pub fn is_decoupled_clear_distill(args: &AnchorArgs) -> bool {
+    matches!(args.cmd, AnchorCommands::Clear { distill: true, .. })
 }
 
 #[derive(Subcommand)]
@@ -185,10 +188,13 @@ pub enum AnchorCommands {
         session: Option<String>,
         #[arg(long)]
         role: Option<String>,
+        /// Retired combined flag (rejected non-destructively with DISTILL_CLEAR_DECOUPLED)
         #[arg(long)]
         distill: bool,
+        /// Legacy option accepted only with --distill so decoupled rejection can guide callers
         #[arg(long)]
         evidence: Option<String>,
+        /// Legacy option accepted only with --distill so decoupled rejection can guide callers
         #[arg(long = "no-jev")]
         no_jev: bool,
     },
@@ -1168,9 +1174,21 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
             session,
             role,
             distill,
-            evidence,
-            no_jev,
+            evidence: _,
+            no_jev: _,
         } => {
+            if distill {
+                eprintln!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "cleared": false,
+                        "error_code": "DISTILL_CLEAR_DECOUPLED",
+                        "message": "Combined 'anchor clear --distill' is retired: Memory admission and Anchor clearing are separate operations. No Anchor capsule, shadow state, or Memory shards were modified. Record durable knowledge explicitly via 'jev memory remember' or 'jev memory distill --input <capsule.json>', then clear working state separately via 'jev anchor clear --repo <path>'."
+                    })
+                );
+                return ExitCode::BadRequest;
+            }
             if let Err(msg) = parse_strict_platform(platform.as_deref()) {
                 eprintln!("{}", json!({"ok": false, "error_code": "INVALID_PLATFORM", "message": msg}));
                 return ExitCode::BadRequest;
@@ -1197,28 +1215,8 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                 ident.session_id.as_deref(),
                 ident.role.as_deref(),
             ) {
-                Ok((cleared, prev_opt)) => {
-                    let mut distill_summary = None;
-                    if distill {
-                        if let Some(prev) = prev_opt {
-                            let cap_val = serde_json::to_value(&prev.capsule).unwrap_or_default();
-                            let ev = evidence
-                                .filter(|s| !s.trim().is_empty())
-                                .or_else(|| (!snap.head_sha.is_empty()).then(|| snap.head_sha.clone()))
-                                .unwrap_or_else(|| "anchor_clear_distill".to_string());
-                            let eff_b = if no_jev { None } else { backend };
-                            let resolver = UnifiedSymbolResolver::new();
-                            if let Ok(sum) = distill_capsule_with_resolver(
-                                &storage, &root, &cap_val, &ev, eff_b, &resolver,
-                            ) {
-                                distill_summary = Some(sum);
-                            }
-                        }
-                    }
-                    let mut out = json!({"ok": true, "cleared": cleared, "branch": snap.branch});
-                    if let Some(ds) = distill_summary {
-                        out["distill"] = serde_json::to_value(ds).unwrap_or_default();
-                    }
+                Ok((cleared, _prev_opt)) => {
+                    let out = json!({"ok": true, "cleared": cleared, "branch": snap.branch});
                     println!("{out}");
                     ExitCode::Ok
                 }

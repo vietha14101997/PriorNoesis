@@ -23,7 +23,7 @@ Manual checkpoints persist in durable `JEV_DATA_DIR/state.sqlite` (`anchor_capsu
 - `{{JEV_CMD}} anchor list [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] [--include-legacy] [--all] [--json]`
 - `{{JEV_CMD}} anchor claim <ID> [--repo .] [--platform <P>] [--session <ID>] [--task <ID>] [--role <ROLE>] --source-revision <REV> --source-nonce <NONCE> [--replace] [--compact]`
 - `{{JEV_CMD}} anchor status [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>]`
-- `{{JEV_CMD}} anchor clear [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>] [--distill] [--evidence <STR>] [--no-jev]`
+- `{{JEV_CMD}} anchor clear [--repo .] [--platform <P>] [--task <ID>] [--session <ID>] [--role <ROLE>]` (`--distill` is retired and rejected non-destructively with `DISTILL_CLEAR_DECOUPLED`; use `memory remember` or `memory distill --input` separately)
 - `{{JEV_CMD}} anchor telemetry [--repo .] [--since-hours 0] [--json]`
 
 ## 3. Multi-Host Lifecycle Hook (`{{JEV_CMD}} hook --platform <host>`)

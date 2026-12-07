@@ -50,7 +50,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         compact: bool,
     },
-    /// Distill candidate durable items from an Anchor Capsule JSON (stores TENTATIVE; unverified fallback when offline)
+    /// Distill candidate durable items from an Anchor Capsule JSON file (requires semantic selection; withholds unverified candidates when offline/blocked)
     Distill {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -250,38 +250,191 @@ pub fn handle_memory(
             let raw = match std::fs::read_to_string(&input) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": e.to_string()})
+                    );
                     return ExitCode::BadRequest;
                 }
             };
+            if raw.trim().is_empty() {
+                eprintln!(
+                    "{}",
+                    json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": "Distill input file is empty."})
+                );
+                return ExitCode::BadRequest;
+            }
             let parsed: serde_json::Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": format!("Malformed JSON in distill input: {e}")})
+                    );
                     return ExitCode::BadRequest;
                 }
             };
-            let cap = parsed.get("capsule").filter(|v| v.is_object()).unwrap_or(&parsed);
+            let Some(top_obj) = parsed.as_object() else {
+                eprintln!(
+                    "{}",
+                    json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": "Distill input must be a JSON object."})
+                );
+                return ExitCode::BadRequest;
+            };
+            let cap = match top_obj.get("capsule") {
+                Some(v) if !v.is_null() => {
+                    if !v.is_object() {
+                        eprintln!(
+                            "{}",
+                            json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": "Field 'capsule' must be a JSON object."})
+                        );
+                        return ExitCode::BadRequest;
+                    }
+                    v
+                }
+                _ => &parsed,
+            };
             let storage = StorageManager::new(Some(&repo));
             let eff_backend = if no_jev { None } else { backend };
             let resolver = UnifiedSymbolResolver::new();
             match distill_capsule_with_resolver(&storage, &repo, cap, &evidence, eff_backend, &resolver) {
                 Ok(summary) => {
-                    if compact {
-                        println!(
-                            "MEMORY_DISTILLED | saved={} corroborated={} skipped={} evaluated={} | status={}",
-                            summary.saved, summary.corroborated, summary.skipped, summary.evaluated, summary.status
-                        );
-                        if !summary.verified {
-                            println!("WARN: distilled without live JEV verification (TENTATIVE)");
+                    if summary.withheld > 0 {
+                        let (code, exit) = match summary.status.as_str() {
+                            "withheld_policy_blocked" => {
+                                ("DISTILL_WITHHELD_POLICY_BLOCKED", ExitCode::PolicyBlocked)
+                            }
+                            "withheld_offline" => {
+                                ("DISTILL_WITHHELD_UNAVAILABLE", ExitCode::BadRequest)
+                            }
+                            "withheld_judgment_failed" => {
+                                ("DISTILL_WITHHELD_JUDGMENT_FAILED", ExitCode::TransientError)
+                            }
+                            _ => ("DISTILL_WITHHELD_INVALID_JUDGMENT", ExitCode::TransientError),
+                        };
+                        if compact {
+                            eprintln!(
+                                "MEMORY_DISTILL_WITHHELD | withheld={} evaluated={} saved=0 | status={} | reason={}",
+                                summary.withheld,
+                                summary.evaluated,
+                                summary.status,
+                                summary.withheld_reason.as_deref().unwrap_or("unspecified")
+                            );
+                        } else {
+                            eprintln!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": false,
+                                    "admitted": false,
+                                    "error_code": code,
+                                    "message": "Extracted candidates were withheld because valid semantic selection was unavailable; use 'jev memory remember' for explicit offline admission.",
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
                         }
+                        exit
+                    } else if summary.failed > 0 {
+                        let partial = (summary.saved + summary.duplicate_idempotent + summary.corroborated) > 0;
+                        let code = if partial {
+                            "DISTILL_PARTIAL_FAILURE"
+                        } else {
+                            "DISTILL_ADMISSION_FAILED"
+                        };
+                        if compact {
+                            eprintln!(
+                                "MEMORY_DISTILL_FAILED | saved={} duplicate_idempotent={} failed={} evaluated={} | status={}",
+                                summary.saved,
+                                summary.duplicate_idempotent,
+                                summary.failed,
+                                summary.evaluated,
+                                summary.status
+                            );
+                        } else {
+                            eprintln!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": false,
+                                    "admitted": partial,
+                                    "partial": partial,
+                                    "error_code": code,
+                                    "message": "One or more semantically selected candidates failed deterministic admission or persistence.",
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::BadRequest
+                    } else if summary.status == "empty" {
+                        if compact {
+                            println!("MEMORY_DISTILL_EMPTY | evaluated=0 saved=0 | status=empty");
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "admitted": false,
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::Ok
+                    } else if summary.status == "jev_rejected_all" {
+                        if compact {
+                            println!(
+                                "MEMORY_DISTILL_REJECTED | evaluated={} selected=0 rejected={} saved=0 | status=jev_rejected_all",
+                                summary.evaluated, summary.rejected
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "admitted": false,
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::Ok
                     } else {
-                        println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "summary": summary})).unwrap_or_default());
+                        if compact {
+                            println!(
+                                "MEMORY_DISTILLED | saved={} duplicate_idempotent={} corroborated={} rejected={} evaluated={} | status={}",
+                                summary.saved,
+                                summary.duplicate_idempotent,
+                                summary.corroborated,
+                                summary.rejected,
+                                summary.evaluated,
+                                summary.status
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "admitted": true,
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::Ok
                     }
-                    ExitCode::Ok
+                }
+                Err(jev_memory::MemoryError::InvalidInput(msg)) => {
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "INVALID_DISTILL_INPUT", "message": msg})
+                    );
+                    ExitCode::BadRequest
                 }
                 Err(e) => {
-                    eprintln!("{}", json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()})
+                    );
                     ExitCode::BadRequest
                 }
             }

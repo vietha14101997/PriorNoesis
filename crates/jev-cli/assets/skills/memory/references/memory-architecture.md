@@ -16,4 +16,5 @@ Technical reference for `{{JEV_CMD}} memory`.
 ## 3. Native CLI Reference
 
 - `remember`, `distill`, `recall`, `list`, `status`, `forget`, `purge [--secure]`, `prune`, `export`, `import`, `doctor`, `upgrade-anchors [--allow-python-bridge]`
+- `distill --input <capsule.json>` requires complete valid semantic selection (`jev_filtered` / `jev_rejected_all`) before persisting `TENTATIVE` shards and withholds extracted candidates non-destructively when offline, `--no-jev`, policy-blocked, failed, or incomplete (combined `anchor clear --distill` is retired with `DISTILL_CLEAR_DECOUPLED`).
 - `export`/`import` provide portable JSONL interchange (strict atomic admission validation for `active` shards, `INVALID_IMPORT_INPUT` on malformed lines or symlink-escaped anchors without echoing raw inputs, full material equivalence separating `skipped_duplicates` from `skipped_divergent_existing` without overwrite, conservative `TENTATIVE` re-evaluation, transactional active-polarity conflict counts without reconstructing `memory_links`, honest `TARGET_REMOVED` / `VERIFICATION_UNAVAILABLE` via repo-contained `O_NOFOLLOW` checks; not a full backup/restore mechanism).

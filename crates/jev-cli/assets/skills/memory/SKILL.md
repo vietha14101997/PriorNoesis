@@ -51,8 +51,8 @@ Never save temporary progress or speculative guesses.
   --evidence "user_explicit" \
   --statement "Keep generated indexes outside tracked repository files."
 
-# Distill candidate items when closing an Anchor Capsule (stored as TENTATIVE; unverified fallback when offline/blocked)
-{{JEV_CMD}} anchor clear --repo . --distill --evidence "<commit_sha>"
+# Distill candidate items from an explicit capsule JSON file (requires semantic selection; withholds offline/blocked; `anchor clear --distill` is retired)
+{{JEV_CMD}} memory distill --repo . --input capsule.json --evidence "<commit_sha>"
 
 # Inspect, query, forget, purge, prune, or check relocations
 {{JEV_CMD}} memory status --repo .

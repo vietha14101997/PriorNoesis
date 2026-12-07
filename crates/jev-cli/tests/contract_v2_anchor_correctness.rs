@@ -1502,8 +1502,8 @@ fn case12_13_and_standalone_s1_to_s8_end_to_end() {
     assert_eq!(show_ambig.status.code(), Some(12));
     assert!(String::from_utf8_lossy(&show_ambig.stderr).contains("Ambiguous Anchor Capsules"));
 
-    // S5 + Case 13 clear --distill
-    let clear_out = cli_cmd(&iso)
+    // S5 + Case 13: retired clear --distill rejects non-destructively while plain clear succeeds
+    let clear_distill = cli_cmd(&iso)
         .env("CLAUDECODE", "1")
         .args([
             "--offline",
@@ -1515,6 +1515,43 @@ fn case12_13_and_standalone_s1_to_s8_end_to_end() {
             "sess-solo",
             "--distill",
             "--no-jev",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(clear_distill.status.code(), Some(12));
+    let cd_v: Value = serde_json::from_slice(&clear_distill.stderr).unwrap();
+    assert_eq!(cd_v["ok"], false);
+    assert_eq!(cd_v["cleared"], false);
+    assert_eq!(cd_v["error_code"], "DISTILL_CLEAR_DECOUPLED");
+
+    let show_preserved = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args([
+            "--offline",
+            "anchor",
+            "show",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--session",
+            "sess-solo",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(show_preserved.status.success());
+    let sp_v: Value = serde_json::from_slice(&show_preserved.stdout).unwrap();
+    assert_eq!(sp_v["active"], true);
+
+    let clear_out = cli_cmd(&iso)
+        .env("CLAUDECODE", "1")
+        .args([
+            "--offline",
+            "anchor",
+            "clear",
+            "--repo",
+            &repo.to_string_lossy(),
+            "--session",
+            "sess-solo",
         ])
         .output()
         .unwrap();

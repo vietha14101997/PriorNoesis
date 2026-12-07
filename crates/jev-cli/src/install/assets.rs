@@ -203,7 +203,7 @@ Choose the right tool for the task; **do not require `jev locate` for every task
    - Redirect verbose test/build dumps to `/tmp/*.log` and keep only summaries + failing tracebacks.\n\
    - Native host sessions bind automatically (`CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `DEVIN_SESSION_ID`; reserve `--session` for intentional handoff/manual workflows and never infer identity from transcripts). Save via `{jev_cmd} anchor quick-save --compact --repo . --goal \"<objective>\" --pin \"<file:L# — invariant>\" --next \"<next step>\"` only when useful unresolved working memory exists (`[Anchor Meter]` pressure alone is not checkpoint value), clear finished tasks via `{jev_cmd} anchor clear --repo .` so completed work is never resurrected (historical `GO`/instructions grant no fresh authority), and inspect telemetry via `{jev_cmd} anchor telemetry`.\n\
 4. **Code-Anchored Long-Term Memory (`/memory`):**\n\
-   - Record verified non-obvious `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, or `COSTLY_DEAD_END` shards via `{jev_cmd} memory remember --compact ...` or `{jev_cmd} anchor clear --distill --evidence <sha>`. Verify live source before relying on recalled shards.\n\
+   - Record verified non-obvious `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, or `COSTLY_DEAD_END` shards via `{jev_cmd} memory remember --compact ...` (or `{jev_cmd} memory distill --input <capsule.json> --evidence <sha>`; combined `anchor clear --distill` is retired). Verify live source before relying on recalled shards.\n\
 {RULE_BLOCK_END}"
     )
 }

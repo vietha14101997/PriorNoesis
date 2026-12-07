@@ -1628,7 +1628,7 @@ fn memory_02a_cross_consumer_locate_recall_hook_and_docs_consistency() {
     let help_mem = env.run(&["memory", "--help"]);
     let help_s = String::from_utf8_lossy(&help_mem.stdout);
     assert!(help_s.contains("ordinary writes store TENTATIVE"));
-    assert!(help_s.contains("unverified fallback when offline"));
+    assert!(help_s.contains("withholds unverified candidates"));
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -2114,18 +2114,15 @@ fn memory_02b_cli_remember_and_distill_regression_unchanged() {
     let rv: Value = serde_json::from_slice(&ok_rem.stdout).unwrap();
     assert_eq!(rv["shard"]["trust"], "TENTATIVE");
 
-    // P9: distill stores TENTATIVE candidate items using unverified_fallback offline
+    // P9: offline distill withholds automatically extracted candidates without fallback persistence
+    let cap_payload = json!({
+        "user_constraints": ["Always preserve existing storage schemas without automatic migration"],
+        "pinned_locations": [],
+        "dead_ends": []
+    })
+    .to_string();
     let cap_path = env._tmp.path().join("capsule.json");
-    fs::write(
-        &cap_path,
-        json!({
-            "user_constraints": ["Always preserve existing storage schemas without automatic migration"],
-            "pinned_locations": [],
-            "dead_ends": []
-        })
-        .to_string(),
-    )
-    .unwrap();
+    fs::write(&cap_path, &cap_payload).unwrap();
     let dis = env.run(&[
         "--offline",
         "memory",
@@ -2136,12 +2133,20 @@ fn memory_02b_cli_remember_and_distill_regression_unchanged() {
         &cap_path.to_string_lossy(),
         "--no-jev",
     ]);
-    assert!(dis.status.success(), "{}", String::from_utf8_lossy(&dis.stderr));
-    let dv: Value = serde_json::from_slice(&dis.stdout).unwrap();
-    assert_eq!(dv["ok"], true);
-    assert_eq!(dv["summary"]["saved"], 1);
-    assert_eq!(dv["summary"]["items"][0]["trust"], "TENTATIVE");
-    assert_eq!(dv["summary"]["items"][0]["distill_status"], "unverified_fallback");
+    assert_eq!(dis.status.code(), Some(12), "{}", String::from_utf8_lossy(&dis.stderr));
+    let dv: Value = serde_json::from_slice(&dis.stderr).unwrap();
+    assert_eq!(dv["ok"], false);
+    assert_eq!(dv["admitted"], false);
+    assert_eq!(dv["error_code"], "DISTILL_WITHHELD_UNAVAILABLE");
+    assert_eq!(dv["summary"]["saved"], 0);
+    assert_eq!(dv["summary"]["withheld"], 1);
+    assert_eq!(dv["summary"]["status"], "withheld_offline");
+    assert_eq!(fs::read_to_string(&cap_path).unwrap(), cap_payload);
+
+    let list_after = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--all", "--json"]);
+    assert!(list_after.status.success());
+    let lav: Value = serde_json::from_slice(&list_after.stdout).unwrap();
+    assert_eq!(lav["shards"].as_array().unwrap().len(), 1);
 }
 
 #[test]
@@ -2331,4 +2336,378 @@ fn memory_02b_r1_cli_divergent_existing_symlink_containment_and_error_redaction(
     assert!(contract_md.contains("skipped_divergent_existing"));
     assert!(contract_md.contains("open_contained_regular_file_nofollow"));
     assert!(arch_md.contains("skipped_divergent_existing"));
+}
+
+#[test]
+fn memory_02c_r1_cli_anchor_clear_distill_decoupled_and_plain_clear_preserved() {
+    let env = V44Env::new("m02c_r1_decouple");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // Seed target & unrelated capsules plus an existing MemoryShard
+    let save_target = env.run(&[
+        "--offline",
+        "anchor",
+        "quick-save",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--goal",
+        "Preserve capsule when clear --distill is rejected",
+        "--constraint",
+        "Always validate durable knowledge explicitly before admission.",
+        "--pin",
+        "src/retry_policy.rs:L1 — retry_backoff shifts max 4",
+        "--next",
+        "Verify plain clear works independently",
+    ]);
+    assert!(save_target.status.success(), "{}", String::from_utf8_lossy(&save_target.stderr));
+
+    let save_other = env.run(&[
+        "--offline",
+        "anchor",
+        "quick-save",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-other",
+        "--goal",
+        "Unrelated capsule must survive target clear",
+        "--pin",
+        "src/lib.rs:L1",
+        "--next",
+        "Stay intact",
+    ]);
+    assert!(save_other.status.success(), "{}", String::from_utf8_lossy(&save_other.stderr));
+
+    let rem = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "owner_preference",
+        "--statement",
+        "Existing Memory shard must never be altered by anchor clear operations.",
+    ]);
+    assert!(rem.status.success());
+
+    // Capture exact target capsule identity & generation and seed matching cache shadow state
+    let before_show = env.run(&[
+        "--offline",
+        "anchor",
+        "show",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--json",
+    ]);
+    assert!(before_show.status.success());
+    let before_v: Value = serde_json::from_slice(&before_show.stdout).unwrap();
+    let rec_before = &before_v["record"];
+    let target_scope_key = rec_before["scope_key"].as_str().unwrap().to_string();
+    let rev_before = rec_before["revision"].as_i64().unwrap();
+    let nonce_before = rec_before["save_nonce"].as_str().unwrap().to_string();
+    let ckpt_before = rec_before["checkpoint_id"].as_str().unwrap().to_string();
+    let cap_before = rec_before["capsule"].clone();
+
+    let git_state_key = rec_before["worktree_id"].as_str().unwrap_or("main").to_string();
+
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_shadow_state
+                 (scope_key, git_state_key, shadow_json, needs_reinject, updated_at, shadow_gen, reinject_epoch)
+                 VALUES (?1, ?2, '{\"goal\":\"shadow\"}', 1, 1700000000.0, 3, 1)",
+                params![target_scope_key, git_state_key],
+            )
+            .unwrap();
+    }
+
+    // Break budget config intentionally so any accidental online client init during `--distill` fails loudly,
+    // and invoke WITHOUT `--offline` to verify early dispatch guard skips client init & network!
+    fs::write(env.cfg.join("budget.json"), "{not_valid_json").unwrap();
+    let rej_online_shape = env.run(&[
+        "anchor",
+        "clear",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--distill",
+        "--evidence",
+        "deadbeef",
+    ]);
+    assert_eq!(
+        rej_online_shape.status.code(),
+        Some(12),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&rej_online_shape.stdout),
+        String::from_utf8_lossy(&rej_online_shape.stderr)
+    );
+    let rej_v: Value = serde_json::from_slice(&rej_online_shape.stderr).unwrap();
+    assert_eq!(rej_v["ok"], false);
+    assert_eq!(rej_v["cleared"], false);
+    assert_eq!(rej_v["error_code"], "DISTILL_CLEAR_DECOUPLED");
+    let msg = rej_v["message"].as_str().unwrap();
+    assert!(msg.contains("jev memory remember"));
+    assert!(msg.contains("jev memory distill --input"));
+    assert!(msg.contains("jev anchor clear"));
+
+    // Also verify `--offline --no-jev` shape rejects cleanly
+    let rej_off = env.run(&[
+        "--offline",
+        "anchor",
+        "clear",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--distill",
+        "--no-jev",
+    ]);
+    assert_eq!(rej_off.status.code(), Some(12));
+    let rej_off_v: Value = serde_json::from_slice(&rej_off.stderr).unwrap();
+    assert_eq!(rej_off_v["error_code"], "DISTILL_CLEAR_DECOUPLED");
+
+    // Verify target capsule, generation, shadow row, unrelated capsule, and Memory shard count are intact
+    let after_rej_show = env.run(&[
+        "--offline",
+        "anchor",
+        "show",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--json",
+    ]);
+    assert!(after_rej_show.status.success());
+    let after_rej_v: Value = serde_json::from_slice(&after_rej_show.stdout).unwrap();
+    assert_eq!(after_rej_v["active"], true);
+    assert_eq!(after_rej_v["record"]["revision"], rev_before);
+    assert_eq!(after_rej_v["record"]["save_nonce"], nonce_before);
+    assert_eq!(after_rej_v["record"]["checkpoint_id"], ckpt_before);
+    assert_eq!(after_rej_v["record"]["capsule"], cap_before);
+
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+            .unwrap();
+        let (shadow_cnt, sgen, sjson): (i64, i64, String) = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(MAX(shadow_gen), 0), COALESCE(MAX(shadow_json), '') FROM anchor_shadow_state WHERE scope_key = ?1",
+                params![target_scope_key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(shadow_cnt, 1, "shadow row must remain preserved on rejected clear --distill");
+        assert_eq!(sgen, 3);
+        assert_eq!(sjson, "{\"goal\":\"shadow\"}");
+    }
+
+    let mem_list_mid = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--all", "--json"]);
+    assert!(mem_list_mid.status.success());
+    let ml_mid: Value = serde_json::from_slice(&mem_list_mid.stdout).unwrap();
+    assert_eq!(ml_mid["shards"].as_array().unwrap().len(), 1);
+
+    // Plain `anchor clear` without `--distill` works normally and leaves unrelated capsule + Memory untouched
+    let ok_clear = env.run(&[
+        "--offline",
+        "anchor",
+        "clear",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+    ]);
+    assert!(ok_clear.status.success(), "{}", String::from_utf8_lossy(&ok_clear.stderr));
+    let clear_v: Value = serde_json::from_slice(&ok_clear.stdout).unwrap();
+    assert_eq!(clear_v["ok"], true);
+    assert_eq!(clear_v["cleared"], true);
+
+    let after_clear_show = env.run(&[
+        "--offline",
+        "anchor",
+        "show",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-target",
+        "--json",
+    ]);
+    let acs_v: Value = serde_json::from_slice(&after_clear_show.stdout).unwrap();
+    assert_eq!(acs_v["active"], false);
+
+    {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_RECALL)
+            .unwrap();
+        let shadow_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM anchor_shadow_state WHERE scope_key = ?1",
+                params![target_scope_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(shadow_cnt, 0, "plain clear deletes target shadow state");
+    }
+
+    let other_show = env.run(&[
+        "--offline",
+        "anchor",
+        "show",
+        "--repo",
+        &repo_s,
+        "--platform",
+        "codex",
+        "--session",
+        "sess-decouple-other",
+        "--json",
+    ]);
+    let os_v: Value = serde_json::from_slice(&other_show.stdout).unwrap();
+    assert_eq!(os_v["active"], true);
+
+    let mem_list_after = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--all", "--json"]);
+    let ml_after: Value = serde_json::from_slice(&mem_list_after.stdout).unwrap();
+    assert_eq!(ml_after["shards"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn memory_02c_r1_cli_distill_input_modes_withholding_and_docs_alignment() {
+    let env = V44Env::new("m02c_r1_distill_cli");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // 1. Empty file, malformed JSON, non-object JSON, non-object capsule field -> INVALID_DISTILL_INPUT exit 12
+    for (fname, content) in [
+        ("empty.txt", "   \n"),
+        ("bad.json", "{not_json"),
+        ("array.json", "[\"not_object\"]"),
+        ("bad_cap.json", "{\"capsule\": 42}"),
+    ] {
+        let p = env._tmp.path().join(fname);
+        fs::write(&p, content).unwrap();
+        let out = env.run(&[
+            "--offline",
+            "memory",
+            "distill",
+            "--repo",
+            &repo_s,
+            "--input",
+            &p.to_string_lossy(),
+            "--no-jev",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "fixture {fname}");
+        let ev: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(ev["error_code"], "INVALID_DISTILL_INPUT");
+    }
+
+    // 2. Empty candidate capsule {} -> honest no-op exit 0 (JSON & compact)
+    let empty_cap = env._tmp.path().join("empty_cap.json");
+    fs::write(&empty_cap, "{}").unwrap();
+    let out_empty = env.run(&[
+        "--offline",
+        "memory",
+        "distill",
+        "--repo",
+        &repo_s,
+        "--input",
+        &empty_cap.to_string_lossy(),
+        "--no-jev",
+    ]);
+    assert!(out_empty.status.success());
+    let ev_empty: Value = serde_json::from_slice(&out_empty.stdout).unwrap();
+    assert_eq!(ev_empty["ok"], true);
+    assert_eq!(ev_empty["admitted"], false);
+    assert_eq!(ev_empty["summary"]["status"], "empty");
+
+    let out_empty_compact = env.run(&[
+        "--offline",
+        "memory",
+        "distill",
+        "--repo",
+        &repo_s,
+        "--input",
+        &empty_cap.to_string_lossy(),
+        "--no-jev",
+        "--compact",
+    ]);
+    assert!(out_empty_compact.status.success());
+    assert!(String::from_utf8_lossy(&out_empty_compact.stdout).contains("MEMORY_DISTILL_EMPTY"));
+
+    // 3. Valid capsule offline -> exit 12 compact withholding + original file untouched + zero DB writes
+    let cand_payload = json!({
+        "capsule": {
+            "user_constraints": [
+                "Always preserve existing storage schemas without automatic migration.",
+                "Never auto-admit unverified fallback candidates when JEV is offline."
+            ]
+        }
+    })
+    .to_string();
+    let cand_path = env._tmp.path().join("cand_cap.json");
+    fs::write(&cand_path, &cand_payload).unwrap();
+    let out_compact = env.run(&[
+        "--offline",
+        "memory",
+        "distill",
+        "--repo",
+        &repo_s,
+        "--input",
+        &cand_path.to_string_lossy(),
+        "--no-jev",
+        "--compact",
+    ]);
+    assert_eq!(out_compact.status.code(), Some(12));
+    assert!(String::from_utf8_lossy(&out_compact.stderr).contains("MEMORY_DISTILL_WITHHELD"));
+    assert_eq!(fs::read_to_string(&cand_path).unwrap(), cand_payload);
+
+    let list_res = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--all", "--json"]);
+    let lv: Value = serde_json::from_slice(&list_res.stdout).unwrap();
+    assert_eq!(lv["shards"].as_array().unwrap().len(), 0);
+
+    // 4. Directly affected docs/skills alignment
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let contract_md = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    let mem_skill = fs::read_to_string(root.join("crates/jev-cli/assets/skills/memory/SKILL.md")).unwrap();
+    let mem_wf = fs::read_to_string(root.join("crates/jev-cli/assets/antigravity/workflows/memory.md")).unwrap();
+    let anc_skill = fs::read_to_string(root.join("crates/jev-cli/assets/skills/anchor/SKILL.md")).unwrap();
+    let anc_schema = fs::read_to_string(root.join("crates/jev-cli/assets/skills/anchor/references/anchor-schema.md")).unwrap();
+    assert!(contract_md.contains("DISTILL_CLEAR_DECOUPLED"));
+    assert!(contract_md.contains("MEMORY-02C-R1"));
+    assert!(!mem_skill.contains("anchor clear --repo . --distill"));
+    assert!(mem_skill.contains("memory distill --repo . --input"));
+    assert!(mem_wf.contains("anchor clear --distill` is retired"));
+    assert!(!anc_skill.contains("anchor clear --repo . --distill"));
+    assert!(anc_schema.contains("DISTILL_CLEAR_DECOUPLED"));
 }

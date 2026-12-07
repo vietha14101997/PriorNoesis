@@ -206,7 +206,8 @@ fn l5_wp_mem_01_durability_conflict_and_distill_bypasses_closed() {
     assert!(second.superseded_ids.is_empty());
     assert!(second.conflicts_with.contains(&first.shard.id));
 
-    // 3. Offline/blocked distill stays Tentative and never escalates trust
+    // 3. Offline/blocked distill withholds extracted candidates without fallback persistence
+    let before_distill_count = jev_memory::list_shards(&storage, &repo, false).unwrap().len();
     let capsule = json!({
         "user_constraints": [
             "Prefer explicit boundary checks over silent clamping across all config parsers."
@@ -221,11 +222,17 @@ fn l5_wp_mem_01_durability_conflict_and_distill_bypasses_closed() {
     )
     .unwrap();
     assert!(!dist.verified);
-    assert_ne!(dist.status, "jev_verified");
-    assert_eq!(dist.saved, 1);
-    for it in dist.items {
-        assert_eq!(it.trust, TrustTier::Tentative);
-    }
+    assert!(!dist.semantic_filtered);
+    assert_eq!(dist.status, "withheld_policy_blocked");
+    assert_eq!(dist.evaluated, 1);
+    assert_eq!(dist.withheld, 1);
+    assert_eq!(dist.saved, 0);
+    assert!(dist.items.is_empty());
+    assert_eq!(
+        jev_memory::list_shards(&storage, &repo, false).unwrap().len(),
+        before_distill_count,
+        "blocked distill must persist zero shards"
+    );
 }
 
 #[test]
@@ -2703,6 +2710,286 @@ fn memory_02b_r1_structural_error_nondisclosure_and_shared_validation_compat() {
     .unwrap();
     assert_eq!(ord_owner.shard.trust, TrustTier::Tentative);
     assert!(!has_verified_l5_authority(&ord_owner.shard));
+}
+
+struct MockDistillBackend {
+    handler: Box<dyn Fn(&DecisionRequest) -> Result<DecisionResponse, JudgmentError> + Send + Sync>,
+}
+
+impl DecisionBackend for MockDistillBackend {
+    fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+        (self.handler)(req)
+    }
+}
+
+#[test]
+fn memory_02c_r1_distill_positive_negative_and_mixed_semantic_selection() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_sel");
+    let sha = init_git_repo(&repo);
+
+    let capsule = json!({
+        "user_constraints": [
+            "Always preserve existing storage schemas without silent auto-migration.",
+            "Keep working note formatting lightweight across transient build logs."
+        ],
+        "pinned_locations": [
+            "lib.rs:L1 — anchor_fn() requires single lock acquisition across retries."
+        ],
+        "dead_ends": [
+            "Polling lib.rs on every tool call wastes quota without preventing drift."
+        ]
+    });
+
+    // 1. Negative backend rejects all 4 candidates cleanly with zero writes
+    let neg_backend = MockDistillBackend {
+        handler: Box::new(|req| {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                if k.starts_with("durable_") {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.20}));
+                } else {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.80}));
+                }
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }),
+    };
+    let neg_sum = distill_capsule(&storage, &repo, &capsule, &sha, Some(&neg_backend)).unwrap();
+    assert_eq!(neg_sum.evaluated, 4);
+    assert_eq!(neg_sum.selected, 0);
+    assert_eq!(neg_sum.rejected, 4);
+    assert_eq!(neg_sum.withheld, 0);
+    assert_eq!(neg_sum.saved, 0);
+    assert_eq!(neg_sum.status, "jev_rejected_all");
+    assert!(!neg_sum.verified);
+    assert!(neg_sum.semantic_filtered);
+    assert!(jev_memory::list_shards(&storage, &repo, true).unwrap().is_empty());
+
+    // 2. Mixed backend selects indices 0 and 2, rejects 1 and 3
+    let mixed_backend = MockDistillBackend {
+        handler: Box::new(|req| {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                if k == "new_durable" {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.90}));
+                } else if k == "new_ephemeral" || k.starts_with("dup_") || k.starts_with("sup_") {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.05}));
+                } else if k == "durable_0" || k == "durable_2" {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.92}));
+                } else if k == "ephemeral_0" || k == "ephemeral_2" {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.08}));
+                } else if k.starts_with("durable_") {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.40}));
+                } else {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.70}));
+                }
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }),
+    };
+    let mix_sum = distill_capsule(&storage, &repo, &capsule, &sha, Some(&mixed_backend)).unwrap();
+    assert_eq!(mix_sum.evaluated, 4);
+    assert_eq!(mix_sum.selected, 2);
+    assert_eq!(mix_sum.rejected, 2);
+    assert_eq!(mix_sum.withheld, 0);
+    assert_eq!(mix_sum.saved, 2);
+    assert_eq!(mix_sum.duplicate_idempotent, 0);
+    assert_eq!(mix_sum.corroborated, 0);
+    assert_eq!(mix_sum.failed, 0);
+    assert_eq!(mix_sum.skipped, 2);
+    assert_eq!(mix_sum.status, "jev_filtered");
+    assert!(!mix_sum.verified);
+    assert!(mix_sum.semantic_filtered);
+    assert_eq!(mix_sum.items.len(), 2);
+    for it in &mix_sum.items {
+        assert_eq!(it.trust, TrustTier::Tentative);
+        assert_eq!(it.distill_status, "jev_filtered");
+    }
+
+    // 3. Replaying same mixed selection is idempotent without false corroboration
+    let replay_sum = distill_capsule(&storage, &repo, &capsule, &sha, Some(&mixed_backend)).unwrap();
+    assert_eq!(replay_sum.saved, 0);
+    assert_eq!(replay_sum.duplicate_idempotent, 2);
+    assert_eq!(replay_sum.corroborated, 0);
+    assert_eq!(replay_sum.status, "jev_filtered");
+    let shards = jev_memory::list_shards(&storage, &repo, true).unwrap();
+    assert_eq!(shards.len(), 2);
+    for (sh, _, _) in &shards {
+        assert_eq!(sh.corroboration_count, 1);
+        assert_eq!(sh.version, 1);
+        assert_eq!(sh.trust, TrustTier::Tentative);
+    }
+}
+
+#[test]
+fn memory_02c_r1_distill_withholds_when_absent_blocked_failed_or_incomplete() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_withhold");
+    init_git_repo(&repo);
+
+    let capsule = json!({
+        "user_constraints": [
+            "Keep durable schema migrations strictly separated from background cache indexing.",
+            "Always reject non-durable fallback promotion when provider answers are missing."
+        ]
+    });
+
+    // 1. None backend -> withheld_offline
+    let off = distill_capsule(&storage, &repo, &capsule, "manual_distill", None).unwrap();
+    assert_eq!(off.evaluated, 2);
+    assert_eq!(off.withheld, 2);
+    assert_eq!(off.saved, 0);
+    assert_eq!(off.status, "withheld_offline");
+    assert!(!off.verified && !off.semantic_filtered);
+    assert!(off.items.is_empty());
+
+    // 2. PolicyBlocked -> withheld_policy_blocked
+    let blk = distill_capsule(&storage, &repo, &capsule, "manual_distill", Some(&FailOnCallBackend)).unwrap();
+    assert_eq!(blk.status, "withheld_policy_blocked");
+    assert_eq!(blk.withheld, 2);
+    assert_eq!(blk.saved, 0);
+
+    // 3. Transient error -> withheld_judgment_failed
+    let err_backend = MockDistillBackend {
+        handler: Box::new(|_| Err(JudgmentError::TransientError("upstream timeout".into()))),
+    };
+    let jerr = distill_capsule(&storage, &repo, &capsule, "manual_distill", Some(&err_backend)).unwrap();
+    assert_eq!(jerr.status, "withheld_judgment_failed");
+    assert_eq!(jerr.withheld, 2);
+    assert_eq!(jerr.saved, 0);
+    assert!(jerr.withheld_reason.as_deref().unwrap_or("").contains("TRANSIENT_ERROR"));
+
+    // 4. Partial / missing answer for candidate 1 (even though candidate 0 approved!) -> ZERO writes!
+    let partial_backend = MockDistillBackend {
+        handler: Box::new(|_| {
+            Ok(DecisionResponse::from_value(json!({
+                "answers": {
+                    "durable_0": {"type": "noul", "noul": 0.95},
+                    "ephemeral_0": {"type": "noul", "noul": 0.05},
+                    "durable_1": {"type": "noul", "noul": 0.90}
+                    // ephemeral_1 missing
+                }
+            })))
+        }),
+    };
+    let part = distill_capsule(&storage, &repo, &capsule, "manual_distill", Some(&partial_backend)).unwrap();
+    assert_eq!(part.status, "withheld_invalid_judgment");
+    assert_eq!(part.withheld, 2);
+    assert_eq!(part.saved, 0);
+    assert!(!part.semantic_filtered);
+
+    // 5. Out-of-bounds score (1.5) or refusal object -> withheld_invalid_judgment with zero writes
+    let oob_backend = MockDistillBackend {
+        handler: Box::new(|_| {
+            Ok(DecisionResponse::from_value(json!({
+                "answers": {
+                    "durable_0": {"type": "noul", "noul": 1.5},
+                    "ephemeral_0": {"type": "noul", "noul": 0.05},
+                    "durable_1": {"type": "refusal", "reason": "policy"},
+                    "ephemeral_1": {"type": "noul", "noul": 0.05}
+                }
+            })))
+        }),
+    };
+    let oob = distill_capsule(&storage, &repo, &capsule, "manual_distill", Some(&oob_backend)).unwrap();
+    assert_eq!(oob.status, "withheld_invalid_judgment");
+    assert_eq!(oob.withheld, 2);
+    assert_eq!(oob.saved, 0);
+    assert!(jev_memory::list_shards(&storage, &repo, true).unwrap().is_empty());
+}
+
+#[test]
+fn memory_02c_r1_distill_empty_malformed_and_admission_failure_honesty() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_edge");
+    init_git_repo(&repo);
+
+    // 1. Empty / non-candidate capsule -> empty no-op even with None backend
+    let empty_sum = distill_capsule(&storage, &repo, &json!({}), "manual_distill", None).unwrap();
+    assert_eq!(empty_sum.status, "empty");
+    assert_eq!(empty_sum.evaluated, 0);
+    assert_eq!(empty_sum.withheld, 0);
+    assert_eq!(empty_sum.saved, 0);
+
+    // 2. Malformed capsule slots fail explicitly with InvalidInput
+    assert!(distill_capsule(&storage, &repo, &json!(["not_an_object"]), "manual_distill", None).is_err());
+    assert!(distill_capsule(
+        &storage,
+        &repo,
+        &json!({"user_constraints": [12345]}),
+        "manual_distill",
+        None
+    )
+    .is_err());
+
+    // 3. Deterministic admission failure after semantic selection: partial success vs all failed
+    let approve_all = MockDistillBackend {
+        handler: Box::new(|req| {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                if k == "new_durable" || k.starts_with("durable_") {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.95}));
+                } else {
+                    ans.insert(k.clone(), json!({"type": "noul", "noul": 0.05}));
+                }
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }),
+    };
+
+    // Candidate 0 valid; candidate 1 contains forbidden NUL byte so deterministic write gate rejects it
+    let partial_fail_cap = json!({
+        "user_constraints": [
+            "Always keep anchor clear decoupled from automatic knowledge writes.",
+            "Bad candidate with embedded\0NUL byte after semantic approval."
+        ]
+    });
+    let pf = distill_capsule(&storage, &repo, &partial_fail_cap, "manual_distill", Some(&approve_all)).unwrap();
+    assert_eq!(pf.evaluated, 2);
+    assert_eq!(pf.selected, 2);
+    assert_eq!(pf.saved, 1);
+    assert_eq!(pf.failed, 1);
+    assert_eq!(pf.status, "jev_filtered_partial_failure");
+    assert_eq!(pf.failures.len(), 1);
+    assert_eq!(pf.failures[0].candidate_index, 1);
+    assert_eq!(jev_memory::list_shards(&storage, &repo, true).unwrap().len(), 1);
+
+    // All selected candidates fail deterministic admission -> jev_filtered_all_failed
+    let all_fail_cap = json!({
+        "user_constraints": [
+            "All selected fail due to\0embedded NUL character inside constraint."
+        ]
+    });
+    let af = distill_capsule(&storage, &repo, &all_fail_cap, "manual_distill", Some(&approve_all)).unwrap();
+    assert_eq!(af.saved, 0);
+    assert_eq!(af.failed, 1);
+    assert_eq!(af.status, "jev_filtered_all_failed");
+    assert_eq!(af.failures.len(), 1);
+
+    // 4. Ordinary offline memory remember still succeeds cleanly
+    let rem = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo,
+            kind: ShardKind::OwnerPreference,
+            statement: "Ordinary offline remember stays explicitly supported for caller selection.".into(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(rem.action, "created");
+    assert_eq!(rem.shard.trust, TrustTier::Tentative);
 }
 
 

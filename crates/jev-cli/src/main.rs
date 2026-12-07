@@ -241,7 +241,7 @@ fn dispatch_memory(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
-    if offline {
+    if offline || matches!(&args.cmd, memory_cmd::MemoryCommands::Distill { no_jev: true, .. }) {
         memory_cmd::handle_memory(args, None)
     } else {
         let storage = jev_storage::StorageManager::new(None);
@@ -276,7 +276,7 @@ fn dispatch_anchor(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
-    if offline {
+    if offline || anchor_cmd::is_decoupled_clear_distill(&args) {
         anchor_cmd::handle_anchor(args, None)
     } else {
         let storage = jev_storage::StorageManager::new(None);
