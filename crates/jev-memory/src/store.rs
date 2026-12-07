@@ -2332,9 +2332,11 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
     params_1b.push(SqlValue::Integer(budgets.max_statement_bytes as i64));
     params_1b.push(SqlValue::Integer(budgets.max_evidence_raw_bytes as i64));
     params_1b.push(SqlValue::Integer(budgets.max_evidence_meta_bytes as i64));
-    params_1b.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
-    for c in &bounded_cands {
-        params_1b.push(SqlValue::Text(c.clone()));
+    if !bounded_cands.is_empty() {
+        params_1b.push(SqlValue::Integer(budgets.max_anchor_field_bytes as i64));
+        for c in &bounded_cands {
+            params_1b.push(SqlValue::Text(c.clone()));
+        }
     }
     let exists_clause_1b = if bounded_cands.is_empty() {
         String::new()

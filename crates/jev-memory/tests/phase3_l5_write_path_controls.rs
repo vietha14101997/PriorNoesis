@@ -6898,5 +6898,531 @@ fn memory_04c_r1_correction_d_bounded_peer_completeness() {
     assert_eq!(rep_d4.outcome, jev_memory::QueuedMemoryRevalidation::OmitIneligible);
 }
 
+#[test]
+fn memory_05a_a1_a7_automatic_hook_work_bounds_and_explicit_exemption() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let repo = tmp.path().join("repo_a1_a7");
+    init_git_repo(&repo);
+
+    std::fs::write(
+        repo.join("hot.rs"),
+        "pub fn hot_fn() -> i32 { 42 }\npub fn aux_fn() -> i32 { 7 }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("big_hook.rs"), "pub fn big_hook_fn() -> i32 { 1 }\n").unwrap();
+
+    // A1: Small legitimate hook recall works cleanly within default work budget
+    let s1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Invariant A1: hot_fn must always preserve ordering".to_string(),
+            anchors_raw: vec![("hot.rs".to_string(), Some("hot_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let a1_res = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("hot.rs")],
+        Some("s_a1"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(a1_res.delivered_shards.len(), 1);
+    assert_eq!(a1_res.delivered_shards[0].id, s1.shard.id);
+    assert_eq!(a1_res.work_stats.shards_loaded, 1);
+    assert_eq!(a1_res.work_stats.shards_evaluated, 1);
+    assert_eq!(a1_res.work_stats.stores_omitted_budget, 0);
+    assert_eq!(a1_res.work_stats.budget_exhausted, None);
+
+    // Seed 99 more active shards on `hot.rs` (total 100 > default max_loaded_shards=64)
+    // AND construct an explicit conflict pair `(c_a, c_b)` inside that 100-shard pool (A3 + A5 + A6)
+    let c_a = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Always enable feature X inside hot_fn".to_string(),
+            anchors_raw: vec![("hot.rs".to_string(), Some("hot_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let c_b = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Never enable feature X inside hot_fn".to_string(),
+            anchors_raw: vec![("hot.rs".to_string(), Some("hot_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let _ = (c_a, c_b);
+
+    for i in 0..97 {
+        let _ = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: ShardKind::CostlyDeadEnd,
+                statement: format!("Dead end #{i:03} on hot_fn causes excessive contention"),
+                anchors_raw: vec![("hot.rs".to_string(), Some("hot_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+    }
+
+    // A2: Pool within explicit custom work budget (e.g., max_loaded_shards=120, max_verified_shards=120, max_resolver_calls=120) succeeds
+    let generous = jev_memory::HookRecallWorkBudget {
+        max_loaded_shards: 120,
+        max_verified_shards: 120,
+        max_resolver_calls: 120,
+        ..Default::default()
+    };
+    let a2_res = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &repo,
+        &[repo.join("hot.rs")],
+        Some("s_a2"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_FILE_BANNER_BYTES,
+        &generous,
+    );
+    assert!(!a2_res.banner.is_empty());
+    assert_eq!(a2_res.work_stats.shards_loaded, 100);
+    assert_eq!(a2_res.work_stats.stores_omitted_budget, 0);
+
+    // A3 + A5: Default HookRecallWorkBudget (max_loaded_shards=64) stops loading at SQL cap+1
+    // with ZERO disk/resolver verification work and omits the incomplete store fail-closed (never emitting partial conflicts)
+    let a3_res = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("hot.rs")],
+        Some("s_a3"),
+        Some("claude"),
+        false,
+    );
+    assert!(a3_res.banner.is_empty(), "A3/A5 truncated store must omit fail-closed");
+    assert!(a3_res.delivered_shards.is_empty());
+    assert!(a3_res.work_stats.shards_loaded <= 64);
+    assert_eq!(a3_res.work_stats.shards_evaluated, 0);
+    assert_eq!(a3_res.work_stats.anchor_files_read, 0);
+    assert_eq!(a3_res.work_stats.resolver_calls, 0);
+    assert_eq!(a3_res.work_stats.stores_omitted_budget, 1);
+    assert_eq!(
+        a3_res.work_stats.budget_exhausted.as_deref(),
+        Some("max_loaded_shards")
+    );
+
+    // A6: Explicit recall_shards MUST remain unaffected by HookRecallWorkBudget on the exact 100-shard repo
+    let explicit_res = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: HashMap::from([("hot.rs".to_string(), HashSet::from(["hot_fn".to_string()]))]),
+            include_preferences: false,
+            limit: 100,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        explicit_res.len() >= 98,
+        "A6 explicit recall must return full explicit query results ({})",
+        explicit_res.len()
+    );
+
+    // A7: Normal vs tight queued revalidation work budget on single-file recall
+    let s_big = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Big hook invariant remains valid within tight byte limit check".to_string(),
+            anchors_raw: vec![("big_hook.rs".to_string(), Some("big_hook_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let rec_big = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("big_hook.rs")],
+        Some("s_a7"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(rec_big.delivered_shards.len(), 1);
+    assert_eq!(rec_big.delivered_shards[0].id, s_big.shard.id);
+    let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let norm_reval = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &rec_big.delivered_shards,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_a7"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget::default(),
+    );
+    assert_eq!(norm_reval.outcome, jev_memory::QueuedMemoryRevalidation::StillEligible);
+    let tight_reval = jev_memory::revalidate_queued_memory_delivery_with_budget(
+        &storage,
+        &cdb,
+        &repo,
+        &rec_big.delivered_shards,
+        false,
+        jev_core::Platform::Claude,
+        Some("s_a7"),
+        Some(0),
+        &resolver,
+        &jev_memory::QueuedRevalidationBudget {
+            max_single_anchor_file_bytes: 8,
+            ..Default::default()
+        },
+    );
+    assert_eq!(tight_reval.outcome, jev_memory::QueuedMemoryRevalidation::OmitUnavailable);
+    assert_eq!(tight_reval.budget_exceeded, Some("max_single_anchor_file_bytes"));
+
+    // A4: Multi-store aggregate budget prevents N*budget multiplication across 4 child repos
+    let ws = tmp.path().join("multi_store_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    for r_idx in 0..4 {
+        let cr = ws.join(format!("child_{r_idx}"));
+        init_git_repo(&cr);
+        for p_idx in 0..20 {
+            let _ = upsert_memory_shard(
+                &storage,
+                &UpsertRequest {
+                    repo_root: cr.clone(),
+                    kind: ShardKind::OwnerPreference,
+                    statement: format!("Child {r_idx} pref #{p_idx:02}: always enforce aggregate budget"),
+                    anchors_raw: vec![],
+                    evidence: Some("user_explicit".to_string()),
+                    explicit_supersedes: vec![],
+                    scope: Some(ShardScope::Repository),
+                    owner_confirmed: false,
+                    trust_override: None,
+                    skip_durability_gate: false,
+                },
+                None,
+            )
+            .unwrap();
+        }
+    }
+    let a4_res = jev_memory::prepare_hook_session_recall(
+        &storage,
+        &ws,
+        Some("s_a4"),
+        Some("claude"),
+        false,
+    );
+    assert!(
+        a4_res.work_stats.shards_loaded <= 64,
+        "A4 aggregate shards_loaded across 4 stores ({}) must never exceed 64",
+        a4_res.work_stats.shards_loaded
+    );
+    assert!(
+        a4_res.work_stats.stores_omitted_budget >= 1,
+        "A4 excess store hitting aggregate limit must be omitted fail-closed"
+    );
+    assert_eq!(
+        a4_res.work_stats.budget_exhausted.as_deref(),
+        Some("max_loaded_shards")
+    );
+    // Earlier complete stores (< aggregate cap) still emit cleanly within output budgets!
+    assert!(!a4_res.banner.is_empty());
+
+    // Verify resolver / anchor byte / anchor file limits also bound work cleanly when tightened
+    let tight_hook = jev_memory::HookRecallWorkBudget {
+        max_anchor_files_read: 0,
+        ..Default::default()
+    };
+    let res_tight_files = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &repo,
+        &[repo.join("big_hook.rs")],
+        Some("s_a3_files"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_FILE_BANNER_BYTES,
+        &tight_hook,
+    );
+    assert!(res_tight_files.banner.is_empty());
+    assert_eq!(res_tight_files.work_stats.anchor_files_read, 0);
+    assert_eq!(res_tight_files.work_stats.stores_omitted_budget, 1);
+    assert_eq!(
+        res_tight_files.work_stats.budget_exhausted.as_deref(),
+        Some("max_anchor_files_read")
+    );
+}
+
+#[test]
+fn memory_05a_d1_d4_truthful_delivery_receipt_accounting_and_rollback() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_d");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("d.rs"), "pub fn d_one() -> i32 { 1 }\n").unwrap();
+
+    let s1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "D1 receipt batch item one invariant".to_string(),
+            anchors_raw: vec![("d.rs".to_string(), Some("d_one".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s2 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "D1 receipt batch item two dead end".to_string(),
+            anchors_raw: vec![("d.rs".to_string(), Some("d_one".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let rec = jev_memory::prepare_hook_file_recall(
+        &storage,
+        &repo,
+        &[repo.join("d.rs")],
+        Some("s_d"),
+        Some("claude"),
+        false,
+    );
+    assert_eq!(rec.delivered_shards.len(), 2);
+    let refs = rec.delivered_shards.clone();
+    let skey = jev_core::git::resolve_store_context(&repo).store_key;
+    let scope_h = jev_core::DeliveryScope {
+        platform: jev_core::Platform::Claude,
+        store_key: skey.clone(),
+        session_id: "s_d".to_string(),
+    }
+    .scope_hash();
+
+    // Initialize tracked session `claude|s_d` at compact_epoch = 2
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let meter_json = serde_json::to_string(&serde_json::json!({
+            "compact_epoch": 2,
+            "lifecycle_tracked": true
+        }))
+        .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|s_d', 'claude', 's_d', 2, 1, 0.0, ?1, 1.0)",
+                params![meter_json],
+            )
+            .unwrap();
+    }
+
+    // D1: Valid bound 2-shard batch commits 2 affected rows
+    let target_ep2 = jev_memory::bind_delivery_target_before_emission(
+        &storage,
+        &repo,
+        Some("s_d"),
+        Some("claude"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(target_ep2.compact_epoch, 2);
+    let rep_d1 = jev_memory::commit_bound_delivery_receipts_detailed(
+        &storage,
+        &repo,
+        &refs,
+        &target_ep2,
+        "hook_file",
+    );
+    assert!(rep_d1.committed);
+    assert!(!rep_d1.skipped_epoch_mismatch);
+    assert_eq!(rep_d1.attempted, 2);
+    assert_eq!(rep_d1.sql_ok, 2);
+    assert_eq!(rep_d1.rows_affected, 2);
+    assert_eq!(rep_d1.committed_rows, 2);
+
+    // D2: Older-epoch monotonic no-op (attempt commit at epoch=1 when stored rows are epoch=2)
+    // MUST report 0 affected rows for both commit_bound_delivery_receipts* AND mark_shards_delivered!
+    let target_ep1_override = jev_memory::bind_delivery_target_before_emission(
+        &storage,
+        &repo,
+        Some("s_d"),
+        Some("claude"),
+        Some(1),
+    )
+    .unwrap();
+    let rep_d2 = jev_memory::commit_bound_delivery_receipts_detailed(
+        &storage,
+        &repo,
+        &refs,
+        &target_ep1_override,
+        "hook_file",
+    );
+    assert!(rep_d2.committed);
+    assert_eq!(rep_d2.attempted, 2);
+    assert_eq!(rep_d2.sql_ok, 2);
+    assert_eq!(rep_d2.rows_affected, 0, "monotonic no-op affects 0 SQLite rows");
+    assert_eq!(rep_d2.committed_rows, 0);
+    assert_eq!(
+        jev_memory::commit_bound_delivery_receipts(&storage, &repo, &refs, &target_ep1_override, "hook_file"),
+        0
+    );
+    assert_eq!(
+        jev_memory::mark_shards_delivered(&storage, &repo, &refs, Some("s_d"), Some("claude"), "hook_file", Some(1)),
+        0
+    );
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let ep_s1: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_h, &s1.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ep_s1, 2, "newer epoch=2 row must stay preserved");
+    }
+
+    // D4: Epoch-race mismatch between bind and commit -> skipped_epoch_mismatch=true, committed_rows=0
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute("UPDATE anchor_meters SET compact_epoch = 3 WHERE host_session_key = 'claude|s_d'", [])
+            .unwrap();
+    }
+    let rep_d4 = jev_memory::commit_bound_delivery_receipts_detailed(
+        &storage,
+        &repo,
+        &refs,
+        &target_ep2,
+        "hook_file",
+    );
+    assert!(!rep_d4.committed);
+    assert!(rep_d4.skipped_epoch_mismatch);
+    assert_eq!(rep_d4.committed_rows, 0);
+
+    // D3: Failed second SQL statement rolls back ENTIRE transaction -> committed=false, committed_rows=0, 0 rows persisted!
+    let trigger_sql = format!(
+        "CREATE TRIGGER fail_second_shard BEFORE INSERT ON memory_seen_deliveries
+         WHEN NEW.shard_id = '{}'
+         BEGIN
+             SELECT RAISE(ABORT, 'simulated_sql_failure');
+         END;",
+        s2.shard.id.replace('\'', "''")
+    );
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn().execute("DELETE FROM memory_seen_deliveries", []).unwrap();
+        cdb.conn().execute_batch(&trigger_sql).unwrap();
+    }
+    let target_ep3 = jev_memory::bind_delivery_target_before_emission(
+        &storage,
+        &repo,
+        Some("s_d"),
+        Some("claude"),
+        None,
+    )
+    .unwrap();
+    // Order refs so non-failing shard is guaranteed first and failing shard is second
+    let mut ordered_refs = refs.clone();
+    ordered_refs.sort_by_key(|r| r.id == s2.shard.id);
+    assert_eq!(ordered_refs[1].id, s2.shard.id);
+
+    let rep_d3 = jev_memory::commit_bound_delivery_receipts_detailed(
+        &storage,
+        &repo,
+        &ordered_refs,
+        &target_ep3,
+        "hook_file",
+    );
+    assert!(!rep_d3.committed);
+    assert_eq!(rep_d3.attempted, 2);
+    assert_eq!(rep_d3.sql_ok, 1);
+    assert_eq!(rep_d3.committed_rows, 0);
+    assert_eq!(
+        jev_memory::mark_shards_delivered(&storage, &repo, &ordered_refs, Some("s_d"), Some("claude"), "hook_file", Some(3)),
+        0
+    );
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let total_rows: i64 = cdb
+            .conn()
+            .query_row("SELECT COUNT(*) FROM memory_seen_deliveries", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(total_rows, 0, "D3 transaction rollback must leave 0 rows persisted");
+        cdb.conn().execute_batch("DROP TRIGGER fail_second_shard;").unwrap();
+    }
+
+    // After trigger removal, mark_shards_delivered commits cleanly with exact affected row count (2)
+    assert_eq!(
+        jev_memory::mark_shards_delivered(&storage, &repo, &ordered_refs, Some("s_d"), Some("claude"), "hook_file", None),
+        2
+    );
+}
+
+
 
 

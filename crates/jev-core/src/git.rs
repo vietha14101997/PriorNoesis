@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, LazyLock,
+    mpsc, Arc, LazyLock, OnceLock,
 };
 use std::time::{Duration, Instant};
 
@@ -605,6 +605,95 @@ pub fn verify_commit_reference(
     }
 }
 
+pub const MIN_GIT_NO_LAZY_FETCH_VERSION: (u32, u32, u32) = (2, 38, 0);
+
+static CACHED_LOCAL_GIT_VERSION: OnceLock<(u32, u32, u32)> = OnceLock::new();
+
+/// Parse `git --version` output (e.g., `git version 2.53.0` or `git version 2.39.5 (Apple Git-154)`)
+/// into `(major, minor, patch)`. Returns `None` if unrecognized.
+pub fn parse_git_version(raw: &str) -> Option<(u32, u32, u32)> {
+    let ver_tok = raw
+        .split_whitespace()
+        .find(|tok| tok.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let mut parts = ver_tok.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor_raw = parts.next()?;
+    let minor_digits: String = minor_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if minor_digits.is_empty() {
+        return None;
+    }
+    let minor: u32 = minor_digits.parse().ok()?;
+    let patch = match parts.next() {
+        Some(p_raw) => {
+            let p_digits: String = p_raw.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if p_digits.is_empty() {
+                0
+            } else {
+                p_digits.parse().ok()?
+            }
+        }
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+fn detect_local_git_version(timeout_ms: Option<u64>) -> Option<(u32, u32, u32)> {
+    if let Some(&cached) = CACHED_LOCAL_GIT_VERSION.get() {
+        return Some(cached);
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("--version");
+    let eff_timeout = Some(timeout_ms.unwrap_or(250).max(1));
+    let (code, stdout) = run_command_bounded_stdout(&mut cmd, eff_timeout, 256)?;
+    if code != Some(0) {
+        return None;
+    }
+    let parsed = parse_git_version(&String::from_utf8_lossy(&stdout))?;
+    let _ = CACHED_LOCAL_GIT_VERSION.set(parsed);
+    Some(parsed)
+}
+
+/// Inspect local Git repository metadata (without spawning remote operations) to determine whether
+/// partial-clone / promisor settings or conditional includes are present or config cannot be verified.
+/// Returns `None` when `repo_root` is not inside a resolvable Git common dir.
+pub fn repo_has_promisor_or_unverified_config(repo_root: &Path) -> Option<bool> {
+    let common_dir = resolve_git_common_dir(repo_root)?;
+    let pack_dir = common_dir.join("objects").join("pack");
+    if pack_dir.exists() {
+        match fs::read_dir(&pack_dir) {
+            Ok(entries) => {
+                for ent in entries {
+                    match ent {
+                        Ok(e) => {
+                            if e.path()
+                                .extension()
+                                .and_then(|ext| ext.to_str())
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("promisor"))
+                            {
+                                return Some(true);
+                            }
+                        }
+                        Err(_) => return Some(true),
+                    }
+                }
+            }
+            Err(_) => return Some(true),
+        }
+    }
+    let Ok(cfg_raw) = fs::read_to_string(common_dir.join("config")) else {
+        return Some(true);
+    };
+    let lower = cfg_raw.to_ascii_lowercase();
+    if lower.contains("promisor")
+        || lower.contains("partialclone")
+        || lower.contains("[include")
+        || lower.contains("[includeif")
+    {
+        return Some(true);
+    }
+    Some(false)
+}
+
 fn run_command_bounded_stdout(
     cmd: &mut Command,
     timeout_ms: Option<u64>,
@@ -618,23 +707,29 @@ fn run_command_bounded_stdout(
     let cap = max_stdout_bytes.max(1);
     let overflowed = Arc::new(AtomicBool::new(false));
     let overflowed_bg = Arc::clone(&overflowed);
+    let (tx, rx) = mpsc::channel::<std::io::Result<(Vec<u8>, bool)>>();
 
     // Concurrently drain bounded stdout on a worker thread while stderr is /dev/null
     // so neither output pipe can stall the child at the OS pipe buffer boundary.
-    let reader = std::thread::spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+    // Results arrive over a channel so `recv_timeout` prevents hanging if a descendant
+    // retains the inherited stdout write FD after the direct child exits.
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
-        loop {
-            let n = stdout.read(&mut chunk)?;
-            if n == 0 {
-                return Ok((buf, false));
+        let res = loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break Ok((buf, false)),
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > cap {
+                        overflowed_bg.store(true, Ordering::Release);
+                        break Ok((buf, true));
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => break Err(e),
             }
-            if buf.len().saturating_add(n) > cap {
-                overflowed_bg.store(true, Ordering::Release);
-                return Ok((buf, true));
-            }
-            buf.extend_from_slice(&chunk[..n]);
-        }
+        };
+        let _ = tx.send(res);
     });
 
     let start = Instant::now();
@@ -643,7 +738,7 @@ fn run_command_bounded_stdout(
         if overflowed.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = reader.join();
+            drop(rx);
             return None;
         }
         match child.try_wait() {
@@ -653,7 +748,7 @@ fn run_command_bounded_stdout(
                     if start.elapsed() >= limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        drop(reader);
+                        drop(rx);
                         return None;
                     }
                 }
@@ -662,15 +757,26 @@ fn run_command_bounded_stdout(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                drop(reader);
+                drop(rx);
                 return None;
             }
         }
     };
 
-    match reader.join() {
-        Ok(Ok((buf, false))) => Some((status.code(), buf)),
-        _ => None,
+    if let Some(limit) = deadline {
+        let rem = limit.saturating_sub(start.elapsed());
+        if rem.is_zero() {
+            return None;
+        }
+        match rx.recv_timeout(rem) {
+            Ok(Ok((buf, false))) => Some((status.code(), buf)),
+            _ => None,
+        }
+    } else {
+        match rx.recv() {
+            Ok(Ok((buf, false))) => Some((status.code(), buf)),
+            _ => None,
+        }
     }
 }
 
@@ -684,6 +790,7 @@ fn run_git_bounded_stdout(
     cmd.env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["-c", "protocol.allow=never"])
         .arg("-C")
         .arg(repo_root)
         .args(args);
@@ -711,12 +818,13 @@ fn is_shallow_git_repo_bounded(
     }
 }
 
-fn eval_git_ancestry_impl(
+fn eval_git_ancestry_with_version(
     repo_root: &Path,
     commit_sha: &str,
     target_ref: &str,
     timeout_ms: Option<u64>,
     max_stdout_bytes: usize,
+    git_version_override: Option<Option<(u32, u32, u32)>>,
 ) -> AncestryStatus {
     let trimmed = commit_sha.trim();
     let target_trimmed = target_ref.trim();
@@ -726,11 +834,34 @@ fn eval_git_ancestry_impl(
     {
         return AncestryStatus::Unknown;
     }
+    let Some(is_promisor_or_unverified) = repo_has_promisor_or_unverified_config(repo_root) else {
+        return AncestryStatus::Unknown;
+    };
     let start = Instant::now();
+    if is_promisor_or_unverified {
+        let ver_timeout = timeout_ms.map(|ms| ms.saturating_sub(start.elapsed().as_millis() as u64));
+        if matches!(ver_timeout, Some(0)) {
+            return AncestryStatus::Unknown;
+        }
+        let ver = git_version_override.unwrap_or_else(|| detect_local_git_version(ver_timeout));
+        if ver.is_none_or(|v| v < MIN_GIT_NO_LAZY_FETCH_VERSION) {
+            return AncestryStatus::Unknown;
+        }
+    }
+    let merge_timeout = match timeout_ms {
+        Some(ms) => {
+            let rem = ms.saturating_sub(start.elapsed().as_millis() as u64);
+            if rem == 0 {
+                return AncestryStatus::Unknown;
+            }
+            Some(rem)
+        }
+        None => None,
+    };
     let Some((code, _)) = run_git_bounded_stdout(
         repo_root,
         &["merge-base", "--is-ancestor", trimmed, target_trimmed],
-        timeout_ms,
+        merge_timeout,
         max_stdout_bytes,
     ) else {
         return AncestryStatus::Unknown;
@@ -756,6 +887,23 @@ fn eval_git_ancestry_impl(
         }
         _ => AncestryStatus::Unknown,
     }
+}
+
+fn eval_git_ancestry_impl(
+    repo_root: &Path,
+    commit_sha: &str,
+    target_ref: &str,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> AncestryStatus {
+    eval_git_ancestry_with_version(
+        repo_root,
+        commit_sha,
+        target_ref,
+        timeout_ms,
+        max_stdout_bytes,
+        None,
+    )
 }
 
 pub fn check_git_ancestry(repo_root: &Path, commit_sha: &str, target_ref: &str) -> AncestryStatus {
@@ -1412,5 +1560,191 @@ mod tests {
             AncestryStatus::Unknown
         );
         assert!(!marker.exists(), "promisor lazy fetch must never be triggered");
+    }
+
+    #[test]
+    fn memory_05a_b1_b6_git_descendant_stdout_deadline_and_version_gated_local_observation() {
+        // B1-B3: Normal ancestor, non-ancestor, missing SHA, non-git dir, and shallow repo
+        let tmp = TempDir::new().unwrap();
+        let non_git = tmp.path().join("non_git");
+        fs::create_dir_all(&non_git).unwrap();
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&non_git),
+            None
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&non_git, "abcdef1", "HEAD", 250, 64),
+            AncestryStatus::Unknown
+        );
+
+        let repo = tmp.path().join("repo_b");
+        fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["config", "user.email", "t@e.com"]);
+        run_git(&repo, &["config", "user.name", "T"]);
+        fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-m", "c1"]);
+        let c1 = String::from_utf8_lossy(&run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&repo, &["checkout", "-b", "side"]);
+        fs::write(repo.join("f.txt"), "side\n").unwrap();
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-m", "c_side"]);
+        let c_side = String::from_utf8_lossy(&run_git(&repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&repo, &["checkout", "main"]);
+        fs::write(repo.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo, &["add", "f.txt"]);
+        run_git(&repo, &["commit", "-m", "c2"]);
+
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&repo),
+            Some(false)
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&repo, &c1, "HEAD", 500, 64),
+            AncestryStatus::Ancestor
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&repo, &c_side, "HEAD", 500, 64),
+            AncestryStatus::NonAncestor
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&repo, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "HEAD", 500, 64),
+            AncestryStatus::Unknown
+        );
+
+        // B4: Oversized stdout and stderr stay bounded
+        let mut cmd_err = Command::new("/bin/sh");
+        cmd_err.args(["-c", "head -c 131072 /dev/zero | tr '\\0' 'x' >&2; printf 'ok\\n'"]);
+        assert_eq!(
+            run_command_bounded_stdout(&mut cmd_err, Some(1000), 64),
+            Some((Some(0), b"ok\n".to_vec()))
+        );
+        let mut cmd_out = Command::new("/bin/sh");
+        cmd_out.args(["-c", "head -c 131072 /dev/zero | tr '\\0' 'y'"]);
+        assert_eq!(
+            run_command_bounded_stdout(&mut cmd_out, Some(1000), 64),
+            None
+        );
+
+        // B5: Direct child exits immediately while descendant keeps stdout pipe open past deadline
+        let t0 = Instant::now();
+        let mut desc_cmd = Command::new("/bin/sh");
+        desc_cmd.args(["-c", "sleep 2 & printf 'early\\n'; exit 0"]);
+        let desc_res = run_command_bounded_stdout(&mut desc_cmd, Some(100), 4096);
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            desc_res, None,
+            "descendant holding stdout past deadline must return None without hanging"
+        );
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "descendant-held stdout timeout exceeded bound: {:?}",
+            elapsed
+        );
+
+        // B6: Git version parser + partial clone / promisor local-only & unsupported-version fail-closed guard
+        assert_eq!(parse_git_version("git version 2.37.9"), Some((2, 37, 9)));
+        assert_eq!(parse_git_version("git version 2.38.0"), Some((2, 38, 0)));
+        assert_eq!(parse_git_version("git version 2.38"), Some((2, 38, 0)));
+        assert_eq!(
+            parse_git_version("git version 2.39.5 (Apple Git-154)"),
+            Some((2, 39, 5))
+        );
+        assert_eq!(parse_git_version("git version 2.53.0"), Some((2, 53, 0)));
+        assert_eq!(parse_git_version("unknown"), None);
+
+        let up = tmp.path().join("up_b6");
+        fs::create_dir_all(&up).unwrap();
+        run_git(&up, &["init", "-b", "main"]);
+        run_git(&up, &["config", "user.email", "t@e.com"]);
+        run_git(&up, &["config", "user.name", "T"]);
+        run_git(&up, &["config", "uploadpack.allowfilter", "true"]);
+        fs::write(up.join("p.txt"), "1\n").unwrap();
+        run_git(&up, &["add", "p.txt"]);
+        run_git(&up, &["commit", "-m", "p1"]);
+        let pc1 = String::from_utf8_lossy(&run_git(&up, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&up, &["checkout", "-b", "unfetched"]);
+        fs::write(up.join("p.txt"), "u\n").unwrap();
+        run_git(&up, &["add", "p.txt"]);
+        run_git(&up, &["commit", "-m", "pu"]);
+        let pc_unfetched = String::from_utf8_lossy(&run_git(&up, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&up, &["checkout", "main"]);
+
+        let partial = tmp.path().join("partial_b6");
+        let file_url = format!("file://{}", fs::canonicalize(&up).unwrap().display());
+        let cl = Command::new("git")
+            .args([
+                "clone",
+                "--filter=blob:none",
+                "--single-branch",
+                "--branch",
+                "main",
+                &file_url,
+                &partial.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(cl.status.success(), "{:?}", cl);
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&partial),
+            Some(true),
+            "partial clone must be detected as promisor repo"
+        );
+
+        let fetch_marker = tmp.path().join("b6_fetch_marker");
+        let hook_sh = tmp.path().join("b6_fake_uploadpack.sh");
+        fs::write(
+            &hook_sh,
+            format!("#!/bin/sh\ntouch {}\nexit 99\n", fetch_marker.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_sh).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_sh, perms).unwrap();
+        }
+        run_git(
+            &partial,
+            &["config", "remote.origin.uploadpack", &hook_sh.to_string_lossy()],
+        );
+
+        // Simulated older Git (< 2.38.0) or Unknown version MUST fail closed before spawning git
+        assert_eq!(
+            eval_git_ancestry_with_version(
+                &partial,
+                &pc1,
+                "HEAD",
+                Some(500),
+                64,
+                Some(Some((2, 37, 0))),
+            ),
+            AncestryStatus::Unknown
+        );
+        assert_eq!(
+            eval_git_ancestry_with_version(&partial, &pc1, "HEAD", Some(500), 64, Some(None)),
+            AncestryStatus::Unknown
+        );
+
+        // Real supported local Git (>= 2.38.0) resolves present local commit & returns Unknown for missing without fetching
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &pc1, "HEAD", 500, 64),
+            AncestryStatus::Ancestor
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &pc_unfetched, "HEAD", 500, 64),
+            AncestryStatus::Unknown
+        );
+        assert!(!fetch_marker.exists(), "B6 must never trigger any remote/promisor fetch");
     }
 }

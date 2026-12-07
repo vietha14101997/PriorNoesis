@@ -338,11 +338,16 @@ fn peek_agy_pending(
                 if item.text.trim().is_empty() {
                     continue;
                 }
+                let is_memory_recall = !item.delivered_shards.is_empty()
+                    || matches!(
+                        item.action.as_str(),
+                        "hook_file_recall" | "hook_session_recall"
+                    );
                 let boundary_matches = if !b_dig.is_empty() {
                     b_dig == boundary_digest
                 } else {
-                    // Legacy pre-v3 queue rows: fail closed for Anchor items, scope Memory by repo.
-                    item.skill != "anchor" && item.repo == current_repo
+                    // Fail closed for Anchor AND queued Memory recall items when boundary_digest is absent.
+                    item.skill != "anchor" && !is_memory_recall && item.repo == current_repo
                 };
                 if boundary_matches {
                     out.push((
@@ -749,6 +754,7 @@ pub fn prepare_hook_response_with_platform(
             if host == HookHost::Antigravity
                 && matches!(event_name.as_str(), "PreInvocation" | "SessionStart")
             {
+                let canonical_live_root = std::fs::canonicalize(&root).ok();
                 for (pref, mut item) in
                     peek_agy_pending(&cache_db, ident.platform, sid, bnd, &current_repo_str)
                 {
@@ -769,17 +775,26 @@ pub fn prepare_hook_response_with_platform(
                         discarded_pending_refs.push(pref);
                         continue;
                     }
-                    let item_repo = if item.repo.is_empty() {
-                        root.clone()
-                    } else {
-                        PathBuf::from(&item.repo)
+                    let Some(ref canon_root) = canonical_live_root else {
+                        // Live workspace boundary unavailable -> conservative omit, preserve queue item.
+                        continue;
                     };
+                    if !item.repo.is_empty() {
+                        let Ok(canon_item_repo) = std::fs::canonicalize(&item.repo) else {
+                            discarded_pending_refs.push(pref);
+                            continue;
+                        };
+                        if !canon_item_repo.starts_with(canon_root) {
+                            discarded_pending_refs.push(pref);
+                            continue;
+                        }
+                    }
                     let include_prefs = item.action == "hook_session_recall"
                         || item.channel == "hook_session";
                     match revalidate_queued_memory_delivery(
                         storage,
                         &cache_db,
-                        &item_repo,
+                        &root,
                         &item.delivered_shards,
                         include_prefs,
                         ident.platform,
@@ -788,6 +803,7 @@ pub fn prepare_hook_response_with_platform(
                         resolver,
                     ) {
                         QueuedMemoryRevalidation::StillEligible => {
+                            item.repo = current_repo_str.clone();
                             item.compact_epoch = memory_delivery_epoch;
                             popped_pending_refs.push(pref);
                             emit_items.push(item);
@@ -2221,6 +2237,466 @@ mod memory_04c_tests {
         let mut out4 = Vec::new();
         dispatch_hook_to_writer_with_platform(&pre4, &storage, &resolver, Some("antigravity"), &mut out4);
         assert_eq!(String::from_utf8(out4).unwrap().trim(), "{}");
+    }
+
+    #[test]
+    fn memory_05a_c1_c6_queued_disclosure_boundaries_and_outbound_policy_distinction() {
+        use jev_core::policy::evaluate_outbound_policy_with_policy_file;
+        use jev_memory::{
+            prepare_hook_file_recall, recall_shards_with_resolver, RecallQuery,
+        };
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_dir = tmp.path().join("cache");
+        let config_dir = tmp.path().join("config");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let repo_a = tmp.path().join("repo_a");
+        let repo_b = tmp.path().join("repo_b");
+        init_git(&repo_a);
+        init_git(&repo_b);
+        let resolver = LegacyV1Resolver::new();
+        let paths = StoragePaths {
+            config_dir: config_dir.clone(),
+            data_dir: data_dir.clone(),
+            cache_dir: cache_dir.clone(),
+            backups_dir: tmp.path().join("backups"),
+            migrations_dir: tmp.path().join("migrations"),
+            graphs_dir: cache_dir.join("graphs"),
+            state_db_file: data_dir.join("state.sqlite"),
+            cache_db_file: cache_dir.join("cache.sqlite"),
+        };
+        let storage = StorageManager::from_paths(paths.clone());
+
+        let shard_a = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo_a.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Repo-A critical_fn must keep deterministic lock ordering".to_string(),
+                anchors_raw: vec![("lib.rs".to_string(), Some("critical_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+        let _shard_b = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo_b.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Repo-B critical_fn is completely separate domain secret".to_string(),
+                anchors_raw: vec![("lib.rs".to_string(), Some("critical_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+
+        let repo_a_s = repo_a.to_string_lossy().into_owned();
+        let repo_b_s = repo_b.to_string_lossy().into_owned();
+
+        // Seed tracked Antigravity session `agy_c_1`
+        {
+            let init_meter = jev_anchor::meter::AdaptiveMeterState {
+                lifecycle_tracked: true,
+                ..Default::default()
+            };
+            let init_json = serde_json::to_string(&init_meter).unwrap();
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            cdb.conn()
+                .execute(
+                    "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                     VALUES ('antigravity|agy_c_1', 'antigravity', 'agy_c_1', 0, 1, 0.0, ?1, 1.0)",
+                    params![init_json],
+                )
+                .unwrap();
+        }
+
+        // Compute live boundary digest for repo_a via PostToolUse queuing
+        let post_a = json!({
+            "hook_event_name": "PostToolUse",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "tool_name": "read_file",
+            "tool_input": {"path": repo_a.join("lib.rs").to_string_lossy()},
+            "tool_response": {"ok": true}
+        })
+        .to_string();
+        let mut sink_post = Vec::new();
+        dispatch_hook_to_writer_with_platform(&post_a, &storage, &resolver, Some("antigravity"), &mut sink_post);
+        assert_eq!(String::from_utf8(sink_post).unwrap().trim(), "{}");
+
+        // C5: Prepared emission WITHOUT commit_emitted (simulating failed stdout write / broken pipe)
+        // must write 0 receipts and keep the pending queue item intact!
+        let pre_fail = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "prompt": "c5_broken_pipe"
+        })
+        .to_string();
+        let mut bad_writer = FailingWriter;
+        assert!(matches!(
+            dispatch_hook_to_writer_with_platform(
+                &pre_fail,
+                &storage,
+                &resolver,
+                Some("antigravity"),
+                &mut bad_writer
+            ),
+            HookEmitOutcome::WriteFailed(_)
+        ));
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let cnt_rec: i64 = cdb
+                .conn()
+                .query_row("SELECT COUNT(*) FROM memory_seen_deliveries", [], |r| r.get(0))
+                .unwrap();
+            let cnt_q: i64 = cdb
+                .conn()
+                .query_row("SELECT COUNT(*) FROM hook_pending_queue", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt_rec, 0, "C5 failed stdout write must persist 0 receipts");
+            assert!(cnt_q >= 1, "C5 failed stdout write must preserve queued item");
+        }
+
+        // Capture live boundary_digest from queued row, then clear & re-test boundaries cleanly
+        let live_bnd: String = {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            cdb.conn()
+                .query_row(
+                    "SELECT boundary_digest FROM hook_pending_queue WHERE host_session_key = 'antigravity|agy_c_1' LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!live_bnd.is_empty());
+
+        // C1: Subsequent PreInvocation on matching repo_a/session/boundary emits queued Memory & commits 1 receipt
+        let pre_ok = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "prompt": "c1_emit_ok"
+        })
+        .to_string();
+        let mut out_ok = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre_ok, &storage, &resolver, Some("antigravity"), &mut out_ok),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        let payload_c1 = String::from_utf8(out_ok).unwrap();
+        assert!(payload_c1.contains("Repo-A critical_fn"), "C1 must emit matching queued Memory");
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let cnt_rec: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE shard_id = ?1",
+                    params![&shard_a.shard.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_rec, 1);
+            cdb.conn()
+                .execute("DELETE FROM memory_seen_deliveries", [])
+                .unwrap();
+        }
+
+        // Prepare fresh Anchor + valid Memory + legacy empty-boundary Memory + foreign-repo Memory queue rows (C2, C3, C4)
+        let rec_a = prepare_hook_file_recall(
+            &storage,
+            &repo_a,
+            &[repo_a.join("lib.rs")],
+            Some("agy_c_1"),
+            Some("antigravity"),
+            false,
+        );
+        let rec_b = prepare_hook_file_recall(
+            &storage,
+            &repo_b,
+            &[repo_b.join("lib.rs")],
+            Some("agy_c_1"),
+            Some("antigravity"),
+            false,
+        );
+        assert_eq!(rec_a.delivered_shards.len(), 1);
+        assert_eq!(rec_b.delivered_shards.len(), 1);
+
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            cdb.conn().execute("DELETE FROM hook_pending_queue", []).unwrap();
+            let now = now_unix_secs();
+
+            // Helper to insert queue rows directly
+            let ins = |item: PendingHookItem, bnd: &str, nonce: &str| {
+                let raw = serde_json::to_string(&item).unwrap();
+                let th = framed_blake3_hex(&[(b"T", item.text.as_bytes())]);
+                cdb.conn()
+                    .execute(
+                        "INSERT INTO hook_pending_queue
+                         (host_session_key, item_json, created_at, expires_at, boundary_digest, text_hash, item_nonce)
+                         VALUES ('antigravity|agy_c_1', ?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![raw, now, now + 3600.0, bnd, th, nonce],
+                    )
+                    .unwrap();
+            };
+
+            // (i) Unrelated valid Anchor nudge item (C4 continuity)
+            ins(
+                PendingHookItem {
+                    text: "[Anchor Preserved] C4 Anchor checkpoint reminder".to_string(),
+                    action: "hook_anchor_nudge".to_string(),
+                    skill: "anchor".to_string(),
+                    repo: repo_a_s.clone(),
+                    platform: "antigravity".to_string(),
+                    session_id: Some("agy_c_1".to_string()),
+                    compact_epoch: Some(0),
+                    delivered_shards: Vec::new(),
+                    channel: "hook_nudge".to_string(),
+                    meta_extra: json!({}),
+                },
+                &live_bnd,
+                "nonce_anchor_c4",
+            );
+
+            // (ii) Legacy Memory item with EMPTY boundary_digest (C3 MUST fail closed even with repo_a!)
+            ins(
+                PendingHookItem {
+                    text: "[LEAK_EMPTY_BOUNDARY] Legacy empty boundary must never emit".to_string(),
+                    action: "hook_file_recall".to_string(),
+                    skill: "memory".to_string(),
+                    repo: repo_a_s.clone(),
+                    platform: "antigravity".to_string(),
+                    session_id: Some("agy_c_1".to_string()),
+                    compact_epoch: Some(0),
+                    delivered_shards: rec_a.delivered_shards.clone(),
+                    channel: "hook_file".to_string(),
+                    meta_extra: json!({}),
+                },
+                "",
+                "nonce_empty_bnd_c3",
+            );
+
+            // (iii) Tampered foreign-repo Memory item with live_bnd but foreign item.repo=repo_b (C2 MUST block!)
+            ins(
+                PendingHookItem {
+                    text: "[LEAK_FOREIGN_REPO] Foreign repo_b item must never emit".to_string(),
+                    action: "hook_file_recall".to_string(),
+                    skill: "memory".to_string(),
+                    repo: repo_b_s.clone(),
+                    platform: "antigravity".to_string(),
+                    session_id: Some("agy_c_1".to_string()),
+                    compact_epoch: Some(0),
+                    delivered_shards: rec_b.delivered_shards.clone(),
+                    channel: "hook_file".to_string(),
+                    meta_extra: json!({}),
+                },
+                &live_bnd,
+                "nonce_foreign_repo_c2",
+            );
+
+            // (iv) Valid Memory item for live repo_a with matching live_bnd (C4 continuity)
+            ins(
+                PendingHookItem {
+                    text: rec_a.banner.clone(),
+                    action: "hook_file_recall".to_string(),
+                    skill: "memory".to_string(),
+                    repo: repo_a_s.clone(),
+                    platform: "antigravity".to_string(),
+                    session_id: Some("agy_c_1".to_string()),
+                    compact_epoch: Some(0),
+                    delivered_shards: rec_a.delivered_shards.clone(),
+                    channel: "hook_file".to_string(),
+                    meta_extra: json!({}),
+                },
+                &live_bnd,
+                "nonce_valid_mem_c4",
+            );
+        }
+
+        // Dispatch on live repo_a -> Anchor (C4) + valid repo_a Memory emit; legacy empty-boundary (C3) & foreign-repo (C2) blocked!
+        let pre_c2_c4 = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "prompt": "c2_c3_c4_check"
+        })
+        .to_string();
+        let mut out_c2_c4 = Vec::new();
+        assert_eq!(
+            dispatch_hook_to_writer_with_platform(&pre_c2_c4, &storage, &resolver, Some("antigravity"), &mut out_c2_c4),
+            HookEmitOutcome::EmittedAndCommitted
+        );
+        let txt_c2_c4 = String::from_utf8(out_c2_c4).unwrap();
+        assert!(txt_c2_c4.contains("C4 Anchor checkpoint reminder"));
+        assert!(txt_c2_c4.contains("Repo-A critical_fn"));
+        assert!(!txt_c2_c4.contains("LEAK_EMPTY_BOUNDARY"));
+        assert!(!txt_c2_c4.contains("LEAK_FOREIGN_REPO"));
+        assert!(!txt_c2_c4.contains("Repo-B critical_fn"));
+
+        // Verify 0 receipts created for repo_b foreign shard, and foreign item discarded cleanly from queue
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let cnt_b: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE shard_id = ?1",
+                    params![&rec_b.delivered_shards[0].id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt_b, 0, "C2 foreign repo shard must create 0 receipts");
+            let rem_foreign: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM hook_pending_queue WHERE item_nonce = 'nonce_foreign_repo_c2'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(rem_foreign, 0, "foreign-repo queue row must be cleanly discarded");
+        }
+
+        // C2 branch change boundary: switch branch on repo_a, insert matching repo_a item under old_bnd, dispatch -> must NOT emit!
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            cdb.conn().execute("DELETE FROM memory_seen_deliveries", []).unwrap();
+            let now = now_unix_secs();
+            let item = PendingHookItem {
+                text: "[BRANCH_MISMATCH_LEAK] Old branch item".to_string(),
+                action: "hook_file_recall".to_string(),
+                skill: "memory".to_string(),
+                repo: repo_a_s.clone(),
+                platform: "antigravity".to_string(),
+                session_id: Some("agy_c_1".to_string()),
+                compact_epoch: Some(0),
+                delivered_shards: rec_a.delivered_shards.clone(),
+                channel: "hook_file".to_string(),
+                meta_extra: json!({}),
+            };
+            let raw = serde_json::to_string(&item).unwrap();
+            let th = framed_blake3_hex(&[(b"T", item.text.as_bytes())]);
+            cdb.conn()
+                .execute(
+                    "INSERT INTO hook_pending_queue
+                     (host_session_key, item_json, created_at, expires_at, boundary_digest, text_hash, item_nonce)
+                     VALUES ('antigravity|agy_c_1', ?1, ?2, ?3, ?4, ?5, 'nonce_old_branch')",
+                    params![raw, now, now + 3600.0, &live_bnd, th],
+                )
+                .unwrap();
+        }
+        assert!(Command::new("git").args(["checkout", "-q", "-b", "feat/boundary-switch"]).current_dir(&repo_a).status().unwrap().success());
+        let pre_br = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "prompt": "c2_branch_changed"
+        })
+        .to_string();
+        let mut out_br = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre_br, &storage, &resolver, Some("antigravity"), &mut out_br);
+        let txt_br = String::from_utf8(out_br).unwrap();
+        assert!(!txt_br.contains("BRANCH_MISMATCH_LEAK"));
+
+        // C3 unavailable state.sqlite -> omits conservatively (0 emission, 0 receipts)
+        std::fs::remove_file(&paths.state_db_file).unwrap();
+        let pre_unavail = json!({
+            "hook_event_name": "PreInvocation",
+            "conversationId": "agy_c_1",
+            "cwd": repo_a_s,
+            "prompt": "c3_state_absent"
+        })
+        .to_string();
+        let mut out_unavail = Vec::new();
+        dispatch_hook_to_writer_with_platform(&pre_unavail, &storage, &resolver, Some("antigravity"), &mut out_unavail);
+        assert_eq!(String::from_utf8(out_unavail).unwrap().trim(), "{}");
+
+        // C6: Outbound semantic provider policy (`network_ceiling=offline` / `.jevpolicy.json` `network=offline`)
+        // blocks external outbound provider calls (`PolicyBlocked=14`), distinct from local `$0` hook delivery & recall_shards.
+        let policy_path = config_dir.join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"version":1,"default_unconfigured_repo":"offline","network_ceiling":"offline","allow_repo_exceptions":false}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            repo_a.join(".jevpolicy.json"),
+            r#"{"version":1,"network":"offline"}"#,
+        )
+        .unwrap();
+        let out_pol = evaluate_outbound_policy_with_policy_file(
+            &policy_path,
+            Some(std::slice::from_ref(&repo_a)),
+            None,
+            true,
+            false,
+        );
+        assert!(out_pol.is_err(), "C6 outbound provider call must be PolicyBlocked offline");
+        assert_eq!(out_pol.unwrap_err().exit_code(), jev_core::ExitCode::PolicyBlocked);
+        // Meanwhile local hook recall on a valid repo still works offline!
+        let shard_a_rec = upsert_memory_shard_with_resolver(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo_a.clone(),
+                kind: ShardKind::HiddenInvariant,
+                statement: "Local $0 recall remains operational when outbound policy is offline".to_string(),
+                anchors_raw: vec![("lib.rs".to_string(), Some("critical_fn".to_string()))],
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: vec![],
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+            &resolver,
+        )
+        .unwrap();
+        let local_hook = prepare_hook_file_recall(
+            &storage,
+            &repo_a,
+            &[repo_a.join("lib.rs")],
+            Some("agy_c6"),
+            Some("claude"),
+            false,
+        );
+        assert!(
+            local_hook.delivered_shards.iter().any(|d| d.id == shard_a_rec.shard.id),
+            "C6 local hook delivery must remain unaffected by outbound offline provider policy"
+        );
+        let explicit_rec = recall_shards_with_resolver(
+            &storage,
+            &RecallQuery {
+                repo_root: repo_a.clone(),
+                primary_files: std::collections::HashMap::from([(
+                    "lib.rs".to_string(),
+                    std::collections::HashSet::from(["critical_fn".to_string()]),
+                )]),
+                limit: 10,
+                ..Default::default()
+            },
+            &resolver,
+        )
+        .unwrap();
+        assert_eq!(explicit_rec.len(), 1);
     }
 }
 

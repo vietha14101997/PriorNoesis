@@ -1,4 +1,4 @@
-use crate::store::{load_recall_candidate_shards, load_shards_by_ids};
+use crate::store::{load_recall_candidate_shards, load_shards_by_ids, BoundedReadOnlyMemoryBudgets};
 use crate::write_gate::{has_polarity_conflict, jaccard, normalize_anchor_file};
 use crate::{
     MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
@@ -6,8 +6,8 @@ use crate::{
     MAX_HOOK_SESSION_BANNER_BYTES, MAX_HOOK_SESSION_CANDIDATES, MAX_SESSION_PREF_SHARDS,
 };
 use jev_core::git::{
-    check_git_ancestry, discover_child_git_repos, resolve_store_context, AncestryStatus,
-    StoreContext,
+    check_git_ancestry, check_git_ancestry_bounded, discover_child_git_repos, resolve_store_context,
+    AncestryStatus, StoreContext,
 };
 use jev_core::session::resolve_session_identity;
 use jev_core::{
@@ -22,7 +22,7 @@ use jev_symbol::{
 };
 use rusqlite::{params, params_from_iter, Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -369,15 +369,58 @@ pub fn resolve_delivery_scope_identity(
     ident.session_id.map(|sid| (ident.platform, sid))
 }
 
+/// Aggregate pre-ranking work budget for automatic hook recall (`MEMORY-05A`).
+/// Distinct from `MAX_HOOK_*_CANDIDATES` (post-verification ranking pool limit) and
+/// `MAX_HOOK_*_BANNER_BYTES` (rendered output cap). Enforced fail-closed per incomplete store
+/// across SQL candidate loading, anchor verification, resolver calls, and Git ancestry checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookRecallWorkBudget {
+    pub max_stores: usize,
+    pub max_candidate_files: usize,
+    pub max_loaded_shards: usize,
+    pub max_verified_shards: usize,
+    pub max_anchor_files_read: usize,
+    pub max_single_anchor_file_bytes: usize,
+    pub max_aggregate_anchor_bytes: usize,
+    pub max_git_ancestry_checks: usize,
+    pub max_resolver_calls: usize,
+    pub sqlite_query_work_timeout_ms: u64,
+    pub git_subprocess_timeout_ms: u64,
+    pub max_git_stdout_bytes: usize,
+}
+
+impl Default for HookRecallWorkBudget {
+    fn default() -> Self {
+        Self {
+            max_stores: 5,
+            max_candidate_files: 32,
+            max_loaded_shards: 64,
+            max_verified_shards: 64,
+            max_anchor_files_read: 24,
+            max_single_anchor_file_bytes: 1_048_576,
+            max_aggregate_anchor_bytes: 4_194_304,
+            max_git_ancestry_checks: 16,
+            max_resolver_calls: 64,
+            sqlite_query_work_timeout_ms: 250,
+            git_subprocess_timeout_ms: 250,
+            max_git_stdout_bytes: 4_096,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookRecallWorkStats {
     pub state_db_opened_ro: bool,
     pub child_repo_scans: usize,
     pub store_probes: usize,
+    pub shards_loaded: usize,
     pub shards_evaluated: usize,
     pub anchor_files_read: usize,
+    pub aggregate_anchor_bytes: usize,
     pub git_ancestry_checks: usize,
     pub resolver_calls: usize,
+    pub stores_omitted_budget: usize,
+    pub budget_exhausted: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -657,11 +700,15 @@ pub fn recall_shards_with_resolver(
 
 #[derive(Debug, Clone, Default)]
 struct VerificationBudgetLimits {
+    max_verified_shards: Option<usize>,
     max_anchor_files_read: Option<usize>,
     max_single_anchor_file_bytes: Option<usize>,
+    fail_closed_on_single_file_oversize: bool,
     max_aggregate_anchor_bytes: Option<usize>,
     max_git_ancestry_checks: Option<usize>,
     max_resolver_calls: Option<usize>,
+    git_subprocess_timeout_ms: Option<u64>,
+    max_git_stdout_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -703,7 +750,17 @@ fn check_git_ancestry_budgeted(
         return Err("max_git_ancestry_checks");
     }
     counters.git_ancestry_checks += 1;
-    let st = check_git_ancestry(repo_root, ancestor_rev, descendant_rev);
+    let st = if let Some(timeout_ms) = limits.git_subprocess_timeout_ms {
+        check_git_ancestry_bounded(
+            repo_root,
+            ancestor_rev,
+            descendant_rev,
+            timeout_ms.max(10),
+            limits.max_git_stdout_bytes.unwrap_or(4_096).max(16),
+        )
+    } else {
+        check_git_ancestry(repo_root, ancestor_rev, descendant_rev)
+    };
     ancestry_cache.insert(key, st);
     Ok(st)
 }
@@ -733,7 +790,7 @@ fn load_anchor_bytes_bounded<'a>(
         let read_res = match read_contained_anchor_bytes_with_cap(canonical_root, rel_f, single_cap) {
             Ok(v) => v,
             Err(()) => {
-                if limits.max_single_anchor_file_bytes.is_some() {
+                if limits.fail_closed_on_single_file_oversize {
                     return Err("max_single_anchor_file_bytes");
                 }
                 ContainedAnchorRead::Unavailable {
@@ -775,7 +832,7 @@ fn load_anchor_bytes_bounded<'a>(
                 let read_res = match read_contained_anchor_bytes_with_cap(croot, rel_f, single_cap) {
                     Ok(v) => v,
                     Err(()) => {
-                        if limits.max_single_anchor_file_bytes.is_some() {
+                        if limits.fail_closed_on_single_file_oversize {
                             return Err("max_single_anchor_file_bytes");
                         }
                         ContainedAnchorRead::Unavailable {
@@ -1028,6 +1085,12 @@ fn evaluate_loaded_shards_with_budget(
             continue;
         }
 
+        if limits
+            .max_verified_shards
+            .is_some_and(|max_s| counters.shards_evaluated >= max_s)
+        {
+            return Err(RecallEvalError::BudgetExceeded("max_verified_shards"));
+        }
         counters.shards_evaluated += 1;
         let (anchor_state, anchor_tag) = verify_shard_against_disk_bounded(
             &s,
@@ -1460,40 +1523,55 @@ pub fn bind_delivery_target_before_emission(
     })
 }
 
-/// Persist delivery receipts post-flush against a previously bound emission target (`MEMORY-04B-R1`).
+/// Detailed receipt persistence outcome (`MEMORY-05A` truthful affected-row accounting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveryReceiptCommitReport {
+    pub attempted: usize,
+    pub sql_ok: usize,
+    pub rows_affected: usize,
+    pub committed_rows: usize,
+    pub committed: bool,
+    pub skipped_epoch_mismatch: bool,
+}
+
+/// Persist delivery receipts post-flush against a previously bound emission target (`MEMORY-04B-R1`, `MEMORY-05A`).
 /// When `!target.explicit_epoch_override`, verifies inside one `IMMEDIATE` transaction that the live
 /// tracked `compact_epoch` still equals `target.compact_epoch`; if compaction advanced or tracking disappeared
 /// between preparation/emission and commit, skips writing receipts so earlier output never suppresses epoch `N+1`.
-pub fn commit_bound_delivery_receipts(
+/// Reports actual SQLite affected rows (`Ok(changed)`) committed; older-epoch monotonic no-ops return `0`
+/// and any SQL error aborts and rolls back the transaction with `committed = false, committed_rows = 0`.
+pub fn commit_bound_delivery_receipts_detailed(
     storage: &StorageManager,
     repo_root: &Path,
     shards: &[DeliveredShardRef],
     target: &BoundDeliveryTarget,
     channel: &str,
-) -> usize {
+) -> DeliveryReceiptCommitReport {
+    let mut report = DeliveryReceiptCommitReport::default();
     let sid = target.session_id.trim();
     if shards.is_empty() || target.compact_epoch < 0 || sid.is_empty() || sid == "default" {
-        return 0;
+        return report;
     }
     let Ok(mut cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
-        return 0;
+        return report;
     };
     let Ok(tx) = cache_db
         .conn_mut()
         .transaction_with_behavior(TransactionBehavior::Immediate)
     else {
-        return 0;
+        return report;
     };
     if !target.explicit_epoch_override
         && read_compact_epoch_conn(&tx, target.platform, Some(sid)) != Some(target.compact_epoch)
     {
-        return 0;
+        report.skipped_epoch_mismatch = true;
+        return report;
     }
 
     let default_store_key = resolve_store_context(repo_root).store_key;
     let now = now_unix_secs();
-    let mut marked = 0usize;
     for s in shards {
+        report.attempted += 1;
         let skey = if s.store_key.is_empty() {
             &default_store_key
         } else {
@@ -1505,29 +1583,46 @@ pub fn commit_bound_delivery_receipts(
             session_id: sid.to_string(),
         }
         .scope_hash();
-        if tx
-            .execute(
-                "INSERT INTO memory_seen_deliveries
-                 (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(delivery_scope_hash, shard_id) DO UPDATE SET
-                   compact_epoch = excluded.compact_epoch,
-                   state_sig = excluded.state_sig,
-                   channel = excluded.channel,
-                   delivered_at = excluded.delivered_at
-                 WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
-                params![scope_hash, &s.id, target.compact_epoch, &s.state_sig, channel, now],
-            )
-            .is_ok()
-        {
-            marked += 1;
+        match tx.execute(
+            "INSERT INTO memory_seen_deliveries
+             (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(delivery_scope_hash, shard_id) DO UPDATE SET
+               compact_epoch = excluded.compact_epoch,
+               state_sig = excluded.state_sig,
+               channel = excluded.channel,
+               delivered_at = excluded.delivered_at
+             WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
+            params![scope_hash, &s.id, target.compact_epoch, &s.state_sig, channel, now],
+        ) {
+            Ok(changed) => {
+                report.sql_ok += 1;
+                report.rows_affected += changed;
+            }
+            Err(_) => {
+                // Dropping `tx` without commit rolls back the transaction.
+                return report;
+            }
         }
     }
     if tx.commit().is_ok() {
-        marked
-    } else {
-        0
+        report.committed = true;
+        report.committed_rows = report.rows_affected;
     }
+    report
+}
+
+/// Persist delivery receipts post-flush against a previously bound emission target (`MEMORY-04B-R1`),
+/// returning the exact committed affected row count (`MEMORY-05A`).
+pub fn commit_bound_delivery_receipts(
+    storage: &StorageManager,
+    repo_root: &Path,
+    shards: &[DeliveredShardRef],
+    target: &BoundDeliveryTarget,
+    channel: &str,
+) -> usize {
+    commit_bound_delivery_receipts_detailed(storage, repo_root, shards, target, channel)
+        .committed_rows
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2022,11 +2117,15 @@ pub fn revalidate_queued_memory_delivery_with_budget(
     }
 
     let limits = VerificationBudgetLimits {
+        max_verified_shards: Some(budget.max_verified_shards),
         max_anchor_files_read: Some(budget.max_anchor_files_read),
         max_single_anchor_file_bytes: Some(budget.max_single_anchor_file_bytes),
+        fail_closed_on_single_file_oversize: true,
         max_aggregate_anchor_bytes: Some(budget.max_aggregate_anchor_bytes),
         max_git_ancestry_checks: Some(budget.max_git_ancestry_checks),
         max_resolver_calls: Some(budget.max_resolver_calls),
+        git_subprocess_timeout_ms: Some(budget.sqlite_query_work_timeout_ms.clamp(10, 250)),
+        max_git_stdout_bytes: Some(4_096),
     };
     let mut eval_counters = VerificationWorkCounters::default();
     let now = now_unix_secs();
@@ -2345,7 +2444,8 @@ fn filter_unseen_items(
                        compact_epoch = excluded.compact_epoch,
                        state_sig = excluded.state_sig,
                        channel = excluded.channel,
-                       delivered_at = excluded.delivered_at",
+                       delivered_at = excluded.delivered_at
+                     WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
                     params![&scope_hash, &it.id, epoch, &it.state_sig, channel, now],
                 );
             }
@@ -2373,16 +2473,22 @@ pub fn mark_shards_delivered(
     let Some((resolved_platform, sid)) = resolve_delivery_scope_identity(session_id, platform, repo_root) else {
         return 0;
     };
-    let Ok(cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
+    let Ok(mut cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
         return 0;
     };
     let Some(epoch) = explicit_epoch.or_else(|| read_compact_epoch(&cache_db, resolved_platform, Some(&sid))) else {
         return 0;
     };
+    let Ok(tx) = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+    else {
+        return 0;
+    };
     let default_store_key = resolve_store_context(repo_root).store_key;
     let now = now_unix_secs();
 
-    let mut marked = 0usize;
+    let mut rows_affected = 0usize;
     for s in shards {
         let skey = if s.store_key.is_empty() {
             &default_store_key
@@ -2395,26 +2501,30 @@ pub fn mark_shards_delivered(
             session_id: sid.clone(),
         }
         .scope_hash();
-        if cache_db
-            .conn()
-            .execute(
-                "INSERT INTO memory_seen_deliveries
-                 (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-                 ON CONFLICT(delivery_scope_hash, shard_id) DO UPDATE SET
-                   compact_epoch = excluded.compact_epoch,
-                   state_sig = excluded.state_sig,
-                   channel = excluded.channel,
-                   delivered_at = excluded.delivered_at
-                 WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
-                params![scope_hash, &s.id, epoch, &s.state_sig, channel, now],
-            )
-            .is_ok()
-        {
-            marked += 1;
+        match tx.execute(
+            "INSERT INTO memory_seen_deliveries
+             (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(delivery_scope_hash, shard_id) DO UPDATE SET
+               compact_epoch = excluded.compact_epoch,
+               state_sig = excluded.state_sig,
+               channel = excluded.channel,
+               delivered_at = excluded.delivered_at
+             WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
+            params![scope_hash, &s.id, epoch, &s.state_sig, channel, now],
+        ) {
+            Ok(changed) => rows_affected += changed,
+            Err(_) => {
+                // Dropping `tx` without commit rolls back the transaction.
+                return 0;
+            }
         }
     }
-    marked
+    if tx.commit().is_ok() {
+        rows_affected
+    } else {
+        0
+    }
 }
 
 pub fn prepare_hook_session_recall(
@@ -2705,6 +2815,161 @@ pub fn prepare_hook_session_recall_with_resolver(
     )
 }
 
+fn make_hook_readonly_budgets(
+    work_budget: &HookRecallWorkBudget,
+    max_sql_shard_rows: usize,
+) -> BoundedReadOnlyMemoryBudgets {
+    BoundedReadOnlyMemoryBudgets {
+        max_candidate_files: work_budget.max_candidate_files.clamp(1, 128),
+        max_candidate_path_bytes: 32_768,
+        max_sql_shard_rows: max_sql_shard_rows.clamp(1, 256),
+        max_statement_bytes: 2_048,
+        max_evidence_raw_bytes: 4_096,
+        max_evidence_meta_bytes: 16_384,
+        max_identity_field_bytes: 1_024,
+        max_anchor_field_bytes: 4_096,
+        max_anchors_per_shard: 32,
+        max_total_anchors_loaded: 768,
+        max_links_per_shard: 64,
+        max_total_links_loaded: 1_024,
+        max_conflict_partners_per_shard: 8,
+        max_intermediate_memory_retained_bytes: 1_048_576,
+        sqlite_query_work_timeout_ms: work_budget.sqlite_query_work_timeout_ms.clamp(10, 2_000),
+    }
+}
+
+fn verification_limits_from_hook_budget(
+    work_budget: &HookRecallWorkBudget,
+) -> VerificationBudgetLimits {
+    VerificationBudgetLimits {
+        max_verified_shards: Some(work_budget.max_verified_shards),
+        max_anchor_files_read: Some(work_budget.max_anchor_files_read),
+        max_single_anchor_file_bytes: Some(work_budget.max_single_anchor_file_bytes.max(1)),
+        fail_closed_on_single_file_oversize: false,
+        max_aggregate_anchor_bytes: Some(work_budget.max_aggregate_anchor_bytes),
+        max_git_ancestry_checks: Some(work_budget.max_git_ancestry_checks),
+        max_resolver_calls: Some(work_budget.max_resolver_calls),
+        git_subprocess_timeout_ms: Some(work_budget.git_subprocess_timeout_ms.max(10)),
+        max_git_stdout_bytes: Some(work_budget.max_git_stdout_bytes.max(16)),
+    }
+}
+
+fn evaluate_hook_store_bounded(
+    conn: &Connection,
+    guard: &jev_storage::SqliteQueryWorkGuard,
+    store_ctx: &StoreContext,
+    cand_files: &[String],
+    query: &RecallQuery,
+    resolver: &dyn AnchorResolver,
+    now: f64,
+    work_budget: &HookRecallWorkBudget,
+    limits: &VerificationBudgetLimits,
+    eval_counters: &mut VerificationWorkCounters,
+    work_stats: &mut HookRecallWorkStats,
+) -> Option<Vec<RecalledShard>> {
+    let rem_loaded = work_budget
+        .max_loaded_shards
+        .saturating_sub(work_stats.shards_loaded);
+    if rem_loaded == 0 {
+        work_stats.stores_omitted_budget += 1;
+        work_stats
+            .budget_exhausted
+            .get_or_insert_with(|| "max_loaded_shards".to_string());
+        return None;
+    }
+
+    let ro_budgets = make_hook_readonly_budgets(work_budget, rem_loaded);
+    let loaded = match crate::store::load_recall_candidate_shards_with_guard(
+        conn,
+        guard,
+        &store_ctx.store_key,
+        cand_files,
+        query.include_preferences,
+        &ro_budgets,
+    ) {
+        Ok(l) => l,
+        Err(crate::store::BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "sqlite_query_work".to_string());
+            return None;
+        }
+        Err(crate::store::BoundedReadOnlyLoadError::IntermediateByteBudgetExceeded { .. }) => {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "intermediate_memory_bytes".to_string());
+            return None;
+        }
+        Err(_) => {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "bounded_sql_load_error".to_string());
+            return None;
+        }
+    };
+
+    work_stats.shards_loaded = work_stats.shards_loaded.saturating_add(loaded.shards.len());
+    if loaded.diagnostics.truncated_by_budget_or_malformed {
+        // Fail-closed for this store: never evaluate or emit an incomplete candidate/conflict slice.
+        let reason = if loaded.diagnostics.shard_rows_truncated {
+            "max_loaded_shards"
+        } else if loaded.diagnostics.candidates_truncated_pre_query {
+            "max_candidate_files"
+        } else {
+            "bounded_sql_load_truncated"
+        };
+        work_stats.stores_omitted_budget += 1;
+        work_stats
+            .budget_exhausted
+            .get_or_insert_with(|| reason.to_string());
+        return None;
+    }
+
+    if loaded.shards.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let shards: Vec<MemoryShard> = loaded.shards.into_iter().map(|r| r.shard).collect();
+    if eval_counters.shards_evaluated.saturating_add(shards.len()) > work_budget.max_verified_shards
+    {
+        work_stats.stores_omitted_budget += 1;
+        work_stats
+            .budget_exhausted
+            .get_or_insert_with(|| "max_verified_shards".to_string());
+        return None;
+    }
+
+    match evaluate_loaded_shards_with_budget(
+        shards,
+        store_ctx,
+        query,
+        resolver,
+        now,
+        false,
+        limits,
+        eval_counters,
+    ) {
+        Ok(recalled) => Some(recalled),
+        Err(RecallEvalError::BudgetExceeded(reason)) => {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| reason.to_string());
+            None
+        }
+        Err(RecallEvalError::Memory(_)) => {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "memory_eval_error".to_string());
+            None
+        }
+    }
+}
+
 pub fn prepare_hook_session_recall_with_budget(
     storage: &StorageManager,
     repo_root: &Path,
@@ -2713,6 +2978,29 @@ pub fn prepare_hook_session_recall_with_budget(
     mark_seen: bool,
     resolver: &dyn AnchorResolver,
     max_banner_bytes: usize,
+) -> HookRecallResult {
+    prepare_hook_session_recall_with_work_budget(
+        storage,
+        repo_root,
+        session_id,
+        platform,
+        mark_seen,
+        resolver,
+        max_banner_bytes,
+        &HookRecallWorkBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_hook_session_recall_with_work_budget(
+    storage: &StorageManager,
+    repo_root: &Path,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+    max_banner_bytes: usize,
+    work_budget: &HookRecallWorkBudget,
 ) -> HookRecallResult {
     let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
     let scope_platform = scope_ident
@@ -2736,7 +3024,9 @@ pub fn prepare_hook_session_recall_with_budget(
         }
     };
     work_stats.state_db_opened_ro = true;
-    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let guard = ro_sdb.arm_query_work_guard(Duration::from_millis(
+        work_budget.sqlite_query_work_timeout_ms.clamp(10, 2_000),
+    ));
     let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     };
@@ -2759,7 +3049,7 @@ pub fn prepare_hook_session_recall_with_budget(
     let mut stores_to_check = vec![repo_root.to_path_buf()];
     if !repo_root.join(".git").exists() {
         work_stats.child_repo_scans += 1;
-        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(4) {
+        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
             stores_to_check.push(cr);
         }
     }
@@ -2768,12 +3058,22 @@ pub fn prepare_hook_session_recall_with_budget(
     let mut seen_store_keys = HashSet::new();
     let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
     let mut eval_counters = VerificationWorkCounters::default();
+    let limits = verification_limits_from_hook_budget(work_budget);
+    let mut stores_visited = 0usize;
 
     for cand_root in stores_to_check {
         let ctx = resolve_store_context(&cand_root);
         if !seen_store_keys.insert(ctx.store_key.clone()) {
             continue;
         }
+        if stores_visited >= work_budget.max_stores {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "max_stores".to_string());
+            continue;
+        }
+        stores_visited += 1;
         work_stats.store_probes += 1;
         let has_store_pref = ro_sdb
             .conn()
@@ -2797,14 +3097,18 @@ pub fn prepare_hook_session_recall_with_budget(
             limit: MAX_HOOK_SESSION_CANDIDATES,
             ..Default::default()
         };
-        if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
+        if let Some(recalled) = evaluate_hook_store_bounded(
             ro_sdb.conn(),
+            &guard,
             &ctx,
+            &[],
             &q,
             resolver,
             now,
-            false,
+            work_budget,
+            &limits,
             &mut eval_counters,
+            &mut work_stats,
         ) {
             for item in recalled {
                 if item.kind == ShardKind::OwnerPreference {
@@ -2822,6 +3126,7 @@ pub fn prepare_hook_session_recall_with_budget(
 
     work_stats.shards_evaluated = eval_counters.shards_evaluated;
     work_stats.anchor_files_read = eval_counters.anchor_files_read;
+    work_stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
     work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
     work_stats.resolver_calls = eval_counters.resolver_calls;
 
@@ -2903,6 +3208,31 @@ pub fn prepare_hook_file_recall_with_budget(
     resolver: &dyn AnchorResolver,
     max_banner_bytes: usize,
 ) -> HookRecallResult {
+    prepare_hook_file_recall_with_work_budget(
+        storage,
+        repo_root,
+        file_paths,
+        session_id,
+        platform,
+        mark_seen,
+        resolver,
+        max_banner_bytes,
+        &HookRecallWorkBudget::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_hook_file_recall_with_work_budget(
+    storage: &StorageManager,
+    repo_root: &Path,
+    file_paths: &[PathBuf],
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    mark_seen: bool,
+    resolver: &dyn AnchorResolver,
+    max_banner_bytes: usize,
+    work_budget: &HookRecallWorkBudget,
+) -> HookRecallResult {
     let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
     let scope_platform = scope_ident
         .as_ref()
@@ -2929,19 +3259,21 @@ pub fn prepare_hook_file_recall_with_budget(
         }
     };
     work_stats.state_db_opened_ro = true;
-    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let guard = ro_sdb.arm_query_work_guard(Duration::from_millis(
+        work_budget.sqlite_query_work_timeout_ms.clamp(10, 2_000),
+    ));
     let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     };
 
-    let mut grouped: HashMap<String, (StoreContext, HashSet<String>)> = HashMap::new();
+    let mut grouped: BTreeMap<String, (StoreContext, BTreeSet<String>)> = BTreeMap::new();
     for fp in file_paths {
         let (eff_r, rel_f, abs_p) = normalize_anchor_file(repo_root, &fp.to_string_lossy());
         let ctx_path = if abs_p.exists() { &abs_p } else { &eff_r };
         let ctx = resolve_store_context(ctx_path);
         grouped
             .entry(ctx.store_key.clone())
-            .or_insert_with(|| (ctx, HashSet::new()))
+            .or_insert_with(|| (ctx, BTreeSet::new()))
             .1
             .insert(rel_f);
     }
@@ -2949,8 +3281,26 @@ pub fn prepare_hook_file_recall_with_budget(
     let now = now_unix_secs();
     let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
     let mut eval_counters = VerificationWorkCounters::default();
+    let limits = verification_limits_from_hook_budget(work_budget);
+    let mut stores_visited = 0usize;
 
     for (store_ctx, rel_set) in grouped.into_values() {
+        if stores_visited >= work_budget.max_stores {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "max_stores".to_string());
+            continue;
+        }
+        stores_visited += 1;
+        if rel_set.len() > work_budget.max_candidate_files {
+            work_stats.stores_omitted_budget += 1;
+            work_stats
+                .budget_exhausted
+                .get_or_insert_with(|| "max_candidate_files".to_string());
+            continue;
+        }
+
         work_stats.store_probes += 1;
         let files_vec: Vec<String> = rel_set.iter().cloned().collect();
         let mut any_match = false;
@@ -2995,14 +3345,18 @@ pub fn prepare_hook_file_recall_with_budget(
             limit: MAX_HOOK_FILE_CANDIDATES,
             ..Default::default()
         };
-        if let Ok(recalled) = evaluate_recall_candidates_on_conn_with_stats(
+        if let Some(recalled) = evaluate_hook_store_bounded(
             ro_sdb.conn(),
+            &guard,
             &store_ctx,
+            &files_vec,
             &q,
             resolver,
             now,
-            false,
+            work_budget,
+            &limits,
             &mut eval_counters,
+            &mut work_stats,
         ) {
             for h in recalled {
                 let replace = hits_by_id
@@ -3018,6 +3372,7 @@ pub fn prepare_hook_file_recall_with_budget(
 
     work_stats.shards_evaluated = eval_counters.shards_evaluated;
     work_stats.anchor_files_read = eval_counters.anchor_files_read;
+    work_stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
     work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
     work_stats.resolver_calls = eval_counters.resolver_calls;
 
