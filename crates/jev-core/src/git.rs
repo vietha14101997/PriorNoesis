@@ -131,42 +131,31 @@ pub fn find_nearest_git_root(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Resolve `$GIT_COMMON_DIR` name-agnostically across linked worktrees using `gix-discover` or `.git` files.
-pub fn resolve_git_common_dir(git_root: &Path) -> Option<PathBuf> {
-    if let Ok((repo_path, _trust)) = gix_discover::upwards(git_root) {
-        let (common, _) = repo_path.into_repository_and_work_tree_directories();
-        let gdir = fs::canonicalize(&common).unwrap_or(common);
-        let commondir_file = gdir.join("commondir");
-        if commondir_file.is_file() {
-            if let Ok(rel) = fs::read_to_string(&commondir_file) {
-                let rel_t = rel.trim();
-                if !rel_t.is_empty() {
-                    let cpath = fs::canonicalize(gdir.join(rel_t)).unwrap_or_else(|_| gdir.join(rel_t));
-                    if cpath.is_dir() {
-                        return Some(cpath);
-                    }
-                }
-            }
-        }
-        if gdir.is_dir() {
-            return Some(gdir);
-        }
-    }
-
-    let git_entry = git_root.join(".git");
-    let gdir = if git_entry.is_dir() {
-        Some(fs::canonicalize(&git_entry).unwrap_or(git_entry))
-    } else if git_entry.is_file() {
-        fs::read_to_string(&git_entry).ok().and_then(|txt| {
-            let trimmed = txt.trim();
-            let rest = trimmed.strip_prefix("gitdir:")?.trim();
-            let cand = git_root.join(rest);
-            let canon = fs::canonicalize(&cand).unwrap_or(cand);
-            canon.is_dir().then_some(canon)
-        })
+/// Resolve `($GIT_DIR, $GIT_COMMON_DIR)` name-agnostically across linked worktrees using `gix-discover` or `.git` files.
+pub fn resolve_git_dirs(git_root: &Path) -> Option<(PathBuf, PathBuf)> {
+    let gdir = if let Ok((repo_path, _trust)) = gix_discover::upwards(git_root) {
+        let (dir, _) = repo_path.into_repository_and_work_tree_directories();
+        let canon = fs::canonicalize(&dir).unwrap_or(dir);
+        canon.is_dir().then_some(canon)
     } else {
         None
-    }?;
+    }
+    .or_else(|| {
+        let git_entry = git_root.join(".git");
+        if git_entry.is_dir() {
+            Some(fs::canonicalize(&git_entry).unwrap_or(git_entry))
+        } else if git_entry.is_file() {
+            fs::read_to_string(&git_entry).ok().and_then(|txt| {
+                let trimmed = txt.trim();
+                let rest = trimmed.strip_prefix("gitdir:")?.trim();
+                let cand = git_root.join(rest);
+                let canon = fs::canonicalize(&cand).unwrap_or(cand);
+                canon.is_dir().then_some(canon)
+            })
+        } else {
+            None
+        }
+    })?;
 
     let commondir_file = gdir.join("commondir");
     if commondir_file.is_file() {
@@ -175,32 +164,97 @@ pub fn resolve_git_common_dir(git_root: &Path) -> Option<PathBuf> {
             if !rel_t.is_empty() {
                 let cpath = fs::canonicalize(gdir.join(rel_t)).unwrap_or_else(|_| gdir.join(rel_t));
                 if cpath.is_dir() {
-                    return Some(cpath);
+                    return Some((gdir, cpath));
                 }
             }
         }
     }
-    Some(gdir)
+    Some((gdir.clone(), gdir))
 }
 
-pub fn discover_child_git_repos(container: &Path, max_depth: usize) -> Vec<(String, PathBuf)> {
+/// Resolve `$GIT_COMMON_DIR` name-agnostically across linked worktrees using `gix-discover` or `.git` files.
+pub fn resolve_git_common_dir(git_root: &Path) -> Option<PathBuf> {
+    resolve_git_dirs(git_root).map(|(_, common)| common)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedChildRepoDiscovery {
+    pub repos: Vec<(String, PathBuf)>,
+    pub dirs_visited: usize,
+    pub entries_scanned: usize,
+    pub truncated: bool,
+}
+
+pub fn discover_child_git_repos_bounded(
+    container: &Path,
+    max_depth: usize,
+    max_repos: usize,
+    max_dirs: usize,
+    max_entries: usize,
+) -> BoundedChildRepoDiscovery {
     let mut found = Vec::new();
+    let mut dirs_visited = 0usize;
+    let mut entries_scanned = 0usize;
+    let mut truncated = false;
     if !container.is_dir() {
-        return found;
+        return BoundedChildRepoDiscovery {
+            repos: found,
+            dirs_visited,
+            entries_scanned,
+            truncated,
+        };
     }
-    fn walk(root: &Path, cur: &Path, depth: usize, max_depth: usize, out: &mut Vec<(String, PathBuf)>) {
+    if max_repos == 0 || max_dirs == 0 || max_entries == 0 || max_depth == 0 {
+        return BoundedChildRepoDiscovery {
+            repos: found,
+            dirs_visited,
+            entries_scanned,
+            truncated: true,
+        };
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        root: &Path,
+        cur: &Path,
+        depth: usize,
+        max_depth: usize,
+        max_repos: usize,
+        max_dirs: usize,
+        max_entries: usize,
+        out: &mut Vec<(String, PathBuf)>,
+        dirs_visited: &mut usize,
+        entries_scanned: &mut usize,
+        truncated: &mut bool,
+    ) {
         if depth > max_depth {
             return;
         }
-        let Ok(rd) = fs::read_dir(cur) else {
+        if out.len() >= max_repos || *dirs_visited >= max_dirs || *entries_scanned >= max_entries {
+            *truncated = true;
+            return;
+        }
+        *dirs_visited += 1;
+        let Ok(mut rd) = fs::read_dir(cur) else {
             return;
         };
-        let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        let mut children: Vec<PathBuf> = Vec::new();
+        while let Some(item) = rd.next() {
+            if *entries_scanned >= max_entries {
+                *truncated = true;
+                break;
+            }
+            *entries_scanned += 1;
+            let Ok(entry) = item else {
+                continue;
+            };
+            let path = entry.path();
+            if path.is_dir() {
+                children.push(path);
+            }
+        }
         children.sort();
         for child in children {
-            if !child.is_dir() {
-                continue;
-            }
             let Some(name) = child.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -210,21 +264,69 @@ pub fn discover_child_git_repos(container: &Path, max_depth: usize) -> Vec<(Stri
             if name.starts_with('.') && name != ".trees" && name != ".worktrees" {
                 continue;
             }
+            if out.len() >= max_repos {
+                *truncated = true;
+                return;
+            }
             if child.join(".git").exists() {
                 if let Ok(rel) = child.strip_prefix(root) {
                     let rel_posix = rel.to_string_lossy().replace('\\', "/");
                     out.push((rel_posix, child));
                 }
             } else if depth < max_depth {
-                walk(root, &child, depth + 1, max_depth, out);
+                if *dirs_visited >= max_dirs || *entries_scanned >= max_entries {
+                    *truncated = true;
+                    return;
+                }
+                walk(
+                    root,
+                    &child,
+                    depth + 1,
+                    max_depth,
+                    max_repos,
+                    max_dirs,
+                    max_entries,
+                    out,
+                    dirs_visited,
+                    entries_scanned,
+                    truncated,
+                );
             }
         }
     }
-    walk(container, container, 1, max_depth, &mut found);
-    found
+
+    walk(
+        container,
+        container,
+        1,
+        max_depth,
+        max_repos,
+        max_dirs,
+        max_entries,
+        &mut found,
+        &mut dirs_visited,
+        &mut entries_scanned,
+        &mut truncated,
+    );
+    BoundedChildRepoDiscovery {
+        repos: found,
+        dirs_visited,
+        entries_scanned,
+        truncated,
+    }
 }
 
-pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
+pub fn discover_child_git_repos(container: &Path, max_depth: usize) -> Vec<(String, PathBuf)> {
+    discover_child_git_repos_bounded(container, max_depth, usize::MAX, usize::MAX, usize::MAX).repos
+}
+
+pub fn resolve_store_context_bounded(
+    repo_or_path: &Path,
+    max_depth: usize,
+    max_repos: usize,
+    max_dirs: usize,
+    max_entries: usize,
+) -> (StoreContext, usize, usize, bool) {
     let target = fs::canonicalize(repo_or_path).unwrap_or_else(|_| repo_or_path.to_path_buf());
     if let Some(git_root) = find_nearest_git_root(&target) {
         let key = match resolve_git_common_dir(&git_root) {
@@ -232,11 +334,16 @@ pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
             None => format!("git::{}", git_root.display()),
         };
         let digest = short_sha256_16(&key);
-        return StoreContext {
-            effective_code_root: git_root,
-            store_key: key,
-            store_digest: digest,
-        };
+        return (
+            StoreContext {
+                effective_code_root: git_root,
+                store_key: key,
+                store_digest: digest,
+            },
+            0,
+            0,
+            false,
+        );
     }
 
     let base_dir = if target.is_file() {
@@ -244,7 +351,8 @@ pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
     } else {
         target
     };
-    let child_roots = discover_child_git_repos(&base_dir, 2);
+    let disc = discover_child_git_repos_bounded(&base_dir, max_depth, max_repos, max_dirs, max_entries);
+    let child_roots = disc.repos;
     let mut common_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut seen = HashSet::new();
     for (_, cr) in &child_roots {
@@ -264,20 +372,34 @@ pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
             .unwrap_or_else(|| common_dirs[0].0.clone());
         let key = format!("git::{}", common_dirs[0].1.display());
         let digest = short_sha256_16(&key);
-        return StoreContext {
-            effective_code_root: primary_cr,
-            store_key: key,
-            store_digest: digest,
-        };
+        return (
+            StoreContext {
+                effective_code_root: primary_cr,
+                store_key: key,
+                store_digest: digest,
+            },
+            disc.dirs_visited,
+            disc.entries_scanned,
+            disc.truncated,
+        );
     }
 
     let key = format!("dir::{}", base_dir.display());
     let digest = short_sha256_16(&key);
-    StoreContext {
-        effective_code_root: base_dir,
-        store_key: key,
-        store_digest: digest,
-    }
+    (
+        StoreContext {
+            effective_code_root: base_dir,
+            store_key: key,
+            store_digest: digest,
+        },
+        disc.dirs_visited,
+        disc.entries_scanned,
+        disc.truncated,
+    )
+}
+
+pub fn resolve_store_context(repo_or_path: &Path) -> StoreContext {
+    resolve_store_context_bounded(repo_or_path, 2, 64, 256, 4096).0
 }
 
 fn inspect_single_git(git_root: &Path, include_dirty: bool) -> (String, String, String, usize) {
@@ -608,6 +730,63 @@ pub fn verify_commit_reference(
 pub const MIN_GIT_NO_LAZY_FETCH_VERSION: (u32, u32, u32) = (2, 38, 0);
 
 static CACHED_LOCAL_GIT_VERSION: OnceLock<(u32, u32, u32)> = OnceLock::new();
+static CACHED_GIT_ALLOW_PROTOCOL_ENFORCED: OnceLock<bool> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitLocalConfigSafety {
+    PlainLocal,
+    RequiresStrictGuard,
+    UnverifiedFailClosed,
+}
+
+fn build_isolated_local_git_command(
+    repo_root: Option<&Path>,
+    args: &[&str],
+    allow_protocol_val: &str,
+) -> Command {
+    let mut cmd = Command::new("git");
+    for var in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_PROXY_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EXEC_PATH",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_ALLOW_PROTOCOL", allow_protocol_val)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null");
+    if let Some(root) = repo_root {
+        cmd.args([
+            "-c",
+            "protocol.allow=never",
+            "-c",
+            "protocol.file.allow=never",
+            "-c",
+            "core.fsmonitor=false",
+            "-C",
+        ])
+        .arg(root);
+    }
+    cmd.args(args);
+    cmd
+}
 
 /// Parse `git --version` output (e.g., `git version 2.53.0` or `git version 2.39.5 (Apple Git-154)`)
 /// into `(major, minor, patch)`. Returns `None` if unrecognized.
@@ -641,8 +820,7 @@ fn detect_local_git_version(timeout_ms: Option<u64>) -> Option<(u32, u32, u32)> 
     if let Some(&cached) = CACHED_LOCAL_GIT_VERSION.get() {
         return Some(cached);
     }
-    let mut cmd = Command::new("git");
-    cmd.arg("--version");
+    let mut cmd = build_isolated_local_git_command(None, &["--version"], "");
     let eff_timeout = Some(timeout_ms.unwrap_or(250).max(1));
     let (code, stdout) = run_command_bounded_stdout(&mut cmd, eff_timeout, 256)?;
     if code != Some(0) {
@@ -653,75 +831,196 @@ fn detect_local_git_version(timeout_ms: Option<u64>) -> Option<(u32, u32, u32)> 
     Some(parsed)
 }
 
-/// Inspect local Git repository metadata (without spawning remote operations) to determine whether
-/// partial-clone / promisor settings or conditional includes are present or config cannot be verified.
-/// Returns `None` when `repo_root` is not inside a resolvable Git common dir.
-pub fn repo_has_promisor_or_unverified_config(repo_root: &Path) -> Option<bool> {
-    let common_dir = resolve_git_common_dir(repo_root)?;
-    let pack_dir = common_dir.join("objects").join("pack");
-    if pack_dir.exists() {
-        match fs::read_dir(&pack_dir) {
-            Ok(entries) => {
-                for ent in entries {
-                    match ent {
-                        Ok(e) => {
-                            if e.path()
-                                .extension()
-                                .and_then(|ext| ext.to_str())
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("promisor"))
-                            {
-                                return Some(true);
-                            }
-                        }
-                        Err(_) => return Some(true),
-                    }
-                }
-            }
-            Err(_) => return Some(true),
-        }
-    }
-    let Ok(cfg_raw) = fs::read_to_string(common_dir.join("config")) else {
-        return Some(true);
+fn verify_git_allow_protocol_enforced_uncached(timeout_ms: Option<u64>) -> bool {
+    let mut cmd = build_isolated_local_git_command(
+        None,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "ls-remote",
+            "file:///__jev_local_protocol_probe_nonexistent__",
+        ],
+        "",
+    );
+    let eff_timeout = Some(timeout_ms.unwrap_or(500).max(1));
+    let Some((code, _stdout, stderr)) =
+        run_command_bounded_stdio(&mut cmd, eff_timeout, 512, Some(1024))
+    else {
+        return false;
     };
-    let lower = cfg_raw.to_ascii_lowercase();
-    if lower.contains("promisor")
-        || lower.contains("partialclone")
-        || lower.contains("[include")
-        || lower.contains("[includeif")
-    {
-        return Some(true);
+    if !matches!(code, Some(c) if c != 0) {
+        return false;
     }
-    Some(false)
+    let stderr_lower = String::from_utf8_lossy(&stderr).to_ascii_lowercase();
+    stderr_lower.contains("not allowed")
+        && (stderr_lower.contains("transport")
+            || stderr_lower.contains("protocol")
+            || stderr_lower.contains("file"))
 }
 
-fn run_command_bounded_stdout(
-    cmd: &mut Command,
-    timeout_ms: Option<u64>,
-    max_stdout_bytes: usize,
-) -> Option<(Option<i32>, Vec<u8>)> {
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let mut stdout = child.stdout.take()?;
-    let cap = max_stdout_bytes.max(1);
-    let overflowed = Arc::new(AtomicBool::new(false));
-    let overflowed_bg = Arc::clone(&overflowed);
-    let (tx, rx) = mpsc::channel::<std::io::Result<(Vec<u8>, bool)>>();
+fn verify_git_allow_protocol_enforced(timeout_ms: Option<u64>) -> bool {
+    if let Some(&true) = CACHED_GIT_ALLOW_PROTOCOL_ENFORCED.get() {
+        return true;
+    }
+    let ok = verify_git_allow_protocol_enforced_uncached(timeout_ms);
+    if ok {
+        let _ = CACHED_GIT_ALLOW_PROTOCOL_ENFORCED.set(true);
+    }
+    ok
+}
 
-    // Concurrently drain bounded stdout on a worker thread while stderr is /dev/null
-    // so neither output pipe can stall the child at the OS pipe buffer boundary.
-    // Results arrive over a channel so `recv_timeout` prevents hanging if a descendant
-    // retains the inherited stdout write FD after the direct child exits.
+fn raw_config_has_suspect_keywords(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("promisor")
+        || lower.contains("partialclone")
+        || lower.contains("protocol.")
+        || lower.contains("[protocol")
+        || lower.contains("worktreeconfig")
+        || lower.contains("uploadpack")
+        || lower.contains("sshcommand")
+        || lower.contains("fsmonitor")
+        || lower.contains("[include")
+    {
+        return true;
+    }
+    lower.lines().map(str::trim).any(|ln| {
+        ln.starts_with('[')
+            && (ln.contains("include") || ln.contains("protocol") || ln.contains("extensions"))
+    })
+}
+
+fn effective_config_list_has_suspect_keys(raw_null: &[u8]) -> bool {
+    for entry in raw_null.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let key_bytes = match entry.iter().position(|&b| b == b'\n') {
+            Some(idx) => &entry[..idx],
+            None => entry,
+        };
+        let key_lower = String::from_utf8_lossy(key_bytes).to_ascii_lowercase();
+        if key_lower.contains("promisor")
+            || key_lower.contains("partialclone")
+            || key_lower.contains("worktreeconfig")
+            || key_lower.contains("uploadpack")
+            || key_lower.contains("sshcommand")
+            || key_lower.contains("fsmonitor")
+            || key_lower.starts_with("protocol.")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn assess_effective_git_config(
+    repo_root: &Path,
+    timeout_ms: Option<u64>,
+) -> Option<GitLocalConfigSafety> {
+    let (git_dir, common_dir) = resolve_git_dirs(repo_root)?;
+    let mut saw_promisor_pack = false;
+    let pack_dir = common_dir.join("objects").join("pack");
+    if pack_dir.exists() {
+        let Ok(entries) = fs::read_dir(&pack_dir) else {
+            return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+        };
+        for ent in entries {
+            match ent {
+                Ok(e) => {
+                    if e.path()
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("promisor"))
+                    {
+                        saw_promisor_pack = true;
+                        break;
+                    }
+                }
+                Err(_) => return Some(GitLocalConfigSafety::UnverifiedFailClosed),
+            }
+        }
+    }
+
+    const MAX_RAW_CFG_BYTES: usize = 262_144;
+    let cfg_path = common_dir.join("config");
+    let Ok(cfg_meta) = fs::metadata(&cfg_path) else {
+        return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+    };
+    if cfg_meta.len() > MAX_RAW_CFG_BYTES as u64 {
+        return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+    }
+    let Ok(cfg_raw) = fs::read_to_string(&cfg_path) else {
+        return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+    };
+    let mut suspect_raw = raw_config_has_suspect_keywords(&cfg_raw);
+
+    let wt_cfg_path = git_dir.join("config.worktree");
+    let has_worktree_config = wt_cfg_path.exists();
+    if has_worktree_config {
+        let Ok(wt_meta) = fs::metadata(&wt_cfg_path) else {
+            return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+        };
+        if wt_meta.len() > MAX_RAW_CFG_BYTES as u64 {
+            return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+        }
+        let Ok(wt_raw) = fs::read_to_string(&wt_cfg_path) else {
+            return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+        };
+        if raw_config_has_suspect_keywords(&wt_raw) {
+            suspect_raw = true;
+        }
+    }
+
+    if !saw_promisor_pack && !has_worktree_config && !suspect_raw {
+        return Some(GitLocalConfigSafety::PlainLocal);
+    }
+
+    let eff_timeout = Some(timeout_ms.unwrap_or(500).max(1));
+    let mut cmd = build_isolated_local_git_command(None, &["-C"], "");
+    cmd.arg(repo_root)
+        .args(["config", "--includes", "--list", "--null"]);
+    let Some((code, stdout)) = run_command_bounded_stdout(&mut cmd, eff_timeout, MAX_RAW_CFG_BYTES)
+    else {
+        return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+    };
+    if code != Some(0) {
+        return Some(GitLocalConfigSafety::UnverifiedFailClosed);
+    }
+    if saw_promisor_pack
+        || has_worktree_config
+        || suspect_raw
+        || effective_config_list_has_suspect_keys(&stdout)
+    {
+        Some(GitLocalConfigSafety::RequiresStrictGuard)
+    } else {
+        Some(GitLocalConfigSafety::PlainLocal)
+    }
+}
+
+/// Inspect effective local Git repository metadata (including `.promisor` packs, shared `config`,
+/// `config.worktree`, and `--includes` expansion) without spawning remote operations.
+/// Returns `None` when `repo_root` is not inside a resolvable Git dir, `Some(false)` only when verified
+/// plain local, and `Some(true)` for promisor/partial-clone/include/protocol-override/unverified config.
+pub fn repo_has_promisor_or_unverified_config(repo_root: &Path) -> Option<bool> {
+    assess_effective_git_config(repo_root, Some(500))
+        .map(|s| !matches!(s, GitLocalConfigSafety::PlainLocal))
+}
+
+fn spawn_bounded_reader(
+    mut pipe: impl Read + Send + 'static,
+    cap: usize,
+    overflowed: Arc<AtomicBool>,
+) -> mpsc::Receiver<std::io::Result<(Vec<u8>, bool)>> {
+    let (tx, rx) = mpsc::channel::<std::io::Result<(Vec<u8>, bool)>>();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
         let res = loop {
-            match stdout.read(&mut chunk) {
+            match pipe.read(&mut chunk) {
                 Ok(0) => break Ok((buf, false)),
                 Ok(n) => {
                     if buf.len().saturating_add(n) > cap {
-                        overflowed_bg.store(true, Ordering::Release);
+                        overflowed.store(true, Ordering::Release);
                         break Ok((buf, true));
                     }
                     buf.extend_from_slice(&chunk[..n]);
@@ -731,6 +1030,36 @@ fn run_command_bounded_stdout(
         };
         let _ = tx.send(res);
     });
+    rx
+}
+
+fn run_command_bounded_stdio(
+    cmd: &mut Command,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+    capture_stderr_bytes: Option<usize>,
+) -> Option<(Option<i32>, Vec<u8>, Vec<u8>)> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    if capture_stderr_bytes.is_some() {
+        cmd.stderr(Stdio::piped());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let rx_out = spawn_bounded_reader(stdout, max_stdout_bytes.max(1), Arc::clone(&overflowed));
+    let rx_err = match capture_stderr_bytes {
+        Some(err_cap) => {
+            let stderr = child.stderr.take()?;
+            Some(spawn_bounded_reader(
+                stderr,
+                err_cap.max(1),
+                Arc::clone(&overflowed),
+            ))
+        }
+        None => None,
+    };
 
     let start = Instant::now();
     let deadline = timeout_ms.map(Duration::from_millis);
@@ -738,7 +1067,8 @@ fn run_command_bounded_stdout(
         if overflowed.load(Ordering::Acquire) {
             let _ = child.kill();
             let _ = child.wait();
-            drop(rx);
+            drop(rx_out);
+            drop(rx_err);
             return None;
         }
         match child.try_wait() {
@@ -748,7 +1078,8 @@ fn run_command_bounded_stdout(
                     if start.elapsed() >= limit {
                         let _ = child.kill();
                         let _ = child.wait();
-                        drop(rx);
+                        drop(rx_out);
+                        drop(rx_err);
                         return None;
                     }
                 }
@@ -757,27 +1088,60 @@ fn run_command_bounded_stdout(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                drop(rx);
+                drop(rx_out);
+                drop(rx_err);
                 return None;
             }
         }
     };
 
-    if let Some(limit) = deadline {
+    let out_buf = if let Some(limit) = deadline {
         let rem = limit.saturating_sub(start.elapsed());
         if rem.is_zero() {
             return None;
         }
-        match rx.recv_timeout(rem) {
-            Ok(Ok((buf, false))) => Some((status.code(), buf)),
-            _ => None,
+        match rx_out.recv_timeout(rem) {
+            Ok(Ok((buf, false))) => buf,
+            _ => return None,
         }
     } else {
-        match rx.recv() {
-            Ok(Ok((buf, false))) => Some((status.code(), buf)),
-            _ => None,
+        match rx_out.recv() {
+            Ok(Ok((buf, false))) => buf,
+            _ => return None,
         }
-    }
+    };
+
+    let err_buf = match rx_err {
+        Some(rx) => {
+            if let Some(limit) = deadline {
+                let rem = limit.saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    return None;
+                }
+                match rx.recv_timeout(rem) {
+                    Ok(Ok((buf, false))) => buf,
+                    _ => return None,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(Ok((buf, false))) => buf,
+                    _ => return None,
+                }
+            }
+        }
+        None => Vec::new(),
+    };
+
+    Some((status.code(), out_buf, err_buf))
+}
+
+fn run_command_bounded_stdout(
+    cmd: &mut Command,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> Option<(Option<i32>, Vec<u8>)> {
+    let (code, out, _) = run_command_bounded_stdio(cmd, timeout_ms, max_stdout_bytes, None)?;
+    Some((code, out))
 }
 
 fn run_git_bounded_stdout(
@@ -786,14 +1150,7 @@ fn run_git_bounded_stdout(
     timeout_ms: Option<u64>,
     max_stdout_bytes: usize,
 ) -> Option<(Option<i32>, Vec<u8>)> {
-    let mut cmd = Command::new("git");
-    cmd.env("GIT_NO_LAZY_FETCH", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .args(["-c", "protocol.allow=never"])
-        .arg("-C")
-        .arg(repo_root)
-        .args(args);
+    let mut cmd = build_isolated_local_git_command(Some(repo_root), args, "");
     run_command_bounded_stdout(&mut cmd, timeout_ms, max_stdout_bytes)
 }
 
@@ -818,6 +1175,7 @@ fn is_shallow_git_repo_bounded(
     }
 }
 
+#[allow(dead_code)]
 fn eval_git_ancestry_with_version(
     repo_root: &Path,
     commit_sha: &str,
@@ -825,6 +1183,26 @@ fn eval_git_ancestry_with_version(
     timeout_ms: Option<u64>,
     max_stdout_bytes: usize,
     git_version_override: Option<Option<(u32, u32, u32)>>,
+) -> AncestryStatus {
+    eval_git_ancestry_with_overrides(
+        repo_root,
+        commit_sha,
+        target_ref,
+        timeout_ms,
+        max_stdout_bytes,
+        git_version_override,
+        None,
+    )
+}
+
+fn eval_git_ancestry_with_overrides(
+    repo_root: &Path,
+    commit_sha: &str,
+    target_ref: &str,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+    git_version_override: Option<Option<(u32, u32, u32)>>,
+    protocol_guard_override: Option<bool>,
 ) -> AncestryStatus {
     let trimmed = commit_sha.trim();
     let target_trimmed = target_ref.trim();
@@ -834,19 +1212,38 @@ fn eval_git_ancestry_with_version(
     {
         return AncestryStatus::Unknown;
     }
-    let Some(is_promisor_or_unverified) = repo_has_promisor_or_unverified_config(repo_root) else {
+    let start = Instant::now();
+    let cfg_timeout = timeout_ms.map(|ms| ms.saturating_sub(start.elapsed().as_millis() as u64));
+    if matches!(cfg_timeout, Some(0)) {
+        return AncestryStatus::Unknown;
+    }
+    let Some(cfg_safety) = assess_effective_git_config(repo_root, cfg_timeout) else {
         return AncestryStatus::Unknown;
     };
-    let start = Instant::now();
-    if is_promisor_or_unverified {
-        let ver_timeout = timeout_ms.map(|ms| ms.saturating_sub(start.elapsed().as_millis() as u64));
-        if matches!(ver_timeout, Some(0)) {
-            return AncestryStatus::Unknown;
+    match cfg_safety {
+        GitLocalConfigSafety::UnverifiedFailClosed => return AncestryStatus::Unknown,
+        GitLocalConfigSafety::RequiresStrictGuard => {
+            let ver_timeout =
+                timeout_ms.map(|ms| ms.saturating_sub(start.elapsed().as_millis() as u64));
+            if matches!(ver_timeout, Some(0)) {
+                return AncestryStatus::Unknown;
+            }
+            let ver = git_version_override.unwrap_or_else(|| detect_local_git_version(ver_timeout));
+            if ver.is_none_or(|v| v < MIN_GIT_NO_LAZY_FETCH_VERSION) {
+                return AncestryStatus::Unknown;
+            }
+            let proto_timeout =
+                timeout_ms.map(|ms| ms.saturating_sub(start.elapsed().as_millis() as u64));
+            if matches!(proto_timeout, Some(0)) {
+                return AncestryStatus::Unknown;
+            }
+            let enforced = protocol_guard_override
+                .unwrap_or_else(|| verify_git_allow_protocol_enforced(proto_timeout));
+            if !enforced {
+                return AncestryStatus::Unknown;
+            }
         }
-        let ver = git_version_override.unwrap_or_else(|| detect_local_git_version(ver_timeout));
-        if ver.is_none_or(|v| v < MIN_GIT_NO_LAZY_FETCH_VERSION) {
-            return AncestryStatus::Unknown;
-        }
+        GitLocalConfigSafety::PlainLocal => {}
     }
     let merge_timeout = match timeout_ms {
         Some(ms) => {
@@ -1746,5 +2143,231 @@ mod tests {
             AncestryStatus::Unknown
         );
         assert!(!fetch_marker.exists(), "B6 must never trigger any remote/promisor fetch");
+    }
+
+    #[test]
+    fn memory_05a_r1_b1_b6_effective_config_protocol_override_and_local_guard() {
+        let tmp = TempDir::new().unwrap();
+
+        // B1: Partial clone with explicit `protocol.file.allow = always` + malicious uploadpack hook
+        let up = tmp.path().join("up_r1");
+        fs::create_dir_all(&up).unwrap();
+        run_git(&up, &["init", "-b", "main"]);
+        run_git(&up, &["config", "user.email", "t@e.com"]);
+        run_git(&up, &["config", "user.name", "T"]);
+        run_git(&up, &["config", "uploadpack.allowfilter", "true"]);
+        fs::write(up.join("f.txt"), "v1\n").unwrap();
+        run_git(&up, &["add", "f.txt"]);
+        run_git(&up, &["commit", "-m", "c1"]);
+        let c1 = String::from_utf8_lossy(&run_git(&up, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&up, &["checkout", "-b", "unfetched"]);
+        fs::write(up.join("f.txt"), "v2\n").unwrap();
+        run_git(&up, &["add", "f.txt"]);
+        run_git(&up, &["commit", "-m", "c2"]);
+        let c_unfetched = String::from_utf8_lossy(&run_git(&up, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(&up, &["checkout", "main"]);
+
+        let partial = tmp.path().join("partial_override");
+        let file_url = format!("file://{}", fs::canonicalize(&up).unwrap().display());
+        let cl = Command::new("git")
+            .args([
+                "clone",
+                "--filter=blob:none",
+                "--single-branch",
+                "--branch",
+                "main",
+                &file_url,
+                &partial.to_string_lossy(),
+            ])
+            .output()
+            .unwrap();
+        assert!(cl.status.success(), "{:?}", cl);
+        run_git(&partial, &["config", "protocol.file.allow", "always"]);
+        let marker_b1 = tmp.path().join("r1_b1_marker");
+        let hook_b1 = tmp.path().join("r1_b1_uploadpack.sh");
+        fs::write(
+            &hook_b1,
+            format!("#!/bin/sh\ntouch {}\nexit 99\n", marker_b1.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&hook_b1).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&hook_b1, perms).unwrap();
+        }
+        run_git(
+            &partial,
+            &["config", "remote.origin.uploadpack", &hook_b1.to_string_lossy()],
+        );
+        assert_eq!(repo_has_promisor_or_unverified_config(&partial), Some(true));
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &c1, "HEAD", 1000, 64),
+            AncestryStatus::Ancestor
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&partial, &c_unfetched, "HEAD", 1000, 64),
+            AncestryStatus::Unknown
+        );
+        assert!(
+            !marker_b1.exists(),
+            "protocol.file.allow=always must not trigger remote uploadpack"
+        );
+
+        // B2a: extensions.worktreeConfig=true with promisor in per-worktree `config.worktree`
+        let main_wt = tmp.path().join("main_wt");
+        fs::create_dir_all(&main_wt).unwrap();
+        run_git(&main_wt, &["init", "-b", "main"]);
+        run_git(&main_wt, &["config", "user.email", "t@e.com"]);
+        run_git(&main_wt, &["config", "user.name", "T"]);
+        fs::write(main_wt.join("a.txt"), "1\n").unwrap();
+        run_git(&main_wt, &["add", "a.txt"]);
+        run_git(&main_wt, &["commit", "-m", "base"]);
+        let wt2 = tmp.path().join("linked_wt");
+        run_git(
+            &main_wt,
+            &["worktree", "add", "-b", "feat", &wt2.to_string_lossy()],
+        );
+        assert_eq!(repo_has_promisor_or_unverified_config(&wt2), Some(false));
+        run_git(&main_wt, &["config", "extensions.worktreeConfig", "true"]);
+        let (wt2_git_dir, _) = resolve_git_dirs(&wt2).unwrap();
+        fs::write(
+            wt2_git_dir.join("config.worktree"),
+            "[remote \"origin\"]\n\tpromisor = true\n\tpartialclonefilter = blob:none\n",
+        )
+        .unwrap();
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&wt2),
+            Some(true),
+            "worktree config promisor must be detected via config.worktree / --includes"
+        );
+
+        // B2b: [include] in .git/config pulling protocol.file.allow + promisor from external file
+        let inc_repo = tmp.path().join("inc_repo");
+        fs::create_dir_all(&inc_repo).unwrap();
+        run_git(&inc_repo, &["init", "-b", "main"]);
+        run_git(&inc_repo, &["config", "user.email", "t@e.com"]);
+        run_git(&inc_repo, &["config", "user.name", "T"]);
+        fs::write(inc_repo.join("a.txt"), "1\n").unwrap();
+        run_git(&inc_repo, &["add", "a.txt"]);
+        run_git(&inc_repo, &["commit", "-m", "init"]);
+        let ext_cfg = tmp.path().join("included.gitconfig");
+        fs::write(
+            &ext_cfg,
+            "[protocol \"file\"]\n\tallow = always\n[remote \"origin\"]\n\tpromisor = true\n",
+        )
+        .unwrap();
+        run_git(
+            &inc_repo,
+            &["config", "include.path", &ext_cfg.to_string_lossy()],
+        );
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&inc_repo),
+            Some(true),
+            "included config setting protocol.file.allow/promisor must be detected"
+        );
+
+        // B3: Unverified / corrupt config fails closed to Unknown
+        let broken_repo = tmp.path().join("broken_repo");
+        fs::create_dir_all(&broken_repo).unwrap();
+        run_git(&broken_repo, &["init", "-b", "main"]);
+        run_git(&broken_repo, &["config", "user.email", "t@e.com"]);
+        run_git(&broken_repo, &["config", "user.name", "T"]);
+        fs::write(broken_repo.join("x.txt"), "x\n").unwrap();
+        run_git(&broken_repo, &["add", "x.txt"]);
+        run_git(&broken_repo, &["commit", "-m", "x"]);
+        let x_sha = String::from_utf8_lossy(&run_git(&broken_repo, &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        fs::write(
+            broken_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\tpromisor = true\n[unclosed_section\n",
+        )
+        .unwrap();
+        assert_eq!(repo_has_promisor_or_unverified_config(&broken_repo), Some(true));
+        assert_eq!(
+            check_git_ancestry_bounded(&broken_repo, &x_sha, "HEAD", 500, 64),
+            AncestryStatus::Unknown
+        );
+
+        // B4: Isolated command builder scrubs GIT_CONFIG* and sets strict local-only env/flags
+        let cmd = build_isolated_local_git_command(Some(&partial), &["status"], "");
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|x| x.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("GIT_ALLOW_PROTOCOL").and_then(|v| v.as_deref()), Some(""));
+        assert_eq!(envs.get("GIT_NO_LAZY_FETCH").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(envs.get("GIT_CONFIG_NOSYSTEM").and_then(|v| v.as_deref()), Some("1"));
+        assert_eq!(envs.get("GIT_CONFIG_GLOBAL").and_then(|v| v.as_deref()), Some("/dev/null"));
+        assert!(matches!(envs.get("GIT_CONFIG_PARAMETERS"), Some(None)));
+        assert!(matches!(envs.get("GIT_SSH_COMMAND"), Some(None)));
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|w| w == ["-c", "protocol.file.allow=never"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]));
+
+        // B5 & B6: Unverified live protocol guard fails closed; live probe succeeds against local git
+        assert_eq!(
+            eval_git_ancestry_with_overrides(
+                &partial,
+                &c1,
+                "HEAD",
+                Some(500),
+                64,
+                Some(Some((2, 53, 0))),
+                Some(false),
+            ),
+            AncestryStatus::Unknown
+        );
+        assert!(
+            verify_git_allow_protocol_enforced_uncached(Some(1000)),
+            "live local git must enforce GIT_ALLOW_PROTOCOL=\"\" even over -c protocol.file.allow=always"
+        );
+
+        // Plain non-promisor repo with ONLY `protocol.file.allow = always` must still be flagged as RequiresStrictGuard
+        let proto_only = tmp.path().join("proto_only");
+        fs::create_dir_all(&proto_only).unwrap();
+        run_git(&proto_only, &["init", "-b", "main"]);
+        run_git(&proto_only, &["config", "user.email", "t@e.com"]);
+        run_git(&proto_only, &["config", "user.name", "T"]);
+        run_git(&proto_only, &["config", "protocol.file.allow", "always"]);
+        assert_eq!(
+            repo_has_promisor_or_unverified_config(&proto_only),
+            Some(true),
+            "plain repo with protocol.file.allow=always must be flagged for strict protocol guard"
+        );
+    }
+
+    #[test]
+    fn memory_05a_r1_a2_bounded_child_repo_discovery() {
+        let tmp = TempDir::new().unwrap();
+        let container = tmp.path().join("workspace_container");
+        fs::create_dir_all(&container).unwrap();
+
+        for i in 0..80 {
+            fs::write(container.join(format!("noise_{:03}.txt", i)), "n").unwrap();
+        }
+        for i in 0..5 {
+            let sub = container.join(format!("repo_{:02}", i));
+            fs::create_dir_all(sub.join(".git")).unwrap();
+        }
+
+        let bounded = discover_child_git_repos_bounded(&container, 2, 2, 3, 25);
+        assert!(bounded.entries_scanned <= 25, "entries_scanned={}", bounded.entries_scanned);
+        assert!(bounded.dirs_visited <= 3, "dirs_visited={}", bounded.dirs_visited);
+        assert!(bounded.repos.len() <= 2, "repos={}", bounded.repos.len());
+        assert!(bounded.truncated, "must mark truncated when stopped early");
+
+        // Resolve inside an actual git repo skips directory scan completely
+        let single_repo = tmp.path().join("single_repo");
+        fs::create_dir_all(&single_repo).unwrap();
+        run_git(&single_repo, &["init", "-b", "main"]);
+        let (_ctx, dv, es, trunc) = resolve_store_context_bounded(&single_repo, 2, 8, 16, 128);
+        assert_eq!((dv, es, trunc), (0, 0, false));
     }
 }

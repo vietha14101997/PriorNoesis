@@ -6,7 +6,8 @@ use crate::{
     MAX_HOOK_SESSION_BANNER_BYTES, MAX_HOOK_SESSION_CANDIDATES, MAX_SESSION_PREF_SHARDS,
 };
 use jev_core::git::{
-    check_git_ancestry, check_git_ancestry_bounded, discover_child_git_repos, resolve_store_context,
+    check_git_ancestry, check_git_ancestry_bounded, discover_child_git_repos,
+    discover_child_git_repos_bounded, resolve_store_context, resolve_store_context_bounded,
     AncestryStatus, StoreContext,
 };
 use jev_core::session::resolve_session_identity;
@@ -37,6 +38,119 @@ pub(crate) enum ContainedAnchorRead {
     Unavailable { platform_limited: bool },
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PHYSICAL_IO_OBSERVER: std::cell::RefCell<Option<(usize, usize)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct ObservedFileReader {
+    inner: std::fs::File,
+}
+
+#[cfg(test)]
+impl Read for ObservedFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        TEST_PHYSICAL_IO_OBSERVER.with(|slot| {
+            if let Some((_, ref mut bytes_read)) = *slot.borrow_mut() {
+                *bytes_read = bytes_read.saturating_add(n);
+            }
+        });
+        Ok(n)
+    }
+}
+
+pub(crate) struct BoundedAnchorReadOutcome {
+    pub read: ContainedAnchorRead,
+    pub bytes_read: usize,
+    pub single_oversize: bool,
+    pub aggregate_exhausted: bool,
+}
+
+pub(crate) fn read_contained_anchor_bytes_from_reader<R: Read>(
+    mut reader: R,
+    single_cap: usize,
+    max_agg_remaining: Option<usize>,
+) -> BoundedAnchorReadOutcome {
+    if max_agg_remaining == Some(0) {
+        return BoundedAnchorReadOutcome {
+            read: ContainedAnchorRead::Unavailable {
+                platform_limited: false,
+            },
+            bytes_read: 0,
+            single_oversize: false,
+            aggregate_exhausted: true,
+        };
+    }
+
+    let effective_cap = match max_agg_remaining {
+        Some(rem) => single_cap.min(rem),
+        None => single_cap,
+    };
+    let read_limit = effective_cap.saturating_add(1);
+    let mut buf = Vec::new();
+    let mut bytes_read = 0usize;
+
+    while bytes_read < read_limit {
+        let step_cap = (read_limit - bytes_read).min(8192);
+        let mut chunk = vec![0u8; step_cap];
+        match reader.read(&mut chunk) {
+            Ok(0) => {
+                return BoundedAnchorReadOutcome {
+                    read: ContainedAnchorRead::Present(buf),
+                    bytes_read,
+                    single_oversize: false,
+                    aggregate_exhausted: false,
+                };
+            }
+            Ok(n) => {
+                bytes_read = bytes_read.saturating_add(n);
+                if max_agg_remaining.is_some_and(|rem| bytes_read > rem) {
+                    return BoundedAnchorReadOutcome {
+                        read: ContainedAnchorRead::Unavailable {
+                            platform_limited: false,
+                        },
+                        bytes_read,
+                        single_oversize: false,
+                        aggregate_exhausted: true,
+                    };
+                }
+                if bytes_read > single_cap {
+                    return BoundedAnchorReadOutcome {
+                        read: ContainedAnchorRead::Unavailable {
+                            platform_limited: false,
+                        },
+                        bytes_read,
+                        single_oversize: true,
+                        aggregate_exhausted: false,
+                    };
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                return BoundedAnchorReadOutcome {
+                    read: ContainedAnchorRead::Unavailable {
+                        platform_limited: false,
+                    },
+                    bytes_read,
+                    single_oversize: false,
+                    aggregate_exhausted: false,
+                };
+            }
+        }
+    }
+
+    BoundedAnchorReadOutcome {
+        read: ContainedAnchorRead::Present(buf),
+        bytes_read,
+        single_oversize: false,
+        aggregate_exhausted: false,
+    }
+}
+
 pub(crate) fn read_contained_anchor_bytes(
     canonical_code_root: &Path,
     rel_path: &str,
@@ -57,13 +171,11 @@ pub(crate) fn read_contained_anchor_bytes_with_cap(
 ) -> Result<ContainedAnchorRead, ()> {
     match open_contained_regular_file_nofollow(canonical_code_root, rel_path) {
         Ok(file) => {
-            let mut buf = Vec::new();
-            match file.take((max_bytes.saturating_add(1)) as u64).read_to_end(&mut buf) {
-                Ok(_) if buf.len() <= max_bytes => Ok(ContainedAnchorRead::Present(buf)),
-                Ok(_) => Err(()),
-                Err(_) => Ok(ContainedAnchorRead::Unavailable {
-                    platform_limited: false,
-                }),
+            let outcome = read_contained_anchor_bytes_from_reader(file, max_bytes, None);
+            if outcome.single_oversize {
+                Err(())
+            } else {
+                Ok(outcome.read)
             }
         }
         Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -369,14 +481,32 @@ pub fn resolve_delivery_scope_identity(
     ident.session_id.map(|sid| (ident.platform, sid))
 }
 
+fn default_max_input_file_paths() -> usize {
+    64
+}
+
+fn default_max_discovery_dirs() -> usize {
+    16
+}
+
+fn default_max_discovery_entries() -> usize {
+    256
+}
+
 /// Aggregate pre-ranking work budget for automatic hook recall (`MEMORY-05A`).
 /// Distinct from `MAX_HOOK_*_CANDIDATES` (post-verification ranking pool limit) and
 /// `MAX_HOOK_*_BANNER_BYTES` (rendered output cap). Enforced fail-closed per incomplete store
-/// across SQL candidate loading, anchor verification, resolver calls, and Git ancestry checks.
+/// across input prep, discovery, SQL candidate loading, actual anchor read-work, resolver calls, and Git ancestry checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookRecallWorkBudget {
     pub max_stores: usize,
     pub max_candidate_files: usize,
+    #[serde(default = "default_max_input_file_paths")]
+    pub max_input_file_paths: usize,
+    #[serde(default = "default_max_discovery_dirs")]
+    pub max_discovery_dirs: usize,
+    #[serde(default = "default_max_discovery_entries")]
+    pub max_discovery_entries: usize,
     pub max_loaded_shards: usize,
     pub max_verified_shards: usize,
     pub max_anchor_files_read: usize,
@@ -394,6 +524,9 @@ impl Default for HookRecallWorkBudget {
         Self {
             max_stores: 5,
             max_candidate_files: 32,
+            max_input_file_paths: default_max_input_file_paths(),
+            max_discovery_dirs: default_max_discovery_dirs(),
+            max_discovery_entries: default_max_discovery_entries(),
             max_loaded_shards: 64,
             max_verified_shards: 64,
             max_anchor_files_read: 24,
@@ -413,9 +546,16 @@ pub struct HookRecallWorkStats {
     pub state_db_opened_ro: bool,
     pub child_repo_scans: usize,
     pub store_probes: usize,
+    pub input_paths_processed: usize,
+    pub input_paths_truncated: bool,
+    pub discovery_dirs_visited: usize,
+    pub discovery_entries_scanned: usize,
+    pub discovery_truncated: bool,
     pub shards_loaded: usize,
     pub shards_evaluated: usize,
     pub anchor_files_read: usize,
+    pub anchor_bytes_read: usize,
+    pub anchor_bytes_retained: usize,
     pub aggregate_anchor_bytes: usize,
     pub git_ancestry_checks: usize,
     pub resolver_calls: usize,
@@ -701,6 +841,8 @@ pub fn recall_shards_with_resolver(
 #[derive(Debug, Clone, Default)]
 struct VerificationBudgetLimits {
     max_verified_shards: Option<usize>,
+    max_discovery_dirs: Option<usize>,
+    max_discovery_entries: Option<usize>,
     max_anchor_files_read: Option<usize>,
     max_single_anchor_file_bytes: Option<usize>,
     fail_closed_on_single_file_oversize: bool,
@@ -714,7 +856,12 @@ struct VerificationBudgetLimits {
 #[derive(Debug, Clone, Default)]
 struct VerificationWorkCounters {
     shards_evaluated: usize,
+    discovery_dirs_visited: usize,
+    discovery_entries_scanned: usize,
+    discovery_truncated: bool,
     anchor_files_read: usize,
+    anchor_bytes_read: usize,
+    anchor_bytes_retained: usize,
     aggregate_anchor_bytes: usize,
     git_ancestry_checks: usize,
     resolver_calls: usize,
@@ -765,6 +912,99 @@ fn check_git_ancestry_budgeted(
     Ok(st)
 }
 
+fn read_one_anchor_file_budgeted(
+    root: &Path,
+    rel_f: &str,
+    single_cap: usize,
+    limits: &VerificationBudgetLimits,
+    counters: &mut VerificationWorkCounters,
+) -> Result<ContainedAnchorRead, &'static str> {
+    let rem_agg_opt = limits
+        .max_aggregate_anchor_bytes
+        .map(|max_b| max_b.saturating_sub(counters.aggregate_anchor_bytes));
+    if rem_agg_opt == Some(0) {
+        return Err("max_aggregate_anchor_bytes");
+    }
+    if limits
+        .max_anchor_files_read
+        .is_some_and(|max_f| counters.anchor_files_read >= max_f)
+    {
+        return Err("max_anchor_files_read");
+    }
+    counters.anchor_files_read += 1;
+
+    match open_contained_regular_file_nofollow(root, rel_f) {
+        Ok(file) => {
+            #[cfg(test)]
+            TEST_PHYSICAL_IO_OBSERVER.with(|slot| {
+                if let Some((ref mut opens, _)) = *slot.borrow_mut() {
+                    *opens = opens.saturating_add(1);
+                }
+            });
+
+            if let Ok(meta) = file.metadata() {
+                let len = meta.len();
+                if len > single_cap as u64 {
+                    if limits.fail_closed_on_single_file_oversize {
+                        return Err("max_single_anchor_file_bytes");
+                    }
+                    return Ok(ContainedAnchorRead::Unavailable {
+                        platform_limited: false,
+                    });
+                }
+                if let Some(rem) = rem_agg_opt {
+                    if len > rem as u64 {
+                        return Err("max_aggregate_anchor_bytes");
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            let outcome = read_contained_anchor_bytes_from_reader(
+                ObservedFileReader { inner: file },
+                single_cap,
+                rem_agg_opt,
+            );
+            #[cfg(not(test))]
+            let outcome = read_contained_anchor_bytes_from_reader(file, single_cap, rem_agg_opt);
+
+            counters.anchor_bytes_read = counters.anchor_bytes_read.saturating_add(outcome.bytes_read);
+            counters.aggregate_anchor_bytes = counters.anchor_bytes_read;
+            if let ContainedAnchorRead::Present(ref b) = outcome.read {
+                counters.anchor_bytes_retained =
+                    counters.anchor_bytes_retained.saturating_add(b.len());
+            }
+
+            if outcome.aggregate_exhausted
+                || limits
+                    .max_aggregate_anchor_bytes
+                    .is_some_and(|max_b| counters.aggregate_anchor_bytes > max_b)
+            {
+                return Err("max_aggregate_anchor_bytes");
+            }
+            if outcome.single_oversize {
+                if limits.fail_closed_on_single_file_oversize {
+                    return Err("max_single_anchor_file_bytes");
+                }
+                return Ok(ContainedAnchorRead::Unavailable {
+                    platform_limited: false,
+                });
+            }
+            Ok(outcome.read)
+        }
+        Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ContainedAnchorRead::Missing)
+        }
+        Err(StorageError::UnsafePath(_)) => Ok(ContainedAnchorRead::UnsafePath),
+        Err(StorageError::UnsupportedPlatform(_)) => Ok(ContainedAnchorRead::Unavailable {
+            platform_limited: true,
+        }),
+        Err(_) => Ok(ContainedAnchorRead::Unavailable {
+            platform_limited: false,
+        }),
+    }
+}
+
 fn load_anchor_bytes_bounded<'a>(
     canonical_root: &Path,
     rel_f: &str,
@@ -780,41 +1020,33 @@ fn load_anchor_bytes_bounded<'a>(
 
     let need_read_primary = !file_cache.contains_key(&primary_key);
     if need_read_primary {
-        if limits
-            .max_anchor_files_read
-            .is_some_and(|max_f| counters.anchor_files_read >= max_f)
-        {
-            return Err("max_anchor_files_read");
-        }
-        counters.anchor_files_read += 1;
-        let read_res = match read_contained_anchor_bytes_with_cap(canonical_root, rel_f, single_cap) {
-            Ok(v) => v,
-            Err(()) => {
-                if limits.fail_closed_on_single_file_oversize {
-                    return Err("max_single_anchor_file_bytes");
-                }
-                ContainedAnchorRead::Unavailable {
-                    platform_limited: false,
-                }
-            }
-        };
-        if let ContainedAnchorRead::Present(ref b) = read_res {
-            let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
-            if limits
-                .max_aggregate_anchor_bytes
-                .is_some_and(|max_b| next_agg > max_b)
-            {
-                return Err("max_aggregate_anchor_bytes");
-            }
-            counters.aggregate_anchor_bytes = next_agg;
-        }
+        let read_res =
+            read_one_anchor_file_budgeted(canonical_root, rel_f, single_cap, limits, counters)?;
         file_cache.insert(primary_key.clone(), read_res);
     }
 
     let is_missing = matches!(file_cache.get(&primary_key), Some(ContainedAnchorRead::Missing));
     if is_missing && !canonical_root.join(".git").exists() {
         let children = child_repos_cache.get_or_insert_with(|| {
-            discover_child_git_repos(canonical_root, 2)
+            let max_dirs = limits
+                .max_discovery_dirs
+                .map(|m| m.saturating_sub(counters.discovery_dirs_visited))
+                .unwrap_or(usize::MAX);
+            let max_entries = limits
+                .max_discovery_entries
+                .map(|m| m.saturating_sub(counters.discovery_entries_scanned))
+                .unwrap_or(usize::MAX);
+            if max_dirs == 0 || max_entries == 0 {
+                counters.discovery_truncated = true;
+                return Vec::new();
+            }
+            let disc = discover_child_git_repos_bounded(canonical_root, 2, 16, max_dirs, max_entries);
+            counters.discovery_dirs_visited =
+                counters.discovery_dirs_visited.saturating_add(disc.dirs_visited);
+            counters.discovery_entries_scanned =
+                counters.discovery_entries_scanned.saturating_add(disc.entries_scanned);
+            counters.discovery_truncated |= disc.truncated;
+            disc.repos
                 .into_iter()
                 .filter_map(|(_, croot)| fs::canonicalize(&croot).ok().filter(|cp| cp.is_dir()))
                 .collect()
@@ -822,34 +1054,8 @@ fn load_anchor_bytes_bounded<'a>(
         for croot in children.iter() {
             let child_key = (croot.clone(), rel_f.to_string());
             if !file_cache.contains_key(&child_key) {
-                if limits
-                    .max_anchor_files_read
-                    .is_some_and(|max_f| counters.anchor_files_read >= max_f)
-                {
-                    return Err("max_anchor_files_read");
-                }
-                counters.anchor_files_read += 1;
-                let read_res = match read_contained_anchor_bytes_with_cap(croot, rel_f, single_cap) {
-                    Ok(v) => v,
-                    Err(()) => {
-                        if limits.fail_closed_on_single_file_oversize {
-                            return Err("max_single_anchor_file_bytes");
-                        }
-                        ContainedAnchorRead::Unavailable {
-                            platform_limited: false,
-                        }
-                    }
-                };
-                if let ContainedAnchorRead::Present(ref b) = read_res {
-                    let next_agg = counters.aggregate_anchor_bytes.saturating_add(b.len());
-                    if limits
-                        .max_aggregate_anchor_bytes
-                        .is_some_and(|max_b| next_agg > max_b)
-                    {
-                        return Err("max_aggregate_anchor_bytes");
-                    }
-                    counters.aggregate_anchor_bytes = next_agg;
-                }
+                let read_res =
+                    read_one_anchor_file_budgeted(croot, rel_f, single_cap, limits, counters)?;
                 file_cache.insert(child_key.clone(), read_res);
             }
             if !matches!(file_cache.get(&child_key), Some(ContainedAnchorRead::Missing)) {
@@ -1700,6 +1906,8 @@ pub struct QueuedRevalidationStats {
     pub peer_rows_scanned: usize,
     pub verified_shards: usize,
     pub anchor_files_read: usize,
+    pub anchor_bytes_read: usize,
+    pub anchor_bytes_retained: usize,
     pub aggregate_anchor_bytes: usize,
     pub git_ancestry_checks: usize,
     pub resolver_calls: usize,
@@ -2086,7 +2294,7 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         };
     };
 
-    let primary_ctx = resolve_store_context(repo_root);
+    let (primary_ctx, _, _, _) = resolve_store_context_bounded(repo_root, 2, 16, 16, 256);
     let mut grouped: HashMap<String, Vec<&DeliveredShardRef>> = HashMap::new();
     for dref in delivered_shards {
         let skey = if dref.store_key.is_empty() {
@@ -2110,14 +2318,16 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         && grouped.keys().any(|k| k != &primary_ctx.store_key);
     if needs_child_scan {
         stats.child_repo_scans += 1;
-        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
-            let ctx = resolve_store_context(&cr);
+        for (_, cr) in discover_child_git_repos_bounded(repo_root, 2, 8, 16, 256).repos {
+            let (ctx, _, _, _) = resolve_store_context_bounded(&cr, 2, 1, 4, 64);
             ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
         }
     }
 
     let limits = VerificationBudgetLimits {
         max_verified_shards: Some(budget.max_verified_shards),
+        max_discovery_dirs: Some(16),
+        max_discovery_entries: Some(256),
         max_anchor_files_read: Some(budget.max_anchor_files_read),
         max_single_anchor_file_bytes: Some(budget.max_single_anchor_file_bytes),
         fail_closed_on_single_file_oversize: true,
@@ -2252,6 +2462,8 @@ pub fn revalidate_queued_memory_delivery_with_budget(
             Ok(items) => items,
             Err(RecallEvalError::BudgetExceeded(reason)) => {
                 stats.anchor_files_read = eval_counters.anchor_files_read;
+                stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
+                stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
                 stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
                 stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
                 stats.resolver_calls = eval_counters.resolver_calls;
@@ -2263,6 +2475,8 @@ pub fn revalidate_queued_memory_delivery_with_budget(
             }
             Err(RecallEvalError::Memory(_)) => {
                 stats.anchor_files_read = eval_counters.anchor_files_read;
+                stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
+                stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
                 stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
                 stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
                 stats.resolver_calls = eval_counters.resolver_calls;
@@ -2275,6 +2489,8 @@ pub fn revalidate_queued_memory_delivery_with_budget(
         };
 
         stats.anchor_files_read = eval_counters.anchor_files_read;
+        stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
+        stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
         stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
         stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
         stats.resolver_calls = eval_counters.resolver_calls;
@@ -2838,11 +3054,29 @@ fn make_hook_readonly_budgets(
     }
 }
 
+fn sync_hook_work_stats_from_eval_counters(
+    work_stats: &mut HookRecallWorkStats,
+    eval_counters: &VerificationWorkCounters,
+) {
+    work_stats.discovery_dirs_visited = eval_counters.discovery_dirs_visited;
+    work_stats.discovery_entries_scanned = eval_counters.discovery_entries_scanned;
+    work_stats.discovery_truncated |= eval_counters.discovery_truncated;
+    work_stats.shards_evaluated = eval_counters.shards_evaluated;
+    work_stats.anchor_files_read = eval_counters.anchor_files_read;
+    work_stats.anchor_bytes_read = eval_counters.anchor_bytes_read;
+    work_stats.anchor_bytes_retained = eval_counters.anchor_bytes_retained;
+    work_stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
+    work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
+    work_stats.resolver_calls = eval_counters.resolver_calls;
+}
+
 fn verification_limits_from_hook_budget(
     work_budget: &HookRecallWorkBudget,
 ) -> VerificationBudgetLimits {
     VerificationBudgetLimits {
         max_verified_shards: Some(work_budget.max_verified_shards),
+        max_discovery_dirs: Some(work_budget.max_discovery_dirs),
+        max_discovery_entries: Some(work_budget.max_discovery_entries),
         max_anchor_files_read: Some(work_budget.max_anchor_files_read),
         max_single_anchor_file_bytes: Some(work_budget.max_single_anchor_file_bytes.max(1)),
         fail_closed_on_single_file_oversize: false,
@@ -3046,23 +3280,65 @@ pub fn prepare_hook_session_recall_with_work_budget(
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     }
 
-    let mut stores_to_check = vec![repo_root.to_path_buf()];
+    let mut stores_to_check: Vec<StoreContext> = Vec::new();
+    let (primary_ctx, dv0, es0, tr0) = resolve_store_context_bounded(
+        repo_root,
+        2,
+        work_budget.max_stores.max(8),
+        work_budget.max_discovery_dirs,
+        work_budget.max_discovery_entries,
+    );
+    work_stats.discovery_dirs_visited = work_stats.discovery_dirs_visited.saturating_add(dv0);
+    work_stats.discovery_entries_scanned =
+        work_stats.discovery_entries_scanned.saturating_add(es0);
+    work_stats.discovery_truncated |= tr0;
+    stores_to_check.push(primary_ctx);
+
     if !repo_root.join(".git").exists() {
-        work_stats.child_repo_scans += 1;
-        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
-            stores_to_check.push(cr);
+        let rem_dirs = work_budget
+            .max_discovery_dirs
+            .saturating_sub(work_stats.discovery_dirs_visited);
+        let rem_entries = work_budget
+            .max_discovery_entries
+            .saturating_sub(work_stats.discovery_entries_scanned);
+        if rem_dirs > 0 && rem_entries > 0 {
+            work_stats.child_repo_scans += 1;
+            let disc = discover_child_git_repos_bounded(
+                repo_root,
+                2,
+                work_budget.max_stores.max(8),
+                rem_dirs,
+                rem_entries,
+            );
+            work_stats.discovery_dirs_visited = work_stats
+                .discovery_dirs_visited
+                .saturating_add(disc.dirs_visited);
+            work_stats.discovery_entries_scanned = work_stats
+                .discovery_entries_scanned
+                .saturating_add(disc.entries_scanned);
+            work_stats.discovery_truncated |= disc.truncated;
+            for (_, cr) in disc.repos {
+                let (cctx, _, _, _) = resolve_store_context_bounded(&cr, 2, 1, 4, 64);
+                stores_to_check.push(cctx);
+            }
+        } else {
+            work_stats.discovery_truncated = true;
         }
     }
 
     let now = now_unix_secs();
     let mut seen_store_keys = HashSet::new();
     let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
-    let mut eval_counters = VerificationWorkCounters::default();
+    let mut eval_counters = VerificationWorkCounters {
+        discovery_dirs_visited: work_stats.discovery_dirs_visited,
+        discovery_entries_scanned: work_stats.discovery_entries_scanned,
+        discovery_truncated: work_stats.discovery_truncated,
+        ..Default::default()
+    };
     let limits = verification_limits_from_hook_budget(work_budget);
     let mut stores_visited = 0usize;
 
-    for cand_root in stores_to_check {
-        let ctx = resolve_store_context(&cand_root);
+    for ctx in stores_to_check {
         if !seen_store_keys.insert(ctx.store_key.clone()) {
             continue;
         }
@@ -3124,11 +3400,7 @@ pub fn prepare_hook_session_recall_with_work_budget(
         }
     }
 
-    work_stats.shards_evaluated = eval_counters.shards_evaluated;
-    work_stats.anchor_files_read = eval_counters.anchor_files_read;
-    work_stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
-    work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
-    work_stats.resolver_calls = eval_counters.resolver_calls;
+    sync_hook_work_stats_from_eval_counters(&mut work_stats, &eval_counters);
 
     if hits_by_id.is_empty() {
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
@@ -3266,11 +3538,39 @@ pub fn prepare_hook_file_recall_with_work_budget(
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
     };
 
+    let capped_input_len = file_paths.len().min(work_budget.max_input_file_paths);
+    work_stats.input_paths_processed = capped_input_len;
+    work_stats.input_paths_truncated = file_paths.len() > work_budget.max_input_file_paths;
+    if work_stats.input_paths_truncated {
+        work_stats
+            .budget_exhausted
+            .get_or_insert_with(|| "max_input_file_paths".to_string());
+    }
+    if capped_input_len == 0 {
+        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    }
+
     let mut grouped: BTreeMap<String, (StoreContext, BTreeSet<String>)> = BTreeMap::new();
-    for fp in file_paths {
+    for fp in &file_paths[..capped_input_len] {
         let (eff_r, rel_f, abs_p) = normalize_anchor_file(repo_root, &fp.to_string_lossy());
         let ctx_path = if abs_p.exists() { &abs_p } else { &eff_r };
-        let ctx = resolve_store_context(ctx_path);
+        let rem_dirs = work_budget
+            .max_discovery_dirs
+            .saturating_sub(work_stats.discovery_dirs_visited);
+        let rem_entries = work_budget
+            .max_discovery_entries
+            .saturating_sub(work_stats.discovery_entries_scanned);
+        let (ctx, dv, es, tr) = resolve_store_context_bounded(
+            ctx_path,
+            2,
+            work_budget.max_stores.max(8),
+            rem_dirs,
+            rem_entries,
+        );
+        work_stats.discovery_dirs_visited = work_stats.discovery_dirs_visited.saturating_add(dv);
+        work_stats.discovery_entries_scanned =
+            work_stats.discovery_entries_scanned.saturating_add(es);
+        work_stats.discovery_truncated |= tr;
         grouped
             .entry(ctx.store_key.clone())
             .or_insert_with(|| (ctx, BTreeSet::new()))
@@ -3280,7 +3580,12 @@ pub fn prepare_hook_file_recall_with_work_budget(
 
     let now = now_unix_secs();
     let mut hits_by_id: HashMap<String, RecalledShard> = HashMap::new();
-    let mut eval_counters = VerificationWorkCounters::default();
+    let mut eval_counters = VerificationWorkCounters {
+        discovery_dirs_visited: work_stats.discovery_dirs_visited,
+        discovery_entries_scanned: work_stats.discovery_entries_scanned,
+        discovery_truncated: work_stats.discovery_truncated,
+        ..Default::default()
+    };
     let limits = verification_limits_from_hook_budget(work_budget);
     let mut stores_visited = 0usize;
 
@@ -3370,11 +3675,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
         }
     }
 
-    work_stats.shards_evaluated = eval_counters.shards_evaluated;
-    work_stats.anchor_files_read = eval_counters.anchor_files_read;
-    work_stats.aggregate_anchor_bytes = eval_counters.aggregate_anchor_bytes;
-    work_stats.git_ancestry_checks = eval_counters.git_ancestry_checks;
-    work_stats.resolver_calls = eval_counters.resolver_calls;
+    sync_hook_work_stats_from_eval_counters(&mut work_stats, &eval_counters);
 
     if hits_by_id.is_empty() {
         return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
@@ -3946,5 +4247,208 @@ mod tests {
             collect_bounded_peer_candidate_ids(&conn, "sk_d", &queued, false, 3),
             Err("max_peer_scan_rows")
         );
+    }
+
+    #[test]
+    fn memory_05a_r1_a1a_a1g_actual_aggregate_read_work_and_independent_counters() {
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_yielded: usize,
+        }
+        impl Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let take = (self.data.len() - self.pos).min(buf.len()).min(137);
+                buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                self.bytes_yielded += take;
+                Ok(take)
+            }
+        }
+
+        struct FailingAfterNReader {
+            remaining: usize,
+            bytes_yielded: usize,
+        }
+        impl Read for FailingAfterNReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated_io_error",
+                    ));
+                }
+                let take = self.remaining.min(buf.len()).min(111);
+                for b in &mut buf[..take] {
+                    *b = b'a';
+                }
+                self.remaining -= take;
+                self.bytes_yielded += take;
+                Ok(take)
+            }
+        }
+
+        // A1b: Oversized stream reads `single_cap + 1` bytes and accounts actual read bytes
+        let mut cr_over = CountingReader {
+            data: vec![b'x'; 2000],
+            pos: 0,
+            bytes_yielded: 0,
+        };
+        let out_over = read_contained_anchor_bytes_from_reader(&mut cr_over, 1000, Some(1500));
+        assert!(out_over.single_oversize);
+        assert!(!out_over.aggregate_exhausted);
+        assert_eq!(out_over.bytes_read, 1001);
+        assert_eq!(cr_over.bytes_yielded, 1001);
+
+        // A1a: Remaining aggregate budget stops streaming BEFORE reading past `rem_agg + 1`
+        let mut cr_agg = CountingReader {
+            data: vec![b'y'; 2000],
+            pos: 0,
+            bytes_yielded: 0,
+        };
+        let out_agg = read_contained_anchor_bytes_from_reader(&mut cr_agg, 1000, Some(499));
+        assert!(out_agg.aggregate_exhausted);
+        assert!(!out_agg.single_oversize);
+        assert_eq!(out_agg.bytes_read, 500);
+        assert_eq!(cr_agg.bytes_yielded, 500);
+
+        // A1c: Partial read before I/O failure accounts actual partial bytes read (not 0)
+        let mut fr = FailingAfterNReader {
+            remaining: 333,
+            bytes_yielded: 0,
+        };
+        let out_fail = read_contained_anchor_bytes_from_reader(&mut fr, 1000, Some(1500));
+        assert!(!out_fail.single_oversize);
+        assert!(!out_fail.aggregate_exhausted);
+        assert!(matches!(out_fail.read, ContainedAnchorRead::Unavailable { .. }));
+        assert_eq!(out_fail.bytes_read, 333);
+        assert_eq!(fr.bytes_yielded, 333);
+
+        // A1d-A1e: Independent OS open/read counter matches `anchor_bytes_read` across files,
+        // cache hits, child fallback, and across omitted stores without resetting counters
+        let tmp = tempfile::TempDir::new().unwrap();
+        let ws = tmp.path().join("ws_io");
+        let child = ws.join("child_repo");
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::create_dir_all(&child).unwrap();
+        fs::write(ws.join("f1.rs"), vec![b'a'; 600]).unwrap();
+        fs::write(ws.join("f2.rs"), vec![b'b'; 500]).unwrap();
+        fs::write(ws.join("f_huge.rs"), vec![b'c'; 2000]).unwrap();
+
+        let limits_hook = VerificationBudgetLimits {
+            max_verified_shards: Some(16),
+            max_discovery_dirs: Some(8),
+            max_discovery_entries: Some(64),
+            max_anchor_files_read: Some(16),
+            max_single_anchor_file_bytes: Some(1000),
+            fail_closed_on_single_file_oversize: false,
+            max_aggregate_anchor_bytes: Some(1000),
+            ..Default::default()
+        };
+        let mut counters = VerificationWorkCounters::default();
+        let mut cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+        let mut child_cache: Option<Vec<PathBuf>> = None;
+
+        TEST_PHYSICAL_IO_OBSERVER.with(|slot| *slot.borrow_mut() = Some((0, 0)));
+
+        let r1 = load_anchor_bytes_bounded(
+            &ws,
+            "f1.rs",
+            &mut cache,
+            &mut child_cache,
+            &limits_hook,
+            &mut counters,
+        )
+        .unwrap();
+        assert!(matches!(r1, ContainedAnchorRead::Present(v) if v.len() == 600));
+
+        // Cache hit on f1.rs triggers 0 extra opens / 0 extra OS reads / 0 double counting
+        let r1_cached = load_anchor_bytes_bounded(
+            &ws,
+            "f1.rs",
+            &mut cache,
+            &mut child_cache,
+            &limits_hook,
+            &mut counters,
+        )
+        .unwrap();
+        assert!(matches!(r1_cached, ContainedAnchorRead::Present(v) if v.len() == 600));
+
+        // Oversized single file degrades on automatic path via metadata pre-check without wasting aggregate budget
+        let r_huge = load_anchor_bytes_bounded(
+            &ws,
+            "f_huge.rs",
+            &mut cache,
+            &mut child_cache,
+            &limits_hook,
+            &mut counters,
+        )
+        .unwrap();
+        assert!(matches!(r_huge, ContainedAnchorRead::Unavailable { .. }));
+
+        // Remaining aggregate budget is 400 B; f2.rs (500 B) is rejected BEFORE any File::read!
+        let err_f2 = load_anchor_bytes_bounded(
+            &ws,
+            "f2.rs",
+            &mut cache,
+            &mut child_cache,
+            &limits_hook,
+            &mut counters,
+        );
+        assert!(matches!(err_f2, Err("max_aggregate_anchor_bytes")));
+
+        // Subsequent file on the SAME VerificationWorkCounters still sees 600/1000 consumed (never reset!)
+        fs::write(ws.join("f3.rs"), vec![b'd'; 450]).unwrap();
+        let err_f3 = load_anchor_bytes_bounded(
+            &ws,
+            "f3.rs",
+            &mut cache,
+            &mut child_cache,
+            &limits_hook,
+            &mut counters,
+        );
+        assert!(matches!(err_f3, Err("max_aggregate_anchor_bytes")));
+
+        let (obs_opens, obs_bytes) =
+            TEST_PHYSICAL_IO_OBSERVER.with(|slot| slot.borrow_mut().take().unwrap());
+        assert_eq!(counters.anchor_bytes_read, 600);
+        assert_eq!(counters.aggregate_anchor_bytes, 600);
+        assert_eq!(counters.anchor_bytes_retained, 600);
+        assert_eq!(obs_bytes, 600, "f2/f3 pre-check must perform 0 physical File::read bytes");
+        assert!(obs_opens <= counters.anchor_files_read);
+
+        // A1f: Strict fail-closed mode aborts on oversized single file
+        let limits_strict = VerificationBudgetLimits {
+            max_single_anchor_file_bytes: Some(1000),
+            fail_closed_on_single_file_oversize: true,
+            max_aggregate_anchor_bytes: Some(5000),
+            ..Default::default()
+        };
+        let mut strict_cache = HashMap::new();
+        let mut strict_children = None;
+        let mut strict_counters = VerificationWorkCounters::default();
+        assert!(matches!(
+            load_anchor_bytes_bounded(
+                &ws,
+                "f_huge.rs",
+                &mut strict_cache,
+                &mut strict_children,
+                &limits_strict,
+                &mut strict_counters,
+            ),
+            Err("max_single_anchor_file_bytes")
+        ));
+
+        // A1g: Explicit `read_contained_anchor_bytes` preserves full MAX_ANCHOR_VERIFY_BYTES (16 MiB) ceiling
+        assert_eq!(MAX_ANCHOR_VERIFY_BYTES, 16 * 1024 * 1024);
+        let med_buf = vec![b'm'; 1_200_000];
+        fs::write(ws.join("f_1_2mib.rs"), &med_buf).unwrap();
+        assert!(matches!(
+            read_contained_anchor_bytes(&ws, "f_1_2mib.rs"),
+            ContainedAnchorRead::Present(b) if b.len() == 1_200_000
+        ));
     }
 }

@@ -7423,6 +7423,216 @@ fn memory_05a_d1_d4_truthful_delivery_receipt_accounting_and_rollback() {
     );
 }
 
+#[test]
+fn memory_05a_r1_a2a_a2d_bounded_discovery_and_input_preparation() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let resolver = jev_symbol::LegacyV1Resolver {
+        allow_python_bridge: false,
+    };
+
+    // A2a: Workspace container with heavy directory noise + child repos respects discovery dir/entry bounds
+    let noisy_ws = tmp.path().join("noisy_ws");
+    std::fs::create_dir_all(&noisy_ws).unwrap();
+    for i in 0..250 {
+        std::fs::write(noisy_ws.join(format!("junk_{i:03}.txt")), "x").unwrap();
+    }
+    let child_a = noisy_ws.join("child_a");
+    let child_b = noisy_ws.join("child_b");
+    init_git_repo(&child_a);
+    init_git_repo(&child_b);
+    std::fs::write(child_a.join("a.rs"), vec![b'a'; 800]).unwrap();
+    std::fs::write(child_b.join("b.rs"), vec![b'b'; 800]).unwrap();
+
+    let s_a = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: child_a.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Child A invariant holds cleanly under cross-store aggregate read cap".to_string(),
+            anchors_raw: vec![("a.rs".to_string(), None)],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let _s_b = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: child_b.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Child B invariant hits cross-store aggregate read cap without reset".to_string(),
+            anchors_raw: vec![("b.rs".to_string(), None)],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let _pref_a = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: child_a.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Prefer concise verification output across workspace".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let bounded_disc = jev_memory::HookRecallWorkBudget {
+        max_discovery_dirs: 2,
+        max_discovery_entries: 24,
+        ..Default::default()
+    };
+    let sess_res = jev_memory::prepare_hook_session_recall_with_work_budget(
+        &storage,
+        &noisy_ws,
+        Some("s_a2a"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_SESSION_BANNER_BYTES,
+        &bounded_disc,
+    );
+    assert!(
+        sess_res.work_stats.discovery_dirs_visited <= 2,
+        "discovery_dirs_visited={}",
+        sess_res.work_stats.discovery_dirs_visited
+    );
+    assert!(
+        sess_res.work_stats.discovery_entries_scanned <= 24,
+        "discovery_entries_scanned={}",
+        sess_res.work_stats.discovery_entries_scanned
+    );
+    assert!(sess_res.work_stats.discovery_truncated);
+
+    // A2b: Excessive caller `file_paths` truncated BEFORE normalizing all entries
+    let mut many_paths = Vec::with_capacity(200);
+    for i in 0..200 {
+        many_paths.push(child_a.join(format!("mod_{i:03}.rs")));
+    }
+    let bounded_inputs = jev_memory::HookRecallWorkBudget {
+        max_input_file_paths: 8,
+        max_discovery_dirs: 3,
+        max_discovery_entries: 32,
+        ..Default::default()
+    };
+    let file_trunc_res = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &noisy_ws,
+        &many_paths,
+        Some("s_a2b"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_FILE_BANNER_BYTES,
+        &bounded_inputs,
+    );
+    assert_eq!(file_trunc_res.work_stats.input_paths_processed, 8);
+    assert!(file_trunc_res.work_stats.input_paths_truncated);
+    assert!(file_trunc_res.work_stats.discovery_dirs_visited <= 3);
+    assert!(file_trunc_res.work_stats.discovery_entries_scanned <= 32);
+
+    // A2c: Cross-store aggregate read-work does NOT reset when Store 2 exhausts budget (800 + 800 > 1000)
+    let cross_store_budget = jev_memory::HookRecallWorkBudget {
+        max_single_anchor_file_bytes: 1000,
+        max_aggregate_anchor_bytes: 1000,
+        ..Default::default()
+    };
+    let cross_res = jev_memory::prepare_hook_file_recall_with_work_budget(
+        &storage,
+        &noisy_ws,
+        &[child_a.join("a.rs"), child_b.join("b.rs")],
+        Some("s_a2c"),
+        Some("claude"),
+        false,
+        &resolver,
+        jev_memory::MAX_HOOK_FILE_BANNER_BYTES,
+        &cross_store_budget,
+    );
+    assert_eq!(cross_res.delivered_shards.len(), 1);
+    assert_eq!(cross_res.delivered_shards[0].id, s_a.shard.id);
+    assert_eq!(cross_res.work_stats.anchor_bytes_read, 800);
+    assert_eq!(cross_res.work_stats.anchor_bytes_retained, 800);
+    assert_eq!(cross_res.work_stats.aggregate_anchor_bytes, 800);
+    assert!(cross_res.work_stats.stores_omitted_budget >= 1);
+    assert_eq!(
+        cross_res.work_stats.budget_exhausted.as_deref(),
+        Some("max_aggregate_anchor_bytes")
+    );
+
+    // A2d: 1.2 MiB anchor file degrades automatically under 1 MiB hook cap, but succeeds under explicit recall_shards (16 MiB cap)
+    let big_repo = tmp.path().join("big_repo");
+    init_git_repo(&big_repo);
+    let big_src = format!("pub fn big_ok() {{}}\n{}\n", "// pad\n".repeat(175_000));
+    assert!(big_src.len() > 1_048_576);
+    std::fs::write(big_repo.join("big.rs"), &big_src).unwrap();
+    let _s_big = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: big_repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Large 1.2 MiB file degrades cleanly on hook but verifies on explicit recall".to_string(),
+            anchors_raw: vec![("big.rs".to_string(), Some("big_ok".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let hook_big = prepare_hook_file_recall(
+        &storage,
+        &big_repo,
+        &[big_repo.join("big.rs")],
+        Some("s_a2d"),
+        Some("claude"),
+        false,
+    );
+    assert!(!hook_big.banner.is_empty());
+    assert!(
+        hook_big.banner.contains("[VERIFICATION_UNAVAILABLE]"),
+        "expected [VERIFICATION_UNAVAILABLE] in banner, got: {}",
+        hook_big.banner
+    );
+    assert_eq!(hook_big.work_stats.anchor_bytes_read, 0);
+
+    let explicit_big = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: big_repo,
+            primary_files: HashMap::from([("big.rs".to_string(), HashSet::from(["big_ok".to_string()]))]),
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(explicit_big.len(), 1);
+    assert_eq!(explicit_big[0].verification_state, AnchorState::AnchorUnchanged);
+}
+
+
 
 
 
