@@ -11,7 +11,10 @@ use jev_memory::maintenance::{
 use jev_memory::recall::{format_anchor_display, recall_shards_with_resolver, RecallQuery};
 use jev_memory::store::{upsert_memory_shard_with_resolver, UpsertRequest};
 use jev_memory::write_gate::normalize_anchor_file;
-use jev_memory::{distill_capsule_with_resolver, ShardApplicability, ShardKind, ShardScope};
+use jev_memory::{
+    distill_capsule_with_provenance_and_resolver, DistillWrapperProvenance, ShardApplicability,
+    ShardKind, ShardScope,
+};
 use jev_storage::StorageManager;
 use jev_symbol::clean_symbol_name;
 use serde_json::json;
@@ -300,10 +303,36 @@ pub fn handle_memory(
                 }
                 _ => &parsed,
             };
+            let wrapper_prov = if top_obj.get("capsule").is_some_and(|v| !v.is_null()) {
+                Some(DistillWrapperProvenance {
+                    checkpoint_id: top_obj
+                        .get("checkpoint_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                    save_nonce: top_obj
+                        .get("save_nonce")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string),
+                })
+            } else {
+                None
+            };
             let storage = StorageManager::new(Some(&repo));
             let eff_backend = if no_jev { None } else { backend };
             let resolver = UnifiedSymbolResolver::new();
-            match distill_capsule_with_resolver(&storage, &repo, cap, &evidence, eff_backend, &resolver) {
+            match distill_capsule_with_provenance_and_resolver(
+                &storage,
+                &repo,
+                cap,
+                &evidence,
+                eff_backend,
+                &resolver,
+                wrapper_prov.as_ref(),
+            ) {
                 Ok(summary) => {
                     if summary.withheld > 0 {
                         let (code, exit) = match summary.status.as_str() {
@@ -404,15 +433,39 @@ pub fn handle_memory(
                             );
                         }
                         ExitCode::Ok
-                    } else {
+                    } else if summary.status == "skipped_forgotten_replay" {
                         if compact {
                             println!(
-                                "MEMORY_DISTILLED | saved={} duplicate_idempotent={} corroborated={} rejected={} evaluated={} | status={}",
+                                "MEMORY_DISTILL_REPLAY_SKIPPED | skipped_forgotten_replay={} evaluated={} saved=0 | status=skipped_forgotten_replay",
+                                summary.skipped_forgotten_replay, summary.evaluated
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&json!({
+                                    "ok": true,
+                                    "admitted": false,
+                                    "summary": summary,
+                                }))
+                                .unwrap_or_default()
+                            );
+                        }
+                        ExitCode::Ok
+                    } else {
+                        if compact {
+                            let replay_suffix = if summary.skipped_forgotten_replay > 0 {
+                                format!(" skipped_forgotten_replay={}", summary.skipped_forgotten_replay)
+                            } else {
+                                String::new()
+                            };
+                            println!(
+                                "MEMORY_DISTILLED | saved={} duplicate_idempotent={} corroborated={} rejected={} evaluated={}{} | status={}",
                                 summary.saved,
                                 summary.duplicate_idempotent,
                                 summary.corroborated,
                                 summary.rejected,
                                 summary.evaluated,
+                                replay_suffix,
                                 summary.status
                             );
                         } else {
@@ -420,7 +473,7 @@ pub fn handle_memory(
                                 "{}",
                                 serde_json::to_string_pretty(&json!({
                                     "ok": true,
-                                    "admitted": true,
+                                    "admitted": (summary.saved + summary.duplicate_idempotent + summary.corroborated) > 0,
                                     "summary": summary,
                                 }))
                                 .unwrap_or_default()

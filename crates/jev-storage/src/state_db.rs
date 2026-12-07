@@ -242,85 +242,126 @@ impl StateDb {
         if user_ver >= 5 {
             return Ok(());
         }
+        let budget_ms = self.budget_ms;
+        let now = now_unix_secs();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         if user_ver == 0 {
-            self.conn
-                .execute_batch(STATE_SCHEMA_V1)
-                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            tx.execute_batch(STATE_SCHEMA_V1)
+                .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         } else {
             if user_ver < 2 {
-                self.conn
-                    .execute_batch(
-                        "CREATE INDEX IF NOT EXISTS idx_mem_links_dst ON memory_links(dst_shard_id);
-                         CREATE TABLE IF NOT EXISTS migration_runs_v2 (
-                             run_id              TEXT PRIMARY KEY,
-                             source_version      TEXT NOT NULL,
-                             backup_dir          TEXT NOT NULL,
-                             status              TEXT NOT NULL CHECK (status IN ('in_progress','completed','rolled_back','failed')),
-                             summary_json        TEXT NOT NULL,
-                             started_at          REAL NOT NULL,
-                             finished_at         REAL
-                         );
-                         INSERT OR IGNORE INTO migration_runs_v2
-                         SELECT run_id, source_version, backup_dir, status, summary_json, started_at, finished_at
-                         FROM migration_runs;
-                         DROP TABLE migration_runs;
-                         ALTER TABLE migration_runs_v2 RENAME TO migration_runs;",
-                    )
-                    .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+                tx.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_mem_links_dst ON memory_links(dst_shard_id);
+                     CREATE TABLE IF NOT EXISTS migration_runs_v2 (
+                         run_id              TEXT PRIMARY KEY,
+                         source_version      TEXT NOT NULL,
+                         backup_dir          TEXT NOT NULL,
+                         status              TEXT NOT NULL CHECK (status IN ('in_progress','completed','rolled_back','failed')),
+                         summary_json        TEXT NOT NULL,
+                         started_at          REAL NOT NULL,
+                         finished_at         REAL
+                     );
+                     INSERT OR IGNORE INTO migration_runs_v2
+                     SELECT run_id, source_version, backup_dir, status, summary_json, started_at, finished_at
+                     FROM migration_runs;
+                     DROP TABLE migration_runs;
+                     ALTER TABLE migration_runs_v2 RENAME TO migration_runs;",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
             }
             if user_ver < 3 {
-                self.conn
-                    .execute_batch(
-                        "CREATE TABLE IF NOT EXISTS migration_items (
-                             run_id              TEXT NOT NULL REFERENCES migration_runs(run_id) ON DELETE CASCADE,
-                             item_type           TEXT NOT NULL CHECK (item_type IN ('shard','capsule')),
-                             item_id             TEXT NOT NULL,
-                             operation           TEXT NOT NULL CHECK (operation IN ('insert','rebind')),
-                             store_key           TEXT,
-                             before_state_json   TEXT,
-                             PRIMARY KEY (run_id, item_type, item_id)
-                         );
-                         CREATE INDEX IF NOT EXISTS idx_migration_items_run ON migration_items(run_id);",
-                    )
-                    .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS migration_items (
+                         run_id              TEXT NOT NULL REFERENCES migration_runs(run_id) ON DELETE CASCADE,
+                         item_type           TEXT NOT NULL CHECK (item_type IN ('shard','capsule')),
+                         item_id             TEXT NOT NULL,
+                         operation           TEXT NOT NULL CHECK (operation IN ('insert','rebind')),
+                         store_key           TEXT,
+                         before_state_json   TEXT,
+                         PRIMARY KEY (run_id, item_type, item_id)
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_migration_items_run ON migration_items(run_id);",
+                )
+                .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
             }
             if user_ver < 4 {
-                self.ensure_anchor_capsules_v4_columns()?;
+                Self::ensure_anchor_capsules_v4_columns_conn(&tx, budget_ms)?;
             }
             if user_ver < 5 {
-                self.ensure_anchor_capsules_v5_schema()?;
+                Self::ensure_anchor_capsules_v5_schema_conn(&tx, budget_ms)?;
+                Self::ensure_legacy_namespace_revisions_conn(&tx, budget_ms, now)?;
             }
         }
-        let current_ver: i64 = self
-            .conn
+        let current_ver: i64 = tx
             .query_row(
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
                 [],
                 |row| row.get(0),
             )
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         if current_ver < 5 {
-            self.conn
-                .execute(
-                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
-                    params![now_unix_secs()],
-                )
-                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            tx.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (5, ?1)",
+                params![now],
+            )
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         }
-        self.conn
-            .execute_batch("PRAGMA user_version = 5;")
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        tx.execute_batch("PRAGMA user_version = 5;")
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+        tx.commit()
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         Ok(())
     }
 
-    fn ensure_anchor_capsules_v4_columns(&self) -> Result<(), StorageError> {
-        let mut stmt = self
-            .conn
+    fn ensure_legacy_namespace_revisions_conn(
+        conn: &Connection,
+        budget_ms: u64,
+        now: f64,
+    ) -> Result<(), StorageError> {
+        let has_shards: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'memory_shards'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+        if has_shards != 1 {
+            return Ok(());
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS memory_store_revisions (
+                 store_key           TEXT PRIMARY KEY,
+                 revision            INTEGER NOT NULL DEFAULT 0,
+                 updated_at          REAL NOT NULL
+             );",
+        )
+        .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+        conn.execute(
+            "INSERT OR IGNORE INTO memory_store_revisions (store_key, revision, updated_at)
+             SELECT DISTINCT store_key, 1, ?1
+             FROM memory_shards
+             WHERE typeof(store_key) = 'text'
+               AND length(trim(store_key)) > 0
+               AND store_key NOT IN (SELECT store_key FROM memory_store_revisions)",
+            params![now],
+        )
+        .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+        Ok(())
+    }
+
+    fn ensure_anchor_capsules_v4_columns_conn(
+        conn: &Connection,
+        budget_ms: u64,
+    ) -> Result<(), StorageError> {
+        let mut stmt = conn
             .prepare("PRAGMA table_info(anchor_capsules)")
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         let cols: std::collections::HashSet<String> = stmt
             .query_map([], |r| r.get::<_, String>(1))
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
@@ -357,51 +398,49 @@ impl StateDb {
         ];
         for (col, ddl) in alters {
             if !cols.contains(col) {
-                self.conn
-                    .execute_batch(ddl)
-                    .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+                conn.execute_batch(ddl)
+                    .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
             }
         }
-        self.conn
-            .execute_batch(
-                "CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
-                 CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);",
-            )
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_anchor_checkpoint_id ON anchor_capsules(checkpoint_id);
+             CREATE INDEX IF NOT EXISTS idx_anchor_target ON anchor_capsules(scope_kind, target_platform, target_session_id);",
+        )
+        .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         Ok(())
     }
 
-    fn ensure_anchor_capsules_v5_schema(&self) -> Result<(), StorageError> {
-        let mut stmt = self
-            .conn
+    fn ensure_anchor_capsules_v5_schema_conn(
+        conn: &Connection,
+        budget_ms: u64,
+    ) -> Result<(), StorageError> {
+        let mut stmt = conn
             .prepare("PRAGMA table_info(anchor_capsules)")
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         let cols: std::collections::HashSet<String> = stmt
             .query_map([], |r| r.get::<_, String>(1))
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?
             .filter_map(Result::ok)
             .collect();
         drop(stmt);
 
         if !cols.contains("reinject_epoch") {
-            self.conn
-                .execute_batch(
-                    "ALTER TABLE anchor_capsules ADD COLUMN reinject_epoch INTEGER NOT NULL DEFAULT 0",
-                )
-                .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
-        }
-        self.conn
-            .execute_batch(
-                "CREATE TABLE IF NOT EXISTS anchor_handoff_claims (
-                     source_scope_key    TEXT NOT NULL,
-                     source_revision     INTEGER NOT NULL,
-                     source_save_nonce   TEXT NOT NULL,
-                     target_scope_key    TEXT NOT NULL,
-                     claimed_at          REAL NOT NULL,
-                     PRIMARY KEY (source_scope_key, source_revision, source_save_nonce, target_scope_key)
-                 );",
+            conn.execute_batch(
+                "ALTER TABLE anchor_capsules ADD COLUMN reinject_epoch INTEGER NOT NULL DEFAULT 0",
             )
-            .map_err(|e| StorageError::map_sqlite(e, self.budget_ms))?;
+            .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS anchor_handoff_claims (
+                 source_scope_key    TEXT NOT NULL,
+                 source_revision     INTEGER NOT NULL,
+                 source_save_nonce   TEXT NOT NULL,
+                 target_scope_key    TEXT NOT NULL,
+                 claimed_at          REAL NOT NULL,
+                 PRIMARY KEY (source_scope_key, source_revision, source_save_nonce, target_scope_key)
+             );",
+        )
+        .map_err(|e| StorageError::map_sqlite(e, budget_ms))?;
         Ok(())
     }
 
@@ -2849,5 +2888,129 @@ mod tests {
             }
             _ => panic!("expected WalRecoveryRequiresWriter when 0-byte -wal exists without -shm"),
         }
+    }
+
+    #[test]
+    fn memory_05b_b1_b3_legacy_schema_upgrade_initializes_missing_namespace_revisions_atomically() {
+        let (_tmp, priv_dir) = private_tmp();
+        let db_path = priv_dir.join("legacy_v3.sqlite");
+        let sk_missing = "git::/tmp/legacy_missing/.git";
+        let sk_present = "git::/tmp/legacy_present/.git";
+        {
+            let c = Connection::open(&db_path).unwrap();
+            c.execute_batch(
+                "PRAGMA journal_mode = DELETE;
+                 CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL);
+                 INSERT INTO schema_migrations VALUES (3, 100.0);
+                 CREATE TABLE memory_store_revisions (store_key TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+                 INSERT INTO memory_store_revisions VALUES ('git::/tmp/legacy_present/.git', 7, 150.0);
+                 CREATE TABLE memory_shards (
+                     id TEXT PRIMARY KEY, store_key TEXT NOT NULL, kind TEXT NOT NULL, statement TEXT NOT NULL,
+                     scope TEXT NOT NULL, trust TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+                     source_commit TEXT, recorded_branch TEXT, evidence_raw TEXT,
+                     evidence_meta_json TEXT NOT NULL DEFAULT '{}', corroboration_count INTEGER NOT NULL DEFAULT 1,
+                     version INTEGER NOT NULL DEFAULT 1, superseded_by TEXT,
+                     created_at REAL NOT NULL, updated_at REAL NOT NULL
+                 );
+                 CREATE TABLE memory_anchors (
+                     anchor_id TEXT PRIMARY KEY, shard_id TEXT NOT NULL, anchor_idx INTEGER NOT NULL,
+                     file_path TEXT NOT NULL, symbol_name TEXT, canonical_key TEXT, signature_hash TEXT,
+                     fp_v1_legacy TEXT, fp_v2_ast TEXT, last_state TEXT NOT NULL DEFAULT 'ANCHOR_UNCHANGED'
+                 );
+                 CREATE TABLE memory_links (
+                     src_shard_id TEXT NOT NULL, dst_shard_id TEXT NOT NULL, link_type TEXT NOT NULL,
+                     PRIMARY KEY (src_shard_id, dst_shard_id, link_type)
+                 );
+                 CREATE TABLE anchor_capsules (
+                     scope_key TEXT PRIMARY KEY, platform TEXT NOT NULL, repo_root TEXT NOT NULL,
+                     worktree_id TEXT NOT NULL, branch TEXT, task_id TEXT, session_id TEXT, role TEXT,
+                     handoff INTEGER NOT NULL DEFAULT 0, needs_reinject INTEGER NOT NULL DEFAULT 0,
+                     revision INTEGER NOT NULL DEFAULT 1, source_kind TEXT NOT NULL DEFAULT 'manual',
+                     capsule_json TEXT NOT NULL, rendered_markdown TEXT NOT NULL, git_snapshot_json TEXT NOT NULL,
+                     jev_audit_json TEXT NOT NULL DEFAULT '{}', injected_sessions TEXT NOT NULL DEFAULT '[]',
+                     saved_at REAL NOT NULL
+                 );
+                 CREATE TABLE jev_budget_ledger (task_session_key TEXT PRIMARY KEY, requests_used INTEGER NOT NULL DEFAULT 0, input_tokens_used INTEGER NOT NULL DEFAULT 0, cost_nano_usd_used INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL);
+                 CREATE TABLE jev_budget_reservations (reservation_id TEXT PRIMARY KEY, task_session_key TEXT NOT NULL, state TEXT NOT NULL, reserved_requests INTEGER NOT NULL, reserved_tokens INTEGER NOT NULL, reserved_nano_usd INTEGER NOT NULL, actual_nano_usd INTEGER, created_at REAL NOT NULL, expires_at REAL NOT NULL, settled_at REAL);
+                 CREATE TABLE migration_runs (run_id TEXT PRIMARY KEY, source_version TEXT NOT NULL, backup_dir TEXT NOT NULL, status TEXT NOT NULL, summary_json TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL);
+                 CREATE TABLE migration_items (run_id TEXT NOT NULL, item_type TEXT NOT NULL, item_id TEXT NOT NULL, operation TEXT NOT NULL, store_key TEXT, before_state_json TEXT, PRIMARY KEY (run_id, item_type, item_id));
+                 INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES
+                   ('sh_miss_act', 'git::/tmp/legacy_missing/.git', 'OWNER_PREFERENCE', 'Legacy active preference', 'repository', 'OWNER_CONFIRMED', 'active', 'legacy_user', '{}', 1, 1, 111.0, 111.0),
+                   ('sh_miss_forg', 'git::/tmp/legacy_missing/.git', 'OWNER_PREFERENCE', 'Legacy forgotten preference', 'repository', 'TENTATIVE', 'forgotten', 'legacy_user', '{}', 1, 1, 112.0, 113.0),
+                   ('sh_pres_act', 'git::/tmp/legacy_present/.git', 'OWNER_PREFERENCE', 'Legacy present rev shard', 'repository', 'EVIDENCE_VERIFIED', 'active', 'commit:abc', '{}', 2, 1, 120.0, 120.0);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // B6: Read-only preview & coordinated reader before upgrade MUST NOT backfill or mutate DB bytes
+        let raw_before = std::fs::read(&db_path).unwrap();
+        assert!(matches!(
+            StateDb::inspect_migration_preview_readonly(&db_path, LockWaitBudget::DEFAULT_RECALL),
+            MigrationPreviewState::Inspected(snap) if snap.schema_version == 3
+        ));
+        let ro_pre = match StateDb::open_coordinated_wal_reader(&db_path, LockWaitBudget::DEFAULT_RECALL) {
+            ReadOnlyStateOpen::Opened(d) => d,
+            _ => panic!("expected Opened on v3 DELETE DB"),
+        };
+        let row_cnt_pre: i64 = ro_pre
+            .conn()
+            .query_row("SELECT COUNT(*) FROM memory_store_revisions WHERE store_key = ?1", params![sk_missing], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row_cnt_pre, 0);
+        drop(ro_pre);
+        assert_eq!(std::fs::read(&db_path).unwrap(), raw_before);
+
+        // B1/B2: Authorized RW StateDb::open upgrades v3 -> v5 and backfills missing namespace revision=1
+        // without altering existing revision=7 or historical shard statuses/trust/timestamps
+        let db = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let ver_after: i64 = db.conn().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(ver_after, 5);
+        let rev_missing: (i64, f64) = db
+            .conn()
+            .query_row(
+                "SELECT revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
+                params![sk_missing],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev_missing.0, 1);
+        let rev_present: (i64, f64) = db
+            .conn()
+            .query_row(
+                "SELECT revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
+                params![sk_present],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev_present, (7, 150.0));
+        let forg_status: (String, String, f64) = db
+            .conn()
+            .query_row(
+                "SELECT status, trust, updated_at FROM memory_shards WHERE id = 'sh_miss_forg'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(forg_status, ("forgotten".to_string(), "TENTATIVE".to_string(), 113.0));
+        drop(db);
+
+        // B3: Second open on v5 is a no-op (revisions & timestamps unchanged)
+        let db2 = StateDb::open(&db_path, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let rev_missing2: (i64, f64) = db2
+            .conn()
+            .query_row(
+                "SELECT revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
+                params![sk_missing],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(rev_missing2, rev_missing);
     }
 }

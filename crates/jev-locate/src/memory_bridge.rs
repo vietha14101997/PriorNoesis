@@ -660,12 +660,19 @@ pub struct MemoryContextDiagnostics {
     pub observed_store_key: String,
     #[serde(default = "MemoryRevisionObservation::unestablished")]
     pub observed_memory_revision: MemoryRevisionObservation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_memory_state_fingerprint: Option<String>,
 }
 
 pub fn memory_diagnostics_logical_bytes(d: &MemoryContextDiagnostics) -> usize {
     let mut total: usize = 96usize
         .saturating_add(d.status_reason.len())
-        .saturating_add(d.observed_store_key.len());
+        .saturating_add(d.observed_store_key.len())
+        .saturating_add(
+            d.observed_memory_state_fingerprint
+                .as_deref()
+                .map_or(0, str::len),
+        );
     for note in &d.notes {
         total = total.saturating_add(note.len());
     }
@@ -989,6 +996,7 @@ fn empty_memory_context(
             notes,
             observed_store_key,
             observed_memory_revision,
+            observed_memory_state_fingerprint: None,
         },
     };
     enforce_memory_cap(&mut ctx, policy.max_memory_dto_bytes, "max_memory_dto_bytes")?;
@@ -1196,6 +1204,7 @@ pub(crate) fn evaluate_memory_context(
             notes: Vec::new(),
             observed_store_key: store_key.to_string(),
             observed_memory_revision: loaded.observed_revision,
+            observed_memory_state_fingerprint: loaded.observed_state_fingerprint,
         },
     };
     enforce_memory_cap(&mut mem_ctx, policy.max_memory_dto_bytes, "max_memory_dto_bytes")?;

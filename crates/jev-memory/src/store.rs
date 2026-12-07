@@ -142,6 +142,247 @@ fn append_audit_observation_bounded(meta: &mut Value, obs_key: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DistillReplayProvenance {
+    pub capsule_digest: String,
+    pub wrapper_checkpoint_id: Option<String>,
+    pub wrapper_save_nonce: Option<String>,
+}
+
+fn compute_distill_replay_key(
+    prov: &DistillReplayProvenance,
+    evidence_raw: &str,
+    kind: ShardKind,
+    clean_stmt: &str,
+    scope: ShardScope,
+    anchors: &[MemoryAnchor],
+) -> String {
+    let mut anc_pairs: Vec<(&str, &str)> = anchors
+        .iter()
+        .map(|a| {
+            (
+                a.file_path.as_str(),
+                a.symbol_name.as_deref().unwrap_or(""),
+            )
+        })
+        .collect();
+    anc_pairs.sort();
+    anc_pairs.dedup();
+    let mut hasher = blake3::Hasher::new();
+    let mut feed = |tag: &[u8], val: &[u8]| {
+        hasher.update(&(tag.len() as u64).to_le_bytes());
+        hasher.update(tag);
+        hasher.update(&(val.len() as u64).to_le_bytes());
+        hasher.update(val);
+    };
+    feed(b"DOMAIN", b"jev_distill_replay_v1");
+    feed(b"CAPSULE", prov.capsule_digest.as_bytes());
+    feed(
+        b"CHK_ID",
+        prov.wrapper_checkpoint_id.as_deref().unwrap_or("").as_bytes(),
+    );
+    feed(
+        b"SAVE_NONCE",
+        prov.wrapper_save_nonce.as_deref().unwrap_or("").as_bytes(),
+    );
+    feed(b"EVIDENCE", evidence_raw.trim().as_bytes());
+    feed(b"KIND", kind.as_str().as_bytes());
+    feed(b"STMT", clean_stmt.as_bytes());
+    feed(b"SCOPE", scope.as_str().as_bytes());
+    feed(b"ANC_COUNT", &(anc_pairs.len() as u64).to_le_bytes());
+    for (fp, sym) in anc_pairs {
+        feed(b"ANC_FILE", fp.as_bytes());
+        feed(b"ANC_SYM", sym.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn append_distill_replay_key_bounded(
+    meta: &mut Value,
+    capsule_digest: &str,
+    replay_key: &str,
+) -> bool {
+    if !meta.is_object() {
+        *meta = Value::Object(Default::default());
+    }
+    let obj = meta.as_object_mut().expect("object guaranteed");
+    let mut changed = false;
+    if obj.get("distill_source_capsule_blake3").and_then(Value::as_str) != Some(capsule_digest)
+        && !obj.contains_key("distill_source_capsule_blake3")
+    {
+        obj.insert(
+            "distill_source_capsule_blake3".to_string(),
+            Value::String(capsule_digest.to_string()),
+        );
+        changed = true;
+    }
+    if obj.get("distill_replay_key").and_then(Value::as_str).is_none() {
+        obj.insert(
+            "distill_replay_key".to_string(),
+            Value::String(replay_key.to_string()),
+        );
+        changed = true;
+    }
+    let mut keys_list: Vec<Value> = obj
+        .get("distill_replay_keys")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if !keys_list.iter().any(|v| v.as_str() == Some(replay_key)) {
+        if keys_list.len() < MAX_EVIDENCE_OBSERVATIONS {
+            keys_list.push(Value::String(replay_key.to_string()));
+            obj.insert("distill_replay_keys".to_string(), Value::Array(keys_list));
+            changed = true;
+        } else if obj
+            .get("distill_replay_keys_truncated")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            obj.insert(
+                "distill_replay_keys_truncated".to_string(),
+                Value::Bool(true),
+            );
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn meta_has_distill_replay_key(meta: &Value, replay_key: &str) -> bool {
+    let Some(obj) = meta.as_object() else {
+        return false;
+    };
+    if obj.get("distill_replay_key").and_then(Value::as_str) == Some(replay_key) {
+        return true;
+    }
+    obj.get("distill_replay_keys")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(replay_key)))
+}
+
+fn find_forgotten_distill_replay_in_tx(
+    conn: &Connection,
+    store_key: &str,
+    kind: ShardKind,
+    replay_key: &str,
+) -> Result<Option<MemoryShard>, MemoryError> {
+    let mut stmt = conn.prepare(
+        "SELECT id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by,
+                created_at, updated_at
+         FROM memory_shards
+         WHERE store_key = ?1 AND status = 'forgotten' AND kind = ?2
+         ORDER BY updated_at DESC, rowid DESC",
+    )?;
+    let rows = stmt.query_map(params![store_key, kind.as_str()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+            r.get::<_, Option<String>>(9)?,
+            r.get::<_, String>(10)?,
+            r.get::<_, u32>(11)?,
+            r.get::<_, u32>(12)?,
+            r.get::<_, Option<String>>(13)?,
+            r.get::<_, f64>(14)?,
+            r.get::<_, f64>(15)?,
+        ))
+    })?;
+
+    let mut matched: Option<MemoryShard> = None;
+    for row in rows {
+        let (
+            id,
+            sk,
+            kind_s,
+            statement,
+            scope_s,
+            trust_s,
+            status_s,
+            source_commit,
+            recorded_branch,
+            ev_raw,
+            ev_meta_s,
+            corr_cnt,
+            version,
+            superseded_by,
+            created_at,
+            updated_at,
+        ) = row?;
+        let ev_meta: Value =
+            serde_json::from_str(&ev_meta_s).unwrap_or(Value::Object(Default::default()));
+        if meta_has_distill_replay_key(&ev_meta, replay_key) {
+            matched = Some(MemoryShard {
+                id,
+                store_key: sk,
+                kind: ShardKind::parse_strict(&kind_s).unwrap_or(ShardKind::HiddenInvariant),
+                statement,
+                scope: ShardScope::parse_strict(&scope_s).unwrap_or(ShardScope::Repository),
+                trust: TrustTier::parse_lossy(&trust_s),
+                status: ShardStatus::parse_lossy(&status_s),
+                source_commit,
+                recorded_branch,
+                evidence_raw: ev_raw.unwrap_or_else(|| "unspecified".to_string()),
+                evidence_meta: ev_meta,
+                corroboration_count: corr_cnt,
+                version,
+                superseded_by,
+                created_at,
+                updated_at,
+                anchors: Vec::new(),
+                conflicts_with: Vec::new(),
+                supersedes_candidates: Vec::new(),
+                supersedes: Vec::new(),
+            });
+            break;
+        }
+    }
+    drop(stmt);
+
+    let Some(mut shard) = matched else {
+        return Ok(None);
+    };
+    let mut astmt = conn.prepare(
+        "SELECT anchor_id, file_path, symbol_name, canonical_key,
+                signature_hash, fp_v1_legacy, fp_v2_ast, last_state
+         FROM memory_anchors WHERE shard_id = ?1 ORDER BY anchor_idx ASC",
+    )?;
+    let arows = astmt.query_map(params![&shard.id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<String>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    for arow in arows {
+        let (aid, fp, sym, ckey, shash, fp1, fp2, lstate) = arow?;
+        let state =
+            serde_json::from_str(&format!("\"{lstate}\"")).unwrap_or(AnchorState::AnchorUnchanged);
+        shard.anchors.push(MemoryAnchor {
+            anchor_id: aid,
+            file_path: fp,
+            symbol_name: sym,
+            canonical_key: ckey,
+            signature_hash: shash,
+            fp_v1_legacy: fp1,
+            fp_v2_ast: fp2,
+            last_state: state,
+        });
+    }
+    Ok(Some(shard))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CasUpsertTelemetry {
     pub cas_retries: u32,
@@ -1067,7 +1308,15 @@ pub fn upsert_memory_shard_with_telemetry(
     telemetry_out: Option<&mut CasUpsertTelemetry>,
 ) -> Result<UpsertOutcome, MemoryError> {
     let mut telemetry = CasUpsertTelemetry::default();
-    let res = upsert_memory_shard_inner(storage, req, backend, resolver, &mut telemetry, false);
+    let res = upsert_memory_shard_inner(
+        storage,
+        req,
+        backend,
+        resolver,
+        &mut telemetry,
+        false,
+        None,
+    );
     if res.is_ok() {
         telemetry.jev_calls = res.as_ref().map(|o| o.jev_calls).unwrap_or(telemetry.jev_calls);
     }
@@ -1083,6 +1332,7 @@ pub(crate) fn upsert_memory_shard_from_distill(
     backend: Option<&dyn DecisionBackend>,
     resolver: &dyn AnchorResolver,
     distill_verified: bool,
+    distill_prov: Option<&DistillReplayProvenance>,
 ) -> Result<UpsertOutcome, MemoryError> {
     let mut telemetry = CasUpsertTelemetry::default();
     upsert_memory_shard_inner(
@@ -1092,6 +1342,7 @@ pub(crate) fn upsert_memory_shard_from_distill(
         resolver,
         &mut telemetry,
         distill_verified,
+        distill_prov,
     )
 }
 
@@ -1102,6 +1353,7 @@ fn upsert_memory_shard_inner(
     resolver: &dyn AnchorResolver,
     telemetry: &mut CasUpsertTelemetry,
     allow_distill_prevetted_durability: bool,
+    distill_prov: Option<&DistillReplayProvenance>,
 ) -> Result<UpsertOutcome, MemoryError> {
     // WP-MEM-01: Unified statement validation (12..=MAX_STATEMENT_CHARS, non-ephemeral, no NUL).
     let clean_stmt = normalize_and_validate_statement(&req.statement)?;
@@ -1178,6 +1430,18 @@ fn upsert_memory_shard_inner(
         &incoming_prov_class,
     );
     append_audit_observation_bounded(&mut ev_meta, &incoming_obs_key);
+    let incoming_distill_replay: Option<(String, String)> = distill_prov.map(|prov| {
+        let rk = compute_distill_replay_key(
+            prov,
+            &incoming_ev_raw,
+            req.kind,
+            &clean_stmt,
+            eff_scope,
+            &built_anchors,
+        );
+        append_distill_replay_key_bounded(&mut ev_meta, &prov.capsule_digest, &rk);
+        (prov.capsule_digest.clone(), rk)
+    });
 
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     // WP-MEM-01: Neither `owner_confirmed` nor public `skip_durability_gate` can skip JEV durability.
@@ -1431,8 +1695,18 @@ fn upsert_memory_shard_inner(
                         // Mutate `evidence_meta_json` ONLY when a novel observation arrives
                         // (frozen at MAX_EVIDENCE_OBSERVATIONS = 16 without eviction); preserve
                         // corroboration_count, updated_at, version, trust, and evidence_raw unchanged.
-                        let meta_mutated =
+                        let obs_mutated =
                             append_audit_observation_bounded(&mut existing.evidence_meta, &incoming_obs_key);
+                        let replay_mutated = incoming_distill_replay
+                            .as_ref()
+                            .is_some_and(|(cap_d, rk)| {
+                                append_distill_replay_key_bounded(
+                                    &mut existing.evidence_meta,
+                                    cap_d,
+                                    rk,
+                                )
+                            });
+                        let meta_mutated = obs_mutated || replay_mutated;
                         if meta_mutated {
                             let ev_meta_s = serde_json::to_string(&existing.evidence_meta)?;
                             tx.execute(
@@ -1462,6 +1736,33 @@ fn upsert_memory_shard_inner(
                         });
                         break;
                     }
+                }
+            }
+
+            if let Some((_, ref replay_key)) = incoming_distill_replay {
+                if let Some(forgotten_match) = find_forgotten_distill_replay_in_tx(
+                    &tx,
+                    &store_ctx.store_key,
+                    req.kind,
+                    replay_key,
+                )? {
+                    drop(tx);
+                    telemetry.committed_rev = Some(current_rev);
+                    telemetry.snapshot_age_at_commit =
+                        Some(current_rev - telemetry.initial_expected_rev);
+                    committed_outcome = Some(UpsertOutcome {
+                        ok: true,
+                        action: "skipped_forgotten_replay".to_string(),
+                        shard: forgotten_match,
+                        superseded_ids: Vec::new(),
+                        supersedes_candidates: Vec::new(),
+                        conflicts_with: Vec::new(),
+                        store_key: store_ctx.store_key.clone(),
+                        code_root: eff_root.to_string_lossy().into_owned(),
+                        cas_retries: cas_attempt as u32,
+                        jev_calls: telemetry.jev_calls,
+                    });
+                    break;
                 }
             }
 
@@ -1836,6 +2137,32 @@ impl MemoryRevisionObservation {
     }
 }
 
+pub const MAX_FRESHNESS_DIGEST_SHARDS: usize = 4_096;
+pub const MAX_FRESHNESS_DIGEST_ANCHORS: usize = 16_384;
+pub const MAX_FRESHNESS_DIGEST_LINKS: usize = 16_384;
+pub const MAX_FRESHNESS_DIGEST_BYTES: usize = 8 * 1024 * 1024;
+pub const MEMORY_STATE_FINGERPRINT_PREFIX: &str = "nsfp-v1:";
+
+/// Bounded snapshot-consistent Memory freshness observation binding both integer revision
+/// and cryptographic namespace state fingerprint (`nsfp-v1:<64 hex>`) across database generations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryFreshnessObservation {
+    pub revision: MemoryRevisionObservation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_fingerprint: Option<String>,
+}
+
+/// Result of a strictly read-only namespace freshness lookup (`locate` / `locate expand`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryFreshnessReadResult {
+    Observed(MemoryFreshnessObservation),
+    Unavailable {
+        reason: ReadOnlyUnavailableReason,
+        detail: String,
+    },
+    Error(String),
+}
+
 /// Result of a strictly read-only namespace revision lookup (`locate expand` freshness).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryRevisionReadResult {
@@ -1879,38 +2206,441 @@ impl Drop for ReadTxGuard<'_> {
     }
 }
 
-fn query_namespace_revision_in_tx(
+fn feed_framed_bytes(
+    hasher: &mut blake3::Hasher,
+    used: &mut usize,
+    bytes: &[u8],
+) -> Result<(), ()> {
+    let add = 8usize.saturating_add(bytes.len());
+    let next = used.checked_add(add).ok_or(())?;
+    if next > MAX_FRESHNESS_DIGEST_BYTES {
+        return Err(());
+    }
+    *used = next;
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn feed_framed_tag(hasher: &mut blake3::Hasher, used: &mut usize, tag: u8) -> Result<(), ()> {
+    let next = used.checked_add(1).ok_or(())?;
+    if next > MAX_FRESHNESS_DIGEST_BYTES {
+        return Err(());
+    }
+    *used = next;
+    hasher.update(&[tag]);
+    Ok(())
+}
+
+fn feed_sql_req_text(
+    hasher: &mut blake3::Hasher,
+    used: &mut usize,
+    val: &SqlValue,
+) -> Result<(), ()> {
+    match val {
+        SqlValue::Text(s) if !s.as_bytes().contains(&0) => {
+            feed_framed_tag(hasher, used, 1)?;
+            feed_framed_bytes(hasher, used, s.as_bytes())
+        }
+        _ => Err(()),
+    }
+}
+
+fn feed_sql_opt_text(
+    hasher: &mut blake3::Hasher,
+    used: &mut usize,
+    val: &SqlValue,
+) -> Result<(), ()> {
+    match val {
+        SqlValue::Null => feed_framed_tag(hasher, used, 0),
+        SqlValue::Text(s) if !s.as_bytes().contains(&0) => {
+            feed_framed_tag(hasher, used, 1)?;
+            feed_framed_bytes(hasher, used, s.as_bytes())
+        }
+        _ => Err(()),
+    }
+}
+
+fn feed_sql_int(
+    hasher: &mut blake3::Hasher,
+    used: &mut usize,
+    val: &SqlValue,
+) -> Result<(), ()> {
+    match val {
+        SqlValue::Integer(n) => {
+            feed_framed_tag(hasher, used, 2)?;
+            feed_framed_bytes(hasher, used, &n.to_le_bytes())
+        }
+        _ => Err(()),
+    }
+}
+
+fn feed_sql_float_bits(
+    hasher: &mut blake3::Hasher,
+    used: &mut usize,
+    val: &SqlValue,
+) -> Result<(), ()> {
+    let f = match val {
+        SqlValue::Real(v) if v.is_finite() => *v,
+        SqlValue::Integer(n) => *n as f64,
+        _ => return Err(()),
+    };
+    let norm = if f == 0.0 { 0.0 } else { f };
+    feed_framed_tag(hasher, used, 3)?;
+    feed_framed_bytes(hasher, used, &norm.to_bits().to_le_bytes())
+}
+
+fn canonical_f64_bits_from_sql(val: &SqlValue) -> Option<u64> {
+    let f = match val {
+        SqlValue::Real(v) if v.is_finite() => *v,
+        SqlValue::Integer(n) => *n as f64,
+        _ => return None,
+    };
+    let norm = if f == 0.0 { 0.0 } else { f };
+    Some(norm.to_bits())
+}
+
+fn compute_namespace_state_fingerprint_in_tx(
     conn: &Connection,
     guard: &SqliteQueryWorkGuard,
     store_key: &str,
-) -> Result<MemoryRevisionObservation, BoundedReadOnlyLoadError> {
+    revision: i64,
+    rev_updated_at_bits: u64,
+) -> Result<Option<String>, BoundedReadOnlyLoadError> {
+    let mut hasher = blake3::Hasher::new();
+    let mut used: usize = 0;
+
+    if feed_framed_bytes(&mut hasher, &mut used, b"jev_mem_ns_snapshot_v1").is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, store_key.as_bytes()).is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, &revision.to_le_bytes()).is_err()
+        || feed_framed_bytes(&mut hasher, &mut used, &rev_updated_at_bits.to_le_bytes()).is_err()
+    {
+        return Ok(None);
+    }
+
     check_guard(guard)?;
-    let row: Option<(String, SqlValue)> = conn
+    let has_schema_mig: i64 = conn
         .query_row(
-            "SELECT typeof(revision), revision FROM memory_store_revisions WHERE store_key = ?1",
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(map_ro_sqlite_err)?;
+    if feed_framed_bytes(&mut hasher, &mut used, &has_schema_mig.to_le_bytes()).is_err() {
+        return Ok(None);
+    }
+    if has_schema_mig == 1 {
+        check_guard(guard)?;
+        let mut sm_stmt = conn
+            .prepare("SELECT version, applied_at FROM schema_migrations ORDER BY version ASC LIMIT 65")
+            .map_err(map_ro_sqlite_err)?;
+        check_guard(guard)?;
+        let mut sm_rows = sm_stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, SqlValue>(0)?, r.get::<_, SqlValue>(1)?))
+            })
+            .map_err(map_ro_sqlite_err)?;
+        let mut sm_cnt = 0usize;
+        for row_res in sm_rows.by_ref() {
+            check_guard(guard)?;
+            let (ver_v, app_v) = row_res.map_err(map_ro_sqlite_err)?;
+            sm_cnt += 1;
+            if sm_cnt > 64 {
+                return Ok(None);
+            }
+            if feed_sql_int(&mut hasher, &mut used, &ver_v).is_err()
+                || feed_sql_float_bits(&mut hasher, &mut used, &app_v).is_err()
+            {
+                return Ok(None);
+            }
+        }
+        if feed_framed_bytes(&mut hasher, &mut used, &(sm_cnt as u64).to_le_bytes()).is_err() {
+            return Ok(None);
+        }
+    }
+
+    // Section 1: Namespace shards ordered deterministically by primary key `id`
+    check_guard(guard)?;
+    if feed_framed_bytes(&mut hasher, &mut used, b"SHARDS").is_err() {
+        return Ok(None);
+    }
+    let shard_limit = (MAX_FRESHNESS_DIGEST_SHARDS + 1) as i64;
+    let mut sh_stmt = conn
+        .prepare(
+            "SELECT id, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                    evidence_raw, evidence_meta_json, corroboration_count, version, superseded_by,
+                    created_at, updated_at
+             FROM memory_shards
+             WHERE store_key = ?1
+             ORDER BY id ASC
+             LIMIT ?2",
+        )
+        .map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut sh_rows = sh_stmt
+        .query_map(params![store_key, shard_limit], |r| {
+            let mut cols = Vec::with_capacity(15);
+            for idx in 0..15 {
+                cols.push(r.get::<_, SqlValue>(idx)?);
+            }
+            Ok(cols)
+        })
+        .map_err(map_ro_sqlite_err)?;
+    let mut shard_cnt = 0usize;
+    for row_res in sh_rows.by_ref() {
+        if shard_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        let cols = row_res.map_err(map_ro_sqlite_err)?;
+        shard_cnt += 1;
+        if shard_cnt > MAX_FRESHNESS_DIGEST_SHARDS {
+            return Ok(None);
+        }
+        let ok = feed_sql_req_text(&mut hasher, &mut used, &cols[0]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[1]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[2]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[3]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[4]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[5]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[6]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[7]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[8]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[9]).is_ok()
+            && feed_sql_int(&mut hasher, &mut used, &cols[10]).is_ok()
+            && feed_sql_int(&mut hasher, &mut used, &cols[11]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[12]).is_ok()
+            && feed_sql_float_bits(&mut hasher, &mut used, &cols[13]).is_ok()
+            && feed_sql_float_bits(&mut hasher, &mut used, &cols[14]).is_ok();
+        if !ok {
+            return Ok(None);
+        }
+    }
+    if feed_framed_bytes(&mut hasher, &mut used, &(shard_cnt as u64).to_le_bytes()).is_err() {
+        return Ok(None);
+    }
+
+    // Section 2: Namespace anchors ordered deterministically
+    check_guard(guard)?;
+    if feed_framed_bytes(&mut hasher, &mut used, b"ANCHORS").is_err() {
+        return Ok(None);
+    }
+    let anc_limit = (MAX_FRESHNESS_DIGEST_ANCHORS + 1) as i64;
+    let mut anc_stmt = conn
+        .prepare(
+            "SELECT ma.shard_id, ma.anchor_idx, ma.anchor_id, ma.file_path, ma.symbol_name,
+                    ma.canonical_key, ma.signature_hash, ma.fp_v1_legacy, ma.fp_v2_ast, ma.last_state
+             FROM memory_anchors ma
+             JOIN memory_shards ms ON ms.id = ma.shard_id
+             WHERE ms.store_key = ?1
+             ORDER BY ma.shard_id ASC, ma.anchor_idx ASC, ma.anchor_id ASC
+             LIMIT ?2",
+        )
+        .map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut anc_rows = anc_stmt
+        .query_map(params![store_key, anc_limit], |r| {
+            let mut cols = Vec::with_capacity(10);
+            for idx in 0..10 {
+                cols.push(r.get::<_, SqlValue>(idx)?);
+            }
+            Ok(cols)
+        })
+        .map_err(map_ro_sqlite_err)?;
+    let mut anc_cnt = 0usize;
+    for row_res in anc_rows.by_ref() {
+        if anc_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        let cols = row_res.map_err(map_ro_sqlite_err)?;
+        anc_cnt += 1;
+        if anc_cnt > MAX_FRESHNESS_DIGEST_ANCHORS {
+            return Ok(None);
+        }
+        let ok = feed_sql_req_text(&mut hasher, &mut used, &cols[0]).is_ok()
+            && feed_sql_int(&mut hasher, &mut used, &cols[1]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[2]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[3]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[4]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[5]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[6]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[7]).is_ok()
+            && feed_sql_opt_text(&mut hasher, &mut used, &cols[8]).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &cols[9]).is_ok();
+        if !ok {
+            return Ok(None);
+        }
+    }
+    if feed_framed_bytes(&mut hasher, &mut used, &(anc_cnt as u64).to_le_bytes()).is_err() {
+        return Ok(None);
+    }
+
+    // Section 3: Namespace links ordered deterministically
+    check_guard(guard)?;
+    if feed_framed_bytes(&mut hasher, &mut used, b"LINKS").is_err() {
+        return Ok(None);
+    }
+    let lnk_limit = (MAX_FRESHNESS_DIGEST_LINKS + 1) as i64;
+    let mut lnk_stmt = conn
+        .prepare(
+            "SELECT ml.src_shard_id, ml.dst_shard_id, ml.link_type
+             FROM memory_links ml
+             JOIN memory_shards ms ON ms.id = ml.src_shard_id
+             WHERE ms.store_key = ?1
+             ORDER BY ml.src_shard_id ASC, ml.dst_shard_id ASC, ml.link_type ASC
+             LIMIT ?2",
+        )
+        .map_err(map_ro_sqlite_err)?;
+    check_guard(guard)?;
+    let mut lnk_rows = lnk_stmt
+        .query_map(params![store_key, lnk_limit], |r| {
+            Ok((
+                r.get::<_, SqlValue>(0)?,
+                r.get::<_, SqlValue>(1)?,
+                r.get::<_, SqlValue>(2)?,
+            ))
+        })
+        .map_err(map_ro_sqlite_err)?;
+    let mut lnk_cnt = 0usize;
+    for row_res in lnk_rows.by_ref() {
+        if lnk_cnt % 64 == 0 {
+            check_guard(guard)?;
+        }
+        let (src_v, dst_v, lt_v) = row_res.map_err(map_ro_sqlite_err)?;
+        lnk_cnt += 1;
+        if lnk_cnt > MAX_FRESHNESS_DIGEST_LINKS {
+            return Ok(None);
+        }
+        let ok = feed_sql_req_text(&mut hasher, &mut used, &src_v).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &dst_v).is_ok()
+            && feed_sql_req_text(&mut hasher, &mut used, &lt_v).is_ok();
+        if !ok {
+            return Ok(None);
+        }
+    }
+    if feed_framed_bytes(&mut hasher, &mut used, &(lnk_cnt as u64).to_le_bytes()).is_err() {
+        return Ok(None);
+    }
+
+    Ok(Some(format!(
+        "{MEMORY_STATE_FINGERPRINT_PREFIX}{}",
+        hasher.finalize().to_hex()
+    )))
+}
+
+fn query_namespace_freshness_in_tx(
+    conn: &Connection,
+    guard: &SqliteQueryWorkGuard,
+    store_key: &str,
+) -> Result<MemoryFreshnessObservation, BoundedReadOnlyLoadError> {
+    check_guard(guard)?;
+    let row: Option<(String, SqlValue, SqlValue)> = conn
+        .query_row(
+            "SELECT typeof(revision), revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
             params![store_key],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(map_ro_sqlite_err)?;
 
     match row {
-        Some((ty, SqlValue::Integer(rev))) if ty == "integer" && rev >= 0 => {
-            Ok(MemoryRevisionObservation::Present { revision: rev })
+        Some((rev_ty, SqlValue::Integer(rev), updated_at_val))
+            if rev_ty == "integer" && rev >= 0 =>
+        {
+            let Some(updated_bits) = canonical_f64_bits_from_sql(&updated_at_val) else {
+                return Ok(MemoryFreshnessObservation {
+                    revision: MemoryRevisionObservation::Unestablished,
+                    state_fingerprint: None,
+                });
+            };
+            let state_fingerprint = compute_namespace_state_fingerprint_in_tx(
+                conn,
+                guard,
+                store_key,
+                rev,
+                updated_bits,
+            )?;
+            Ok(MemoryFreshnessObservation {
+                revision: MemoryRevisionObservation::Present { revision: rev },
+                state_fingerprint,
+            })
         }
-        Some(_) => Ok(MemoryRevisionObservation::Unestablished),
+        Some(_) => Ok(MemoryFreshnessObservation {
+            revision: MemoryRevisionObservation::Unestablished,
+            state_fingerprint: None,
+        }),
         None => {
             check_guard(guard)?;
-            let exists: i64 = conn
+            let has_shards: i64 = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1)",
+                    "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1 LIMIT 1)",
                     params![store_key],
                     |r| r.get(0),
                 )
                 .map_err(map_ro_sqlite_err)?;
-            Ok(MemoryRevisionObservation::RevisionRowAbsent {
-                namespace_has_shards: exists != 0,
+            Ok(MemoryFreshnessObservation {
+                revision: MemoryRevisionObservation::RevisionRowAbsent {
+                    namespace_has_shards: has_shards != 0,
+                },
+                state_fingerprint: None,
             })
+        }
+    }
+}
+
+/// Strictly non-creating, non-mutating freshness observation (revision + `nsfp-v1:` snapshot digest)
+/// via coordinated read-only WAL/rollback opener.
+pub fn observe_memory_freshness_readonly(
+    db_path: &Path,
+    store_key: &str,
+    budget: LockWaitBudget,
+    query_timeout_ms: u64,
+) -> MemoryFreshnessReadResult {
+    match StateDb::open_coordinated_wal_reader(db_path, budget) {
+        ReadOnlyStateOpen::Absent => {
+            MemoryFreshnessReadResult::Observed(MemoryFreshnessObservation {
+                revision: MemoryRevisionObservation::StoreAbsent,
+                state_fingerprint: None,
+            })
+        }
+        ReadOnlyStateOpen::Unavailable { reason, detail } => {
+            MemoryFreshnessReadResult::Unavailable { reason, detail }
+        }
+        ReadOnlyStateOpen::Opened(db) => {
+            let guard = db.arm_query_work_guard(Duration::from_millis(query_timeout_ms.max(1)));
+            let _read_tx = match ReadTxGuard::begin_if_autocommit(db.conn(), &guard) {
+                Ok(tx) => tx,
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    return MemoryFreshnessReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded opening read transaction"
+                            .to_string(),
+                    };
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    return MemoryFreshnessReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    };
+                }
+                Err(e) => return MemoryFreshnessReadResult::Error(e.to_string()),
+            };
+            match query_namespace_freshness_in_tx(db.conn(), &guard, store_key) {
+                Ok(obs) => MemoryFreshnessReadResult::Observed(obs),
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    MemoryFreshnessReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded querying namespace freshness"
+                            .to_string(),
+                    }
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    MemoryFreshnessReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    }
+                }
+                Err(e) => MemoryFreshnessReadResult::Error(e.to_string()),
+            }
         }
     }
 }
@@ -1922,50 +2652,14 @@ pub fn observe_memory_revision_readonly(
     budget: LockWaitBudget,
     query_timeout_ms: u64,
 ) -> MemoryRevisionReadResult {
-    match StateDb::open_coordinated_wal_reader(db_path, budget) {
-        ReadOnlyStateOpen::Absent => {
-            MemoryRevisionReadResult::Observed(MemoryRevisionObservation::StoreAbsent)
+    match observe_memory_freshness_readonly(db_path, store_key, budget, query_timeout_ms) {
+        MemoryFreshnessReadResult::Observed(obs) => {
+            MemoryRevisionReadResult::Observed(obs.revision)
         }
-        ReadOnlyStateOpen::Unavailable { reason, detail } => {
+        MemoryFreshnessReadResult::Unavailable { reason, detail } => {
             MemoryRevisionReadResult::Unavailable { reason, detail }
         }
-        ReadOnlyStateOpen::Opened(db) => {
-            let guard = db.arm_query_work_guard(Duration::from_millis(query_timeout_ms.max(1)));
-            let _read_tx = match ReadTxGuard::begin_if_autocommit(db.conn(), &guard) {
-                Ok(tx) => tx,
-                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
-                    return MemoryRevisionReadResult::Unavailable {
-                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
-                        detail: "SQLite query work budget exceeded opening read transaction"
-                            .to_string(),
-                    };
-                }
-                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
-                    return MemoryRevisionReadResult::Unavailable {
-                        reason: ReadOnlyUnavailableReason::BusyTimeout,
-                        detail: msg,
-                    };
-                }
-                Err(e) => return MemoryRevisionReadResult::Error(e.to_string()),
-            };
-            match query_namespace_revision_in_tx(db.conn(), &guard, store_key) {
-                Ok(obs) => MemoryRevisionReadResult::Observed(obs),
-                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
-                    MemoryRevisionReadResult::Unavailable {
-                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
-                        detail: "SQLite query work budget exceeded querying namespace revision"
-                            .to_string(),
-                    }
-                }
-                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
-                    MemoryRevisionReadResult::Unavailable {
-                        reason: ReadOnlyUnavailableReason::BusyTimeout,
-                        detail: msg,
-                    }
-                }
-                Err(e) => MemoryRevisionReadResult::Error(e.to_string()),
-            }
-        }
+        MemoryFreshnessReadResult::Error(msg) => MemoryRevisionReadResult::Error(msg),
     }
 }
 
@@ -1975,6 +2669,8 @@ pub struct BoundedLoadedMemory {
     pub diagnostics: BoundedMemoryLoadDiagnostics,
     #[serde(default = "MemoryRevisionObservation::unestablished")]
     pub observed_revision: MemoryRevisionObservation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_state_fingerprint: Option<String>,
 }
 
 fn map_ro_sqlite_err(err: rusqlite::Error) -> BoundedReadOnlyLoadError {
@@ -2111,7 +2807,9 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
     budgets.validate()?;
     // Pin a single consistent SQLite MVCC read snapshot before reading revision and candidates.
     let _read_tx = ReadTxGuard::begin_if_autocommit(conn, guard)?;
-    let observed_revision = query_namespace_revision_in_tx(conn, guard, store_key)?;
+    let freshness_obs = query_namespace_freshness_in_tx(conn, guard, store_key)?;
+    let observed_revision = freshness_obs.revision;
+    let observed_state_fingerprint = freshness_obs.state_fingerprint;
     let mut diag = BoundedMemoryLoadDiagnostics::default();
 
     let mut unique_cands: Vec<String> = candidate_files
@@ -2146,6 +2844,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
             shards: Vec::new(),
             diagnostics: diag,
             observed_revision,
+            observed_state_fingerprint,
         });
     }
 
@@ -2384,6 +3083,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
             shards: Vec::new(),
             diagnostics: diag,
             observed_revision,
+            observed_state_fingerprint,
         });
     }
 
@@ -2827,6 +3527,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
         shards: shards_raw,
         diagnostics: diag,
         observed_revision,
+        observed_state_fingerprint,
     })
 }
 
@@ -3227,5 +3928,176 @@ mod tests {
         let s2 = loaded.shards.iter().find(|s| s.shard.id == "S2").unwrap();
         assert_eq!(s1.conflict_partner_summaries.iter().map(|p| p.partner_id.as_str()).collect::<Vec<_>>(), vec!["S2"]);
         assert_eq!(s2.conflict_partner_summaries.iter().map(|p| p.partner_id.as_str()).collect::<Vec<_>>(), vec!["S1"]);
+    }
+
+    #[test]
+    fn memory_05b_a3_a6_freshness_fingerprint_bounds_and_isolation() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target_sk = "git::/tmp/repo_05b_target/.git";
+        let foreign_sk = "git::/tmp/repo_05b_foreign/.git";
+
+        // A5: Absent DB returns StoreAbsent + state_fingerprint: None without creating files
+        let missing_db = tmp.path().join("never_created/state.sqlite");
+        let obs_absent = observe_memory_freshness_readonly(
+            &missing_db,
+            target_sk,
+            LockWaitBudget::DEFAULT_RECALL,
+            500,
+        );
+        assert_eq!(
+            obs_absent,
+            MemoryFreshnessReadResult::Observed(MemoryFreshnessObservation {
+                revision: MemoryRevisionObservation::StoreAbsent,
+                state_fingerprint: None,
+            })
+        );
+        assert!(!missing_db.exists());
+        assert!(!missing_db.parent().unwrap().exists());
+
+        // A3: Two distinct DB histories with IDENTICAL store_key, revision = 1, AND identical
+        // memory_store_revisions.updated_at and schema_migrations.applied_at must produce distinct nsfp-v1: fingerprints.
+        let db_a = setup_rollback_delete_db(&tmp.path().join("gen_a"));
+        let db_b = setup_rollback_delete_db(&tmp.path().join("gen_b"));
+        for (db_path, stmt, ts) in [
+            (&db_a, "Always use alpha invariant", 100.0),
+            (&db_b, "Always use beta invariant", 100.0),
+        ] {
+            let conn = Connection::open(db_path).unwrap();
+            conn.execute_batch(
+                "DELETE FROM schema_migrations;
+                 INSERT INTO schema_migrations (version, applied_at) VALUES (5, 50.0);
+                 INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES ('git::/tmp/repo_05b_target/.git', 1, 200.0);",
+            )
+            .unwrap();
+            insert_shard_row(&conn, "sh_same_id", target_sk, "HIDDEN_INVARIANT", stmt, "TENTATIVE", ts);
+            insert_anchor_row(&conn, "anc_same_id", "sh_same_id", 0, "src/lib.rs", "alpha_fn");
+        }
+
+        let obs_a = match observe_memory_freshness_readonly(&db_a, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_a: {other:?}"),
+        };
+        let obs_b = match observe_memory_freshness_readonly(&db_b, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_b: {other:?}"),
+        };
+        assert_eq!(obs_a.revision, MemoryRevisionObservation::Present { revision: 1 });
+        assert_eq!(obs_b.revision, MemoryRevisionObservation::Present { revision: 1 });
+        let fp_a = obs_a.state_fingerprint.expect("fp_a");
+        let fp_b = obs_b.state_fingerprint.expect("fp_b");
+        assert!(fp_a.starts_with(MEMORY_STATE_FINGERPRINT_PREFIX));
+        assert_eq!(fp_a.len(), MEMORY_STATE_FINGERPRINT_PREFIX.len() + 64);
+        assert_ne!(fp_a, fp_b, "Distinct DB content at same rev/timestamp must diverge");
+
+        // A6: Adding/mutating foreign namespace does NOT alter target namespace fingerprint
+        {
+            let conn_a = Connection::open(&db_a).unwrap();
+            conn_a.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 42, 999.0)",
+                params![foreign_sk],
+            )
+            .unwrap();
+            insert_shard_row(&conn_a, "sh_for", foreign_sk, "HIDDEN_INVARIANT", "Foreign knowledge", "TENTATIVE", 300.0);
+        }
+        let obs_a_after_foreign = match observe_memory_freshness_readonly(&db_a, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_a_after_foreign: {other:?}"),
+        };
+        assert_eq!(obs_a_after_foreign.state_fingerprint.as_deref(), Some(fp_a.as_str()));
+
+        // A4: SQLite online_backup snapshot vs later mutation & restore
+        let backup_path = tmp.path().join("gen_a_bak/state.sqlite");
+        {
+            let sdb = StateDb::open(&db_a, LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.online_backup(&backup_path).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600));
+            }
+            let conn = sdb.conn();
+            conn.execute(
+                "UPDATE memory_store_revisions SET revision = 2, updated_at = 250.0 WHERE store_key = ?1",
+                params![target_sk],
+            )
+            .unwrap();
+            insert_shard_row(conn, "sh_later", target_sk, "COSTLY_DEAD_END", "Later dead end", "TENTATIVE", 250.0);
+        }
+        let obs_mutated = match observe_memory_freshness_readonly(&db_a, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_mutated: {other:?}"),
+        };
+        assert_eq!(obs_mutated.revision, MemoryRevisionObservation::Present { revision: 2 });
+        assert_ne!(obs_mutated.state_fingerprint.as_deref(), Some(fp_a.as_str()));
+        let obs_backup = match observe_memory_freshness_readonly(&backup_path, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_backup: {other:?}"),
+        };
+        assert_eq!(obs_backup.state_fingerprint.as_deref(), Some(fp_a.as_str()));
+
+        // A5: Namespace with shards and missing revision row fails closed read-only
+        let db_no_rev = setup_rollback_delete_db(&tmp.path().join("gen_no_rev"));
+        {
+            let conn = Connection::open(&db_no_rev).unwrap();
+            insert_shard_row(&conn, "sh_orphan", target_sk, "HIDDEN_INVARIANT", "Missing rev row invariant", "TENTATIVE", 10.0);
+        }
+        let bytes_before = std::fs::read(&db_no_rev).unwrap();
+        let obs_no_rev = observe_memory_freshness_readonly(&db_no_rev, target_sk, LockWaitBudget::DEFAULT_RECALL, 500);
+        assert_eq!(
+            obs_no_rev,
+            MemoryFreshnessReadResult::Observed(MemoryFreshnessObservation {
+                revision: MemoryRevisionObservation::RevisionRowAbsent {
+                    namespace_has_shards: true,
+                },
+                state_fingerprint: None,
+            })
+        );
+        assert_eq!(std::fs::read(&db_no_rev).unwrap(), bytes_before);
+
+        // A5: Malformed column (NUL byte in statement) & shard bound overrun (> MAX_FRESHNESS_DIGEST_SHARDS) fail closed
+        let db_malformed = setup_rollback_delete_db(&tmp.path().join("gen_malformed"));
+        {
+            let conn = Connection::open(&db_malformed).unwrap();
+            conn.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 50.0)",
+                params![target_sk],
+            )
+            .unwrap();
+            insert_shard_row(&conn, "sh_nul_fp", target_sk, "HIDDEN_INVARIANT", "bad\0stmt", "TENTATIVE", 10.0);
+        }
+        let obs_mal = match observe_memory_freshness_readonly(&db_malformed, target_sk, LockWaitBudget::DEFAULT_RECALL, 500) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_mal: {other:?}"),
+        };
+        assert_eq!(obs_mal.revision, MemoryRevisionObservation::Present { revision: 1 });
+        assert_eq!(obs_mal.state_fingerprint, None);
+
+        let db_over_cap = setup_rollback_delete_db(&tmp.path().join("gen_over_cap"));
+        {
+            let mut conn = Connection::open(&db_over_cap).unwrap();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at) VALUES (?1, 1, 50.0)",
+                params![target_sk],
+            )
+            .unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                     VALUES (?1, ?2, 'HIDDEN_INVARIANT', 'cap test stmt', 'repository', 'TENTATIVE', 'active', 'manual', '{}', 1, 1, 10.0, 10.0)",
+                )
+                .unwrap();
+            for i in 0..=MAX_FRESHNESS_DIGEST_SHARDS {
+                ins.execute(params![format!("sh_{i:05}"), target_sk]).unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+        let obs_over = match observe_memory_freshness_readonly(&db_over_cap, target_sk, LockWaitBudget::DEFAULT_RECALL, 2000) {
+            MemoryFreshnessReadResult::Observed(o) => o,
+            other => panic!("unexpected obs_over: {other:?}"),
+        };
+        assert_eq!(obs_over.revision, MemoryRevisionObservation::Present { revision: 1 });
+        assert_eq!(obs_over.state_fingerprint, None);
     }
 }

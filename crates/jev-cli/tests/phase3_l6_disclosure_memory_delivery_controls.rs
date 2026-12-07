@@ -4985,3 +4985,231 @@ fn memory_04b_r1_queued_memory_temporal_eligibility_and_epoch_binding_controls()
     );
     assert_ne!(live_ep1.stdout_json, "{}", "epoch-1 SessionStart must NOT be suppressed by aborted epoch-0 commit");
 }
+
+#[test]
+fn memory_05b_cli_a1_a7_aba_restore_legacy_v1_and_c1_c7_distill_replay() {
+    use rusqlite::{params, Connection};
+
+    let env = V44Env::new("m05b_cli_aba_c");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let foreign_repo = env._tmp.path().join("repo_foreign_05b");
+    init_sibling_repo(&foreign_repo);
+    let foreign_s = foreign_repo.to_string_lossy().into_owned();
+
+    let canary_a = "CANARY_05B_GEN1_INV Never drop bounded guard in retry_policy";
+    let r_a = env.run(&[
+        "--offline", "memory", "remember", "--repo", &repo_s, "--kind", "HIDDEN_INVARIANT",
+        "--file", "src/cache_store.rs", "--symbol", "warm_slot", "--statement", canary_a,
+    ]);
+    assert!(r_a.status.success(), "{}", String::from_utf8_lossy(&r_a.stderr));
+
+    // Locate against Gen 1 (`revision = 1`) -> captures binding_version=2 & nsfp-v1:...
+    let loc1 = env.run(&[
+        "--offline", "locate", "--repo", &repo_s, "--goal", "warm_slot",
+        "--terms", "warm_slot,retry_policy", "--no-jev", "--json",
+    ]);
+    assert!(loc1.status.success(), "{}", String::from_utf8_lossy(&loc1.stderr));
+    let lv1: Value = serde_json::from_slice(&loc1.stdout).unwrap();
+    let rid1 = lv1["result_id"].as_str().unwrap().to_string();
+    // A1: Same unchanged snapshot expands cleanly across memory and full, carrying binding_version=2 & nsfp-v1:...
+    assert!(env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "memory", "--json"]).status.success());
+    let exp_full_1 = env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "full", "--json"]);
+    assert!(exp_full_1.status.success(), "{}", String::from_utf8_lossy(&exp_full_1.stderr));
+    let ev1: Value = serde_json::from_slice(&exp_full_1.stdout).unwrap();
+    assert_eq!(ev1["data"]["memory_freshness"]["binding_version"], 2);
+    assert_eq!(ev1["data"]["memory_freshness"]["observed_revision"]["state"], "present");
+    assert_eq!(ev1["data"]["memory_freshness"]["observed_revision"]["revision"], 1);
+    let fp1 = ev1["data"]["memory_freshness"]["state_fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(fp1.starts_with("nsfp-v1:") && fp1.len() == 72);
+
+    // A6: Foreign repo mutation preserves target artifact freshness
+    assert!(env.run(&[
+        "--offline", "memory", "remember", "--repo", &foreign_s, "--kind", "OWNER_PREFERENCE",
+        "--statement", "FOREIGN_CANARY_05B isolate store keys",
+    ]).status.success());
+    assert!(env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "memory", "--json"]).status.success());
+
+    // Snapshot Gen 1 state.sqlite via online_backup for A4 restore check
+    let bak_gen1 = env._tmp.path().join("gen1_online_backup.sqlite");
+    {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.online_backup(&bak_gen1).unwrap();
+    }
+
+    // A5: Mutating rid1 temporarily into a legacy binding_version=1 payload fails closed with MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE
+    let (orig_payload_json, orig_payload_b3): (String, String) = {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        let (raw_payload, orig_b3): (String, String) = cdb
+            .conn()
+            .query_row(
+                "SELECT payload_json, payload_blake3 FROM locate_artifacts WHERE result_id = ?1",
+                params![&rid1],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let mut legacy_v1: Value = serde_json::from_str(&raw_payload).unwrap();
+        legacy_v1["memory_freshness"]["binding_version"] = json!(1);
+        legacy_v1["memory_freshness"].as_object_mut().unwrap().remove("state_fingerprint");
+        let legacy_s = serde_json::to_string(&legacy_v1).unwrap();
+        let legacy_b3 = jev_storage::compute_locate_payload_blake3(&legacy_s);
+        cdb.conn()
+            .execute(
+                "UPDATE locate_artifacts SET payload_json = ?2, payload_blake3 = ?3 WHERE result_id = ?1",
+                params![&rid1, &legacy_s, &legacy_b3],
+            )
+            .unwrap();
+        (raw_payload, orig_b3)
+    };
+    let exp_v1 = env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "memory", "--allow-stale", "--json"]);
+    assert_eq!(exp_v1.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_v1.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE"
+    );
+    assert!(!String::from_utf8_lossy(&exp_v1.stdout).contains(canary_a));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "UPDATE locate_artifacts SET payload_json = ?2, payload_blake3 = ?3 WHERE result_id = ?1",
+                params![&rid1, &orig_payload_json, &orig_payload_b3],
+            )
+            .unwrap();
+    }
+
+    // A2: Ordinary revision 2 write in target repo rejects rid1 cleanly with MEMORY_ARTIFACT_STALE & zero leak
+    assert!(env.run(&[
+        "--offline", "memory", "remember", "--repo", &repo_s, "--kind", "COSTLY_DEAD_END",
+        "--file", "src/cache_store.rs", "--symbol", "warm_slot",
+        "--statement", "CANARY_05B_REV2_DE Do not retry indefinitely without jitter",
+    ]).status.success());
+    let exp_rev2_old = env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "memory", "--allow-stale", "--json"]);
+    assert_eq!(exp_rev2_old.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_rev2_old.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+    assert!(!String::from_utf8_lossy(&exp_rev2_old.stdout).contains(canary_a));
+
+    let loc2 = env.run(&[
+        "--offline", "locate", "--repo", &repo_s, "--goal", "warm_slot",
+        "--terms", "warm_slot,retry_policy", "--no-jev", "--json",
+    ]);
+    assert!(loc2.status.success());
+    let rid2 = serde_json::from_slice::<Value>(&loc2.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A3: Replace state.sqlite with a fresh DB generated with the EXACT same repo at revision = 1
+    // (different statement & ID) -> old `rid1` (also captured at revision = 1!) MUST reject as MEMORY_ARTIFACT_STALE!
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(format!("{}{suffix}", env.data.join("state.sqlite").display()));
+    }
+    let canary_b = "CANARY_05B_GEN2_INV Totally incompatible DB generation 2 invariant";
+    let r_b = env.run(&[
+        "--offline", "memory", "remember", "--repo", &repo_s, "--kind", "HIDDEN_INVARIANT",
+        "--file", "src/cache_store.rs", "--symbol", "warm_slot", "--statement", canary_b,
+    ]);
+    assert!(r_b.status.success());
+    {
+        let c = Connection::open(env.data.join("state.sqlite")).unwrap();
+        let sk = jev_core::git::resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+        let rev_g2: i64 = c
+            .query_row("SELECT revision FROM memory_store_revisions WHERE store_key = ?1", params![&sk], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rev_g2, 1, "Both Gen 1 and Gen 2 sit at integer revision == 1");
+    }
+    let exp_aba = env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "memory", "--allow-stale", "--json"]);
+    assert_eq!(exp_aba.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_aba.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+    assert!(!String::from_utf8_lossy(&exp_aba.stdout).contains(canary_a));
+
+    // A7: While Memory artifact is stale/rejected, graph-only expand --section impact and explicit recall still work!
+    assert!(env.run(&["locate", "expand", &rid1, "--repo", &repo_s, "--section", "impact", "--json"]).status.success());
+    let rec_ok = env.run(&["--offline", "memory", "recall", "--repo", &repo_s, "--file", "src/cache_store.rs", "--json"]);
+    assert!(rec_ok.status.success());
+    assert!(String::from_utf8_lossy(&rec_ok.stdout).contains(canary_b));
+
+    // A4: Restore Gen 1 online_backup -> later `rid2` (rev=2) rejects as MEMORY_ARTIFACT_STALE,
+    // while `locate` against restored DB produces fresh expandable artifact!
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let _ = fs::remove_file(format!("{}{suffix}", env.data.join("state.sqlite").display()));
+    }
+    fs::copy(&bak_gen1, env.data.join("state.sqlite")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(env.data.join("state.sqlite"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let exp_rid2_after_restore = env.run(&["locate", "expand", &rid2, "--repo", &repo_s, "--section", "memory", "--json"]);
+    assert_eq!(exp_rid2_after_restore.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&exp_rid2_after_restore.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+    let loc_restored = env.run(&[
+        "--offline", "locate", "--repo", &repo_s, "--goal", "warm_slot",
+        "--terms", "warm_slot", "--no-jev", "--json",
+    ]);
+    assert!(loc_restored.status.success());
+    let rid_restored = serde_json::from_slice::<Value>(&loc_restored.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(env.run(&["locate", "expand", &rid_restored, "--repo", &repo_s, "--section", "memory", "--json"]).status.success());
+
+    // C7 CLI withheld boundary: `memory distill --no-jev` returns fail-closed exit 12 and writes zero shards
+    let cap_file = env._tmp.path().join("distill_wrap_c7.json");
+    fs::write(
+        &cap_file,
+        json!({
+            "checkpoint_id": "chk_cli_01",
+            "save_nonce": "nonce_cli_01",
+            "capsule": {
+                "dead_ends": ["src/cache_store.rs:warm_slot — Do not skip warm_slot check"]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let d_cli = env.run(&[
+        "--offline", "memory", "distill", "--repo", &repo_s,
+        "--input", &cap_file.to_string_lossy(), "--evidence", "manual_distill",
+    ]);
+    assert_eq!(d_cli.status.code(), Some(12), "stderr={}", String::from_utf8_lossy(&d_cli.stderr));
+    let dv: Value = serde_json::from_slice(&d_cli.stderr).unwrap();
+    assert_eq!(dv["error_code"], "DISTILL_WITHHELD_UNAVAILABLE");
+    assert_eq!(dv["admitted"], false);
+
+    // C6 CLI export -> forget -> import non-resurrection
+    let exp_file = env._tmp.path().join("c6_export.jsonl");
+    assert!(env.run(&["--offline", "memory", "export", "--repo", &repo_s, "--output", &exp_file.to_string_lossy()]).status.success());
+    let orig_sh_id = jev_memory::export_shards(&env.storage, &env.repo, true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.statement == canary_a)
+        .unwrap()
+        .id;
+    assert!(env.run(&["memory", "forget", "--repo", &repo_s, "--id", &orig_sh_id]).status.success());
+    let imp_after_forget = env.run(&[
+        "--offline", "memory", "import", "--repo", &repo_s, "--input", &exp_file.to_string_lossy(),
+    ]);
+    assert!(imp_after_forget.status.success());
+    assert_eq!(
+        jev_memory::export_shards(&env.storage, &env.repo, true)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == orig_sh_id)
+            .unwrap()
+            .status,
+        jev_memory::ShardStatus::Forgotten
+    );
+}
+

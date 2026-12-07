@@ -1,4 +1,6 @@
-use crate::store::{upsert_memory_shard_from_distill, UpsertRequest};
+use crate::store::{
+    upsert_memory_shard_from_distill, DistillReplayProvenance, UpsertRequest,
+};
 use crate::write_gate::{is_ephemeral_statement, normalize_anchor_file};
 use crate::{MemoryError, ShardKind, TrustTier, MAX_STATEMENT_CHARS};
 use jev_core::git::discover_child_git_repos;
@@ -38,6 +40,77 @@ pub struct DistillFailure {
     pub error: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistillWrapperProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub save_nonce: Option<String>,
+}
+
+fn feed_str_framed(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
+fn feed_json_canonical(h: &mut blake3::Hasher, val: &Value) {
+    match val {
+        Value::Null => {
+            h.update(b"N");
+        }
+        Value::Bool(b) => {
+            h.update(if *b { b"BT" } else { b"BF" });
+        }
+        Value::Number(num) => {
+            if let Some(i) = num.as_i64() {
+                h.update(b"I");
+                h.update(&i.to_le_bytes());
+            } else if let Some(u) = num.as_u64() {
+                h.update(b"U");
+                h.update(&u.to_le_bytes());
+            } else if let Some(f) = num.as_f64() {
+                let norm = if f == 0.0 { 0.0 } else { f };
+                h.update(b"F");
+                h.update(&norm.to_bits().to_le_bytes());
+            } else {
+                h.update(b"D");
+                feed_str_framed(h, &num.to_string());
+            }
+        }
+        Value::String(s) => {
+            h.update(b"S");
+            feed_str_framed(h, s);
+        }
+        Value::Array(arr) => {
+            h.update(b"A");
+            h.update(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                feed_json_canonical(h, item);
+            }
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            h.update(b"O");
+            h.update(&(keys.len() as u64).to_le_bytes());
+            for k in keys {
+                feed_str_framed(h, k);
+                if let Some(v) = map.get(k) {
+                    feed_json_canonical(h, v);
+                }
+            }
+        }
+    }
+}
+
+fn canonical_json_blake3(val: &Value, domain: &[u8]) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(&(domain.len() as u64).to_le_bytes());
+    h.update(domain);
+    feed_json_canonical(&mut h, val);
+    h.finalize().to_hex().to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillSummary {
     pub evaluated: usize,
@@ -47,6 +120,8 @@ pub struct DistillSummary {
     pub saved: usize,
     pub duplicate_idempotent: usize,
     pub corroborated: usize,
+    #[serde(default)]
+    pub skipped_forgotten_replay: usize,
     pub failed: usize,
     pub skipped: usize,
     pub status: String,
@@ -68,6 +143,7 @@ fn withheld_summary(evaluated: usize, status: &str, reason: String) -> DistillSu
         saved: 0,
         duplicate_idempotent: 0,
         corroborated: 0,
+        skipped_forgotten_replay: 0,
         failed: 0,
         skipped: evaluated,
         status: status.to_string(),
@@ -186,6 +262,26 @@ pub fn distill_capsule_with_resolver(
     backend: Option<&dyn DecisionBackend>,
     resolver: &dyn AnchorResolver,
 ) -> Result<DistillSummary, MemoryError> {
+    distill_capsule_with_provenance_and_resolver(
+        storage,
+        repo_root,
+        capsule,
+        evidence,
+        backend,
+        resolver,
+        None,
+    )
+}
+
+pub fn distill_capsule_with_provenance_and_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    capsule: &Value,
+    evidence: &str,
+    backend: Option<&dyn DecisionBackend>,
+    resolver: &dyn AnchorResolver,
+    wrapper_provenance: Option<&DistillWrapperProvenance>,
+) -> Result<DistillSummary, MemoryError> {
     let obj = capsule
         .as_object()
         .ok_or_else(|| MemoryError::InvalidInput("Capsule JSON must be a JSON object.".to_string()))?;
@@ -260,6 +356,7 @@ pub fn distill_capsule_with_resolver(
             saved: 0,
             duplicate_idempotent: 0,
             corroborated: 0,
+            skipped_forgotten_replay: 0,
             failed: 0,
             skipped: 0,
             status: "empty".to_string(),
@@ -366,6 +463,7 @@ pub fn distill_capsule_with_resolver(
             saved: 0,
             duplicate_idempotent: 0,
             corroborated: 0,
+            skipped_forgotten_replay: 0,
             failed: 0,
             skipped: rejected,
             status: "jev_rejected_all".to_string(),
@@ -377,9 +475,24 @@ pub fn distill_capsule_with_resolver(
         });
     }
 
+    let distill_prov = DistillReplayProvenance {
+        capsule_digest: canonical_json_blake3(capsule, b"jev_distill_capsule_v1"),
+        wrapper_checkpoint_id: wrapper_provenance
+            .and_then(|w| w.checkpoint_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        wrapper_save_nonce: wrapper_provenance
+            .and_then(|w| w.save_nonce.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+    };
+
     let mut saved = 0usize;
     let mut duplicate_idempotent = 0usize;
     let mut corroborated = 0usize;
+    let mut skipped_forgotten_replay = 0usize;
     let mut failed = 0usize;
     let mut items = Vec::new();
     let mut failures = Vec::new();
@@ -406,20 +519,34 @@ pub fn distill_capsule_with_resolver(
             Some(jev),
             resolver,
             true,
+            Some(&distill_prov),
         ) {
             Ok(res) => {
-                match res.action.as_str() {
-                    "created" => saved += 1,
-                    "duplicate_idempotent" => duplicate_idempotent += 1,
-                    "corroborated" => corroborated += 1,
-                    _ => {}
-                }
+                let item_distill_status = match res.action.as_str() {
+                    "created" => {
+                        saved += 1;
+                        "jev_filtered"
+                    }
+                    "duplicate_idempotent" => {
+                        duplicate_idempotent += 1;
+                        "jev_filtered"
+                    }
+                    "corroborated" => {
+                        corroborated += 1;
+                        "jev_filtered"
+                    }
+                    "skipped_forgotten_replay" => {
+                        skipped_forgotten_replay += 1;
+                        "skipped_forgotten_replay"
+                    }
+                    _ => "jev_filtered",
+                };
                 items.push(DistillItem {
                     id: res.shard.id,
                     kind: cand.kind,
                     action: res.action,
                     trust: res.shard.trust,
-                    distill_status: "jev_filtered".to_string(),
+                    distill_status: item_distill_status.to_string(),
                 });
             }
             Err(e) => {
@@ -433,10 +560,15 @@ pub fn distill_capsule_with_resolver(
         }
     }
 
-    let persisted_or_matched = items.len();
-    let status = if failed == 0 {
+    let persisted_or_matched = saved + duplicate_idempotent + corroborated;
+    let status = if failed == 0
+        && persisted_or_matched == 0
+        && skipped_forgotten_replay > 0
+    {
+        "skipped_forgotten_replay"
+    } else if failed == 0 {
         "jev_filtered"
-    } else if persisted_or_matched > 0 {
+    } else if persisted_or_matched > 0 || skipped_forgotten_replay > 0 {
         "jev_filtered_partial_failure"
     } else {
         "jev_filtered_all_failed"
@@ -450,8 +582,9 @@ pub fn distill_capsule_with_resolver(
         saved,
         duplicate_idempotent,
         corroborated,
+        skipped_forgotten_replay,
         failed,
-        skipped: rejected + failed,
+        skipped: rejected + failed + skipped_forgotten_replay,
         status: status.to_string(),
         verified: false,
         semantic_filtered: true,

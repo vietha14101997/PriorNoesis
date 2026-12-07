@@ -927,6 +927,7 @@ fn run_migrate_inner(
     let mut capsules_skipped = 0usize;
     let mut unmapped_stores: BTreeSet<String> = BTreeSet::new();
     let mut affected_store_keys: BTreeSet<String> = BTreeSet::new();
+    let mut skipped_existing_store_keys: BTreeSet<String> = BTreeSet::new();
     let mut migrated_shard_ids: Vec<String> = Vec::new();
     let mut migrated_capsule_keys: Vec<String> = Vec::new();
 
@@ -1127,6 +1128,7 @@ fn run_migrate_inner(
                             continue;
                         }
                     }
+                    skipped_existing_store_keys.insert(prev_sk);
                     shards_skipped += 1;
                     continue;
                 }
@@ -1318,6 +1320,31 @@ fn run_migrate_inner(
         }
     }
 
+    let mut revisions_initialized = 0usize;
+    if !skipped_existing_store_keys.is_empty() {
+        let tx = sdb
+            .conn_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| format!("Failed starting legacy revision backfill tx: {e}"))?;
+        for sk in &skipped_existing_store_keys {
+            let changed = tx
+                .execute(
+                    "INSERT OR IGNORE INTO memory_store_revisions (store_key, revision, updated_at)
+                     SELECT ?1, 1, ?2
+                     WHERE EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1)
+                       AND NOT EXISTS(SELECT 1 FROM memory_store_revisions WHERE store_key = ?1)",
+                    params![sk, now],
+                )
+                .map_err(|e| format!("Failed initializing legacy namespace revision for {sk}: {e}"))?;
+            if changed > 0 {
+                revisions_initialized += changed;
+                affected_store_keys.insert(sk.clone());
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("Failed committing legacy revision backfill tx: {e}"))?;
+    }
+
     if v1_anc_dir.is_dir() {
         let entries = fs::read_dir(v1_anc_dir)
             .map_err(|e| format!("Failed reading v1 anchor dir {}: {e}", v1_anc_dir.display()))?;
@@ -1461,6 +1488,7 @@ fn run_migrate_inner(
         "capsules_skipped": capsules_skipped,
         "unmapped_stores": unmapped_stores.into_iter().collect::<Vec<_>>(),
         "affected_store_keys": affected_store_keys.into_iter().collect::<Vec<_>>(),
+        "revisions_initialized": revisions_initialized,
         "migrated_shard_ids": migrated_shard_ids,
         "migrated_capsule_keys": migrated_capsule_keys,
         "v1_memory_dir": v1_mem_dir,

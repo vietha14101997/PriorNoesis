@@ -17,3 +17,9 @@
 
 - **Trước cutover:** Vô hiệu hóa hook v1 trước khi cutover (tránh dual-write). Sao lưu v1 vào `backups/<run_id>/`. Thất bại trước cutover -> `jev migrate --rollback <run_id>`.
 - **Sau cutover (đã phát sinh dữ liệu v2):** Tuyệt đối không rollback phá hủy âm thầm. Bắt buộc chụp snapshot bằng **SQLite Online Backup API** (không copy thô `.sqlite` đang mở WAL) và xuất dữ liệu v2 (`jev memory export`) trước khi chuyển.
+
+## 4. Legacy Namespace Revision Binding (`MEMORY-05B`, giữ nguyên `state v5`)
+
+- `StateDb::migrate()` nâng cấp lược đồ (`1..4 -> 5`) nguyên tử trong `BEGIN IMMEDIATE` và gọi `ensure_legacy_namespace_revisions_conn` (`INSERT OR IGNORE INTO memory_store_revisions ... revision = 1`) cho mọi namespace đã có `memory_shards` mà thiếu dòng revision; các dòng revision hiện có, trust, `evidence_raw`, anchors, timestamps và trạng thái `forgotten`/`archived`/`superseded` được giữ nguyên toàn vẹn.
+- `jev migrate --from-v1` thực thi backfill `INSERT OR IGNORE` (`revision = 1`) tương ứng cho các namespace có shard đã tồn tại được bỏ qua và báo cáo số đếm trung thực qua `summary.revisions_initialized`; chạy lặp lại khi không có thay đổi là no-op (`revisions_initialized == 0`).
+- Đường dẫn chỉ-đọc (`--dry-run`, `jev locate`, `jev locate expand`) tuyệt đối không tạo hay backfill `memory_store_revisions`; artifact `locate` cũ chưa gắn revision trước khi di trú không được kế thừa hồi tố revision hậu di trú. Định dạng xuất JSONL v1 và giới hạn rollback mất mát hiện hữu giữ nguyên không tuyên bố mở rộng.

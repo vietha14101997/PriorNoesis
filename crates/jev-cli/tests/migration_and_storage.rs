@@ -1215,3 +1215,313 @@ fn migrate_from_v1_dry_run_flags_invalid_fields_and_decode_errors_without_exact_
     assert_eq!(j_bad["summary"]["capsules_migrated"], serde_json::Value::Null);
     assert_eq!(fs::read(&bad_db).unwrap(), db_bytes_before);
 }
+
+#[test]
+fn memory_05b_b1_b6_legacy_migration_revision_binding_and_freshness() {
+    use rusqlite::{params, Connection};
+
+    let tmp = TempDir::new().unwrap();
+    let cfg_dir = tmp.path().join("cfg");
+    let cache_dir = tmp.path().join("cache");
+    let data_dir = tmp.path().join("data");
+    let v1_mem = tmp.path().join("v1_mem_05b");
+    let v1_anc = tmp.path().join("v1_anc_05b");
+    let repo = tmp.path().join("repo_05b_b");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+    jev_core::paths::ensure_private_dir(&data_dir).unwrap();
+    fs::create_dir_all(&v1_mem).unwrap();
+    fs::create_dir_all(&v1_anc).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    Command::new("git").args(["init"]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["config", "user.email", "test@jev.local"]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["config", "user.name", "JEV Test"]).current_dir(&repo).output().unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn migrate_target_fn() {}\n").unwrap();
+    Command::new("git").args(["add", "."]).current_dir(&repo).output().unwrap();
+    Command::new("git").args(["commit", "-m", "init"]).current_dir(&repo).output().unwrap();
+
+    let canonical_repo = fs::canonicalize(&repo).unwrap();
+    let ctx = jev_core::git::resolve_store_context(&canonical_repo);
+    let prefix = if ctx.store_key.starts_with("git::") { "repo_" } else { "dir_" };
+    let mapped_mem_dir = v1_mem.join(format!("{prefix}{}", ctx.store_digest));
+    fs::create_dir_all(&mapped_mem_dir).unwrap();
+
+    // Seed v1 JSONL with active, forgotten, archived, and superseded shards + anchors
+    let v1_jsonl = format!(
+        "{}\n{}\n{}\n{}\n",
+        json!({
+            "id": "sh_v1_act_01",
+            "kind": "HIDDEN_INVARIANT",
+            "statement": "Legacy active invariant for migrate_target_fn",
+            "scope": "repository",
+            "trust": "EVIDENCE_VERIFIED",
+            "status": "active",
+            "evidence": "commit:deadbeef",
+            "anchors": [{"file": "src/lib.rs", "symbol": "migrate_target_fn", "fingerprint": "file_sha1:dummy"}],
+            "created_at": 100.0,
+            "updated_at": 100.0
+        }),
+        json!({
+            "id": "sh_v1_forg_01",
+            "kind": "COSTLY_DEAD_END",
+            "statement": "Legacy forgotten dead end must stay forgotten",
+            "scope": "repository",
+            "trust": "TENTATIVE",
+            "status": "forgotten",
+            "evidence": "legacy_user",
+            "anchors": [],
+            "created_at": 101.0,
+            "updated_at": 102.0
+        }),
+        json!({
+            "id": "sh_v1_arch_01",
+            "kind": "HIDDEN_INVARIANT",
+            "statement": "Legacy archived invariant must stay archived",
+            "scope": "repository",
+            "trust": "EVIDENCE_VERIFIED",
+            "status": "archived",
+            "evidence": "commit:deadbeef",
+            "anchors": [],
+            "created_at": 103.0,
+            "updated_at": 104.0
+        }),
+        json!({
+            "id": "sh_v1_sup_01",
+            "kind": "OWNER_PREFERENCE",
+            "statement": "Legacy superseded pref must stay superseded",
+            "scope": "repository",
+            "trust": "OWNER_CONFIRMED",
+            "status": "superseded",
+            "superseded_by": "sh_v1_act_01",
+            "evidence": "legacy_user",
+            "anchors": [],
+            "created_at": 105.0,
+            "updated_at": 106.0
+        })
+    );
+    fs::write(mapped_mem_dir.join("shards.jsonl"), &v1_jsonl).unwrap();
+
+    // Seed a legacy v3 DB containing an already-inserted shard `sh_pre_v3` WITHOUT any memory_store_revisions row!
+    let db_path = data_dir.join("state.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL);
+             INSERT INTO schema_migrations (version, applied_at) VALUES (3, 90.0);
+             CREATE TABLE memory_shards (
+                 id TEXT PRIMARY KEY, store_key TEXT NOT NULL, kind TEXT NOT NULL, statement TEXT NOT NULL,
+                 scope TEXT NOT NULL, trust TEXT NOT NULL, status TEXT NOT NULL, source_commit TEXT,
+                 recorded_branch TEXT, evidence_raw TEXT, evidence_meta_json TEXT NOT NULL DEFAULT '{}',
+                 corroboration_count INTEGER NOT NULL DEFAULT 1, version INTEGER NOT NULL DEFAULT 1,
+                 superseded_by TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
+             );
+             CREATE TABLE memory_anchors (
+                 anchor_id TEXT PRIMARY KEY, shard_id TEXT NOT NULL, anchor_idx INTEGER NOT NULL,
+                 file_path TEXT NOT NULL, symbol_name TEXT, canonical_key TEXT, signature_hash TEXT,
+                 fp_v1_legacy TEXT, fp_v2_ast TEXT, last_state TEXT NOT NULL
+             );
+             CREATE TABLE memory_links (src_shard_id TEXT NOT NULL, dst_shard_id TEXT NOT NULL, link_type TEXT NOT NULL, PRIMARY KEY (src_shard_id, dst_shard_id, link_type));
+             CREATE TABLE anchor_capsules (
+                 scope_key TEXT PRIMARY KEY, repo_root TEXT, branch TEXT, head_sha TEXT, revision INTEGER NOT NULL DEFAULT 0,
+                 capsule_json TEXT NOT NULL, save_nonce TEXT NOT NULL, saved_at REAL NOT NULL
+             );
+             CREATE TABLE anchor_nudges (scope_key TEXT PRIMARY KEY, reason TEXT NOT NULL, threshold REAL NOT NULL, token_est INTEGER NOT NULL, created_at REAL NOT NULL);
+             CREATE TABLE telemetry_events (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, scope_key TEXT, session_id TEXT, payload_json TEXT NOT NULL, created_at REAL NOT NULL);
+             CREATE TABLE jev_budget_ledger (call_id TEXT PRIMARY KEY, purpose TEXT NOT NULL, model TEXT NOT NULL, state TEXT NOT NULL, reserved_requests INTEGER NOT NULL, reserved_tokens INTEGER NOT NULL, reserved_nano_usd INTEGER NOT NULL, actual_nano_usd INTEGER, created_at REAL NOT NULL, expires_at REAL NOT NULL, settled_at REAL);
+             CREATE TABLE migration_runs (run_id TEXT PRIMARY KEY, source_version TEXT NOT NULL, backup_dir TEXT NOT NULL, status TEXT NOT NULL, summary_json TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL);
+             CREATE TABLE migration_items (run_id TEXT NOT NULL, item_type TEXT NOT NULL, item_id TEXT NOT NULL, operation TEXT NOT NULL, store_key TEXT, before_state_json TEXT, PRIMARY KEY (run_id, item_type, item_id));
+             PRAGMA user_version = 3;"
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+             VALUES ('sh_pre_v3', ?1, 'HIDDEN_INVARIANT', 'Pre-v5 legacy DB shard without rev row', 'repository', 'TENTATIVE', 'forgotten', 'legacy_v3', '{}', 1, 1, 95.0, 96.0)",
+            params![&ctx.store_key],
+        )
+        .unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_jev");
+    let run_cli = |args: &[&str]| {
+        Command::new(bin)
+            .env("JEV_CONFIG_DIR", &cfg_dir)
+            .env("JEV_DATA_DIR", &data_dir)
+            .env("JEV_CACHE_DIR", &cache_dir)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // B6: Before authorized migration, read-only dry-run and read-only locate do NOT backfill revisions or mutate DB
+    let raw_before = fs::read(&db_path).unwrap();
+    let dry_pre = run_cli(&[
+        "--offline", "migrate", "--from-v1", "--dry-run", "--repo", &repo.to_string_lossy(),
+        "--v1-memory-dir", &v1_mem.to_string_lossy(), "--v1-anchor-dir", &v1_anc.to_string_lossy(),
+        "--no-python-bridge",
+    ]);
+    assert!(dry_pre.status.success(), "{}", String::from_utf8_lossy(&dry_pre.stderr));
+    let loc_pre = run_cli(&[
+        "--offline", "locate", "--repo", &repo.to_string_lossy(),
+        "--goal", "migrate_target_fn", "--terms", "migrate_target_fn", "--no-jev", "--json",
+    ]);
+    assert!(loc_pre.status.success(), "{}", String::from_utf8_lossy(&loc_pre.stderr));
+    let rid_pre = serde_json::from_slice::<serde_json::Value>(&loc_pre.stdout).unwrap()["result_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(fs::read(&db_path).unwrap(), raw_before, "dry-run and locate must not mutate v3 DB");
+
+    // Pre-migration locate artifact fails closed (RevisionRowAbsent { namespace_has_shards: true })
+    let exp_pre = run_cli(&[
+        "locate", "expand", &rid_pre, "--repo", &repo.to_string_lossy(), "--section", "memory", "--json",
+    ]);
+    assert_eq!(exp_pre.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&exp_pre.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE"
+    );
+
+    // B1/B2: Execute real migration -> upgrades v3->v5, imports 4 v1 shards, binds namespace revision >= 1,
+    // preserves statuses, trust, timestamps, evidence
+    let mig_1 = run_cli(&[
+        "--offline", "migrate", "--from-v1", "--repo", &repo.to_string_lossy(),
+        "--v1-memory-dir", &v1_mem.to_string_lossy(), "--v1-anchor-dir", &v1_anc.to_string_lossy(),
+        "--no-python-bridge",
+    ]);
+    assert!(mig_1.status.success(), "{}", String::from_utf8_lossy(&mig_1.stderr));
+    let jm1: serde_json::Value = serde_json::from_slice(&mig_1.stdout).unwrap();
+    assert_eq!(jm1["ok"], true);
+    assert_eq!(jm1["summary"]["shards_migrated"], 4);
+
+    let (rev_after_1, rev_ts_1): (i64, f64) = {
+        let c = Connection::open(&db_path).unwrap();
+        let r = c
+            .query_row(
+                "SELECT revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
+                params![&ctx.store_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let rows: Vec<(String, String, String, String, f64, f64)> = c
+            .prepare("SELECT id, status, trust, evidence_raw, created_at, updated_at FROM memory_shards WHERE store_key = ?1 ORDER BY id ASC")
+            .unwrap()
+            .query_map(params![&ctx.store_key], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
+            })
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 5);
+        // Active, forgotten, archived, superseded, pre-v3 forgotten all preserved with original timestamps & trust
+        let map: std::collections::HashMap<_, _> = rows.into_iter().map(|x| (x.0.clone(), x)).collect();
+        assert_eq!(map["sh_pre_v3"].1, "forgotten");
+        assert_eq!(map["sh_pre_v3"].4, 95.0);
+        assert_eq!(map["sh_pre_v3"].5, 96.0);
+        assert_eq!(map["sh_v1_act_01"].1, "active");
+        assert_eq!(map["sh_v1_act_01"].2, "EVIDENCE_VERIFIED");
+        assert_eq!(map["sh_v1_forg_01"].1, "forgotten");
+        assert_eq!(map["sh_v1_arch_01"].1, "archived");
+        assert_eq!(map["sh_v1_sup_01"].1, "superseded");
+        r
+    };
+    assert!(rev_after_1 >= 1);
+
+    // B4: Pre-migration artifact `rid_pre` MUST STILL NOT expand after migration!
+    let exp_old_after_mig = run_cli(&[
+        "locate", "expand", &rid_pre, "--repo", &repo.to_string_lossy(), "--section", "memory", "--json",
+    ]);
+    assert_eq!(exp_old_after_mig.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&exp_old_after_mig.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE"
+    );
+
+    // B5: Fresh `locate` after migration binds `binding_version == 2`, `nsfp-v1:...`, and expands cleanly!
+    let loc_post = run_cli(&[
+        "--offline", "locate", "--repo", &repo.to_string_lossy(),
+        "--goal", "migrate_target_fn", "--terms", "migrate_target_fn", "--no-jev", "--json",
+    ]);
+    assert!(loc_post.status.success(), "{}", String::from_utf8_lossy(&loc_post.stderr));
+    let j_post: serde_json::Value = serde_json::from_slice(&loc_post.stdout).unwrap();
+    let rid_post = j_post["result_id"].as_str().unwrap().to_string();
+    let exp_post = run_cli(&[
+        "locate", "expand", &rid_post, "--repo", &repo.to_string_lossy(), "--section", "full", "--json",
+    ]);
+    assert!(exp_post.status.success(), "{}", String::from_utf8_lossy(&exp_post.stderr));
+    let j_exp_post: serde_json::Value = serde_json::from_slice(&exp_post.stdout).unwrap();
+    assert_eq!(j_exp_post["data"]["memory_freshness"]["binding_version"], 2);
+    assert!(j_exp_post["data"]["memory_freshness"]["state_fingerprint"]
+        .as_str()
+        .is_some_and(|s| s.starts_with("nsfp-v1:")));
+
+    // B3: Second migrate --from-v1 is a truthful no-op (revisions_initialized == 0, revision & timestamp unchanged)
+    let mig_2 = run_cli(&[
+        "--offline", "migrate", "--from-v1", "--repo", &repo.to_string_lossy(),
+        "--v1-memory-dir", &v1_mem.to_string_lossy(), "--v1-anchor-dir", &v1_anc.to_string_lossy(),
+        "--no-python-bridge",
+    ]);
+    assert!(mig_2.status.success());
+    let jm2: serde_json::Value = serde_json::from_slice(&mig_2.stdout).unwrap();
+    assert_eq!(jm2["summary"]["shards_migrated"], 0);
+    assert_eq!(jm2["summary"]["shards_skipped"], 4);
+    assert_eq!(jm2["summary"]["revisions_initialized"], 0);
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let (rev_after_2, rev_ts_2): (i64, f64) = c
+            .query_row(
+                "SELECT revision, updated_at FROM memory_store_revisions WHERE store_key = ?1",
+                params![&ctx.store_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((rev_after_2, rev_ts_2), (rev_after_1, rev_ts_1));
+    }
+
+    // B1 (v5 existing skipped shards missing revision row backfill): delete revision row while keeping
+    // the skipped shards, then re-run `migrate --from-v1` -> initializes revision = 1 and reports revisions_initialized = 1!
+    {
+        let c = Connection::open(&db_path).unwrap();
+        c.execute(
+            "DELETE FROM memory_store_revisions WHERE store_key = ?1",
+            params![&ctx.store_key],
+        )
+        .unwrap();
+    }
+    let mig_3 = run_cli(&[
+        "--offline", "migrate", "--from-v1", "--repo", &repo.to_string_lossy(),
+        "--v1-memory-dir", &v1_mem.to_string_lossy(), "--v1-anchor-dir", &v1_anc.to_string_lossy(),
+        "--no-python-bridge",
+    ]);
+    assert!(mig_3.status.success());
+    let jm3: serde_json::Value = serde_json::from_slice(&mig_3.stdout).unwrap();
+    assert_eq!(jm3["summary"]["shards_migrated"], 0);
+    assert_eq!(jm3["summary"]["shards_skipped"], 4);
+    assert_eq!(jm3["summary"]["revisions_initialized"], 1);
+    {
+        let c = Connection::open(&db_path).unwrap();
+        let rev_reinit: i64 = c
+            .query_row(
+                "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                params![&ctx.store_key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rev_reinit, 1);
+    }
+    // Note old `rid_post` captured before revision=1 backfill is rejected against the new rev=1 snapshot!
+    let exp_after_reinit = run_cli(&[
+        "locate", "expand", &rid_post, "--repo", &repo.to_string_lossy(), "--section", "memory", "--json",
+    ]);
+    assert_eq!(exp_after_reinit.status.code(), Some(12));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&exp_after_reinit.stdout).unwrap()["error_code"],
+        "MEMORY_ARTIFACT_STALE"
+    );
+}
+

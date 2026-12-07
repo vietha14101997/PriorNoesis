@@ -5,7 +5,9 @@ pub mod store;
 pub mod write_gate;
 
 pub use distill::{
-    distill_capsule, distill_capsule_with_resolver, DistillFailure, DistillItem, DistillSummary,
+    distill_capsule, distill_capsule_with_provenance_and_resolver,
+    distill_capsule_with_resolver, DistillFailure, DistillItem, DistillSummary,
+    DistillWrapperProvenance,
 };
 pub use maintenance::{
     doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
@@ -38,11 +40,13 @@ pub use recall::{
 };
 pub use store::{
     has_legacy_protected_authority, has_verified_l5_authority,
-    load_recall_candidate_shards_bounded_readonly, observe_memory_revision_readonly,
-    upsert_memory_shard, upsert_memory_shard_with_resolver, BoundedLoadedMemory,
-    BoundedMemoryLoadDiagnostics, BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets,
-    ConflictPartnerSummary, LoadedMemoryLink, LoadedShardRaw, MemoryRevisionObservation,
+    load_recall_candidate_shards_bounded_readonly, observe_memory_freshness_readonly,
+    observe_memory_revision_readonly, upsert_memory_shard, upsert_memory_shard_with_resolver,
+    BoundedLoadedMemory, BoundedMemoryLoadDiagnostics, BoundedReadOnlyLoadError,
+    BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary, LoadedMemoryLink, LoadedShardRaw,
+    MemoryFreshnessObservation, MemoryFreshnessReadResult, MemoryRevisionObservation,
     MemoryRevisionReadResult, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
+    MEMORY_STATE_FINGERPRINT_PREFIX,
 };
 
 pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};

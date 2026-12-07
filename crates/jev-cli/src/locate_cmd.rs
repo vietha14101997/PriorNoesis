@@ -26,8 +26,9 @@ use jev_memory::recall::{
     DeliveredShardRef,
 };
 use jev_memory::{
-    compute_delivery_identity_v1, observe_memory_revision_readonly, DeliveryAnchorIdentity,
-    DeliveryIdentityInput, MemoryRevisionObservation, MemoryRevisionReadResult,
+    compute_delivery_identity_v1, observe_memory_freshness_readonly, DeliveryAnchorIdentity,
+    DeliveryIdentityInput, MemoryFreshnessReadResult, MemoryRevisionObservation,
+    MEMORY_STATE_FINGERPRINT_PREFIX,
 };
 use jev_storage::{
     compute_locate_payload_blake3, LocateArtifactError, LocateArtifactRecord, LockWaitBudget,
@@ -1690,10 +1691,11 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
     };
 
     let memory_freshness = json!({
-        "binding_version": 1,
+        "binding_version": 2,
         "memory_enabled": effective_memory,
         "store_key": store_key,
         "observed_revision": l4_res.memory.diagnostics.observed_memory_revision,
+        "state_fingerprint": l4_res.memory.diagnostics.observed_memory_state_fingerprint,
         "memory_status": l4_res.memory.diagnostics.status,
         "advisory_count": l4_res.memory.advisories.len(),
         "bounded_or_partial": l4_res.memory.diagnostics.load_diagnostics.truncated_by_budget_or_malformed
@@ -2081,7 +2083,13 @@ fn render_expand_section(payload: &Value, section: ExpandSection) -> Value {
     }
 }
 
-/// Verify cached Memory freshness for `memory` and `full` expand projections.
+fn is_valid_nsfp_v1(s: &str) -> bool {
+    s.strip_prefix(MEMORY_STATE_FINGERPRINT_PREFIX).is_some_and(|hex| {
+        hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Verify cached Memory freshness (`binding_version == 2` with snapshot `nsfp-v1:` fingerprint) for `memory` and `full` expand projections.
 /// Never emits stale advisory bodies, never mutates/creates `state.sqlite`, and is never overridden by `--allow-stale`.
 fn verify_cached_memory_freshness(
     payload: &Value,
@@ -2107,7 +2115,7 @@ fn verify_cached_memory_freshness(
         }
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Cached artifact lacks MEMORY-04A Memory revision binding; run a fresh `jev locate` to query current Memory advisories."
+            "Cached artifact lacks Memory freshness binding; run a fresh `jev locate` to query current Memory advisories."
                 .to_string(),
         ));
     };
@@ -2119,19 +2127,38 @@ fn verify_cached_memory_freshness(
                 .to_string(),
         ));
     };
-    if mf_obj.get("binding_version").and_then(Value::as_u64) != Some(1) {
-        return Err((
-            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Unsupported memory_freshness binding_version on cached artifact; re-run `jev locate`."
-                .to_string(),
-        ));
-    }
+    let binding_ver = mf_obj.get("binding_version").and_then(Value::as_u64);
     let Some(mem_enabled) = mf_obj.get("memory_enabled").and_then(Value::as_bool) else {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
             "Malformed memory_freshness.memory_enabled field; re-run `jev locate`.".to_string(),
         ));
     };
+    if !mem_enabled {
+        if has_advisories || has_delivery_refs {
+            return Err((
+                "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+                "Inconsistent memory_freshness metadata (memory_enabled=false with Memory advisories); re-run `jev locate`."
+                    .to_string(),
+            ));
+        }
+        if matches!(binding_ver, Some(1 | 2)) {
+            return Ok(());
+        }
+        return Err((
+            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+            "Unsupported memory_freshness binding_version on cached artifact; re-run `jev locate`."
+                .to_string(),
+        ));
+    }
+
+    if binding_ver != Some(2) {
+        return Err((
+            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+            "Cached artifact lacks MEMORY-05B generation/state fingerprint binding (`binding_version=2`); re-run `jev locate`."
+                .to_string(),
+        ));
+    }
     let Some(stored_store_key) = mf_obj
         .get("store_key")
         .and_then(Value::as_str)
@@ -2157,16 +2184,16 @@ fn verify_cached_memory_freshness(
             )
         })?;
 
-    if !mem_enabled {
-        if has_advisories || has_delivery_refs {
+    let stored_fp: Option<&str> = match mf_obj.get("state_fingerprint") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if is_valid_nsfp_v1(s) => Some(s.as_str()),
+        Some(_) => {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                "Inconsistent memory_freshness metadata (memory_enabled=false with Memory advisories); re-run `jev locate`."
-                    .to_string(),
+                "Malformed memory_freshness.state_fingerprint; re-run `jev locate`.".to_string(),
             ));
         }
-        return Ok(());
-    }
+    };
 
     let live_store_key = resolve_store_context(canonical_repo).store_key;
     if stored_store_key != live_store_key {
@@ -2192,53 +2219,65 @@ fn verify_cached_memory_freshness(
         | MemoryRevisionObservation::RevisionRowAbsent {
             namespace_has_shards: false,
         } => {
-            if has_advisories || has_delivery_refs {
+            if has_advisories || has_delivery_refs || stored_fp.is_some() {
                 return Err((
                     "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                    "Inconsistent memory_freshness binding (empty store observation with advisories); re-run `jev locate`."
+                    "Inconsistent memory_freshness binding (empty store observation with advisories or state_fingerprint); re-run `jev locate`."
                         .to_string(),
                 ));
             }
         }
-        MemoryRevisionObservation::Present { .. } => {}
+        MemoryRevisionObservation::Present { .. } => {
+            if stored_fp.is_none() {
+                return Err((
+                    "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+                    "Missing memory_freshness.state_fingerprint for present namespace revision; re-run `jev locate`."
+                        .to_string(),
+                ));
+            }
+        }
     }
 
     let mem_pol = MemoryPolicy::l5_production_wal();
-    let live_read = observe_memory_revision_readonly(
+    let live_read = observe_memory_freshness_readonly(
         &storage.paths.state_db_file,
         &live_store_key,
         LockWaitBudget::RecallMs(mem_pol.sqlite_readonly_busy_timeout_ms),
         mem_pol.sqlite_query_work_timeout_ms,
     );
-    let live_rev = match live_read {
-        MemoryRevisionReadResult::Observed(obs) => obs,
-        MemoryRevisionReadResult::Unavailable { reason, detail } => {
+    let live_obs = match live_read {
+        MemoryFreshnessReadResult::Observed(obs) => obs,
+        MemoryFreshnessReadResult::Unavailable { reason, detail } => {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
                 format!(
-                    "Read-only Memory revision check unavailable ({reason:?}: {detail}); cannot serve cached Memory advisories."
+                    "Read-only Memory freshness check unavailable ({reason:?}: {detail}); cannot serve cached Memory advisories."
                 ),
             ));
         }
-        MemoryRevisionReadResult::Error(msg) => {
+        MemoryFreshnessReadResult::Error(msg) => {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
                 format!(
-                    "Read-only Memory revision check failed ({msg}); cannot serve cached Memory advisories."
+                    "Read-only Memory freshness check failed ({msg}); cannot serve cached Memory advisories."
                 ),
             ));
         }
     };
 
-    match (stored_rev, live_rev) {
+    match (stored_rev, stored_fp, live_obs.revision, live_obs.state_fingerprint.as_deref()) {
         (
             MemoryRevisionObservation::Present { revision: s },
+            Some(sfp),
             MemoryRevisionObservation::Present { revision: l },
-        ) if s == l => Ok(()),
+            Some(lfp),
+        ) if s == l && sfp == lfp => Ok(()),
         (
             MemoryRevisionObservation::Present { revision: s },
+            Some(_),
             MemoryRevisionObservation::Present { revision: l },
-        ) => Err((
+            Some(_),
+        ) if s != l => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
                 "Cached Memory revision ({s}) no longer matches live namespace revision ({l}); run a fresh `jev locate`."
@@ -2246,8 +2285,31 @@ fn verify_cached_memory_freshness(
         )),
         (
             MemoryRevisionObservation::Present { revision: s },
+            Some(_),
+            MemoryRevisionObservation::Present { revision: _ },
+            Some(_),
+        ) => Err((
+            "MEMORY_ARTIFACT_STALE",
+            format!(
+                "Cached Memory snapshot fingerprint no longer matches live namespace state at revision ({s}); run a fresh `jev locate`."
+            ),
+        )),
+        (
+            MemoryRevisionObservation::Present { .. },
+            Some(_),
+            MemoryRevisionObservation::Present { .. },
+            None,
+        ) => Err((
+            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+            "Live namespace state fingerprint unavailable (bound exceeded or malformed storage); cannot verify cached Memory freshness."
+                .to_string(),
+        )),
+        (
+            MemoryRevisionObservation::Present { revision: s },
+            Some(_),
             MemoryRevisionObservation::StoreAbsent
             | MemoryRevisionObservation::RevisionRowAbsent { .. },
+            _,
         ) => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
@@ -2259,17 +2321,21 @@ fn verify_cached_memory_freshness(
             | MemoryRevisionObservation::RevisionRowAbsent {
                 namespace_has_shards: false,
             },
+            None,
             MemoryRevisionObservation::StoreAbsent
             | MemoryRevisionObservation::RevisionRowAbsent {
                 namespace_has_shards: false,
             },
+            _,
         ) => Ok(()),
         (
             MemoryRevisionObservation::StoreAbsent
             | MemoryRevisionObservation::RevisionRowAbsent {
                 namespace_has_shards: false,
             },
+            None,
             MemoryRevisionObservation::Present { revision: l },
+            _,
         ) => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
@@ -2281,22 +2347,27 @@ fn verify_cached_memory_freshness(
             | MemoryRevisionObservation::RevisionRowAbsent {
                 namespace_has_shards: false,
             },
-            MemoryRevisionObservation::RevisionRowAbsent {
-                namespace_has_shards: true,
-            },
-        ) => Err((
-            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Live namespace contains shards without a revision row; cannot establish cached Memory freshness."
-                .to_string(),
-        )),
-        (_, MemoryRevisionObservation::Unestablished)
-        | (MemoryRevisionObservation::Unestablished, _)
-        | (
+            None,
             MemoryRevisionObservation::RevisionRowAbsent {
                 namespace_has_shards: true,
             },
             _,
         ) => Err((
+            "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
+            "Live namespace contains shards without a revision row; cannot establish cached Memory freshness."
+                .to_string(),
+        )),
+        (_, _, MemoryRevisionObservation::Unestablished, _)
+        | (MemoryRevisionObservation::Unestablished, _, _, _)
+        | (
+            MemoryRevisionObservation::RevisionRowAbsent {
+                namespace_has_shards: true,
+            },
+            _,
+            _,
+            _,
+        )
+        | (_, _, _, _) => Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
             "Memory revision state is malformed or unestablished; cannot serve cached Memory advisories."
                 .to_string(),
@@ -2952,6 +3023,7 @@ mod tests {
                     notes: vec!["bounded note".to_string()],
                     observed_store_key: String::new(),
                     observed_memory_revision: MemoryRevisionObservation::unestablished(),
+                    observed_memory_state_fingerprint: None,
                 },
             },
             accounting: L4ResourceAccounting {

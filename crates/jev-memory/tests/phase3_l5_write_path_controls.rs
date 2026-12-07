@@ -7890,6 +7890,520 @@ fn memory_05a_r2_a5_b1_b6_namespace_lifecycle_and_incomplete_discovery() {
     assert!(reval_b6_container.stats.discovery_entries_scanned <= 16);
 }
 
+#[test]
+fn memory_05b_a1_a7_state_fingerprint_aba_restore_and_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo_target");
+    let foreign_repo = tmp.path().join("repo_foreign");
+    init_git_repo(&repo);
+    init_git_repo(&foreign_repo);
+    std::fs::write(repo.join("mod_a.rs"), "pub fn alpha_fn() {}\n").unwrap();
+    std::fs::write(foreign_repo.join("mod_b.rs"), "pub fn beta_fn() {}\n").unwrap();
+
+    let ctx_target = jev_core::git::resolve_store_context(&repo);
+
+    // Gen 1 storage root
+    let storage1 = setup_storage(&tmp.path().join("root1"));
+    let s1 = upsert_memory_shard(
+        &storage1,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "mod_a.rs:alpha_fn — Generation 1 invariant alpha".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(s1.action, "created");
+
+    let obs_g1_a = match jev_memory::observe_memory_freshness_readonly(
+        &storage1.paths.state_db_file,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_g1_a: {other:?}"),
+    };
+    assert_eq!(
+        obs_g1_a.revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 1 }
+    );
+    let fp_g1 = obs_g1_a
+        .state_fingerprint
+        .clone()
+        .expect("g1 state fingerprint");
+    assert!(fp_g1.starts_with(jev_memory::MEMORY_STATE_FINGERPRINT_PREFIX));
+
+    // A1: Unchanged snapshot retains identical revision & fingerprint
+    let obs_g1_b = match jev_memory::observe_memory_freshness_readonly(
+        &storage1.paths.state_db_file,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_g1_b: {other:?}"),
+    };
+    assert_eq!(obs_g1_b, obs_g1_a);
+
+    // Save online_backup of Gen 1 before further mutation (A4)
+    let bak_g1 = tmp.path().join("backups/gen1.sqlite");
+    {
+        let sdb1 = storage1
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb1.online_backup(&bak_g1).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bak_g1, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // A6: Mutating foreign repo namespace leaves target fingerprint intact
+    upsert_memory_shard(
+        &storage1,
+        &UpsertRequest {
+            repo_root: foreign_repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "mod_b.rs:beta_fn — Foreign repo invariant beta".to_string(),
+            anchors_raw: vec![("mod_b.rs".to_string(), Some("beta_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let obs_after_foreign = match jev_memory::observe_memory_freshness_readonly(
+        &storage1.paths.state_db_file,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_after_foreign: {other:?}"),
+    };
+    assert_eq!(obs_after_foreign, obs_g1_a);
+
+    // A2: Ordinary mutation in target increments revision and alters fingerprint
+    upsert_memory_shard(
+        &storage1,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "mod_a.rs:alpha_fn — Ordinary revision 2 dead end".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let obs_rev2 = match jev_memory::observe_memory_freshness_readonly(
+        &storage1.paths.state_db_file,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_rev2: {other:?}"),
+    };
+    assert_eq!(
+        obs_rev2.revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 2 }
+    );
+    assert_ne!(obs_rev2.state_fingerprint.as_deref(), Some(fp_g1.as_str()));
+
+    // A4: Restoring Gen 1 online_backup snapshot flips fingerprint back away from rev2
+    let obs_restored = match jev_memory::observe_memory_freshness_readonly(
+        &bak_g1,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_restored: {other:?}"),
+    };
+    assert_eq!(obs_restored, obs_g1_a);
+
+    // A3: Fresh database generation at the SAME integer revision = 1 with different invariant
+    let storage2 = setup_storage(&tmp.path().join("root2"));
+    upsert_memory_shard(
+        &storage2,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "mod_a.rs:alpha_fn — Generation 2 incompatible invariant".to_string(),
+            anchors_raw: vec![("mod_a.rs".to_string(), Some("alpha_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let obs_g2 = match jev_memory::observe_memory_freshness_readonly(
+        &storage2.paths.state_db_file,
+        &ctx_target.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    ) {
+        jev_memory::MemoryFreshnessReadResult::Observed(o) => o,
+        other => panic!("unexpected obs_g2: {other:?}"),
+    };
+    assert_eq!(
+        obs_g2.revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 1 }
+    );
+    assert_ne!(
+        obs_g2.state_fingerprint.as_deref(),
+        Some(fp_g1.as_str()),
+        "Revision 1 equality across DB generations must NOT produce equal state_fingerprint"
+    );
+}
+
+#[test]
+fn memory_05b_c1_c7_exact_distill_replay_after_forgetting() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_c_replay");
+    let sha = init_git_repo(&repo);
+    std::fs::write(repo.join("mod_c.rs"), "pub fn gamma_fn() {}\npub fn delta_fn() {}\n").unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-m", "add mod_c"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    let head_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    struct ApproveAllDurableBackend;
+    impl DecisionBackend for ApproveAllDurableBackend {
+        fn decide(&self, req: &DecisionRequest) -> Result<DecisionResponse, JudgmentError> {
+            let mut ans = serde_json::Map::new();
+            for k in req.questions.keys() {
+                let score = if k.starts_with("durable_") { 0.95 } else { 0.05 };
+                ans.insert(k.clone(), json!({"type": "noul", "noul": score}));
+            }
+            Ok(DecisionResponse::from_value(json!({"answers": ans})))
+        }
+    }
+
+    let resolver = jev_memory::LegacyV1Resolver::new();
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    // C7: Unavailable semantic judgment (None or backend error) returns withheld with 0 writes
+    let cap_a = json!({
+        "user_constraints": [],
+        "pinned_locations": [],
+        "dead_ends": ["mod_c.rs:gamma_fn — Never bypass timeout guard in gamma_fn"]
+    });
+    let wrap_a = jev_memory::DistillWrapperProvenance {
+        checkpoint_id: Some("chk_01".to_string()),
+        save_nonce: Some("nonce_01".to_string()),
+    };
+    let w_none = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        &head_sha,
+        None,
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(w_none.saved, 0);
+    assert!(w_none.withheld >= 1);
+    let w_err = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        &head_sha,
+        Some(&FailOnCallBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(w_err.saved, 0);
+    assert!(w_err.withheld >= 1);
+
+    // C1: Valid first distillation admits TENTATIVE shard with exact replay provenance
+    let c1 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c1.saved, 1);
+    assert_eq!(c1.skipped_forgotten_replay, 0);
+    assert_eq!(c1.items.len(), 1);
+    let orig_id = c1.items[0].id.clone();
+    assert_eq!(c1.items[0].trust, TrustTier::Tentative);
+
+    let exported_active = export_shards(&storage, &repo, true).unwrap();
+    let orig_shard = exported_active.iter().find(|s| s.id == orig_id).unwrap().clone();
+    assert!(orig_shard.evidence_meta.get("distill_source_capsule_blake3").is_some());
+    assert!(orig_shard.evidence_meta.get("distill_replay_key").is_some());
+
+    // Record revision after C1
+    let rev_c1 = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    );
+
+    // C2: Ordinary exact duplicate while active remains duplicate_idempotent (no revision bump)
+    let c2 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c2.saved, 0);
+    assert_eq!(c2.duplicate_idempotent, 1);
+    assert_eq!(c2.items[0].id, orig_id);
+    let rev_c2 = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    );
+    assert_eq!(rev_c2, rev_c1);
+
+    // Forget the shard
+    let f_rep = jev_memory::forget_shard_detailed(&storage, &repo, &orig_id).unwrap();
+    assert_eq!(f_rep.outcome, jev_memory::ForgetOutcome::Forgotten);
+    let rev_forgotten = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        500,
+    );
+    let forg_before = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == orig_id)
+        .unwrap();
+    assert_eq!(forg_before.status, ShardStatus::Forgotten);
+
+    // C3: Exact historical replay (same keys, reordered keys in JSON) skips without write or revision bump
+    let cap_a_reordered = json!({
+        "dead_ends": ["mod_c.rs:gamma_fn — Never bypass timeout guard in gamma_fn"],
+        "pinned_locations": [],
+        "user_constraints": []
+    });
+    let c3 = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a_reordered,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c3.saved, 0);
+    assert_eq!(c3.duplicate_idempotent, 0);
+    assert_eq!(c3.skipped_forgotten_replay, 1);
+    assert_eq!(c3.status, "skipped_forgotten_replay");
+    assert_eq!(c3.items.len(), 1);
+    assert_eq!(c3.items[0].id, orig_id);
+    assert_eq!(c3.items[0].action, "skipped_forgotten_replay");
+    assert_eq!(
+        jev_memory::observe_memory_revision_readonly(
+            &storage.paths.state_db_file,
+            &ctx.store_key,
+            LockWaitBudget::DEFAULT_RECALL,
+            500,
+        ),
+        rev_forgotten
+    );
+    let forg_after = export_shards(&storage, &repo, true)
+        .unwrap()
+        .into_iter()
+        .find(|s| s.id == orig_id)
+        .unwrap();
+    assert_eq!(forg_after.status, ShardStatus::Forgotten);
+    assert_eq!(forg_after.updated_at, forg_before.updated_at);
+    assert_eq!(forg_after.trust, forg_before.trust);
+    assert_eq!(export_shards(&storage, &repo, true).unwrap().len(), 1);
+
+    // C6: Re-importing previously exported `active` snapshot of forgotten shard must NOT reactivate it
+    let mut active_snap = orig_shard.clone();
+    active_snap.status = ShardStatus::Active;
+    let export_line = serde_json::to_string(&active_snap).unwrap();
+    let parsed_imp = parse_import_jsonl(&export_line).unwrap();
+    let imp_res = import_shards_detailed_with_resolver(&storage, &repo, &parsed_imp, &resolver).unwrap();
+    assert_eq!(imp_res.imported_new, 0);
+    assert_eq!(imp_res.skipped_divergent_existing, 1);
+    assert_eq!(imp_res.divergent_existing_ids, vec![orig_id.clone()]);
+    assert_eq!(
+        export_shards(&storage, &repo, true)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == orig_id)
+            .unwrap()
+            .status,
+        ShardStatus::Forgotten
+    );
+
+    // C5a: Different wrapper checkpoint/save_nonce (new checkpoint event) remains admissible
+    let wrap_new = jev_memory::DistillWrapperProvenance {
+        checkpoint_id: Some("chk_02".to_string()),
+        save_nonce: Some("nonce_02".to_string()),
+    };
+    let c5_new_wrap = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_new),
+    )
+    .unwrap();
+    assert_eq!(c5_new_wrap.saved, 1);
+    assert_eq!(c5_new_wrap.skipped_forgotten_replay, 0);
+    let new_wrap_id = c5_new_wrap.items[0].id.clone();
+    assert_ne!(new_wrap_id, orig_id);
+
+    // Forget `new_wrap_id`, then verify new technical evidence on same cap_a admits a new active shard (C5c)
+    jev_memory::forget_shard(&storage, &repo, &new_wrap_id).unwrap();
+    let c5_new_ev = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_a,
+        "manual_distill_new_ev",
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c5_new_ev.saved, 1);
+
+    // Forget c5_new_ev and verify materially distinct knowledge + mixed capsule (C5b)
+    jev_memory::forget_shard(&storage, &repo, &c5_new_ev.items[0].id).unwrap();
+    let cap_mixed = json!({
+        "dead_ends": [
+            "mod_c.rs:gamma_fn — Never bypass timeout guard in gamma_fn",
+            "mod_c.rs:delta_fn — Materially new dead end in delta_fn"
+        ]
+    });
+    let c5_distinct = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_mixed,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c5_distinct.saved, 2);
+
+    // Forget the gamma item from c5_distinct and purge the delta item, then replay exact `cap_mixed`:
+    // gamma skips as `skipped_forgotten_replay == 1` while delta re-admits as `saved == 1`, `status == "jev_filtered"`.
+    let gamma_mixed_id = c5_distinct.items[0].id.clone();
+    let delta_mixed_id = c5_distinct.items[1].id.clone();
+    jev_memory::forget_shard(&storage, &repo, &gamma_mixed_id).unwrap();
+    jev_memory::purge_shards_scoped(
+        &storage,
+        &repo,
+        jev_memory::PurgeScope::SingleId(&delta_mixed_id),
+        false,
+    )
+    .unwrap();
+    let c5_partial_mixed = jev_memory::distill_capsule_with_provenance_and_resolver(
+        &storage,
+        &repo,
+        &cap_mixed,
+        &head_sha,
+        Some(&ApproveAllDurableBackend),
+        &resolver,
+        Some(&wrap_a),
+    )
+    .unwrap();
+    assert_eq!(c5_partial_mixed.saved, 1);
+    assert_eq!(c5_partial_mixed.skipped_forgotten_replay, 1);
+    assert_eq!(c5_partial_mixed.status, "jev_filtered");
+
+    // Clean up active gamma/delta from cap_mixed, then verify explicit `remember` (C4) still admits equivalent statement under a new ID
+    jev_memory::forget_shard(&storage, &repo, &c5_partial_mixed.items[1].id).unwrap();
+    let _ = sha;
+    let c4_rem = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "mod_c.rs:gamma_fn — Never bypass timeout guard in gamma_fn".to_string(),
+            anchors_raw: vec![("mod_c.rs".to_string(), Some("gamma_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(c4_rem.action, "created");
+    assert_ne!(c4_rem.shard.id, orig_id);
+    assert_eq!(c4_rem.shard.status, ShardStatus::Active);
+    // Original forgotten shard remains forgotten!
+    assert_eq!(
+        export_shards(&storage, &repo, true)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == orig_id)
+            .unwrap()
+            .status,
+        ShardStatus::Forgotten
+    );
+}
+
+
 
 
 
