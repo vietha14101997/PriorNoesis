@@ -8,7 +8,7 @@ use jev_memory::{
     load_recall_candidate_shards_bounded_readonly, BoundedMemoryLoadDiagnostics,
     BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
     HumanAuthorityStrength, L4ConservativeDecayResult, LoadedMemoryLink, LoadedShardRaw,
-    ShardApplicability, ShardScope, TechnicalEvidenceStrength,
+    MemoryRevisionObservation, ShardApplicability, ShardScope, TechnicalEvidenceStrength,
 };
 use jev_storage::{
     open_contained_regular_file_nofollow, LockWaitBudget, ReadOnlyStateOpen,
@@ -656,10 +656,16 @@ pub struct MemoryContextDiagnostics {
     pub truncated_by_dto_budget: bool,
     pub dto_logical_bytes: usize,
     pub notes: Vec<String>,
+    #[serde(default)]
+    pub observed_store_key: String,
+    #[serde(default = "MemoryRevisionObservation::unestablished")]
+    pub observed_memory_revision: MemoryRevisionObservation,
 }
 
 pub fn memory_diagnostics_logical_bytes(d: &MemoryContextDiagnostics) -> usize {
-    let mut total: usize = 96usize.saturating_add(d.status_reason.len());
+    let mut total: usize = 96usize
+        .saturating_add(d.status_reason.len())
+        .saturating_add(d.observed_store_key.len());
     for note in &d.notes {
         total = total.saturating_add(note.len());
     }
@@ -960,6 +966,8 @@ fn empty_memory_context(
     policy: &MemoryPolicy,
     load_diagnostics: BoundedMemoryLoadDiagnostics,
     notes: Vec<String>,
+    observed_store_key: String,
+    observed_memory_revision: MemoryRevisionObservation,
 ) -> Result<L4MemoryContext, MemoryBridgeError> {
     let mut ctx = L4MemoryContext {
         advisories: Vec::new(),
@@ -979,6 +987,8 @@ fn empty_memory_context(
             truncated_by_dto_budget: false,
             dto_logical_bytes: 0,
             notes,
+            observed_store_key,
+            observed_memory_revision,
         },
     };
     enforce_memory_cap(&mut ctx, policy.max_memory_dto_bytes, "max_memory_dto_bytes")?;
@@ -1001,6 +1011,8 @@ pub(crate) fn evaluate_memory_context(
             policy,
             BoundedMemoryLoadDiagnostics::default(),
             Vec::new(),
+            store_key.to_string(),
+            MemoryRevisionObservation::Unestablished,
         );
     };
 
@@ -1019,6 +1031,8 @@ pub(crate) fn evaluate_memory_context(
                 policy,
                 BoundedMemoryLoadDiagnostics::default(),
                 Vec::new(),
+                store_key.to_string(),
+                MemoryRevisionObservation::StoreAbsent,
             );
         }
         ReadOnlyStateOpen::Unavailable { reason, detail } => {
@@ -1046,6 +1060,8 @@ pub(crate) fn evaluate_memory_context(
                 policy,
                 BoundedMemoryLoadDiagnostics::default(),
                 vec![note],
+                store_key.to_string(),
+                MemoryRevisionObservation::Unestablished,
             );
         }
         ReadOnlyStateOpen::Opened(db) => db,
@@ -1068,6 +1084,8 @@ pub(crate) fn evaluate_memory_context(
                 policy,
                 BoundedMemoryLoadDiagnostics::default(),
                 Vec::new(),
+                store_key.to_string(),
+                MemoryRevisionObservation::Unestablished,
             );
         }
         Err(e) => {
@@ -1077,6 +1095,8 @@ pub(crate) fn evaluate_memory_context(
                 policy,
                 BoundedMemoryLoadDiagnostics::default(),
                 Vec::new(),
+                store_key.to_string(),
+                MemoryRevisionObservation::Unestablished,
             );
         }
     };
@@ -1174,6 +1194,8 @@ pub(crate) fn evaluate_memory_context(
             truncated_by_dto_budget: false,
             dto_logical_bytes: 0,
             notes: Vec::new(),
+            observed_store_key: store_key.to_string(),
+            observed_memory_revision: loaded.observed_revision,
         },
     };
     enforce_memory_cap(&mut mem_ctx, policy.max_memory_dto_bytes, "max_memory_dto_bytes")?;

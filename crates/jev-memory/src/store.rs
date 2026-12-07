@@ -11,16 +11,18 @@ use jev_core::git::{git_snapshot, resolve_store_context};
 use jev_core::now_unix_secs;
 use jev_judgment::DecisionBackend;
 use jev_storage::{
-    LockWaitBudget, QueryWorkError, ReadOnlyStateDb, SqliteQueryWorkGuard, StateDb, StorageError,
-    StorageManager,
+    LockWaitBudget, QueryWorkError, ReadOnlyStateDb, ReadOnlyStateOpen, ReadOnlyUnavailableReason,
+    SqliteQueryWorkGuard, StateDb, StorageError, StorageManager,
 };
 use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter, Connection, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use thiserror::Error;
@@ -1794,10 +1796,167 @@ pub struct BoundedMemoryLoadDiagnostics {
     pub intermediate_bytes_used: usize,
 }
 
+/// Explicit read-only observation of a repository namespace's `memory_store_revisions` state.
+/// Distinct from guessing `0` when the revision row or database is absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MemoryRevisionObservation {
+    StoreAbsent,
+    RevisionRowAbsent {
+        #[serde(default)]
+        namespace_has_shards: bool,
+    },
+    Present {
+        revision: i64,
+    },
+    Unestablished,
+}
+
+impl MemoryRevisionObservation {
+    pub fn unestablished() -> Self {
+        Self::Unestablished
+    }
+}
+
+/// Result of a strictly read-only namespace revision lookup (`locate expand` freshness).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryRevisionReadResult {
+    Observed(MemoryRevisionObservation),
+    Unavailable {
+        reason: ReadOnlyUnavailableReason,
+        detail: String,
+    },
+    Error(String),
+}
+
+struct ReadTxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> ReadTxGuard<'a> {
+    fn begin_if_autocommit(
+        conn: &'a Connection,
+        guard: &SqliteQueryWorkGuard,
+    ) -> Result<Self, BoundedReadOnlyLoadError> {
+        if conn.is_autocommit() {
+            check_guard(guard)?;
+            conn.execute_batch("BEGIN DEFERRED;")
+                .map_err(map_ro_sqlite_err)?;
+            Ok(Self { conn, active: true })
+        } else {
+            Ok(Self {
+                conn,
+                active: false,
+            })
+        }
+    }
+}
+
+impl Drop for ReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+fn query_namespace_revision_in_tx(
+    conn: &Connection,
+    guard: &SqliteQueryWorkGuard,
+    store_key: &str,
+) -> Result<MemoryRevisionObservation, BoundedReadOnlyLoadError> {
+    check_guard(guard)?;
+    let row: Option<(String, SqlValue)> = conn
+        .query_row(
+            "SELECT typeof(revision), revision FROM memory_store_revisions WHERE store_key = ?1",
+            params![store_key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(map_ro_sqlite_err)?;
+
+    match row {
+        Some((ty, SqlValue::Integer(rev))) if ty == "integer" && rev >= 0 => {
+            Ok(MemoryRevisionObservation::Present { revision: rev })
+        }
+        Some(_) => Ok(MemoryRevisionObservation::Unestablished),
+        None => {
+            check_guard(guard)?;
+            let exists: i64 = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM memory_shards WHERE store_key = ?1)",
+                    params![store_key],
+                    |r| r.get(0),
+                )
+                .map_err(map_ro_sqlite_err)?;
+            Ok(MemoryRevisionObservation::RevisionRowAbsent {
+                namespace_has_shards: exists != 0,
+            })
+        }
+    }
+}
+
+/// Strictly non-creating, non-mutating revision observation via coordinated read-only WAL/rollback opener.
+pub fn observe_memory_revision_readonly(
+    db_path: &Path,
+    store_key: &str,
+    budget: LockWaitBudget,
+    query_timeout_ms: u64,
+) -> MemoryRevisionReadResult {
+    match StateDb::open_coordinated_wal_reader(db_path, budget) {
+        ReadOnlyStateOpen::Absent => {
+            MemoryRevisionReadResult::Observed(MemoryRevisionObservation::StoreAbsent)
+        }
+        ReadOnlyStateOpen::Unavailable { reason, detail } => {
+            MemoryRevisionReadResult::Unavailable { reason, detail }
+        }
+        ReadOnlyStateOpen::Opened(db) => {
+            let guard = db.arm_query_work_guard(Duration::from_millis(query_timeout_ms.max(1)));
+            let _read_tx = match ReadTxGuard::begin_if_autocommit(db.conn(), &guard) {
+                Ok(tx) => tx,
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    return MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded opening read transaction"
+                            .to_string(),
+                    };
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    return MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    };
+                }
+                Err(e) => return MemoryRevisionReadResult::Error(e.to_string()),
+            };
+            match query_namespace_revision_in_tx(db.conn(), &guard, store_key) {
+                Ok(obs) => MemoryRevisionReadResult::Observed(obs),
+                Err(BoundedReadOnlyLoadError::QueryWorkBudgetExceeded) => {
+                    MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::QueryWorkBudgetExceeded,
+                        detail: "SQLite query work budget exceeded querying namespace revision"
+                            .to_string(),
+                    }
+                }
+                Err(BoundedReadOnlyLoadError::BusyTimeout(msg)) => {
+                    MemoryRevisionReadResult::Unavailable {
+                        reason: ReadOnlyUnavailableReason::BusyTimeout,
+                        detail: msg,
+                    }
+                }
+                Err(e) => MemoryRevisionReadResult::Error(e.to_string()),
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoundedLoadedMemory {
     pub shards: Vec<LoadedShardRaw>,
     pub diagnostics: BoundedMemoryLoadDiagnostics,
+    #[serde(default = "MemoryRevisionObservation::unestablished")]
+    pub observed_revision: MemoryRevisionObservation,
 }
 
 fn map_ro_sqlite_err(err: rusqlite::Error) -> BoundedReadOnlyLoadError {
@@ -1932,6 +2091,9 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
     budgets: &BoundedReadOnlyMemoryBudgets,
 ) -> Result<BoundedLoadedMemory, BoundedReadOnlyLoadError> {
     budgets.validate()?;
+    // Pin a single consistent SQLite MVCC read snapshot before reading revision and candidates.
+    let _read_tx = ReadTxGuard::begin_if_autocommit(conn, guard)?;
+    let observed_revision = query_namespace_revision_in_tx(conn, guard, store_key)?;
     let mut diag = BoundedMemoryLoadDiagnostics::default();
 
     let mut unique_cands: Vec<String> = candidate_files
@@ -1965,6 +2127,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
         return Ok(BoundedLoadedMemory {
             shards: Vec::new(),
             diagnostics: diag,
+            observed_revision,
         });
     }
 
@@ -2200,6 +2363,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
         return Ok(BoundedLoadedMemory {
             shards: Vec::new(),
             diagnostics: diag,
+            observed_revision,
         });
     }
 
@@ -2642,6 +2806,7 @@ pub(crate) fn load_recall_candidate_shards_with_guard(
     Ok(BoundedLoadedMemory {
         shards: shards_raw,
         diagnostics: diag,
+        observed_revision,
     })
 }
 

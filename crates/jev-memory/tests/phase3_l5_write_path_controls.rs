@@ -4355,4 +4355,369 @@ fn memory_03b_owner_preference_prune_retention_vs_decay_and_explicit_retirement(
     assert_eq!(forg.outcome, jev_memory::ForgetOutcome::Forgotten);
 }
 
+#[test]
+fn memory_04a_readonly_revision_observation_distinguishes_absent_zero_present_and_malformed() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_rev_obs");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    // 1. Store absent -> StoreAbsent without creating state.sqlite
+    assert!(!storage.paths.state_db_file.exists());
+    let obs_abs = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        250,
+    );
+    assert_eq!(
+        obs_abs,
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::StoreAbsent
+        )
+    );
+    assert!(!storage.paths.state_db_file.exists());
+
+    // 2. Initialized empty DB -> RevisionRowAbsent { namespace_has_shards: false }
+    {
+        let _sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+    }
+    let obs_empty = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        250,
+    );
+    assert_eq!(
+        obs_empty,
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::RevisionRowAbsent {
+                namespace_has_shards: false
+            }
+        )
+    );
+
+    // 3. Explicit revision=0 row is distinct from absent revision row
+    {
+        let sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
+                 VALUES (?1, 0, 100.0)",
+                params![&ctx.store_key],
+            )
+            .unwrap();
+    }
+    let obs_zero = jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        250,
+    );
+    assert_eq!(
+        obs_zero,
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::Present { revision: 0 }
+        )
+    );
+
+    // 4. Deleting revision row after inserting a shard yields RevisionRowAbsent { namespace_has_shards: true }
+    let up = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Preserve explicit revision zero vs absent row distinction".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(!up.shard.id.is_empty());
+    assert_eq!(
+        jev_memory::observe_memory_revision_readonly(
+            &storage.paths.state_db_file,
+            &ctx.store_key,
+            LockWaitBudget::DEFAULT_RECALL,
+            250,
+        ),
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::Present { revision: 1 }
+        )
+    );
+    {
+        let sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "DELETE FROM memory_store_revisions WHERE store_key = ?1",
+                params![&ctx.store_key],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        jev_memory::observe_memory_revision_readonly(
+            &storage.paths.state_db_file,
+            &ctx.store_key,
+            LockWaitBudget::DEFAULT_RECALL,
+            250,
+        ),
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::RevisionRowAbsent {
+                namespace_has_shards: true
+            }
+        )
+    );
+
+    // 5. Malformed negative revision row -> Unestablished
+    {
+        let sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_store_revisions (store_key, revision, updated_at)
+                 VALUES (?1, -7, 100.0)",
+                params![&ctx.store_key],
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        jev_memory::observe_memory_revision_readonly(
+            &storage.paths.state_db_file,
+            &ctx.store_key,
+            LockWaitBudget::DEFAULT_RECALL,
+            250,
+        ),
+        jev_memory::MemoryRevisionReadResult::Observed(
+            jev_memory::MemoryRevisionObservation::Unestablished
+        )
+    );
+
+    // 6. Orphan non-empty -wal without -shm fails closed (WalRecoveryRequiresWriter) with zero -shm creation
+    let wal_path = tmp.path().join("data/state.sqlite-wal");
+    let shm_path = tmp.path().join("data/state.sqlite-shm");
+    std::fs::write(&wal_path, vec![0xAAu8; 4096]).unwrap();
+    let _ = std::fs::remove_file(&shm_path);
+    match jev_memory::observe_memory_revision_readonly(
+        &storage.paths.state_db_file,
+        &ctx.store_key,
+        LockWaitBudget::DEFAULT_RECALL,
+        250,
+    ) {
+        jev_memory::MemoryRevisionReadResult::Unavailable { reason, .. } => {
+            assert_eq!(
+                reason,
+                jev_storage::ReadOnlyUnavailableReason::WalRecoveryRequiresWriter
+            );
+        }
+        other => panic!("expected Unavailable WalRecoveryRequiresWriter, got {other:?}"),
+    }
+    assert!(!shm_path.exists());
+}
+
+#[test]
+fn memory_04a_concurrent_wal_snapshot_binding_prevents_revision_data_skew() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_wal_snap");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    // Part 1: Deterministic WAL read-snapshot pin against concurrent writer commit
+    let s1 = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Pinned snapshot shard observed alongside revision 1".to_string(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Hold RW handle open briefly so live WAL files remain active while reader inspects snapshot 1
+    let sdb_hold = storage
+        .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+        .unwrap();
+    let ro_db = match jev_storage::StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_RECALL,
+    ) {
+        jev_storage::ReadOnlyStateOpen::Opened(db) => db,
+        _ => panic!("expected coordinated WAL reader to open"),
+    };
+    // Pin MVCC snapshot at revision=1 via BEGIN DEFERRED + dummy read BEFORE concurrent forget
+    ro_db.conn().execute_batch("BEGIN DEFERRED;").unwrap();
+    let pinned_probe: i64 = ro_db
+        .conn()
+        .query_row("SELECT revision FROM memory_store_revisions LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(pinned_probe, 1);
+    drop(sdb_hold);
+
+    // Concurrent writer forgets S1 -> commits revision=2 on newer WAL frame
+    assert!(jev_memory::forget_shard(&storage, &repo, &s1.shard.id).unwrap());
+
+    // Bounded reader on pinned snapshot must observe S1 active AND revision=1 (NEVER revision=2!)
+    let pinned_loaded = jev_memory::load_recall_candidate_shards_bounded_readonly(
+        &ro_db,
+        &ctx.store_key,
+        &["lib.rs".to_string()],
+        true,
+        &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        pinned_loaded.observed_revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 1 }
+    );
+    assert_eq!(pinned_loaded.shards.len(), 1);
+    assert_eq!(pinned_loaded.shards[0].shard.id, s1.shard.id);
+    ro_db.conn().execute_batch("ROLLBACK;").unwrap();
+
+    // Subsequent autocommit read sees both forgotten empty active set AND revision=2
+    let fresh_loaded = jev_memory::load_recall_candidate_shards_bounded_readonly(
+        &ro_db,
+        &ctx.store_key,
+        &["lib.rs".to_string()],
+        true,
+        &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fresh_loaded.observed_revision,
+        jev_memory::MemoryRevisionObservation::Present { revision: 2 }
+    );
+    assert!(fresh_loaded.shards.is_empty());
+    drop(ro_db);
+
+    // Part 2: Concurrent writer + bounded WAL reader stress verifying exact revision <-> active set alignment
+    let expected_by_rev: std::sync::Arc<std::sync::Mutex<HashMap<i64, HashSet<String>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(HashMap::new()));
+    {
+        let mut m = expected_by_rev.lock().unwrap();
+        m.insert(2, HashSet::new());
+    }
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let start_barrier = Arc::new(Barrier::new(2));
+
+    let st_w = storage.clone();
+    let repo_w = repo.clone();
+    let sk_w = ctx.store_key.clone();
+    let map_w = Arc::clone(&expected_by_rev);
+    let done_w = Arc::clone(&done);
+    let bar_w = Arc::clone(&start_barrier);
+
+    let writer = std::thread::spawn(move || {
+        bar_w.wait();
+        let mut active_ids: Vec<String> = Vec::new();
+        for i in 0..18 {
+            if i % 3 != 2 || active_ids.is_empty() {
+                let res = upsert_memory_shard(
+                    &st_w,
+                    &UpsertRequest {
+                        repo_root: repo_w.clone(),
+                        kind: ShardKind::OwnerPreference,
+                        statement: format!("Concurrent stress invariant rule #{i:02}"),
+                        anchors_raw: vec![],
+                        evidence: Some("user_explicit".to_string()),
+                        explicit_supersedes: vec![],
+                        scope: Some(ShardScope::Repository),
+                        owner_confirmed: false,
+                        trust_override: None,
+                        skip_durability_gate: false,
+                    },
+                    None,
+                )
+                .unwrap();
+                active_ids.push(res.shard.id);
+            } else {
+                let bye = active_ids.remove(0);
+                if i % 6 == 2 {
+                    assert!(jev_memory::forget_shard(&st_w, &repo_w, &bye).unwrap());
+                } else {
+                    let p = jev_memory::purge_shards_scoped(
+                        &st_w,
+                        &repo_w,
+                        jev_memory::PurgeScope::SingleId(&bye),
+                        false,
+                    )
+                    .unwrap();
+                    assert_eq!(p.deleted_shards, 1);
+                }
+            }
+            let sdb = st_w.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let rev: i64 = sdb
+                .conn()
+                .query_row(
+                    "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+                    params![&sk_w],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let set: HashSet<String> = active_ids.iter().cloned().collect();
+            map_w.lock().unwrap().insert(rev, set);
+        }
+        done_w.store(true, std::sync::atomic::Ordering::Release);
+    });
+
+    start_barrier.wait();
+    let mut consistent_reads = 0usize;
+    while !done.load(std::sync::atomic::Ordering::Acquire) || consistent_reads < 10 {
+        if let jev_storage::ReadOnlyStateOpen::Opened(reader_db) =
+            jev_storage::StateDb::open_coordinated_wal_reader(
+                &storage.paths.state_db_file,
+                LockWaitBudget::DEFAULT_RECALL,
+            )
+        {
+            if let Ok(loaded) = jev_memory::load_recall_candidate_shards_bounded_readonly(
+                &reader_db,
+                &ctx.store_key,
+                &["lib.rs".to_string()],
+                true,
+                &jev_memory::BoundedReadOnlyMemoryBudgets::default(),
+            ) {
+                if let jev_memory::MemoryRevisionObservation::Present { revision } =
+                    loaded.observed_revision
+                {
+                    let got: HashSet<String> =
+                        loaded.shards.iter().map(|s| s.shard.id.clone()).collect();
+                    if let Some(exp) = expected_by_rev.lock().unwrap().get(&revision) {
+                        assert_eq!(
+                            &got, exp,
+                            "revision={revision} skewed against observed active shards"
+                        );
+                        consistent_reads += 1;
+                    }
+                }
+            }
+        }
+        if done.load(std::sync::atomic::Ordering::Acquire) && consistent_reads >= 10 {
+            break;
+        }
+    }
+    writer.join().unwrap();
+    assert!(consistent_reads >= 10);
+}
+
 

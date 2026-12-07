@@ -30,10 +30,11 @@ pub use recall::{
 };
 pub use store::{
     has_legacy_protected_authority, has_verified_l5_authority,
-    load_recall_candidate_shards_bounded_readonly, upsert_memory_shard,
-    upsert_memory_shard_with_resolver, BoundedLoadedMemory, BoundedMemoryLoadDiagnostics,
-    BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
-    LoadedMemoryLink, LoadedShardRaw, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
+    load_recall_candidate_shards_bounded_readonly, observe_memory_revision_readonly,
+    upsert_memory_shard, upsert_memory_shard_with_resolver, BoundedLoadedMemory,
+    BoundedMemoryLoadDiagnostics, BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets,
+    ConflictPartnerSummary, LoadedMemoryLink, LoadedShardRaw, MemoryRevisionObservation,
+    MemoryRevisionReadResult, UpsertOutcome, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
 };
 
 pub use jev_symbol::{AnchorResolver, AnchorState, LegacyV1Resolver};
