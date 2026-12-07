@@ -4562,3 +4562,426 @@ fn memory_04b_fail_closed_session_conflict_legacy_receipts_and_receipt_correctne
     assert!(loc_arch.contains("MEMORY-04B"));
     assert!(mem_arch.contains("MEMORY-04B"));
 }
+
+#[test]
+fn memory_04b_r1_queued_memory_temporal_eligibility_and_epoch_binding_controls() {
+    use rusqlite::params;
+    use std::io::Write;
+
+    let env = V44Env::new("m04b_r1_temp");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let sk = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+    let resolver = jev_graph::UnifiedSymbolResolver::new();
+    let [id_pref, id_inv] = seed_two_shards(&env);
+
+    // Helper: mark Antigravity lifecycle_tracked=1 at epoch 0 for given sessions
+    let track_agy = |sid: &str| {
+        let cdb = env
+            .storage
+            .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES (?1, 'antigravity', ?2, 0, 1, 0.0, '{}', 1.0)",
+                params![format!("antigravity|{sid}"), sid],
+            )
+            .unwrap();
+    };
+    let enqueue_agy_file_and_nudge = |sid: &str| {
+        let p_file = jev_hooks::prepare_hook_response_with_platform(
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": sid,
+                "workspacePaths": [repo_s],
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+                }
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("antigravity"),
+        );
+        assert_eq!(p_file.stdout_json, "{}");
+        jev_hooks::commit_emitted(&env.storage, p_file.commit_plan.as_ref().unwrap());
+
+        let p_nudge = jev_hooks::prepare_hook_response_with_platform(
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": sid,
+                "workspacePaths": [repo_s],
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"command": "echo hi"}
+                },
+                "tool_response": {"stdout": "x".repeat(45_000)}
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("antigravity"),
+        );
+        assert_eq!(p_nudge.stdout_json, "{}");
+        jev_hooks::commit_emitted(&env.storage, p_nudge.commit_plan.as_ref().unwrap());
+    };
+    let agy_pre_invocation = |sid: &str| -> (jev_hooks::HookEmitOutcome, String) {
+        let mut buf = Vec::new();
+        let out = jev_hooks::dispatch_hook_to_writer_with_platform(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": sid,
+                "workspacePaths": [repo_s]
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("antigravity"),
+            &mut buf,
+        );
+        (out, String::from_utf8_lossy(&buf).into_owned())
+    };
+    let agy_scope = |sid: &str| {
+        DeliveryScope {
+            platform: Platform::Antigravity,
+            store_key: sk.clone(),
+            session_id: sid.to_string(),
+        }
+        .scope_hash()
+    };
+
+    // 1. Valid unchanged queued Memory still emits AND across PreCompact gets bound epoch=1 receipt
+    track_agy("agy_valid_cmp");
+    enqueue_agy_file_and_nudge("agy_valid_cmp");
+    let prep_cmp = jev_hooks::prepare_hook_response_with_platform(
+        &json!({
+            "hookEventName": "PreCompact",
+            "conversationId": "agy_valid_cmp",
+            "workspacePaths": [repo_s]
+        })
+        .to_string(),
+        &env.storage,
+        &resolver,
+        Some("antigravity"),
+    );
+    jev_hooks::commit_emitted(&env.storage, prep_cmp.commit_plan.as_ref().unwrap());
+    let (res_ok, body_ok) = agy_pre_invocation("agy_valid_cmp");
+    assert_eq!(res_ok, jev_hooks::HookEmitOutcome::EmittedAndCommitted);
+    assert!(body_ok.contains("warm_slot delegates"));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let ep: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![agy_scope("agy_valid_cmp"), &id_inv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ep, 1);
+    }
+
+    // 2. Queued Memory + unrelated Anchor Firewall nudge: failed stdout flush preserves BOTH queue items and commits 0 receipts
+    track_agy("agy_fail_flush");
+    enqueue_agy_file_and_nudge("agy_fail_flush");
+    {
+        struct BadFlushWriter;
+        impl Write for BadFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken"))
+            }
+        }
+        let mut bw = BadFlushWriter;
+        let out = jev_hooks::dispatch_hook_to_writer_with_platform(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "agy_fail_flush",
+                "workspacePaths": [repo_s]
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("antigravity"),
+            &mut bw,
+        );
+        assert!(matches!(out, jev_hooks::HookEmitOutcome::FlushFailed(_)));
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let q_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM hook_pending_queue WHERE host_session_key = 'antigravity|agy_fail_flush'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(q_cnt, 2, "failed stdout flush must preserve both Anchor & Memory queued items");
+        let rec_cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                params![agy_scope("agy_fail_flush")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rec_cnt, 0);
+    }
+
+    // 3. Identical Locate delivery occurring while Memory item waits suppresses the now-redundant queued automatic emission
+    track_agy("agy_locate_suppress");
+    enqueue_agy_file_and_nudge("agy_locate_suppress");
+    let loc_sup = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "warm_slot",
+        "--terms",
+        "warm_slot",
+        "--detail",
+        "brief",
+        "--delivery-session",
+        "agy_locate_suppress",
+        "--delivery-platform",
+        "antigravity",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(loc_sup.status.success());
+    let (res_dup, body_dup) = agy_pre_invocation("agy_locate_suppress");
+    assert_eq!(res_dup, jev_hooks::HookEmitOutcome::EmittedAndCommitted);
+    assert!(!body_dup.contains("warm_slot delegates"), "redundant queued Memory must be suppressed after identical Locate");
+    assert!(body_dup.contains("Anchor Firewall"), "unrelated Anchor nudge must still be preserved");
+
+    // 4. Queue multiple sessions at epoch=0 BEFORE mutating/retiring id_inv, then check Forget, Archive, Supersede, Purge, Disk Edit, and Orphan-WAL!
+    track_agy("agy_forget");
+    enqueue_agy_file_and_nudge("agy_forget");
+    track_agy("agy_archive");
+    enqueue_agy_file_and_nudge("agy_archive");
+    track_agy("agy_superseded");
+    enqueue_agy_file_and_nudge("agy_superseded");
+    track_agy("agy_purge");
+    enqueue_agy_file_and_nudge("agy_purge");
+
+    // 4a. Forget id_inv -> omitted, 0 receipts for id_inv, Anchor Firewall nudge preserved
+    assert!(env.run(&["memory", "forget", "--repo", &repo_s, "--id", &id_inv]).status.success());
+    let (_, b_forg) = agy_pre_invocation("agy_forget");
+    assert!(!b_forg.contains("warm_slot delegates"));
+    assert!(b_forg.contains("Anchor Firewall"));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![agy_scope("agy_forget"), &id_inv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+
+    // 4b. Archived & Superseded -> omitted, 0 receipts
+    {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn().execute("UPDATE memory_shards SET status = 'archived' WHERE id = ?1", params![&id_inv]).unwrap();
+    }
+    let (_, b_arch) = agy_pre_invocation("agy_archive");
+    assert!(!b_arch.contains("warm_slot delegates"));
+    assert!(b_arch.contains("Anchor Firewall"));
+
+    {
+        let sdb = env.storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn().execute("UPDATE memory_shards SET status = 'superseded' WHERE id = ?1", params![&id_inv]).unwrap();
+    }
+    let (_, b_sup) = agy_pre_invocation("agy_superseded");
+    assert!(!b_sup.contains("warm_slot delegates"));
+    assert!(b_sup.contains("Anchor Firewall"));
+
+    // 4c. Purge -> omitted, 0 receipts
+    assert!(env.run(&["memory", "purge", "--repo", &repo_s, "--id", &id_inv]).status.success());
+    let (_, b_purge) = agy_pre_invocation("agy_purge");
+    assert!(!b_purge.contains("warm_slot delegates"));
+    assert!(b_purge.contains("Anchor Firewall"));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![agy_scope("agy_purge"), &id_inv],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+
+    // Explicit recall for id_pref remains available after all above lifecycle operations
+    let rec_out = env.run(&["--offline", "memory", "recall", "--repo", &repo_s, "--include-preferences", "--json"]);
+    assert!(rec_out.status.success());
+    assert!(String::from_utf8_lossy(&rec_out.stdout).contains(&id_pref));
+
+    // 5. Re-seed anchored invariant for disk-edit omission & orphan-WAL omission
+    let inv2_out = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "HIDDEN_INVARIANT",
+        "--file",
+        "src/cache_store.rs",
+        "--symbol",
+        "warm_slot",
+        "--statement",
+        "R1 queued disk edit sensitivity must omit stale banner",
+    ]);
+    assert!(inv2_out.status.success());
+    let inv2_id = serde_json::from_slice::<Value>(&inv2_out.stdout).unwrap()["shard"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    track_agy("agy_disk_edit");
+    enqueue_agy_file_and_nudge("agy_disk_edit");
+    track_agy("agy_wal_unavail");
+    enqueue_agy_file_and_nudge("agy_wal_unavail");
+
+    // 5a. Materially edit src/cache_store.rs while agy_disk_edit waits -> stale pre-rendered banner MUST be omitted & zero receipt!
+    fs::write(
+        env.repo.join("src/cache_store.rs"),
+        "pub fn warm_slot() -> usize { 999 }\n",
+    )
+    .unwrap();
+    let (_, b_edit) = agy_pre_invocation("agy_disk_edit");
+    assert!(!b_edit.contains("R1 queued disk edit sensitivity"));
+    assert!(b_edit.contains("Anchor Firewall"));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![agy_scope("agy_disk_edit"), &inv2_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0);
+    }
+
+    // 5b. Orphan -wal without -shm while agy_wal_unavail waits -> conservatively omit Memory, keep Anchor Firewall, zero -shm created
+    let wal_p = env._tmp.path().join("data/state.sqlite-wal");
+    let shm_p = env._tmp.path().join("data/state.sqlite-shm");
+    fs::write(&wal_p, vec![0xBBu8; 4096]).unwrap();
+    if shm_p.exists() {
+        let _ = fs::remove_file(&shm_p);
+    }
+    let (_, b_wal) = agy_pre_invocation("agy_wal_unavail");
+    assert!(!b_wal.contains("R1 queued disk edit sensitivity"));
+    assert!(b_wal.contains("Anchor Firewall"));
+    assert!(!shm_p.exists(), "queued revalidation must not create -shm on orphan WAL");
+    let _ = fs::remove_file(&wal_p);
+
+    // 6. Hook prepare-at-epoch-0 -> PreCompact -> commit_emitted MUST NOT create misleading epoch-1 receipt
+    //    AND untracked Antigravity PostToolUse must remain fail-open (compact_epoch=None)!
+    {
+        let p_untracked = jev_hooks::prepare_hook_response_with_platform(
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "agy_untracked",
+                "workspacePaths": [repo_s],
+                "toolCall": {
+                    "name": "read_file",
+                    "args": {"path": env.repo.join("src/cache_store.rs").to_string_lossy()}
+                }
+            })
+            .to_string(),
+            &env.storage,
+            &resolver,
+            Some("antigravity"),
+        );
+        let plan_u = p_untracked.commit_plan.as_ref().unwrap();
+        jev_hooks::commit_emitted(&env.storage, plan_u);
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                params![agy_scope("agy_untracked")],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "untracked Antigravity session must stay fail-open");
+    }
+
+    // Track Claude session `claude_race_hook` at epoch 0, prepare SessionStart at epoch 0, advance to 1 BEFORE commit_emitted
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|claude_race_hook', 'claude', 'claude_race_hook', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+    let prep_race = jev_hooks::prepare_hook_response_with_platform(
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "claude_race_hook",
+            "cwd": repo_s,
+            "source": "startup"
+        })
+        .to_string(),
+        &env.storage,
+        &resolver,
+        Some("claude"),
+    );
+    assert!(prep_race.stdout_json.contains("Preserve retry_backoff exponential cap"));
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "UPDATE anchor_meters SET compact_epoch = 1 WHERE host_session_key = 'claude|claude_race_hook'",
+                [],
+            )
+            .unwrap();
+    }
+    jev_hooks::commit_emitted(&env.storage, prep_race.commit_plan.as_ref().unwrap());
+    let claude_race_scope = DeliveryScope {
+        platform: Platform::Claude,
+        store_key: sk,
+        session_id: "claude_race_hook".to_string(),
+    }
+    .scope_hash();
+    {
+        let cdb = env.storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                params![&claude_race_scope],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "hook prepared at epoch 0 must not record epoch-1 receipt when epoch advances before commit");
+    }
+    let live_ep1 = jev_hooks::prepare_hook_response_with_platform(
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "claude_race_hook",
+            "cwd": repo_s,
+            "source": "compact"
+        })
+        .to_string(),
+        &env.storage,
+        &resolver,
+        Some("claude"),
+    );
+    assert_ne!(live_ep1.stdout_json, "{}", "epoch-1 SessionStart must NOT be suppressed by aborted epoch-0 commit");
+}

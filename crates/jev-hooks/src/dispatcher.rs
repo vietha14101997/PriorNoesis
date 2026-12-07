@@ -24,8 +24,10 @@ use jev_core::{
     HostSessionKey, Platform,
 };
 use jev_memory::recall::{
-    mark_shards_delivered, prepare_hook_file_recall_with_resolver,
-    prepare_hook_session_recall_with_resolver, DeliveredShardRef,
+    commit_bound_delivery_receipts, prepare_hook_file_recall_with_resolver,
+    prepare_hook_session_recall_with_resolver, resolve_delivery_scope_identity,
+    revalidate_queued_memory_delivery, BoundDeliveryTarget, DeliveredShardRef,
+    QueuedMemoryRevalidation,
 };
 use jev_memory::{AnchorResolver, LegacyV1Resolver};
 use jev_storage::{CacheDb, LockWaitBudget, StorageManager};
@@ -139,6 +141,7 @@ pub struct HookCommitPlan {
     pub session_id: Option<String>,
     pub agy_pref_emitted_epoch: Option<i64>,
     pub popped_pending_refs: Vec<PoppedPendingRef>,
+    pub discarded_pending_refs: Vec<PoppedPendingRef>,
     pub capsule_commit: Option<CapsuleCommitOp>,
     pub shadow_commit: Option<ShadowCommitOp>,
     pub meter_commit: Option<MeterCommitOp>,
@@ -677,6 +680,7 @@ pub fn prepare_hook_response_with_platform(
                 session_id: anchor_session_id,
                 agy_pref_emitted_epoch: None,
                 popped_pending_refs: Vec::new(),
+                discarded_pending_refs: Vec::new(),
                 capsule_commit: None,
                 shadow_commit: None,
                 meter_commit: None,
@@ -696,12 +700,13 @@ pub fn prepare_hook_response_with_platform(
     ) {
         let mut emit_items: Vec<PendingHookItem> = Vec::new();
         let mut popped_pending_refs: Vec<PoppedPendingRef> = Vec::new();
+        let mut discarded_pending_refs: Vec<PoppedPendingRef> = Vec::new();
         let current_repo_str = root.to_string_lossy().into_owned();
 
         let mut capsule_commit: Option<CapsuleCommitOp> = None;
         let mut shadow_commit: Option<ShadowCommitOp> = None;
         let mut meter_commit: Option<MeterCommitOp> = None;
-        let mut cur_compact_epoch: Option<i64> = None;
+        let mut memory_delivery_epoch: Option<i64> = None;
         let mut agy_pref_emitted_epoch: Option<i64> = None;
 
         if let (Some(ref sid), Some(ref sc), Some(ref sk), Some(ref bnd), Some(lk)) = (
@@ -711,17 +716,6 @@ pub fn prepare_hook_response_with_platform(
             &boundary_digest,
             lookup,
         ) {
-            if host == HookHost::Antigravity
-                && matches!(event_name.as_str(), "PreInvocation" | "SessionStart")
-            {
-                for (pref, item) in
-                    peek_agy_pending(&cache_db, ident.platform, sid, bnd, &current_repo_str)
-                {
-                    popped_pending_refs.push(pref);
-                    emit_items.push(item);
-                }
-            }
-
             let (
                 (new_compact_event, shrunk_after_compact, t_toks, transcript_usable),
                 meter,
@@ -750,10 +744,60 @@ pub fn prepare_hook_response_with_platform(
             })
             .unwrap_or_else(|_| ((false, false, 0, false), Default::default()));
 
-            cur_compact_epoch = Some(meter.compact_epoch);
-            for it in &mut emit_items {
-                if !it.delivered_shards.is_empty() {
-                    it.compact_epoch = cur_compact_epoch;
+            memory_delivery_epoch = meter.lifecycle_tracked.then_some(meter.compact_epoch);
+
+            if host == HookHost::Antigravity
+                && matches!(event_name.as_str(), "PreInvocation" | "SessionStart")
+            {
+                for (pref, mut item) in
+                    peek_agy_pending(&cache_db, ident.platform, sid, bnd, &current_repo_str)
+                {
+                    let is_memory_recall = !item.delivered_shards.is_empty()
+                        || matches!(
+                            item.action.as_str(),
+                            "hook_file_recall" | "hook_session_recall"
+                        );
+                    if !is_memory_recall {
+                        popped_pending_refs.push(pref);
+                        emit_items.push(item);
+                        continue;
+                    }
+                    let item_platform = Platform::parse_lossy(&item.platform);
+                    if item.session_id.as_deref() != Some(sid.as_str())
+                        || item_platform != ident.platform
+                    {
+                        discarded_pending_refs.push(pref);
+                        continue;
+                    }
+                    let item_repo = if item.repo.is_empty() {
+                        root.clone()
+                    } else {
+                        PathBuf::from(&item.repo)
+                    };
+                    let include_prefs = item.action == "hook_session_recall"
+                        || item.channel == "hook_session";
+                    match revalidate_queued_memory_delivery(
+                        storage,
+                        &cache_db,
+                        &item_repo,
+                        &item.delivered_shards,
+                        include_prefs,
+                        ident.platform,
+                        Some(sid.as_str()),
+                        memory_delivery_epoch,
+                        resolver,
+                    ) {
+                        QueuedMemoryRevalidation::StillEligible => {
+                            item.compact_epoch = memory_delivery_epoch;
+                            popped_pending_refs.push(pref);
+                            emit_items.push(item);
+                        }
+                        QueuedMemoryRevalidation::OmitIneligible
+                        | QueuedMemoryRevalidation::OmitAlreadyDelivered => {
+                            discarded_pending_refs.push(pref);
+                        }
+                        QueuedMemoryRevalidation::OmitUnavailable => {}
+                    }
                 }
             }
             let mut injected_capsule = false;
@@ -1033,7 +1077,7 @@ pub fn prepare_hook_response_with_platform(
                     repo: current_repo_str,
                     platform: ident.platform.as_str().to_string(),
                     session_id: anchor_session_id.clone(),
-                    compact_epoch: res.compact_epoch.or(cur_compact_epoch),
+                    compact_epoch: res.compact_epoch.or(memory_delivery_epoch),
                     delivered_shards: res.delivered_shards,
                     channel: "hook_session".to_string(),
                     meta_extra: json!({}),
@@ -1061,6 +1105,7 @@ pub fn prepare_hook_response_with_platform(
                 } else {
                     Vec::new()
                 },
+                discarded_pending_refs,
                 capsule_commit: if emitted { capsule_commit } else { None },
                 shadow_commit: if emitted { shadow_commit } else { None },
                 meter_commit: if emitted { meter_commit } else { None },
@@ -1075,7 +1120,7 @@ pub fn prepare_hook_response_with_platform(
     if norm_type == NormalizedEventType::ToolCompleted {
         let mut pending_items = Vec::new();
         let mut tool_meter_commit = None;
-        let mut cur_compact_epoch: Option<i64> = None;
+        let mut post_memory_delivery_epoch: Option<i64> = None;
 
         if let (Some(ref sid), Some(ref sc), Some(ref sk)) =
             (&anchor_session_id, &session_scope, &scope_key)
@@ -1087,7 +1132,7 @@ pub fn prepare_hook_response_with_platform(
 
             let (
                 (acc, firewall_hit, nudge_txt_opt, last_tool_nudge, nudge_cnt, nudge_ts, meter_ep),
-                _,
+                tool_meter,
             ) = update_meter_atomic(&mut cache_db, ident.platform, sid, |m| {
                 m.accumulated_tool_tokens += est_toks;
                 m.tool_calls += 1;
@@ -1124,7 +1169,7 @@ pub fn prepare_hook_response_with_platform(
             .unwrap_or_else(|_| ((0, false, None, 0, 0, 0.0, 0), Default::default()));
 
             let _ = acc;
-            cur_compact_epoch = Some(meter_ep);
+            post_memory_delivery_epoch = tool_meter.lifecycle_tracked.then_some(meter_ep);
 
             if firewall_hit {
                 pending_items.push(PendingHookItem {
@@ -1210,7 +1255,7 @@ pub fn prepare_hook_response_with_platform(
                     repo: root.to_string_lossy().into_owned(),
                     platform: ident.platform.as_str().to_string(),
                     session_id: anchor_session_id.clone(),
-                    compact_epoch: res.compact_epoch.or(cur_compact_epoch),
+                    compact_epoch: res.compact_epoch.or(post_memory_delivery_epoch),
                     delivered_shards: res.delivered_shards,
                     channel: "hook_file".to_string(),
                     meta_extra: json!({}),
@@ -1232,6 +1277,7 @@ pub fn prepare_hook_response_with_platform(
                         session_id: anchor_session_id,
                         agy_pref_emitted_epoch: None,
                         popped_pending_refs: Vec::new(),
+                        discarded_pending_refs: Vec::new(),
                         capsule_commit: None,
                         shadow_commit: None,
                         meter_commit: None,
@@ -1252,6 +1298,7 @@ pub fn prepare_hook_response_with_platform(
                     session_id: anchor_session_id,
                     agy_pref_emitted_epoch: None,
                     popped_pending_refs: Vec::new(),
+                    discarded_pending_refs: Vec::new(),
                     capsule_commit: None,
                     shadow_commit: None,
                     meter_commit: if emitted { tool_meter_commit } else { None },
@@ -1271,6 +1318,7 @@ pub fn prepare_hook_response_with_platform(
                 session_id: anchor_session_id,
                 agy_pref_emitted_epoch: None,
                 popped_pending_refs: Vec::new(),
+                discarded_pending_refs: Vec::new(),
                 capsule_commit: None,
                 shadow_commit: None,
                 meter_commit: None,
@@ -1290,6 +1338,7 @@ pub fn prepare_hook_response_with_platform(
             session_id: anchor_session_id,
             agy_pref_emitted_epoch: None,
             popped_pending_refs: Vec::new(),
+            discarded_pending_refs: Vec::new(),
             capsule_commit: None,
             shadow_commit: None,
             meter_commit: None,
@@ -1297,6 +1346,43 @@ pub fn prepare_hook_response_with_platform(
             is_silent: true,
             event_name,
         }),
+    }
+}
+
+fn delete_pending_refs_atomic(
+    cache_db: &mut CacheDb,
+    platform: Platform,
+    sid: &str,
+    refs: &[PoppedPendingRef],
+) {
+    let hkey = HostSessionKey::new(platform, sid).storage_key();
+    let now = now_unix_secs();
+    if let Ok(tx) = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+    {
+        let _ = tx.execute(
+            "DELETE FROM hook_pending_queue WHERE host_session_key = ?1 AND expires_at <= ?2",
+            params![&hkey, now],
+        );
+        for pref in refs {
+            let _ = tx.execute(
+                "DELETE FROM hook_pending_queue
+                 WHERE id = ?1
+                   AND host_session_key = ?2
+                   AND boundary_digest = ?3
+                   AND text_hash = ?4
+                   AND item_nonce = ?5",
+                params![
+                    pref.row_id,
+                    &hkey,
+                    &pref.boundary_digest,
+                    &pref.text_hash,
+                    &pref.item_nonce
+                ],
+            );
+        }
+        let _ = tx.commit();
     }
 }
 
@@ -1313,6 +1399,16 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
     }
 
     if plan.is_silent || plan.items.is_empty() {
+        if let Some(ref sid) = plan.session_id {
+            if !plan.discarded_pending_refs.is_empty() {
+                delete_pending_refs_atomic(
+                    &mut cache_db,
+                    plan.platform,
+                    sid,
+                    &plan.discarded_pending_refs,
+                );
+            }
+        }
         let _ = cache_db.record_silent_hook_call(
             plan.platform.as_str(),
             Some(&plan.default_repo.to_string_lossy()),
@@ -1323,37 +1419,15 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
 
     if let Some(ref sid) = plan.session_id {
         let hkey = HostSessionKey::new(plan.platform, sid).storage_key();
-        let now = now_unix_secs();
 
-        // 1. Delete ONLY exact emitted pending queue rows matching `(id, host_session_key, boundary_digest, text_hash, item_nonce)`
-        // inside one atomic transaction (`C4`: safe against row-ID reuse & concurrent insertions).
-        if let Ok(tx) = cache_db
-            .conn_mut()
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-        {
-            let _ = tx.execute(
-                "DELETE FROM hook_pending_queue WHERE host_session_key = ?1 AND expires_at <= ?2",
-                params![&hkey, now],
-            );
-            for pref in &plan.popped_pending_refs {
-                let _ = tx.execute(
-                    "DELETE FROM hook_pending_queue
-                     WHERE id = ?1
-                       AND host_session_key = ?2
-                       AND boundary_digest = ?3
-                       AND text_hash = ?4
-                       AND item_nonce = ?5",
-                    params![
-                        pref.row_id,
-                        &hkey,
-                        &pref.boundary_digest,
-                        &pref.text_hash,
-                        &pref.item_nonce
-                    ],
-                );
-            }
-            let _ = tx.commit();
-        }
+        // 1. Delete ONLY exact emitted or ineligible-omitted pending queue rows matching
+        // `(id, host_session_key, boundary_digest, text_hash, item_nonce)` inside one atomic transaction (`C4`).
+        let mut to_delete = Vec::with_capacity(
+            plan.popped_pending_refs.len() + plan.discarded_pending_refs.len(),
+        );
+        to_delete.extend_from_slice(&plan.popped_pending_refs);
+        to_delete.extend_from_slice(&plan.discarded_pending_refs);
+        delete_pending_refs_atomic(&mut cache_db, plan.platform, sid, &to_delete);
 
         // 2. Conditionally commit capsule injection ONLY if live `compact_epoch` matches prepared epoch
         // and `(scope_key, revision, save_nonce, reinject_epoch, recipient)` all match.
@@ -1523,15 +1597,28 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
             PathBuf::from(&item.repo)
         };
         if !item.delivered_shards.is_empty() {
-            mark_shards_delivered(
-                storage,
-                &repo_path,
-                &item.delivered_shards,
-                item.session_id.as_deref(),
-                Some(&item.platform),
-                &item.channel,
+            if let (Some(bound_ep), Some((resolved_platform, resolved_sid))) = (
                 item.compact_epoch,
-            );
+                resolve_delivery_scope_identity(
+                    item.session_id.as_deref(),
+                    Some(&item.platform),
+                    &repo_path,
+                ),
+            ) {
+                let target = BoundDeliveryTarget {
+                    platform: resolved_platform,
+                    session_id: resolved_sid,
+                    compact_epoch: bound_ep,
+                    explicit_epoch_override: false,
+                };
+                commit_bound_delivery_receipts(
+                    storage,
+                    &repo_path,
+                    &item.delivered_shards,
+                    &target,
+                    &item.channel,
+                );
+            }
         }
         if !item.action.is_empty() && item.action != "hook_pending" {
             let mut meta = item

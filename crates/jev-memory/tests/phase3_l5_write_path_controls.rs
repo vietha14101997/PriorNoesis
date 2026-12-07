@@ -5066,4 +5066,258 @@ fn memory_04b_missing_conflicting_session_and_legacy_receipts_never_suppress() {
     assert_eq!(r_fut.delivered_shards.len(), 1);
 }
 
+#[test]
+fn memory_04b_r1_bound_epoch_and_queued_memory_revalidation_controls() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo_04b_r1");
+    init_git_repo(&repo);
+    let skey = jev_core::git::resolve_store_context(&repo).store_key;
+    let resolver = jev_memory::LegacyV1Resolver::new();
+
+    let s_valid = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "R1 valid invariant anchor_fn stays eligible when unchanged".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let s_extra = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "R1 secondary deadend on anchor_fn for forget and purge and archive".to_string(),
+            anchors_raw: vec![("lib.rs".to_string(), Some("anchor_fn".to_string()))],
+            evidence: Some("user_explicit".to_string()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // 1. Pre-emission epoch binding & atomic post-flush verification
+    assert!(jev_memory::bind_delivery_target_before_emission(&storage, &repo, None, Some("claude"), None).is_none());
+    assert!(jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("default"), Some("claude"), None).is_none());
+    assert!(jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("s_r1"), Some("claude"), Some(-1)).is_none());
+    assert!(jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("s_r1"), Some("claude"), None).is_none(), "untracked lifecycle must fail open");
+
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute(
+                "INSERT INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                 VALUES ('claude|s_r1', 'claude', 's_r1', 0, 1, 0.0, '{}', 1.0)",
+                [],
+            )
+            .unwrap();
+    }
+
+    let bound_ep0 = jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("s_r1"), Some("claude"), None).unwrap();
+    assert_eq!(bound_ep0.compact_epoch, 0);
+    assert!(!bound_ep0.explicit_epoch_override);
+
+    let recalled = prepare_hook_file_recall(&storage, &repo, &[repo.join("lib.rs")], Some("s_r1"), Some("claude"), false);
+    assert_eq!(recalled.delivered_shards.len(), 2);
+    let valid_ref = vec![recalled
+        .delivered_shards
+        .iter()
+        .find(|d| d.id == s_valid.shard.id)
+        .unwrap()
+        .clone()];
+    let extra_ref = vec![recalled
+        .delivered_shards
+        .iter()
+        .find(|d| d.id == s_extra.shard.id)
+        .unwrap()
+        .clone()];
+
+    // Revalidation passes cleanly at ep=0 when nothing changed and nothing delivered yet
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage,
+                &cdb,
+                &repo,
+                &valid_ref,
+                false,
+                jev_core::Platform::Claude,
+                Some("s_r1"),
+                Some(0),
+                &resolver,
+            ),
+            jev_memory::QueuedMemoryRevalidation::StillEligible
+        );
+    }
+
+    // Advance epoch 0 -> 1 BEFORE committing bound_ep0 -> MUST skip commit!
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        cdb.conn()
+            .execute("UPDATE anchor_meters SET compact_epoch = 1 WHERE host_session_key = 'claude|s_r1'", [])
+            .unwrap();
+    }
+    assert_eq!(
+        jev_memory::commit_bound_delivery_receipts(&storage, &repo, &valid_ref, &bound_ep0, "locate"),
+        0
+    );
+
+    // Explicit epoch override STILL works even when live epoch != override, AND monotonic upsert forbids downgrading epoch=2 back to epoch=1
+    let explicit_ep2 = jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("s_r1"), Some("claude"), Some(2)).unwrap();
+    assert!(explicit_ep2.explicit_epoch_override);
+    assert_eq!(jev_memory::commit_bound_delivery_receipts(&storage, &repo, &valid_ref, &explicit_ep2, "locate"), 1);
+    let bound_ep1 = jev_memory::bind_delivery_target_before_emission(&storage, &repo, Some("s_r1"), Some("claude"), None).unwrap();
+    assert_eq!(bound_ep1.compact_epoch, 1);
+    let _ = jev_memory::commit_bound_delivery_receipts(&storage, &repo, &valid_ref, &bound_ep1, "hook_file");
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let scope_h = jev_core::DeliveryScope {
+            platform: jev_core::Platform::Claude,
+            store_key: skey.clone(),
+            session_id: "s_r1".to_string(),
+        }
+        .scope_hash();
+        let stored_ep: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT compact_epoch FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                params![&scope_h, &s_valid.shard.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_ep, 2, "monotonic upsert must not downgrade newer epoch=2 back to epoch=1");
+    }
+
+    // Identical receipt already present in live epoch=1 -> OmitAlreadyDelivered
+    assert_eq!(
+        jev_memory::commit_bound_delivery_receipts(&storage, &repo, &extra_ref, &bound_ep1, "locate"),
+        1
+    );
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage,
+                &cdb,
+                &repo,
+                &extra_ref,
+                false,
+                jev_core::Platform::Claude,
+                Some("s_r1"),
+                Some(1),
+                &resolver,
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitAlreadyDelivered
+        );
+    }
+
+    // Switch to clean untracked/ep=5 scope `s_r2` so we test DB/disk state transitions cleanly
+    {
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        // Forgotten -> OmitIneligible
+        assert!(jev_memory::forget_shard(&storage, &repo, &s_extra.shard.id).unwrap());
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &extra_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitIneligible
+        );
+        // Archived & Superseded -> OmitIneligible
+        {
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn().execute("UPDATE memory_shards SET status = 'archived' WHERE id = ?1", params![&s_extra.shard.id]).unwrap();
+        }
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &extra_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitIneligible
+        );
+        {
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn().execute("UPDATE memory_shards SET status = 'superseded' WHERE id = ?1", params![&s_extra.shard.id]).unwrap();
+        }
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &extra_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitIneligible
+        );
+        // Purged -> OmitIneligible
+        jev_memory::purge_shards_scoped(&storage, &repo, jev_memory::PurgeScope::SingleId(&s_extra.shard.id), false).unwrap();
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &extra_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitIneligible
+        );
+
+        // Stale decay (>60 days unverified) -> OmitIneligible
+        {
+            let old_ts = jev_core::now_unix_secs() - 60.0 * 86_400.0;
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn()
+                .execute(
+                    "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![old_ts, &s_valid.shard.id],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &valid_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitIneligible
+        );
+
+        // Restore timestamps & confirm StillEligible before testing statement mutation and orphan-WAL
+        {
+            let now_ts = jev_core::now_unix_secs();
+            let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+            sdb.conn()
+                .execute(
+                    "UPDATE memory_shards SET created_at = ?1, updated_at = ?1 WHERE id = ?2",
+                    params![now_ts, &s_valid.shard.id],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &valid_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::StillEligible
+        );
+
+        // Orphan -wal without -shm -> OmitUnavailable without creating -shm!
+        let wal_p = tmp.path().join("data/state.sqlite-wal");
+        let shm_p = tmp.path().join("data/state.sqlite-shm");
+        std::fs::write(&wal_p, vec![0xAAu8; 4096]).unwrap();
+        if shm_p.exists() {
+            let _ = std::fs::remove_file(&shm_p);
+        }
+        assert_eq!(
+            jev_memory::revalidate_queued_memory_delivery(
+                &storage, &cdb, &repo, &valid_ref, false, jev_core::Platform::Claude, Some("s_r2"), Some(0), &resolver
+            ),
+            jev_memory::QueuedMemoryRevalidation::OmitUnavailable
+        );
+        assert!(!shm_p.exists(), "read-only revalidation must never create -shm");
+    }
+}
+
 

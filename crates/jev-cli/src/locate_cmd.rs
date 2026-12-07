@@ -21,11 +21,13 @@ use jev_locate::{
 };
 #[cfg(feature = "online")]
 use jev_locate::{JudgmentConfig, ProductionLocateJevAdapter, HARD_MAX_JUDGE_CANDIDATES};
-use jev_memory::recall::DeliveredShardRef;
+use jev_memory::recall::{
+    bind_delivery_target_before_emission, commit_bound_delivery_receipts, BoundDeliveryTarget,
+    DeliveredShardRef,
+};
 use jev_memory::{
-    compute_delivery_identity_v1, mark_shards_delivered, observe_memory_revision_readonly,
-    DeliveryAnchorIdentity, DeliveryIdentityInput, MemoryRevisionObservation,
-    MemoryRevisionReadResult,
+    compute_delivery_identity_v1, observe_memory_revision_readonly, DeliveryAnchorIdentity,
+    DeliveryIdentityInput, MemoryRevisionObservation, MemoryRevisionReadResult,
 };
 use jev_storage::{
     compute_locate_payload_blake3, LocateArtifactError, LocateArtifactRecord, LockWaitBudget,
@@ -1368,30 +1370,19 @@ fn build_delivery_refs(
         .collect()
 }
 
-fn commit_delivery_receipts(
+fn bind_locate_delivery_target(
     storage: &StorageManager,
     repo_root: &Path,
     refs: &[DeliveredShardRef],
-    channel: &str,
     session_id: Option<&str>,
     platform: Option<&str>,
     explicit_epoch: Option<i64>,
-) {
-    let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) else {
-        return;
-    };
+) -> Option<BoundDeliveryTarget> {
     if refs.is_empty() {
-        return;
+        return None;
     }
-    let _ = mark_shards_delivered(
-        storage,
-        repo_root,
-        refs,
-        Some(sid),
-        platform,
-        channel,
-        explicit_epoch,
-    );
+    let sid = session_id.map(str::trim).filter(|s| !s.is_empty())?;
+    bind_delivery_target_before_emission(storage, repo_root, Some(sid), platform, explicit_epoch)
 }
 
 #[cfg(feature = "online")]
@@ -1960,18 +1951,29 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         format!("{}\n", lines.join("\n"))
     };
 
+    let bound_target = if effective_memory {
+        bind_locate_delivery_target(
+            &storage,
+            &canonical_repo,
+            &delivery_refs,
+            args.delivery_session.as_deref(),
+            args.delivery_platform.as_deref(),
+            args.delivery_epoch,
+        )
+    } else {
+        None
+    };
+
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     write_flush_and_maybe_commit(&mut writer, rendered.as_bytes(), || {
-        if effective_memory {
-            commit_delivery_receipts(
+        if let Some(ref target) = bound_target {
+            commit_bound_delivery_receipts(
                 &storage,
                 &canonical_repo,
                 &delivery_refs,
+                target,
                 "locate",
-                args.delivery_session.as_deref(),
-                args.delivery_platform.as_deref(),
-                args.delivery_epoch,
             );
         }
     })
@@ -2513,21 +2515,32 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
         )
     };
 
+    let bound_target = if is_current
+        && matches!(args.section, ExpandSection::Memory | ExpandSection::Full)
+    {
+        bind_locate_delivery_target(
+            &storage,
+            &canonical_repo,
+            &delivery_refs,
+            args.delivery_session.as_deref(),
+            args.delivery_platform.as_deref(),
+            args.delivery_epoch,
+        )
+    } else {
+        None
+    };
+
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     write_flush_and_maybe_commit(&mut writer, rendered.as_bytes(), || {
         // Delivery receipts commit ONLY when current (`!allow_stale` non-current) and `memory|full` requested
-        if is_current
-            && matches!(args.section, ExpandSection::Memory | ExpandSection::Full)
-        {
-            commit_delivery_receipts(
+        if let Some(ref target) = bound_target {
+            commit_bound_delivery_receipts(
                 &storage,
                 &canonical_repo,
                 &delivery_refs,
+                target,
                 "locate_expand",
-                args.delivery_session.as_deref(),
-                args.delivery_platform.as_deref(),
-                args.delivery_epoch,
             );
         }
     })
@@ -3426,5 +3439,236 @@ mod tests {
         assert_eq!(code, ExitCode::TransientError);
         assert_eq!(code as i32, 13);
         assert!(!trace.borrow().contains(&"commit_invoked"));
+    }
+
+    #[test]
+    fn memory_04b_r1_locate_pre_emission_epoch_binding_and_flush_advance_safety() {
+        use jev_core::{DeliveryScope, Platform};
+        use jev_memory::recall::prepare_hook_session_recall;
+        use jev_memory::{upsert_memory_shard, ShardScope, UpsertRequest};
+        use jev_storage::StoragePaths;
+        use rusqlite::params;
+
+        struct FlushHookWriter<F: FnMut() -> std::io::Result<()>> {
+            on_flush: F,
+            buf: Vec<u8>,
+        }
+        impl<F: FnMut() -> std::io::Result<()>> Write for FlushHookWriter<F> {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                (self.on_flush)()
+            }
+        }
+
+        let td = tempfile::tempdir().unwrap();
+        let repo = td.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn f() {}\n").unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "t@example.com"],
+            vec!["config", "user.name", "Tester"],
+            vec!["add", "."],
+            vec!["commit", "-m", "init"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
+        let paths = StoragePaths {
+            config_dir: td.path().join("cfg"),
+            data_dir: td.path().join("data"),
+            cache_dir: td.path().join("cache"),
+            state_db_file: td.path().join("data/state.sqlite"),
+            cache_db_file: td.path().join("cache/cache.sqlite"),
+            backups_dir: td.path().join("data/backups"),
+            migrations_dir: td.path().join("data/migrations"),
+            graphs_dir: td.path().join("cache/graphs"),
+        };
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.cache_dir).unwrap();
+        let storage = StorageManager::from_paths(paths);
+
+        let up = upsert_memory_shard(
+            &storage,
+            &UpsertRequest {
+                repo_root: repo.clone(),
+                kind: jev_memory::ShardKind::OwnerPreference,
+                statement: "Bound epoch Locate flush safety invariant".to_string(),
+                anchors_raw: Vec::new(),
+                evidence: Some("user_explicit".to_string()),
+                explicit_supersedes: Vec::new(),
+                scope: Some(ShardScope::Repository),
+                owner_confirmed: false,
+                trust_override: None,
+                skip_durability_gate: false,
+            },
+            None,
+        )
+        .unwrap();
+        let skey = resolve_store_context(&repo).store_key;
+        let refs = vec![DeliveredShardRef {
+            id: up.shard.id.clone(),
+            store_key: skey.clone(),
+            state_sig: "dsig-v1:0123456789abcdef0123456789abcdef".to_string(),
+            conflict_partners: Vec::new(),
+        }];
+
+        // Track claude|s_stable and claude|s_race at compact_epoch=0; leave claude|s_untracked untracked
+        {
+            let cdb = storage
+                .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+                .unwrap();
+            cdb.conn()
+                .execute(
+                    "INSERT OR REPLACE INTO anchor_meters (host_session_key, platform, session_id, compact_epoch, lifecycle_tracked, last_compact_ts, meter_json, updated_at)
+                     VALUES ('claude|s_stable', 'claude', 's_stable', 0, 1, 0.0, '{}', 1.0),
+                            ('claude|s_race', 'claude', 's_race', 0, 1, 0.0, '{}', 1.0)",
+                    [],
+                )
+                .unwrap();
+        }
+
+        // (a) Stable epoch 0 records receipt at epoch=0
+        let bt_stable = bind_locate_delivery_target(
+            &storage,
+            &repo,
+            &refs,
+            Some("s_stable"),
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let mut w_ok = FlushHookWriter {
+            on_flush: || Ok(()),
+            buf: Vec::new(),
+        };
+        let code_a = write_flush_and_maybe_commit(&mut w_ok, b"ok", || {
+            commit_bound_delivery_receipts(&storage, &repo, &refs, &bt_stable, "locate");
+        });
+        assert_eq!(code_a, ExitCode::Ok);
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let scope_h = DeliveryScope {
+                platform: Platform::Claude,
+                store_key: skey.clone(),
+                session_id: "s_stable".to_string(),
+            }
+            .scope_hash();
+            let ep: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT compact_epoch FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                    params![scope_h, &up.shard.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(ep, 0);
+        }
+
+        // (b) Epoch advances 0 -> 1 AFTER bind/emission and BEFORE commit -> MUST NOT record epoch-1 receipt
+        let bt_race = bind_locate_delivery_target(
+            &storage,
+            &repo,
+            &refs,
+            Some("s_race"),
+            Some("claude"),
+            None,
+        )
+        .unwrap();
+        let storage_for_flush = storage.clone();
+        let mut w_race = FlushHookWriter {
+            on_flush: move || {
+                let cdb = storage_for_flush
+                    .open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+                    .unwrap();
+                cdb.conn()
+                    .execute(
+                        "UPDATE anchor_meters SET compact_epoch = 1 WHERE host_session_key = 'claude|s_race'",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            },
+            buf: Vec::new(),
+        };
+        let code_b = write_flush_and_maybe_commit(&mut w_race, b"ok", || {
+            commit_bound_delivery_receipts(&storage, &repo, &refs, &bt_race, "locate");
+        });
+        assert_eq!(code_b, ExitCode::Ok);
+        {
+            let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+            let scope_race = DeliveryScope {
+                platform: Platform::Claude,
+                store_key: skey.clone(),
+                session_id: "s_race".to_string(),
+            }
+            .scope_hash();
+            let cnt: i64 = cdb
+                .conn()
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                    params![scope_race],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cnt, 0, "mid-flush compaction must not commit misleading epoch-1 receipt");
+        }
+        // Confirm epoch-1 automatic hook recall for s_race is NOT suppressed!
+        let rec_ep1 = prepare_hook_session_recall(&storage, &repo, Some("s_race"), Some("claude"), false);
+        assert!(rec_ep1.banner.contains("Bound epoch Locate flush safety invariant"));
+
+        // (c) Untracked at bind time remains None/fail-open even if tracking starts mid-flush
+        let bt_untracked = bind_locate_delivery_target(
+            &storage,
+            &repo,
+            &refs,
+            Some("s_untracked"),
+            Some("claude"),
+            None,
+        );
+        assert!(bt_untracked.is_none());
+
+        // (d) Broken-pipe flush skips commit even when epoch stays 0
+        let bt_fail = bind_locate_delivery_target(
+            &storage,
+            &repo,
+            &refs,
+            Some("s_fail_flush"),
+            Some("claude"),
+            Some(2),
+        )
+        .unwrap();
+        let mut w_fail = FlushHookWriter {
+            on_flush: || Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe")),
+            buf: Vec::new(),
+        };
+        let code_d = write_flush_and_maybe_commit(&mut w_fail, b"ok", || {
+            commit_bound_delivery_receipts(&storage, &repo, &refs, &bt_fail, "locate");
+        });
+        assert_eq!(code_d, ExitCode::TransientError);
+        let cdb = storage.open_cache_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let scope_fail = DeliveryScope {
+            platform: Platform::Claude,
+            store_key: skey,
+            session_id: "s_fail_flush".to_string(),
+        }
+        .scope_hash();
+        let cnt_fail: i64 = cdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_seen_deliveries WHERE delivery_scope_hash = ?1",
+                params![scope_fail],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt_fail, 0);
     }
 }

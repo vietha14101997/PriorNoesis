@@ -6,21 +6,24 @@ use crate::{
 };
 use jev_core::git::{
     check_git_ancestry, discover_child_git_repos, resolve_store_context, AncestryStatus,
+    StoreContext,
 };
 use jev_core::session::resolve_session_identity;
 use jev_core::{framed_blake3_hex, now_unix_secs, DeliveryScope, HostSessionKey, Platform};
 use jev_storage::{
-    open_contained_regular_file_nofollow, CacheDb, LockWaitBudget, StorageError, StorageManager,
+    open_contained_regular_file_nofollow, CacheDb, LockWaitBudget, ReadOnlyStateOpen, StateDb,
+    StorageError, StorageManager,
 };
 use jev_symbol::{
     clean_symbol_name, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver,
 };
-use rusqlite::params;
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub(crate) const MAX_ANCHOR_VERIFY_BYTES: usize = 16 * 1024 * 1024;
 
@@ -591,11 +594,23 @@ pub fn recall_shards_with_resolver(
 ) -> Result<Vec<RecalledShard>, MemoryError> {
     let store_ctx = resolve_store_context(&query.repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
+    let now = now_unix_secs();
+    evaluate_recall_candidates_on_conn(sdb.conn(), &store_ctx, query, resolver, now, false)
+}
+
+fn evaluate_recall_candidates_on_conn(
+    conn: &Connection,
+    store_ctx: &StoreContext,
+    query: &RecallQuery,
+    resolver: &dyn AnchorResolver,
+    now: f64,
+    enforce_l4_decay_prune: bool,
+) -> Result<Vec<RecalledShard>, MemoryError> {
     let mut candidate_files: HashSet<String> = query.primary_files.keys().cloned().collect();
     candidate_files.extend(query.neighbor_files.iter().cloned());
     candidate_files.extend(query.community_files.iter().cloned());
     let shards = load_recall_candidate_shards(
-        sdb.conn(),
+        conn,
         &store_ctx.store_key,
         &candidate_files,
         query.include_preferences,
@@ -603,8 +618,6 @@ pub fn recall_shards_with_resolver(
     if shards.is_empty() {
         return Ok(Vec::new());
     }
-
-    let now = now_unix_secs();
 
     struct Cand {
         shard: MemoryShard,
@@ -685,6 +698,16 @@ pub fn recall_shards_with_resolver(
             0.0
         };
         let fresh_mult = crate::effective_consumer_decay_weight(&s, now);
+        if enforce_l4_decay_prune
+            && (fresh_mult < L4_DECAY_PRUNE_THRESHOLD
+                || !s.created_at.is_finite()
+                || !s.updated_at.is_finite()
+                || s.created_at < 0.0
+                || s.updated_at < 0.0
+                || s.updated_at > now + L4_MAX_ALLOWED_FUTURE_SKEW_SECS)
+        {
+            continue;
+        }
         let mod_penalty = if matches!(
             anchor_state,
             AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved
@@ -985,15 +1008,18 @@ pub fn recall_shards_with_resolver(
     Ok(out)
 }
 
-/// Read `compact_epoch` from `cache.sqlite::anchor_meters` ONLY if `lifecycle_tracked == 1` (CE08-A fail-open).
-pub fn read_compact_epoch(cache_db: &CacheDb, platform: Platform, session_id: Option<&str>) -> Option<i64> {
+/// Read `compact_epoch` on an existing SQLite connection/transaction ONLY if `lifecycle_tracked == 1` (CE08-A fail-open).
+pub fn read_compact_epoch_conn(
+    conn: &Connection,
+    platform: Platform,
+    session_id: Option<&str>,
+) -> Option<i64> {
     let sid = session_id?.trim();
     if sid.is_empty() || sid == "default" {
         return None;
     }
     let hkey = HostSessionKey::new(platform, sid).storage_key();
-    let row: Option<(i64, i64)> = cache_db
-        .conn()
+    let row: Option<(i64, i64)> = conn
         .query_row(
             "SELECT lifecycle_tracked, compact_epoch FROM anchor_meters WHERE host_session_key = ?1",
             params![&hkey],
@@ -1004,6 +1030,328 @@ pub fn read_compact_epoch(cache_db: &CacheDb, platform: Platform, session_id: Op
         Some((1, ep)) if ep >= 0 => Some(ep),
         _ => None,
     }
+}
+
+/// Read `compact_epoch` from `cache.sqlite::anchor_meters` ONLY if `lifecycle_tracked == 1` (CE08-A fail-open).
+pub fn read_compact_epoch(cache_db: &CacheDb, platform: Platform, session_id: Option<&str>) -> Option<i64> {
+    read_compact_epoch_conn(cache_db.conn(), platform, session_id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundDeliveryTarget {
+    pub platform: Platform,
+    pub session_id: String,
+    pub compact_epoch: i64,
+    pub explicit_epoch_override: bool,
+}
+
+/// Bind an explicit delivery scope and emission epoch BEFORE writing/flushing output (`MEMORY-04B-R1`).
+pub fn bind_delivery_target_before_emission(
+    storage: &StorageManager,
+    repo_root: &Path,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    explicit_epoch: Option<i64>,
+) -> Option<BoundDeliveryTarget> {
+    if matches!(explicit_epoch, Some(ep) if ep < 0) {
+        return None;
+    }
+    let (resolved_platform, sid) = resolve_delivery_scope_identity(session_id, platform, repo_root)?;
+    if let Some(ep) = explicit_epoch {
+        return Some(BoundDeliveryTarget {
+            platform: resolved_platform,
+            session_id: sid,
+            compact_epoch: ep,
+            explicit_epoch_override: true,
+        });
+    }
+    let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok()?;
+    let epoch = read_compact_epoch(&cache_db, resolved_platform, Some(&sid))?;
+    Some(BoundDeliveryTarget {
+        platform: resolved_platform,
+        session_id: sid,
+        compact_epoch: epoch,
+        explicit_epoch_override: false,
+    })
+}
+
+/// Persist delivery receipts post-flush against a previously bound emission target (`MEMORY-04B-R1`).
+/// When `!target.explicit_epoch_override`, verifies inside one `IMMEDIATE` transaction that the live
+/// tracked `compact_epoch` still equals `target.compact_epoch`; if compaction advanced or tracking disappeared
+/// between preparation/emission and commit, skips writing receipts so earlier output never suppresses epoch `N+1`.
+pub fn commit_bound_delivery_receipts(
+    storage: &StorageManager,
+    repo_root: &Path,
+    shards: &[DeliveredShardRef],
+    target: &BoundDeliveryTarget,
+    channel: &str,
+) -> usize {
+    let sid = target.session_id.trim();
+    if shards.is_empty() || target.compact_epoch < 0 || sid.is_empty() || sid == "default" {
+        return 0;
+    }
+    let Ok(mut cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
+        return 0;
+    };
+    let Ok(tx) = cache_db
+        .conn_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+    else {
+        return 0;
+    };
+    if !target.explicit_epoch_override
+        && read_compact_epoch_conn(&tx, target.platform, Some(sid)) != Some(target.compact_epoch)
+    {
+        return 0;
+    }
+
+    let default_store_key = resolve_store_context(repo_root).store_key;
+    let now = now_unix_secs();
+    let mut marked = 0usize;
+    for s in shards {
+        let skey = if s.store_key.is_empty() {
+            &default_store_key
+        } else {
+            &s.store_key
+        };
+        let scope_hash = DeliveryScope {
+            platform: target.platform,
+            store_key: skey.to_string(),
+            session_id: sid.to_string(),
+        }
+        .scope_hash();
+        if tx
+            .execute(
+                "INSERT INTO memory_seen_deliveries
+                 (delivery_scope_hash, shard_id, compact_epoch, state_sig, channel, delivered_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(delivery_scope_hash, shard_id) DO UPDATE SET
+                   compact_epoch = excluded.compact_epoch,
+                   state_sig = excluded.state_sig,
+                   channel = excluded.channel,
+                   delivered_at = excluded.delivered_at
+                 WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
+                params![scope_hash, &s.id, target.compact_epoch, &s.state_sig, channel, now],
+            )
+            .is_ok()
+        {
+            marked += 1;
+        }
+    }
+    if tx.commit().is_ok() {
+        marked
+    } else {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedMemoryRevalidation {
+    StillEligible,
+    OmitIneligible,
+    OmitAlreadyDelivered,
+    OmitUnavailable,
+}
+
+struct QueuedReadTxGuard<'a> {
+    conn: &'a Connection,
+    active: bool,
+}
+
+impl<'a> QueuedReadTxGuard<'a> {
+    fn begin_deferred(conn: &'a Connection) -> rusqlite::Result<Self> {
+        if conn.is_autocommit() {
+            conn.execute_batch("BEGIN DEFERRED;")?;
+            Ok(Self { conn, active: true })
+        } else {
+            Ok(Self {
+                conn,
+                active: false,
+            })
+        }
+    }
+}
+
+impl Drop for QueuedReadTxGuard<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.conn.execute_batch("ROLLBACK;");
+        }
+    }
+}
+
+/// Revalidate a queued automatic Memory delivery item at the actual emission boundary (`MEMORY-04B-R1`).
+/// Verifies strictly read-only that every referenced shard remains active, current under disk/git checks,
+/// materially identical (`dsig-v1:` `state_sig` match), non-decayed, and not already identically delivered
+/// in the current `(scope, live_epoch)`.
+#[allow(clippy::too_many_arguments)]
+pub fn revalidate_queued_memory_delivery(
+    storage: &StorageManager,
+    cache_db: &CacheDb,
+    repo_root: &Path,
+    delivered_shards: &[DeliveredShardRef],
+    include_preferences: bool,
+    platform: Platform,
+    session_id: Option<&str>,
+    live_epoch: Option<i64>,
+    resolver: &dyn AnchorResolver,
+) -> QueuedMemoryRevalidation {
+    if delivered_shards.is_empty() {
+        return QueuedMemoryRevalidation::OmitIneligible;
+    }
+
+    let ro_sdb = match StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_SILENT_HOOK,
+    ) {
+        ReadOnlyStateOpen::Absent => return QueuedMemoryRevalidation::OmitIneligible,
+        ReadOnlyStateOpen::Unavailable { .. } => return QueuedMemoryRevalidation::OmitUnavailable,
+        ReadOnlyStateOpen::Opened(db) => db,
+    };
+    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(250));
+    let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
+        return QueuedMemoryRevalidation::OmitUnavailable;
+    };
+
+    let primary_ctx = resolve_store_context(repo_root);
+    let mut ctx_by_store: HashMap<String, StoreContext> = HashMap::new();
+    ctx_by_store.insert(primary_ctx.store_key.clone(), primary_ctx.clone());
+    if !repo_root.join(".git").exists() {
+        for (_, cr) in discover_child_git_repos(repo_root, 2).into_iter().take(8) {
+            let ctx = resolve_store_context(&cr);
+            ctx_by_store.entry(ctx.store_key.clone()).or_insert(ctx);
+        }
+    }
+
+    let mut grouped: HashMap<String, Vec<&DeliveredShardRef>> = HashMap::new();
+    for dref in delivered_shards {
+        let skey = if dref.store_key.is_empty() {
+            primary_ctx.store_key.clone()
+        } else {
+            dref.store_key.clone()
+        };
+        grouped.entry(skey).or_default().push(dref);
+    }
+
+    let now = now_unix_secs();
+    for (skey, refs) in &grouped {
+        let Some(store_ctx) = ctx_by_store.get(skey) else {
+            return QueuedMemoryRevalidation::OmitUnavailable;
+        };
+
+        let mut primary_files: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut any_pref = include_preferences;
+        for dref in refs {
+            let row: Result<Option<(String, String)>, _> = ro_sdb
+                .conn()
+                .query_row(
+                    "SELECT kind, status FROM memory_shards WHERE id = ?1 AND store_key = ?2",
+                    params![&dref.id, skey],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional();
+            let Ok(opt_row) = row else {
+                return QueuedMemoryRevalidation::OmitUnavailable;
+            };
+            let Some((kind_s, status_s)) = opt_row else {
+                return QueuedMemoryRevalidation::OmitIneligible;
+            };
+            if status_s != "active" {
+                return QueuedMemoryRevalidation::OmitIneligible;
+            }
+            if kind_s == "OWNER_PREFERENCE" {
+                any_pref = true;
+            }
+            let Ok(mut astmt) = ro_sdb
+                .conn()
+                .prepare("SELECT file_path FROM memory_anchors WHERE shard_id = ?1")
+            else {
+                return QueuedMemoryRevalidation::OmitUnavailable;
+            };
+            let Ok(apaths) = astmt.query_map(params![&dref.id], |r| r.get::<_, String>(0)) else {
+                return QueuedMemoryRevalidation::OmitUnavailable;
+            };
+            for ap in apaths {
+                let Ok(fp) = ap else {
+                    return QueuedMemoryRevalidation::OmitUnavailable;
+                };
+                primary_files.entry(fp).or_default();
+            }
+        }
+
+        let query = RecallQuery {
+            repo_root: store_ctx.effective_code_root.clone(),
+            primary_files,
+            include_preferences: any_pref,
+            limit: usize::MAX,
+            ..Default::default()
+        };
+        let Ok(live_items) =
+            evaluate_recall_candidates_on_conn(ro_sdb.conn(), store_ctx, &query, resolver, now, true)
+        else {
+            return QueuedMemoryRevalidation::OmitUnavailable;
+        };
+        let live_by_id: HashMap<&str, &RecalledShard> =
+            live_items.iter().map(|s| (s.id.as_str(), s)).collect();
+        for dref in refs {
+            let Some(live) = live_by_id.get(dref.id.as_str()) else {
+                return QueuedMemoryRevalidation::OmitIneligible;
+            };
+            if live.state_sig != dref.state_sig {
+                return QueuedMemoryRevalidation::OmitIneligible;
+            }
+        }
+    }
+
+    if let (Some((scope_plat, scope_sid)), Some(ep)) = (
+        resolve_delivery_scope_identity(session_id, Some(platform.as_str()), repo_root),
+        live_epoch,
+    ) {
+        if ep >= 0 {
+            let mut all_seen = true;
+            for dref in delivered_shards {
+                let skey = if dref.store_key.is_empty() {
+                    &primary_ctx.store_key
+                } else {
+                    &dref.store_key
+                };
+                let scope_hash = DeliveryScope {
+                    platform: scope_plat,
+                    store_key: skey.to_string(),
+                    session_id: scope_sid.clone(),
+                }
+                .scope_hash();
+                let seen_row: Option<(i64, String, f64)> = cache_db
+                    .conn()
+                    .query_row(
+                        "SELECT compact_epoch, state_sig, delivered_at
+                         FROM memory_seen_deliveries
+                         WHERE delivery_scope_hash = ?1 AND shard_id = ?2",
+                        params![&scope_hash, &dref.id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .ok();
+                let is_same_seen = seen_row.is_some_and(|(rec_ep, rec_sig, rec_ts)| {
+                    let age = now - rec_ts;
+                    rec_ts.is_finite()
+                        && rec_ts >= 0.0
+                        && age >= -300.0
+                        && age < 18.0 * 3600.0
+                        && rec_ep == ep
+                        && rec_sig == dref.state_sig
+                });
+                if !is_same_seen {
+                    all_seen = false;
+                    break;
+                }
+            }
+            if all_seen {
+                return QueuedMemoryRevalidation::OmitAlreadyDelivered;
+            }
+        }
+    }
+
+    QueuedMemoryRevalidation::StillEligible
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1152,7 +1500,8 @@ pub fn mark_shards_delivered(
                    compact_epoch = excluded.compact_epoch,
                    state_sig = excluded.state_sig,
                    channel = excluded.channel,
-                   delivered_at = excluded.delivered_at",
+                   delivered_at = excluded.delivered_at
+                 WHERE excluded.compact_epoch >= memory_seen_deliveries.compact_epoch",
                 params![scope_hash, &s.id, epoch, &s.state_sig, channel, now],
             )
             .is_ok()
