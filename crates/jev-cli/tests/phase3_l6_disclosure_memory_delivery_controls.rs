@@ -1646,3 +1646,234 @@ fn memory_02a_cross_consumer_locate_recall_hook_and_docs_consistency() {
     assert!(contract_md.contains("weak_commit_file_association"));
     assert!(contract_md.contains("maintenance::prune_shards"));
 }
+
+#[test]
+fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_projections() {
+    let env = V44Env::new("m02a_v2_proj_repo");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let store_key = resolve_store_context(&fs::canonicalize(&env.repo).unwrap()).store_key;
+
+    let fresh_ts = now_unix_secs() - 60.0;
+    {
+        let sdb = env
+            .storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_m02a_v2_ev', ?1, 'HIDDEN_INVARIANT',
+                         'Legacy EVIDENCE_VERIFIED retry backoff projection check',
+                         'repository', 'EVIDENCE_VERIFIED', 'active', 'test:retry_backoff_suite',
+                         '{\"test_passed\":true}', 3, 1, ?2, ?2)",
+                params![&store_key, fresh_ts],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+                 VALUES ('anc_m02a_v2_ev', 'mem_m02a_v2_ev', 0, 'src/retry_policy.rs', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+    }
+
+    // B1: Explicit `jev memory recall` text mode (no --json)
+    let rec_txt = env.run(&[
+        "--offline",
+        "memory",
+        "recall",
+        "--repo",
+        &repo_s,
+        "--file",
+        "src/retry_policy.rs",
+    ]);
+    assert!(
+        rec_txt.status.success(),
+        "recall text failed: {}",
+        String::from_utf8_lossy(&rec_txt.stderr)
+    );
+    let rec_s = String::from_utf8_lossy(&rec_txt.stdout);
+    let rec_line = rec_s
+        .lines()
+        .find(|l| l.contains("[mem_m02a_v2_ev]"))
+        .unwrap_or_else(|| panic!("recall text missing mem_m02a_v2_ev: {rec_s}"));
+    assert!(rec_line.contains("`HIDDEN_INVARIANT`"), "line={rec_line}");
+    assert!(rec_line.contains("[trust=EVIDENCE_VERIFIED]"), "line={rec_line}");
+    assert!(
+        rec_line.contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"),
+        "line={rec_line}"
+    );
+    assert!(
+        rec_line.contains("Legacy EVIDENCE_VERIFIED retry backoff projection check"),
+        "line={rec_line}"
+    );
+
+    let state_bytes_before = fs::read(&env.storage.paths.state_db_file).unwrap();
+
+    // B2: `jev locate --detail brief --json`
+    let brief_json = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--detail",
+        "brief",
+        "--no-jev",
+        "--json",
+    ]);
+    assert!(
+        brief_json.status.success(),
+        "brief json failed: {}",
+        String::from_utf8_lossy(&brief_json.stderr)
+    );
+    let bv: Value = serde_json::from_slice(&brief_json.stdout).unwrap();
+    assert_eq!(bv["cache_persisted"], true);
+    assert_eq!(bv["memory"]["enabled"], true);
+    assert!(bv["memory"]["advisory_count"].as_u64().unwrap() >= 1);
+    let brief_id = bv["result_id"].as_str().unwrap().to_string();
+
+    let adv_json = bv["memory"]["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["shard_id"] == "mem_m02a_v2_ev")
+        .expect("brief JSON missing mem_m02a_v2_ev");
+    assert_eq!(adv_json["trust_raw"], "EVIDENCE_VERIFIED");
+    assert_eq!(adv_json["evidence_raw"], "test:retry_backoff_suite");
+    assert_eq!(
+        adv_json["validation"]["technical_evidence"],
+        "StoredVerificationClaimUnreplayed"
+    );
+    assert_eq!(adv_json["validation"]["binding_authority_granted"], false);
+    assert_eq!(adv_json["validation"]["may_override_graph"], false);
+    assert_eq!(adv_json["validation"]["decay"]["below_threshold"], false);
+
+    // B2: `jev locate --detail brief` text mode
+    let brief_txt = env.run(&[
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "retry_backoff",
+        "--detail",
+        "brief",
+        "--no-jev",
+    ]);
+    assert!(
+        brief_txt.status.success(),
+        "brief text failed: {}",
+        String::from_utf8_lossy(&brief_txt.stderr)
+    );
+    let bt_s = String::from_utf8_lossy(&brief_txt.stdout);
+    let adv_line = bt_s
+        .lines()
+        .find(|l| l.starts_with("  memory_advisory: ") && l.contains("\"mem_m02a_v2_ev\""))
+        .unwrap_or_else(|| panic!("brief text missing memory_advisory line: {bt_s}"));
+    let adv_txt_v: Value =
+        serde_json::from_str(adv_line.trim_start_matches("  memory_advisory: ")).unwrap();
+    assert_eq!(adv_txt_v["shard_id"], "mem_m02a_v2_ev");
+    assert_eq!(adv_txt_v["trust_raw"], "EVIDENCE_VERIFIED");
+    assert_eq!(
+        adv_txt_v["validation"]["technical_evidence"],
+        "StoredVerificationClaimUnreplayed"
+    );
+    assert_eq!(adv_txt_v["validation"]["binding_authority_granted"], false);
+    assert_eq!(adv_txt_v["validation"]["may_override_graph"], false);
+
+    // B3: `jev locate expand <brief_id> --section memory --json`
+    let exp_json = env.run(&[
+        "locate",
+        "expand",
+        &brief_id,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+        "--json",
+    ]);
+    assert!(
+        exp_json.status.success(),
+        "expand --json failed: {}",
+        String::from_utf8_lossy(&exp_json.stderr)
+    );
+    let ev: Value = serde_json::from_slice(&exp_json.stdout).unwrap();
+    assert_eq!(ev["ok"], true);
+    assert_eq!(ev["result_id"], brief_id);
+    assert_eq!(ev["section"], "memory");
+    assert_eq!(ev["status"], "OK");
+    assert_eq!(ev["is_current"], true);
+    let exp_adv = ev["data"]["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["shard_id"] == "mem_m02a_v2_ev")
+        .expect("expand --section memory --json missing mem_m02a_v2_ev");
+    assert_eq!(exp_adv["trust_raw"], "EVIDENCE_VERIFIED");
+    assert_eq!(exp_adv["evidence_raw"], "test:retry_backoff_suite");
+    assert_eq!(
+        exp_adv["validation"]["technical_evidence"],
+        "StoredVerificationClaimUnreplayed"
+    );
+    assert_eq!(exp_adv["validation"]["binding_authority_granted"], false);
+    assert_eq!(exp_adv["validation"]["may_override_graph"], false);
+
+    // B3: `jev locate expand <brief_id> --section memory` text mode
+    let exp_txt = env.run(&[
+        "locate",
+        "expand",
+        &brief_id,
+        "--repo",
+        &repo_s,
+        "--section",
+        "memory",
+    ]);
+    assert!(
+        exp_txt.status.success(),
+        "expand text failed: {}",
+        String::from_utf8_lossy(&exp_txt.stderr)
+    );
+    let et_s = String::from_utf8_lossy(&exp_txt.stdout);
+    let (hdr, json_body) = et_s.split_once('\n').expect("expand text header");
+    assert!(
+        hdr.contains(&format!("EXPAND_OK | id={brief_id} | section=memory | is_current=true")),
+        "hdr={hdr}"
+    );
+    let et_v: Value = serde_json::from_str(json_body).unwrap();
+    let et_adv = et_v["advisories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["shard_id"] == "mem_m02a_v2_ev")
+        .expect("expand text missing mem_m02a_v2_ev");
+    assert_eq!(et_adv["trust_raw"], "EVIDENCE_VERIFIED");
+    assert_eq!(
+        et_adv["validation"]["technical_evidence"],
+        "StoredVerificationClaimUnreplayed"
+    );
+    assert_eq!(et_adv["validation"]["binding_authority_granted"], false);
+    assert_eq!(et_adv["validation"]["may_override_graph"], false);
+
+    // State DB preserved byte-for-byte
+    assert_eq!(fs::read(&env.storage.paths.state_db_file).unwrap(), state_bytes_before);
+    let sdb = env
+        .storage
+        .open_state_db(LockWaitBudget::DEFAULT_RECALL)
+        .unwrap();
+    let (tr, er, em, ua): (String, String, String, f64) = sdb
+        .conn()
+        .query_row(
+            "SELECT trust, evidence_raw, evidence_meta_json, updated_at
+             FROM memory_shards WHERE id = 'mem_m02a_v2_ev'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(tr, "EVIDENCE_VERIFIED");
+    assert_eq!(er, "test:retry_backoff_suite");
+    assert_eq!(em, "{\"test_passed\":true}");
+    assert_eq!(ua, fresh_ts);
+}

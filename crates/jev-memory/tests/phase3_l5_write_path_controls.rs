@@ -1026,3 +1026,381 @@ fn memory_02a_legacy_evidence_verified_mutation_protection_conflict_and_prune_pr
     assert_eq!(status_of("mem_leg_own_unproven"), "archived");
     assert_eq!(status_of("mem_leg_ev_missing"), "archived");
 }
+
+struct RankGuardSeed<'a> {
+    case_label: &'a str,
+    sup_id: &'a str,
+    sup_trust: &'a str,
+    sup_ev_raw: &'a str,
+    sup_ev_meta: &'a str,
+    tgt_id: &'a str,
+    tgt_trust: &'a str,
+    tgt_ev_raw: &'a str,
+    tgt_ev_meta: &'a str,
+}
+
+type ShardRowSnapshot = (String, String, String, String, String, f64, Option<String>);
+type LinkRowSnapshot = (String, String, String);
+
+struct RankGuardRun {
+    recalled: Vec<jev_memory::RecalledShard>,
+    sup_shard: jev_memory::MemoryShard,
+    tgt_shard: jev_memory::MemoryShard,
+    pre_shards: Vec<ShardRowSnapshot>,
+    post_shards: Vec<ShardRowSnapshot>,
+    pre_links: Vec<LinkRowSnapshot>,
+    post_links: Vec<LinkRowSnapshot>,
+}
+
+fn snapshot_rank_guard_db(
+    conn: &rusqlite::Connection,
+) -> (Vec<ShardRowSnapshot>, Vec<LinkRowSnapshot>) {
+    let mut s_stmt = conn
+        .prepare(
+            "SELECT id, trust, status, evidence_raw, evidence_meta_json, updated_at, superseded_by
+             FROM memory_shards ORDER BY id ASC",
+        )
+        .unwrap();
+    let shards = s_stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+
+    let mut l_stmt = conn
+        .prepare(
+            "SELECT src_shard_id, dst_shard_id, link_type
+             FROM memory_links ORDER BY src_shard_id ASC, dst_shard_id ASC, link_type ASC",
+        )
+        .unwrap();
+    let links = l_stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    (shards, links)
+}
+
+fn run_recall_rank_guard_case(seed: RankGuardSeed<'_>) -> RankGuardRun {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    let c1 = init_git_repo(&repo);
+    std::fs::write(repo.join("other.rs"), "pub fn unrelated_helper() {}\n").unwrap();
+    let add_out = Command::new("git")
+        .args(["add", "other.rs"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(add_out.status.success());
+    let c2_out = Command::new("git")
+        .args(["commit", "-m", "second commit preserving lib.rs"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(c2_out.status.success());
+    let c2 = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    assert_ne!(c1, c2);
+
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let ts = jev_core::now_unix_secs() - 60.0;
+    let lib_bytes = std::fs::read(repo.join("lib.rs")).unwrap();
+    let lib_fp = jev_symbol::LegacyV1Resolver::new()
+        .compute_bytes_fingerprint(Path::new("lib.rs"), &lib_bytes, None)
+        .unwrap()
+        .0
+        .expect("file-level fp_v1_legacy");
+
+    {
+        let sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        // Target anchored at older commit c1 (strict ancestor of c2)
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                  evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES (?1, ?2, 'HIDDEN_INVARIANT',
+                         'Calibration invariant for lib.rs sequence alpha',
+                         'revision_bound', ?3, 'active', ?4, 'main', ?5, ?6, 1, 1, ?7, ?7)",
+                params![
+                    seed.tgt_id,
+                    &ctx.store_key,
+                    seed.tgt_trust,
+                    &c1,
+                    seed.tgt_ev_raw,
+                    seed.tgt_ev_meta,
+                    ts
+                ],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, fp_v1_legacy, last_state)
+                 VALUES (?1, ?2, 0, 'lib.rs', ?3, 'ANCHOR_UNCHANGED')",
+                params![format!("anc_{}", seed.tgt_id), seed.tgt_id, &lib_fp],
+            )
+            .unwrap();
+
+        // Suppressor anchored at newer commit c2 (descendant of c1)
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, source_commit, recorded_branch,
+                  evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES (?1, ?2, 'HIDDEN_INVARIANT',
+                         'Calibration invariant for lib.rs sequence beta',
+                         'revision_bound', ?3, 'active', ?4, 'main', ?5, ?6, 1, 1, ?7, ?7)",
+                params![
+                    seed.sup_id,
+                    &ctx.store_key,
+                    seed.sup_trust,
+                    &c2,
+                    seed.sup_ev_raw,
+                    seed.sup_ev_meta,
+                    ts
+                ],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, fp_v1_legacy, last_state)
+                 VALUES (?1, ?2, 0, 'lib.rs', ?3, 'ANCHOR_UNCHANGED')",
+                params![format!("anc_{}", seed.sup_id), seed.sup_id, &lib_fp],
+            )
+            .unwrap();
+
+        let conflict_rows: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_links WHERE link_type = 'conflicts_with'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(conflict_rows, 0, "{}: expected 0 conflicts_with rows", seed.case_label);
+    }
+
+    // Pre-link proof: BOTH shards are genuinely APPLICABLE, unconflicted recall candidates
+    let mut prim = HashMap::new();
+    prim.insert("lib.rs".to_string(), HashSet::new());
+    let query = RecallQuery {
+        repo_root: repo.clone(),
+        primary_files: prim,
+        include_preferences: true,
+        limit: 10,
+        ..Default::default()
+    };
+    let pre_recalled = recall_shards(&storage, &query).unwrap();
+    assert_eq!(
+        pre_recalled.len(),
+        2,
+        "{}: pre-link recall must return both candidates without truncation/stale drop",
+        seed.case_label
+    );
+    for id in [seed.sup_id, seed.tgt_id] {
+        let item = pre_recalled
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap_or_else(|| panic!("{}: pre-link recall missing {id}", seed.case_label));
+        assert_eq!(item.applicability, "APPLICABLE");
+        assert!(!item.conflict, "{}: pre-link candidate {id} unexpectedly in conflict", seed.case_label);
+        assert!(item.conflict_partners.is_empty());
+        assert!(!item.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+    }
+
+    // Insert ONLY supersedes_candidate (ZERO conflicts_with links)
+    let (pre_shards, pre_links, sup_shard, tgt_shard) = {
+        let sdb = storage
+            .open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_links (src_shard_id, dst_shard_id, link_type)
+                 VALUES (?1, ?2, 'supersedes_candidate')",
+                params![seed.sup_id, seed.tgt_id],
+            )
+            .unwrap();
+        let (sh_snap, ln_snap) = snapshot_rank_guard_db(sdb.conn());
+        let conflict_cnt = ln_snap
+            .iter()
+            .filter(|(_, _, lt)| lt == "conflicts_with")
+            .count();
+        assert_eq!(conflict_cnt, 0, "{}: must have zero persisted conflicts_with links", seed.case_label);
+        assert_eq!(
+            ln_snap,
+            vec![(
+                seed.sup_id.to_string(),
+                seed.tgt_id.to_string(),
+                "supersedes_candidate".to_string()
+            )]
+        );
+        let loaded = jev_memory::store::load_store_shards(sdb.conn(), &ctx.store_key).unwrap();
+        let sup = loaded.iter().find(|s| s.id == seed.sup_id).unwrap().clone();
+        let tgt = loaded.iter().find(|s| s.id == seed.tgt_id).unwrap().clone();
+        assert!(sup.conflicts_with.is_empty() && tgt.conflicts_with.is_empty());
+        assert_eq!(sup.supersedes_candidates, vec![seed.tgt_id.to_string()]);
+        (sh_snap, ln_snap, sup, tgt)
+    };
+
+    let recalled = recall_shards(&storage, &query).unwrap();
+
+    let (post_shards, post_links) = {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        snapshot_rank_guard_db(sdb.conn())
+    };
+    assert_eq!(post_shards, pre_shards, "{}: recall mutated raw shard rows", seed.case_label);
+    assert_eq!(post_links, pre_links, "{}: recall mutated memory_links rows", seed.case_label);
+
+    RankGuardRun {
+        recalled,
+        sup_shard,
+        tgt_shard,
+        pre_shards,
+        post_shards,
+        pre_links,
+        post_links,
+    }
+}
+
+#[test]
+fn memory_02a_v2_a1_tentative_suppressor_blocked_by_rank_guard_without_conflict() {
+    let run = run_recall_rank_guard_case(RankGuardSeed {
+        case_label: "A1_tentative_vs_legacy_ev",
+        sup_id: "mem_a1_tent_sup",
+        sup_trust: "TENTATIVE",
+        sup_ev_raw: "user_explicit",
+        sup_ev_meta: "{}",
+        tgt_id: "mem_a1_ev_tgt",
+        tgt_trust: "EVIDENCE_VERIFIED",
+        tgt_ev_raw: "test:suite_green",
+        tgt_ev_meta: "{\"test_passed\":true}",
+    });
+
+    assert_eq!(effective_consumer_trust(&run.sup_shard), TrustTier::Tentative);
+    assert!(!has_legacy_protected_authority(&run.sup_shard));
+    assert!(!has_verified_l5_authority(&run.tgt_shard));
+    assert!(has_legacy_protected_authority(&run.tgt_shard));
+    assert_eq!(effective_consumer_trust(&run.tgt_shard), TrustTier::Tentative);
+    assert_eq!(run.pre_shards, run.post_shards);
+    assert_eq!(run.pre_links, run.post_links);
+
+    assert_eq!(run.recalled.len(), 2, "rank guard must keep both candidates without suppressing target");
+    let rec_sup = run.recalled.iter().find(|r| r.id == "mem_a1_tent_sup").unwrap();
+    let rec_tgt = run.recalled.iter().find(|r| r.id == "mem_a1_ev_tgt").unwrap();
+
+    assert!(rec_sup.conflict && rec_tgt.conflict);
+    assert_eq!(rec_sup.conflict_partners, vec!["mem_a1_ev_tgt".to_string()]);
+    assert_eq!(rec_tgt.conflict_partners, vec!["mem_a1_tent_sup".to_string()]);
+    assert!(rec_sup.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+    assert!(rec_tgt.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+    assert_eq!(rec_tgt.trust, TrustTier::EvidenceVerified);
+    assert_eq!(rec_tgt.effective_trust, TrustTier::Tentative);
+    assert!(!rec_tgt.verified_l5_authority);
+    assert!(rec_tgt
+        .verification_tag
+        .contains("[stored_claim_unreplayed; effective_trust=TENTATIVE]"));
+}
+
+#[test]
+fn memory_02a_v2_a2_unreplayed_ev_suppressor_blocked_by_rank_guard_without_conflict() {
+    let run = run_recall_rank_guard_case(RankGuardSeed {
+        case_label: "A2_unreplayed_ev_vs_legacy_ev",
+        sup_id: "mem_a2_ev_sup",
+        sup_trust: "EVIDENCE_VERIFIED",
+        sup_ev_raw: "test:new_unreplayed_claim",
+        sup_ev_meta: "{\"test_passed\":true}",
+        tgt_id: "mem_a2_ev_tgt",
+        tgt_trust: "EVIDENCE_VERIFIED",
+        tgt_ev_raw: "test:legacy_protected_claim",
+        tgt_ev_meta: "{\"test_passed\":true}",
+    });
+
+    assert!(!has_verified_l5_authority(&run.sup_shard));
+    assert_eq!(effective_consumer_trust(&run.sup_shard), TrustTier::Tentative);
+    assert!(!has_verified_l5_authority(&run.tgt_shard));
+    assert!(has_legacy_protected_authority(&run.tgt_shard));
+    assert_eq!(effective_consumer_trust(&run.tgt_shard), TrustTier::Tentative);
+    assert_eq!(run.pre_shards, run.post_shards);
+    assert_eq!(run.pre_links, run.post_links);
+
+    assert_eq!(
+        run.recalled.len(),
+        2,
+        "unreplayed EVIDENCE_VERIFIED suppressor (effective rank 1) must NOT suppress protected EVIDENCE_VERIFIED target (protection rank 3)"
+    );
+    let rec_sup = run.recalled.iter().find(|r| r.id == "mem_a2_ev_sup").unwrap();
+    let rec_tgt = run.recalled.iter().find(|r| r.id == "mem_a2_ev_tgt").unwrap();
+
+    for r in [rec_sup, rec_tgt] {
+        assert!(r.conflict);
+        assert!(r.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+        assert_eq!(r.trust, TrustTier::EvidenceVerified);
+        assert_eq!(r.effective_trust, TrustTier::Tentative);
+        assert!(!r.verified_l5_authority);
+    }
+    assert_eq!(rec_sup.conflict_partners, vec!["mem_a2_ev_tgt".to_string()]);
+    assert_eq!(rec_tgt.conflict_partners, vec!["mem_a2_ev_sup".to_string()]);
+}
+
+#[test]
+fn memory_02a_v2_a3_unreplayed_ev_suppressor_permits_eligible_tentative_target() {
+    let run = run_recall_rank_guard_case(RankGuardSeed {
+        case_label: "A3_unreplayed_ev_vs_tentative",
+        sup_id: "mem_a3_ev_sup",
+        sup_trust: "EVIDENCE_VERIFIED",
+        sup_ev_raw: "test:unreplayed_sup",
+        sup_ev_meta: "{\"test_passed\":true}",
+        tgt_id: "mem_a3_tent_tgt",
+        tgt_trust: "TENTATIVE",
+        tgt_ev_raw: "user_explicit",
+        tgt_ev_meta: "{}",
+    });
+
+    assert!(!has_verified_l5_authority(&run.sup_shard));
+    assert_eq!(effective_consumer_trust(&run.sup_shard), TrustTier::Tentative);
+    assert!(!has_legacy_protected_authority(&run.tgt_shard));
+    assert_eq!(effective_consumer_trust(&run.tgt_shard), TrustTier::Tentative);
+    assert_eq!(run.pre_shards, run.post_shards);
+    assert_eq!(run.pre_links, run.post_links);
+
+    assert_eq!(
+        run.recalled.len(),
+        1,
+        "positive control: unreplayed EVIDENCE_VERIFIED suppressor (rank 1) must suppress eligible unprotected TENTATIVE target (rank 1)"
+    );
+    let rec_sup = &run.recalled[0];
+    assert_eq!(rec_sup.id, "mem_a3_ev_sup");
+    assert!(!rec_sup.conflict);
+    assert!(rec_sup.conflict_partners.is_empty());
+    assert!(!rec_sup.verification_tag.contains("[UNRESOLVED_CONFLICT]"));
+    assert_eq!(rec_sup.trust, TrustTier::EvidenceVerified);
+    assert_eq!(rec_sup.effective_trust, TrustTier::Tentative);
+    assert!(!rec_sup.verified_l5_authority);
+
+    // Persisted DB target row stays active and unsuperseded in storage
+    let tgt_row = run.post_shards.iter().find(|r| r.0 == "mem_a3_tent_tgt").unwrap();
+    assert_eq!(tgt_row.2, "active");
+    assert_eq!(tgt_row.6, None);
+}
+
