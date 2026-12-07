@@ -4,9 +4,11 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 static SKIP_SCAN_DIRS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     [
@@ -38,7 +40,7 @@ static SKIP_SCAN_DIRS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
 });
 
 static COMMIT_SHA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{7,40}$").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{7,64}$").expect("valid regex"));
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubRepoSnapshot {
@@ -600,22 +602,133 @@ pub fn verify_commit_reference(
     }
 }
 
-pub fn check_git_ancestry(repo_root: &Path, commit_sha: &str, target_ref: &str) -> AncestryStatus {
-    if !COMMIT_SHA_RE.is_match(commit_sha) {
+fn run_git_bounded_stdout(
+    repo_root: &Path,
+    args: &[&str],
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> Option<(Option<i32>, Vec<u8>)> {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(repo_root).args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let cap = max_stdout_bytes.max(1);
+    match timeout_ms {
+        None => {
+            let status = child.wait().ok()?;
+            let mut buf = Vec::new();
+            if let Some(out) = child.stdout.take() {
+                let _ = out.take(cap as u64).read_to_end(&mut buf);
+            }
+            Some((status.code(), buf))
+        }
+        Some(ms) => {
+            let start = Instant::now();
+            let deadline = Duration::from_millis(ms);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        let mut buf = Vec::new();
+                        if let Some(out) = child.stdout.take() {
+                            let _ = out.take(cap as u64).read_to_end(&mut buf);
+                        }
+                        return Some((status.code(), buf));
+                    }
+                    Ok(None) => {
+                        if start.elapsed() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return None;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_shallow_git_repo_bounded(
+    repo_root: &Path,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> Option<bool> {
+    let (code, stdout) = run_git_bounded_stdout(
+        repo_root,
+        &["rev-parse", "--is-shallow-repository"],
+        timeout_ms,
+        max_stdout_bytes,
+    )?;
+    if code != Some(0) {
+        return None;
+    }
+    match String::from_utf8_lossy(&stdout).trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn eval_git_ancestry_impl(
+    repo_root: &Path,
+    commit_sha: &str,
+    target_ref: &str,
+    timeout_ms: Option<u64>,
+    max_stdout_bytes: usize,
+) -> AncestryStatus {
+    let trimmed = commit_sha.trim();
+    if !COMMIT_SHA_RE.is_match(trimmed) {
         return AncestryStatus::Unknown;
     }
-    let root_s = repo_root.to_string_lossy().into_owned();
-    match Command::new("git")
-        .args(["-C", &root_s, "merge-base", "--is-ancestor", commit_sha, target_ref])
-        .output()
-    {
-        Ok(out) => match out.status.code() {
-            Some(0) => AncestryStatus::Ancestor,
-            Some(1) => AncestryStatus::NonAncestor,
-            _ => AncestryStatus::Unknown,
-        },
-        Err(_) => AncestryStatus::Unknown,
+    let start = Instant::now();
+    let Some((code, _)) = run_git_bounded_stdout(
+        repo_root,
+        &["merge-base", "--is-ancestor", trimmed, target_ref],
+        timeout_ms,
+        max_stdout_bytes,
+    ) else {
+        return AncestryStatus::Unknown;
+    };
+    match code {
+        Some(0) => AncestryStatus::Ancestor,
+        Some(1) => {
+            let shallow_timeout = timeout_ms.map(|ms| {
+                let elapsed = start.elapsed().as_millis() as u64;
+                ms.saturating_sub(elapsed).max(10)
+            });
+            match is_shallow_git_repo_bounded(repo_root, shallow_timeout, max_stdout_bytes.max(64))
+            {
+                Some(false) => AncestryStatus::NonAncestor,
+                _ => AncestryStatus::Unknown,
+            }
+        }
+        _ => AncestryStatus::Unknown,
     }
+}
+
+pub fn check_git_ancestry(repo_root: &Path, commit_sha: &str, target_ref: &str) -> AncestryStatus {
+    eval_git_ancestry_impl(repo_root, commit_sha, target_ref, None, 64)
+}
+
+pub fn check_git_ancestry_bounded(
+    repo_root: &Path,
+    commit_sha: &str,
+    target_ref: &str,
+    timeout_ms: u64,
+    max_stdout_bytes: usize,
+) -> AncestryStatus {
+    eval_git_ancestry_impl(
+        repo_root,
+        commit_sha,
+        target_ref,
+        Some(timeout_ms),
+        max_stdout_bytes,
+    )
 }
 
 /// Canonical per-worktree identifier (`wt_<blake3_128_hex>`), distinct from `$GIT_COMMON_DIR`-shared `store_key`.
@@ -968,5 +1081,179 @@ mod tests {
         // 4. Corrupt .git/HEAD -> fail closed Err
         fs::write(sha1_repo.path().join(".git").join("HEAD"), "not-a-valid-head\n").unwrap();
         assert!(read_git_head_oid_bytes(sha1_repo.path()).is_err());
+    }
+
+    #[test]
+    fn memory_03a_git_ancestry_three_state_sha256_and_shallow_safeguard() {
+        // 1. Non-git dir & unborn HEAD -> Unknown
+        let non_git = TempDir::new().unwrap();
+        assert_eq!(
+            check_git_ancestry(non_git.path(), "01234567", "HEAD"),
+            AncestryStatus::Unknown
+        );
+        let unborn = TempDir::new().unwrap();
+        run_git(unborn.path(), &["init", "-b", "main"]);
+        assert_eq!(
+            check_git_ancestry(unborn.path(), "01234567", "HEAD"),
+            AncestryStatus::Unknown
+        );
+
+        // 2. Real SHA-1 repo with diverged branches
+        let sha1 = TempDir::new().unwrap();
+        run_git(sha1.path(), &["init", "-b", "main"]);
+        run_git(sha1.path(), &["config", "user.email", "t@e.com"]);
+        run_git(sha1.path(), &["config", "user.name", "T"]);
+        fs::write(sha1.path().join("f.txt"), "c1\n").unwrap();
+        run_git(sha1.path(), &["add", "f.txt"]);
+        run_git(sha1.path(), &["commit", "-m", "c1"]);
+        let c1 = String::from_utf8_lossy(&run_git(sha1.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        fs::write(sha1.path().join("f.txt"), "c2\n").unwrap();
+        run_git(sha1.path(), &["add", "f.txt"]);
+        run_git(sha1.path(), &["commit", "-m", "c2"]);
+        let c2 = String::from_utf8_lossy(&run_git(sha1.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        run_git(sha1.path(), &["checkout", "-b", "feat_b", &c1]);
+        fs::write(sha1.path().join("f.txt"), "b1\n").unwrap();
+        run_git(sha1.path(), &["add", "f.txt"]);
+        run_git(sha1.path(), &["commit", "-m", "b1"]);
+        let feat_b_head = String::from_utf8_lossy(&run_git(sha1.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        run_git(sha1.path(), &["checkout", "-b", "feat_a", &c2]);
+        assert_eq!(check_git_ancestry(sha1.path(), &c1, "HEAD"), AncestryStatus::Ancestor);
+        assert_eq!(
+            check_git_ancestry_bounded(sha1.path(), &format!("  {c2}  "), "HEAD", 500, 4096),
+            AncestryStatus::Ancestor
+        );
+        assert_eq!(
+            check_git_ancestry(sha1.path(), &feat_b_head, "HEAD"),
+            AncestryStatus::NonAncestor
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(sha1.path(), &feat_b_head, "HEAD", 500, 4096),
+            AncestryStatus::NonAncestor
+        );
+        // Non-existent OID must return Unknown (never NonAncestor)
+        let missing_oid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        assert_eq!(
+            check_git_ancestry(sha1.path(), missing_oid, "HEAD"),
+            AncestryStatus::Unknown
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(sha1.path(), missing_oid, "HEAD", 500, 4096),
+            AncestryStatus::Unknown
+        );
+        // Invalid syntax -> Unknown
+        assert_eq!(
+            check_git_ancestry(sha1.path(), "not-hex!", "HEAD"),
+            AncestryStatus::Unknown
+        );
+
+        // 3. Real SHA-256 repo (64-hex OIDs)
+        let sha256 = TempDir::new().unwrap();
+        run_git(sha256.path(), &["init", "-b", "main", "--object-format=sha256"]);
+        run_git(sha256.path(), &["config", "user.email", "t@e.com"]);
+        run_git(sha256.path(), &["config", "user.name", "T"]);
+        fs::write(sha256.path().join("s.txt"), "s1\n").unwrap();
+        run_git(sha256.path(), &["add", "s.txt"]);
+        run_git(sha256.path(), &["commit", "-m", "s1"]);
+        let s1 = String::from_utf8_lossy(&run_git(sha256.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        assert_eq!(s1.len(), 64);
+
+        run_git(sha256.path(), &["checkout", "-b", "alt"]);
+        fs::write(sha256.path().join("s.txt"), "s_alt\n").unwrap();
+        run_git(sha256.path(), &["add", "s.txt"]);
+        run_git(sha256.path(), &["commit", "-m", "s_alt"]);
+        let s_alt = String::from_utf8_lossy(&run_git(sha256.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        run_git(sha256.path(), &["checkout", "main"]);
+        fs::write(sha256.path().join("s.txt"), "s_main\n").unwrap();
+        run_git(sha256.path(), &["add", "s.txt"]);
+        run_git(sha256.path(), &["commit", "-m", "s_main"]);
+        assert_eq!(check_git_ancestry(sha256.path(), &s1, "HEAD"), AncestryStatus::Ancestor);
+        assert_eq!(
+            check_git_ancestry_bounded(sha256.path(), &s_alt, "HEAD", 500, 4096),
+            AncestryStatus::NonAncestor
+        );
+
+        // 4. Local shallow clone (strictly file://, zero network): shallow boundary must yield Unknown
+        let upstream = TempDir::new().unwrap();
+        run_git(upstream.path(), &["init", "-b", "main"]);
+        run_git(upstream.path(), &["config", "user.email", "t@e.com"]);
+        run_git(upstream.path(), &["config", "user.name", "T"]);
+        fs::write(upstream.path().join("h.txt"), "1\n").unwrap();
+        run_git(upstream.path(), &["add", "h.txt"]);
+        run_git(upstream.path(), &["commit", "-m", "one"]);
+        let old_commit = String::from_utf8_lossy(&run_git(upstream.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+        run_git(upstream.path(), &["checkout", "-b", "alt_shallow"]);
+        fs::write(upstream.path().join("h.txt"), "alt\n").unwrap();
+        run_git(upstream.path(), &["add", "h.txt"]);
+        run_git(upstream.path(), &["commit", "-m", "alt_shallow"]);
+        let alt_shallow_commit =
+            String::from_utf8_lossy(&run_git(upstream.path(), &["rev-parse", "HEAD"]).stdout)
+                .trim()
+                .to_string();
+        run_git(upstream.path(), &["checkout", "main"]);
+        fs::write(upstream.path().join("h.txt"), "2\n").unwrap();
+        run_git(upstream.path(), &["add", "h.txt"]);
+        run_git(upstream.path(), &["commit", "-m", "two"]);
+        let tip_commit = String::from_utf8_lossy(&run_git(upstream.path(), &["rev-parse", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+        let clone_parent = TempDir::new().unwrap();
+        let shallow_dir = clone_parent.path().join("shallow");
+        let up_canon = fs::canonicalize(upstream.path()).unwrap();
+        let file_url = format!("file://{}", up_canon.display());
+        run_git(
+            clone_parent.path(),
+            &["clone", "--depth=1", &file_url, &shallow_dir.to_string_lossy()],
+        );
+        // Tip is known Ancestor even in depth=1 clone
+        assert_eq!(
+            check_git_ancestry(&shallow_dir, &tip_commit, "HEAD"),
+            AncestryStatus::Ancestor
+        );
+        // Fetch `alt_shallow` shallowly so the commit EXISTS locally in the shallow repo
+        // (`git merge-base --is-ancestor` exits 1 rather than missing-object 128), proving
+        // `is_shallow_git_repo_bounded` converts exit 1 into `Unknown` instead of false `NonAncestor`.
+        run_git(
+            &shallow_dir,
+            &["fetch", "--depth=1", &file_url, "alt_shallow"],
+        );
+        let shallow_fetched_alt =
+            String::from_utf8_lossy(&run_git(&shallow_dir, &["rev-parse", "FETCH_HEAD"]).stdout)
+                .trim()
+                .to_string();
+        assert_eq!(shallow_fetched_alt, alt_shallow_commit);
+        assert_eq!(
+            check_git_ancestry(&shallow_dir, &shallow_fetched_alt, "HEAD"),
+            AncestryStatus::Unknown
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&shallow_dir, &shallow_fetched_alt, "HEAD", 500, 4096),
+            AncestryStatus::Unknown
+        );
+        // Shallow-grafted parent or unreached commit MUST return Unknown (never false NonAncestor!)
+        assert_eq!(
+            check_git_ancestry(&shallow_dir, &old_commit, "HEAD"),
+            AncestryStatus::Unknown
+        );
+        assert_eq!(
+            check_git_ancestry_bounded(&shallow_dir, &feat_b_head, "HEAD", 500, 4096),
+            AncestryStatus::Unknown
+        );
     }
 }

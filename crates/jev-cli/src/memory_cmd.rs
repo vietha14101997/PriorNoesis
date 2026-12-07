@@ -4,13 +4,14 @@ use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
 use jev_memory::maintenance::{
     doctor_relocations_with_resolver, export_shards, forget_shard,
-    import_shards_detailed_with_resolver, list_shards_with_resolver, parse_import_jsonl,
-    prune_shards_with_resolver, purge_shards, status_summary_with_resolver, upgrade_legacy_anchors,
+    import_shards_detailed_with_resolver, list_shards_with_applicability_with_resolver,
+    parse_import_jsonl, prune_shards_with_resolver, purge_shards, status_summary_with_resolver,
+    upgrade_legacy_anchors,
 };
 use jev_memory::recall::{format_anchor_display, recall_shards_with_resolver, RecallQuery};
 use jev_memory::store::{upsert_memory_shard_with_resolver, UpsertRequest};
 use jev_memory::write_gate::normalize_anchor_file;
-use jev_memory::{distill_capsule_with_resolver, ShardKind, ShardScope};
+use jev_memory::{distill_capsule_with_resolver, ShardApplicability, ShardKind, ShardScope};
 use jev_storage::StorageManager;
 use jev_symbol::clean_symbol_name;
 use serde_json::json;
@@ -505,23 +506,36 @@ pub fn handle_memory(
         MemoryCommands::List { repo, all, json: as_json } => {
             let storage = StorageManager::new(Some(&repo));
             let resolver = UnifiedSymbolResolver::new();
-            match list_shards_with_resolver(&storage, &repo, all, &resolver) {
+            match list_shards_with_applicability_with_resolver(&storage, &repo, all, &resolver) {
                 Ok(items) => {
                     if as_json {
                         let out: Vec<_> = items
                             .into_iter()
-                            .map(|(s, st, tag)| json!({"shard": s, "verification_state": st, "verification_tag": tag}))
+                            .map(|(s, st, tag, app)| {
+                                json!({
+                                    "shard": s,
+                                    "verification_state": st,
+                                    "verification_tag": tag,
+                                    "applicability": app.as_str(),
+                                })
+                            })
                             .collect();
                         println!("{}", serde_json::to_string_pretty(&json!({"ok": true, "shards": out})).unwrap_or_default());
                     } else {
                         println!("# Memory Sidecar ({} shards)", items.len());
-                        for (s, _, tag) in items {
+                        for (s, _, tag, app) in items {
+                            let app_tag = if app != ShardApplicability::Applicable {
+                                format!(" [applicability={}]", app.as_str())
+                            } else {
+                                String::new()
+                            };
                             println!(
-                                "- `{}` [{}] `{}` {} ({}): {}",
+                                "- `{}` [{}] `{}` {}{} ({}): {}",
                                 s.id,
                                 s.status.as_str(),
                                 s.kind.as_str(),
                                 tag,
+                                app_tag,
                                 format_anchor_display(&s),
                                 s.statement
                             );

@@ -1,13 +1,14 @@
+use jev_core::git::{check_git_ancestry_bounded, AncestryStatus};
 use jev_graph::{
     compute_source_content_blake3, CapabilitySupport, GraphIndexView, NodeAstFp,
     UnifiedSymbolResolver,
 };
 use jev_memory::{
-    classify_l4_authority, compute_l4_conservative_decay,
+    classify_l4_authority, compute_l4_conservative_decay, evaluate_shard_applicability,
     load_recall_candidate_shards_bounded_readonly, BoundedMemoryLoadDiagnostics,
     BoundedReadOnlyLoadError, BoundedReadOnlyMemoryBudgets, ConflictPartnerSummary,
     HumanAuthorityStrength, L4ConservativeDecayResult, LoadedMemoryLink, LoadedShardRaw,
-    TechnicalEvidenceStrength,
+    ShardApplicability, ShardScope, TechnicalEvidenceStrength,
 };
 use jev_storage::{
     open_contained_regular_file_nofollow, LockWaitBudget, ReadOnlyStateOpen,
@@ -18,8 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 pub const MIN_MEMORY_CANDIDATE_FILES: usize = 1;
@@ -187,10 +187,12 @@ impl Default for MemoryPolicy {
 }
 
 impl MemoryPolicy {
-    /// Phase 3-L5 production memory policy enabling strict read-only coordinated WAL reading.
+    /// Phase 3-L5 production memory policy enabling strict read-only coordinated WAL reading
+    /// and bounded Git ancestry checks for revision-bound applicability.
     pub fn l5_production_wal() -> Self {
         Self {
             allow_coordinated_wal_reader: true,
+            enable_git_ancestry_check: true,
             ..Self::default()
         }
     }
@@ -451,6 +453,16 @@ pub enum MemoryInfluenceState {
     UnavailableUnverified,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum LocateGitAncestryState {
+    #[default]
+    NotRequired,
+    Ancestor,
+    NonAncestor,
+    Unknown,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum MemoryReasonCode {
     CallerAssertedOwnerDowngraded,
@@ -472,6 +484,9 @@ pub enum MemoryReasonCode {
     ConflictGroupPreserved,
     WalModeDeferredToL5ReadOnlyUnavailable,
     GitAncestryCheckSkippedOrUnavailable,
+    RevisionNotAncestor,
+    RevisionNotApplicable,
+    AmbiguousAnchorTarget,
 }
 
 impl MemoryReasonCode {
@@ -498,6 +513,9 @@ impl MemoryReasonCode {
                 "WalModeDeferredToL5ReadOnlyUnavailable"
             }
             Self::GitAncestryCheckSkippedOrUnavailable => "GitAncestryCheckSkippedOrUnavailable",
+            Self::RevisionNotAncestor => "RevisionNotAncestor",
+            Self::RevisionNotApplicable => "RevisionNotApplicable",
+            Self::AmbiguousAnchorTarget => "AmbiguousAnchorTarget",
         }
     }
 }
@@ -509,6 +527,10 @@ pub struct MemoryValidationVector {
     pub resolver_authority: ResolverAuthority,
     pub anchor_verification_quality: AnchorVerificationQuality,
     pub anchor_state: AnchorState,
+    #[serde(default)]
+    pub applicability: ShardApplicability,
+    #[serde(default)]
+    pub git_ancestry: LocateGitAncestryState,
     pub technical_evidence: TechnicalEvidenceStrength,
     pub human_authority: HumanAuthorityStrength,
     pub binding_authority_granted: bool,
@@ -540,8 +562,14 @@ pub struct ValidatedMemoryAdvisory {
     pub store_key: String,
     pub shard_id: String,
     pub kind_raw: String,
+    #[serde(default)]
+    pub scope_raw: String,
     pub trust_raw: String,
     pub status_raw: String,
+    #[serde(default)]
+    pub source_commit: Option<String>,
+    #[serde(default)]
+    pub recorded_branch: Option<String>,
     pub statement: String,
     pub evidence_raw: String,
     pub evidence_meta_json: String,
@@ -569,6 +597,9 @@ pub fn validated_memory_advisory_logical_bytes(a: &ValidatedMemoryAdvisory) -> u
         .saturating_add(a.store_key.len())
         .saturating_add(a.shard_id.len())
         .saturating_add(a.kind_raw.len())
+        .saturating_add(a.scope_raw.len())
+        .saturating_add(a.source_commit.as_deref().map_or(0, str::len))
+        .saturating_add(a.recorded_branch.as_deref().map_or(0, str::len))
         .saturating_add(a.statement.len())
         .saturating_add(a.evidence_raw.len())
         .saturating_add(a.evidence_meta_json.len())
@@ -879,58 +910,6 @@ fn load_coherent_source_for_anchor(
     result
 }
 
-fn bounded_git_ancestry_commit_exists(
-    repo_root: &Path,
-    commit_oid: &str,
-    timeout_ms: u64,
-    max_stdout_bytes: usize,
-) -> Option<bool> {
-    let trimmed = commit_oid.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 64
-        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Some(false);
-    }
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo_root)
-        .arg("merge-base")
-        .arg("--is-ancestor")
-        .arg(trimmed)
-        .arg("HEAD")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let start = Instant::now();
-    let deadline = Duration::from_millis(timeout_ms);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if let Some(out) = child.stdout.take() {
-                    let mut buf = Vec::new();
-                    let _ = out.take(max_stdout_bytes as u64).read_to_end(&mut buf);
-                }
-                return Some(status.success());
-            }
-            Ok(None) => {
-                if start.elapsed() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 fn check_structured_symbol_present_in_view(
     view: &dyn GraphIndexView,
     rel_path: &str,
@@ -938,6 +917,11 @@ fn check_structured_symbol_present_in_view(
     canonical_key: Option<&str>,
 ) -> Option<bool> {
     view.file_id(rel_path)?;
+    if let Some(cap) = view.file_capability(rel_path) {
+        if cap.parse_status != "ok" {
+            return None;
+        }
+    }
     if let Some(ck) = canonical_key.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(parsed) = SymbolKey::from_canonical_string(ck) {
             if parsed.rel_path != rel_path {
@@ -951,10 +935,17 @@ fn check_structured_symbol_present_in_view(
         if syms.capability_support == CapabilitySupport::Unsupported {
             return None;
         }
-        let found = syms
-            .symbols
-            .iter()
-            .any(|n| n.name == sym || n.canonical_key == sym);
+        let found = syms.symbols.iter().any(|n| {
+            if n.name == sym || n.canonical_key == sym {
+                return true;
+            }
+            if let Some((container, name)) = sym.rsplit_once('.') {
+                if let Some(sk) = SymbolKey::from_canonical_string(&n.canonical_key) {
+                    return sk.name == name && sk.container.as_deref() == Some(container);
+                }
+            }
+            false
+        });
         if found {
             return Some(true);
         }
@@ -1098,6 +1089,7 @@ pub(crate) fn evaluate_memory_context(
     });
 
     let mut source_cache: BTreeMap<String, CachedSourceResult> = BTreeMap::new();
+    let mut ancestry_cache: BTreeMap<String, AncestryStatus> = BTreeMap::new();
     let mut files_read: usize = 0;
     let mut clean_bytes_read: usize = 0;
     let mut dirty_bytes_charged: usize = 0;
@@ -1120,6 +1112,7 @@ pub(crate) fn evaluate_memory_context(
             &native_resolver,
             now_secs,
             &mut source_cache,
+            &mut ancestry_cache,
             &mut files_read,
             &mut clean_bytes_read,
             &mut dirty_bytes_charged,
@@ -1195,6 +1188,7 @@ fn validate_single_shard(
     native_resolver: &UnifiedSymbolResolver,
     now_secs: f64,
     source_cache: &mut BTreeMap<String, CachedSourceResult>,
+    ancestry_cache: &mut BTreeMap<String, AncestryStatus>,
     files_read: &mut usize,
     clean_bytes_read: &mut usize,
     dirty_bytes_charged: &mut usize,
@@ -1252,34 +1246,99 @@ fn validate_single_shard(
         reason_set.insert(MemoryReasonCode::ExternalResolverDowngraded);
     }
 
-    if policy.enable_git_ancestry_check
-        && raw.shard.evidence_raw.starts_with("commit:")
-        && *git_checks_run < policy.max_git_ancestry_checks
-    {
-        if let Some(root) = ctx.worktree_root {
-            *git_checks_run = git_checks_run.saturating_add(1);
-            let oid = raw.shard.evidence_raw.trim_start_matches("commit:").trim();
-            if bounded_git_ancestry_commit_exists(
-                root,
-                oid,
-                policy.git_subprocess_timeout_ms,
-                policy.max_git_stdout_bytes,
-            )
-            .is_none()
-            {
-                reason_set.insert(MemoryReasonCode::GitAncestryCheckSkippedOrUnavailable);
-            }
+    let (parsed_scope_opt, scope_malformed) = match ShardScope::parse_strict(&raw.scope_raw) {
+        Ok(sc) => (Some(sc), false),
+        Err(_) => {
+            caveat_set.insert("MalformedOrUnverifiedMetadata".to_string());
+            reason_set.insert(MemoryReasonCode::MalformedOrUnverifiedMetadata);
+            (None, true)
         }
-    }
+    };
+
+    let (git_ancestry, ancestry_status_opt) = match parsed_scope_opt {
+        Some(ShardScope::RevisionBound) => {
+            let oid_opt = raw
+                .shard
+                .source_commit
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status = match oid_opt {
+                None => {
+                    caveat_set.insert(
+                        "RevisionBound shard missing source_commit; git ancestry unknown".to_string(),
+                    );
+                    AncestryStatus::Unknown
+                }
+                Some(oid) => {
+                    if let Some(&cached) = ancestry_cache.get(oid) {
+                        cached
+                    } else if !policy.enable_git_ancestry_check {
+                        caveat_set.insert(
+                            "Git ancestry check disabled by MemoryPolicy; applicability uncertain"
+                                .to_string(),
+                        );
+                        AncestryStatus::Unknown
+                    } else if let Some(root) = ctx.worktree_root {
+                        if *git_checks_run >= policy.max_git_ancestry_checks {
+                            caveat_set.insert(
+                                "Git ancestry check budget exhausted; applicability uncertain"
+                                    .to_string(),
+                            );
+                            AncestryStatus::Unknown
+                        } else {
+                            *git_checks_run = git_checks_run.saturating_add(1);
+                            let st = check_git_ancestry_bounded(
+                                root,
+                                oid,
+                                "HEAD",
+                                policy.git_subprocess_timeout_ms,
+                                policy.max_git_stdout_bytes,
+                            );
+                            ancestry_cache.insert(oid.to_string(), st);
+                            st
+                        }
+                    } else {
+                        caveat_set.insert(
+                            "No worktree_root available for git ancestry check; applicability uncertain"
+                                .to_string(),
+                        );
+                        AncestryStatus::Unknown
+                    }
+                }
+            };
+            let loc_state = match status {
+                AncestryStatus::Ancestor => LocateGitAncestryState::Ancestor,
+                AncestryStatus::NonAncestor => {
+                    reason_set.insert(MemoryReasonCode::RevisionNotAncestor);
+                    caveat_set.insert(
+                        "RevisionBound source_commit is not an ancestor of current HEAD"
+                            .to_string(),
+                    );
+                    LocateGitAncestryState::NonAncestor
+                }
+                AncestryStatus::Unknown => {
+                    reason_set.insert(MemoryReasonCode::GitAncestryCheckSkippedOrUnavailable);
+                    LocateGitAncestryState::Unknown
+                }
+            };
+            (loc_state, Some(status))
+        }
+        Some(ShardScope::Repository) => (LocateGitAncestryState::NotRequired, None),
+        None => (LocateGitAncestryState::Unknown, None),
+    };
 
     let mut validated_anchors = Vec::with_capacity(raw.shard.anchors.len());
     let mut any_drift = false;
     let mut any_budget_exceeded = false;
     let mut any_no_capture = false;
-    let mut any_removed_in_session = false;
+    let mut removed_count: usize = 0;
+    let mut removed_in_session_count: usize = 0;
+    let mut any_partial_removed = false;
     let mut any_structured_mismatch = false;
     let mut any_epoch_mismatch = false;
     let mut any_modified = false;
+    let mut any_ambiguous = false;
     let mut any_unavailable = false;
     let mut matched_full_v2_count: usize = 0;
 
@@ -1326,7 +1385,8 @@ fn validate_single_shard(
                 caveat_set.insert(msg);
             }
             CachedSourceResult::RemovedInSession(msg) => {
-                any_removed_in_session = true;
+                removed_count = removed_count.saturating_add(1);
+                removed_in_session_count = removed_in_session_count.saturating_add(1);
                 any_structured_mismatch = true;
                 anc_coherence = SessionCoherenceState::RemovedInSession;
                 anc_state = AnchorState::TargetRemoved;
@@ -1353,6 +1413,7 @@ fn validate_single_shard(
                 };
 
                 if view_sym_present == Some(false) {
+                    removed_count = removed_count.saturating_add(1);
                     any_structured_mismatch = true;
                     anc_state = AnchorState::TargetRemoved;
                     reason_set.insert(MemoryReasonCode::StructuredAnchorPresenceMismatch);
@@ -1454,6 +1515,29 @@ fn validate_single_shard(
                                     AnchorVerificationQuality::FullAstV2Mismatch
                                 };
                             }
+                            AnchorState::AmbiguousTarget => {
+                                anc_state = AnchorState::AmbiguousTarget;
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                any_ambiguous = true;
+                                reason_set.insert(MemoryReasonCode::AmbiguousAnchorTarget);
+                            }
+                            AnchorState::TargetRemoved => {
+                                anc_state = AnchorState::TargetRemoved;
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                removed_count = removed_count.saturating_add(1);
+                                any_structured_mismatch = true;
+                                reason_set.insert(MemoryReasonCode::TargetRemoved);
+                                reason_set
+                                    .insert(MemoryReasonCode::StructuredAnchorPresenceMismatch);
+                            }
+                            AnchorState::PartialAnchorRemoved => {
+                                anc_state = AnchorState::PartialAnchorRemoved;
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                any_partial_removed = true;
+                                any_structured_mismatch = true;
+                                reason_set
+                                    .insert(MemoryReasonCode::StructuredAnchorPresenceMismatch);
+                            }
                             other => {
                                 anc_state = other;
                                 anc_quality = AnchorVerificationQuality::VerificationUnavailable;
@@ -1472,23 +1556,58 @@ fn validate_single_shard(
                                 }
                             }
                         }
-                    } else {
-                        any_unavailable = true;
                     }
-                } else if anc.fp_v1_legacy.is_some() && anc_state != AnchorState::TargetRemoved {
-                    let input = AnchorVerifyInput {
-                        rel_path: &anc.file_path,
-                        symbol_name: anc.symbol_name.as_deref(),
-                        canonical_key: anc.canonical_key.as_deref(),
-                        signature_hash: anc.signature_hash.as_deref(),
-                        fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
-                        fp_v2_ast: None,
-                    };
-                    let ver = native_resolver.verify_anchor_bytes(&input, &source_bytes);
-                    anc_state = ver.state;
-                    anc_quality = AnchorVerificationQuality::LegacyV1Only;
-                    if ver.state != AnchorState::AnchorUnchanged {
-                        any_modified = true;
+                } else if let Some(saved_v1) = anc
+                    .fp_v1_legacy
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if anc_state != AnchorState::TargetRemoved {
+                        let input = AnchorVerifyInput {
+                            rel_path: &anc.file_path,
+                            symbol_name: anc.symbol_name.as_deref(),
+                            canonical_key: anc.canonical_key.as_deref(),
+                            signature_hash: anc.signature_hash.as_deref(),
+                            fp_v1_legacy: Some(saved_v1),
+                            fp_v2_ast: None,
+                        };
+                        let ver = native_resolver.verify_anchor_bytes(&input, &source_bytes);
+                        anc_state = ver.state;
+                        match ver.state {
+                            AnchorState::AnchorUnchanged => {
+                                anc_quality = AnchorVerificationQuality::LegacyV1Only;
+                            }
+                            AnchorState::CodeModifiedSinceSaved => {
+                                anc_quality = AnchorVerificationQuality::LegacyV1Only;
+                                any_modified = true;
+                            }
+                            AnchorState::AmbiguousTarget => {
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                any_ambiguous = true;
+                                reason_set.insert(MemoryReasonCode::AmbiguousAnchorTarget);
+                            }
+                            AnchorState::TargetRemoved => {
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                removed_count = removed_count.saturating_add(1);
+                                any_structured_mismatch = true;
+                                reason_set.insert(MemoryReasonCode::TargetRemoved);
+                                reason_set
+                                    .insert(MemoryReasonCode::StructuredAnchorPresenceMismatch);
+                            }
+                            AnchorState::PartialAnchorRemoved => {
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                any_partial_removed = true;
+                                any_structured_mismatch = true;
+                                reason_set
+                                    .insert(MemoryReasonCode::StructuredAnchorPresenceMismatch);
+                            }
+                            AnchorState::VerificationUnavailable
+                            | AnchorState::RelocationCandidate => {
+                                anc_quality = AnchorVerificationQuality::VerificationUnavailable;
+                                any_unavailable = true;
+                            }
+                        }
                     }
                 } else {
                     any_unavailable = true;
@@ -1524,12 +1643,18 @@ fn validate_single_shard(
     };
 
     if validated_anchors.len() > 1 {
-        if any_structured_mismatch {
+        if removed_count == validated_anchors.len() {
+            overall_state = AnchorState::TargetRemoved;
+        } else if removed_count > 0 || any_partial_removed || any_structured_mismatch {
             overall_state = AnchorState::PartialAnchorRemoved;
         } else if any_modified {
             overall_state = AnchorState::CodeModifiedSinceSaved;
+        } else if any_ambiguous {
+            overall_state = AnchorState::AmbiguousTarget;
         } else if any_unavailable {
             overall_state = AnchorState::VerificationUnavailable;
+        } else {
+            overall_state = AnchorState::AnchorUnchanged;
         }
         if !all_anchors_full_v2_matched {
             if resolver_authority == ResolverAuthority::ExternalUnverifiedResolver {
@@ -1553,7 +1678,7 @@ fn validate_single_shard(
         SessionCoherenceState::SessionDriftDetected
     } else if any_budget_exceeded {
         SessionCoherenceState::SourceReadBudgetExceeded
-    } else if any_removed_in_session && validated_anchors.len() == 1 {
+    } else if !validated_anchors.is_empty() && removed_in_session_count == validated_anchors.len() {
         SessionCoherenceState::RemovedInSession
     } else if !is_verified_session {
         if !any_no_capture
@@ -1575,6 +1700,24 @@ fn validate_single_shard(
         SemanticConsistencyState::NotEvaluatedFreeText
     };
 
+    let effective_anchor_state = if validated_anchors.is_empty() {
+        AnchorState::AnchorUnchanged
+    } else {
+        overall_state
+    };
+    let applicability = match parsed_scope_opt {
+        Some(sc) => evaluate_shard_applicability(sc, effective_anchor_state, ancestry_status_opt),
+        None => ShardApplicability::Uncertain,
+    };
+    if applicability == ShardApplicability::NotApplicable {
+        reason_set.insert(MemoryReasonCode::RevisionNotApplicable);
+        caveat_set.insert(
+            "RevisionBound shard is not applicable to current HEAD revision".to_string(),
+        );
+    }
+    let revision_scope_caveat = parsed_scope_opt == Some(ShardScope::RevisionBound)
+        && applicability != ShardApplicability::Applicable;
+
     let influence_state = if decay.below_threshold {
         MemoryInfluenceState::SuppressedStaleDecay
     } else if any_drift
@@ -1585,6 +1728,9 @@ fn validate_single_shard(
         MemoryInfluenceState::UnavailableUnverified
     } else if any_structured_mismatch
         || any_modified
+        || any_ambiguous
+        || scope_malformed
+        || revision_scope_caveat
         || authority.malformed_metadata
         || raw.evidence_meta_parse_error
     {
@@ -1595,6 +1741,7 @@ fn validate_single_shard(
         && resolver_authority == ResolverAuthority::VerifiedNativeUnifiedResolver
         && overall_quality == AnchorVerificationQuality::FullAstV2Verified
         && authority.human_authority == HumanAuthorityStrength::None
+        && applicability == ShardApplicability::Applicable
     {
         MemoryInfluenceState::AdmittedAdvisory
     } else {
@@ -1613,8 +1760,11 @@ fn validate_single_shard(
         store_key: raw.shard.store_key,
         shard_id: raw.shard.id,
         kind_raw: raw.kind_raw,
+        scope_raw: raw.scope_raw,
         trust_raw: raw.trust_raw,
         status_raw: raw.status_raw,
+        source_commit: raw.shard.source_commit,
+        recorded_branch: raw.shard.recorded_branch,
         statement: raw.shard.statement,
         evidence_raw: raw.shard.evidence_raw,
         evidence_meta_json: raw.evidence_meta_json,
@@ -1628,6 +1778,8 @@ fn validate_single_shard(
             resolver_authority,
             anchor_verification_quality: overall_quality,
             anchor_state: overall_state,
+            applicability,
+            git_ancestry,
             technical_evidence: authority.technical_evidence,
             human_authority: authority.human_authority,
             binding_authority_granted: false,

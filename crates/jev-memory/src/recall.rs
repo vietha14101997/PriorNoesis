@@ -9,7 +9,9 @@ use jev_core::git::{
 };
 use jev_core::session::resolve_session_identity;
 use jev_core::{now_unix_secs, DeliveryScope, HostSessionKey, Platform};
-use jev_storage::{CacheDb, LockWaitBudget, StorageManager};
+use jev_storage::{
+    open_contained_regular_file_nofollow, CacheDb, LockWaitBudget, StorageError, StorageManager,
+};
 use jev_symbol::{
     clean_symbol_name, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver,
 };
@@ -19,7 +21,143 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+pub(crate) const MAX_ANCHOR_VERIFY_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) enum ContainedAnchorRead {
+    Present(Vec<u8>),
+    Missing,
+    UnsafePath,
+    Unavailable { platform_limited: bool },
+}
+
+pub(crate) fn read_contained_anchor_bytes(
+    canonical_code_root: &Path,
+    rel_path: &str,
+) -> ContainedAnchorRead {
+    match open_contained_regular_file_nofollow(canonical_code_root, rel_path) {
+        Ok(file) => {
+            let mut buf = Vec::new();
+            match file
+                .take((MAX_ANCHOR_VERIFY_BYTES + 1) as u64)
+                .read_to_end(&mut buf)
+            {
+                Ok(_) if buf.len() <= MAX_ANCHOR_VERIFY_BYTES => ContainedAnchorRead::Present(buf),
+                _ => ContainedAnchorRead::Unavailable {
+                    platform_limited: false,
+                },
+            }
+        }
+        Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            ContainedAnchorRead::Missing
+        }
+        Err(StorageError::UnsafePath(_)) => ContainedAnchorRead::UnsafePath,
+        Err(StorageError::UnsupportedPlatform(_)) => ContainedAnchorRead::Unavailable {
+            platform_limited: true,
+        },
+        Err(_) => ContainedAnchorRead::Unavailable {
+            platform_limited: false,
+        },
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ShardApplicability {
+    Applicable,
+    #[default]
+    Uncertain,
+    NotApplicable,
+}
+
+impl ShardApplicability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Applicable => "APPLICABLE",
+            Self::Uncertain => "UNCERTAIN",
+            Self::NotApplicable => "NOT_APPLICABLE",
+        }
+    }
+}
+
+pub fn evaluate_shard_applicability(
+    scope: ShardScope,
+    anchor_state: AnchorState,
+    ancestry: Option<AncestryStatus>,
+) -> ShardApplicability {
+    if scope == ShardScope::Repository {
+        return if anchor_state == AnchorState::AnchorUnchanged {
+            ShardApplicability::Applicable
+        } else {
+            ShardApplicability::Uncertain
+        };
+    }
+
+    match anchor_state {
+        AnchorState::AnchorUnchanged => {
+            if ancestry == Some(AncestryStatus::Ancestor) {
+                ShardApplicability::Applicable
+            } else {
+                ShardApplicability::Uncertain
+            }
+        }
+        AnchorState::CodeModifiedSinceSaved
+        | AnchorState::PartialAnchorRemoved
+        | AnchorState::TargetRemoved
+            if ancestry == Some(AncestryStatus::NonAncestor) =>
+        {
+            ShardApplicability::NotApplicable
+        }
+        _ => ShardApplicability::Uncertain,
+    }
+}
+
+pub fn evaluate_shard_applicability_in_repo(
+    shard: &MemoryShard,
+    anchor_state: AnchorState,
+    repo_root: &Path,
+) -> (ShardApplicability, Option<AncestryStatus>) {
+    let mut ancestry_cache = HashMap::new();
+    evaluate_shard_applicability_cached(shard, anchor_state, repo_root, &mut ancestry_cache)
+}
+
+pub(crate) fn evaluate_shard_applicability_cached(
+    shard: &MemoryShard,
+    anchor_state: AnchorState,
+    repo_root: &Path,
+    ancestry_cache: &mut HashMap<String, AncestryStatus>,
+) -> (ShardApplicability, Option<AncestryStatus>) {
+    if shard.scope == ShardScope::Repository {
+        return (
+            evaluate_shard_applicability(ShardScope::Repository, anchor_state, None),
+            None,
+        );
+    }
+
+    let ancestry = match shard
+        .source_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => AncestryStatus::Unknown,
+        Some(sha) => {
+            if let Some(&cached) = ancestry_cache.get(sha) {
+                cached
+            } else {
+                let st = check_git_ancestry(repo_root, sha, "HEAD");
+                ancestry_cache.insert(sha.to_string(), st);
+                st
+            }
+        }
+    };
+    (
+        evaluate_shard_applicability(ShardScope::RevisionBound, anchor_state, Some(ancestry)),
+        Some(ancestry),
+    )
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RecallQuery {
@@ -99,22 +237,82 @@ pub fn verify_shard_against_disk_with_resolver(
     repo_root: &Path,
     resolver: &dyn AnchorResolver,
 ) -> (AnchorState, &'static str) {
-    let mut file_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
-    verify_shard_against_disk_with_resolver_cached(shard, repo_root, resolver, &mut file_cache)
+    let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
+    verify_shard_against_disk_with_resolver_cached(
+        shard,
+        repo_root,
+        resolver,
+        &mut file_cache,
+        &mut child_repos_cache,
+    )
 }
 
-fn verify_shard_against_disk_with_resolver_cached(
+fn load_anchor_bytes_with_child_fallback<'a>(
+    canonical_root: &Path,
+    rel_f: &str,
+    file_cache: &'a mut HashMap<(PathBuf, String), ContainedAnchorRead>,
+    child_repos_cache: &mut Option<Vec<PathBuf>>,
+) -> &'a ContainedAnchorRead {
+    let primary_key = (canonical_root.to_path_buf(), rel_f.to_string());
+    let is_missing = {
+        let entry = file_cache
+            .entry(primary_key.clone())
+            .or_insert_with(|| read_contained_anchor_bytes(canonical_root, rel_f));
+        matches!(entry, ContainedAnchorRead::Missing)
+    };
+
+    if is_missing && !canonical_root.join(".git").exists() {
+        let children = child_repos_cache.get_or_insert_with(|| {
+            discover_child_git_repos(canonical_root, 2)
+                .into_iter()
+                .filter_map(|(_, croot)| fs::canonicalize(&croot).ok().filter(|cp| cp.is_dir()))
+                .collect()
+        });
+        for croot in children.iter() {
+            let child_key = (croot.clone(), rel_f.to_string());
+            let still_missing = {
+                let centry = file_cache
+                    .entry(child_key.clone())
+                    .or_insert_with(|| read_contained_anchor_bytes(croot, rel_f));
+                matches!(centry, ContainedAnchorRead::Missing)
+            };
+            if !still_missing {
+                return &file_cache[&child_key];
+            }
+        }
+    }
+
+    &file_cache[&primary_key]
+}
+
+pub(crate) fn verify_shard_against_disk_with_resolver_cached(
     shard: &MemoryShard,
     repo_root: &Path,
     resolver: &dyn AnchorResolver,
-    file_cache: &mut HashMap<PathBuf, Option<Vec<u8>>>,
+    file_cache: &mut HashMap<(PathBuf, String), ContainedAnchorRead>,
+    child_repos_cache: &mut Option<Vec<PathBuf>>,
 ) -> (AnchorState, &'static str) {
     if shard.anchors.is_empty() {
         return (AnchorState::AnchorUnchanged, "[NO_CODE_ANCHOR]");
     }
 
-    let mut existing_count = 0usize;
-    let mut missing_count = 0usize;
+    let Ok(canonical_root) = fs::canonicalize(repo_root) else {
+        return (
+            AnchorState::VerificationUnavailable,
+            anchor_tag_for_state(AnchorState::VerificationUnavailable),
+        );
+    };
+    if !canonical_root.is_dir() {
+        return (
+            AnchorState::VerificationUnavailable,
+            anchor_tag_for_state(AnchorState::VerificationUnavailable),
+        );
+    }
+
+    let total_anchors = shard.anchors.len();
+    let mut removed_count = 0usize;
+    let mut any_partial_removed = false;
     let mut any_modified = false;
     let mut any_ambiguous = false;
     let mut any_unavailable = false;
@@ -122,29 +320,24 @@ fn verify_shard_against_disk_with_resolver_cached(
     for anc in &shard.anchors {
         let rel_f = anc.file_path.trim();
         if rel_f.is_empty() {
-            continue;
-        }
-        let mut cand_path = repo_root.join(rel_f);
-        if !cand_path.is_file() {
-            for (_, croot) in discover_child_git_repos(repo_root, 2) {
-                let alt = croot.join(rel_f);
-                if alt.is_file() {
-                    cand_path = alt;
-                    break;
-                }
-            }
-        }
-        if !cand_path.is_file() {
-            missing_count += 1;
-            continue;
-        }
-        existing_count += 1;
-        let bytes_opt = file_cache
-            .entry(cand_path.clone())
-            .or_insert_with(|| fs::read(&cand_path).ok());
-        let Some(bytes) = bytes_opt.as_deref() else {
             any_unavailable = true;
             continue;
+        }
+        let bytes = match load_anchor_bytes_with_child_fallback(
+            &canonical_root,
+            rel_f,
+            file_cache,
+            child_repos_cache,
+        ) {
+            ContainedAnchorRead::Present(b) => b.as_slice(),
+            ContainedAnchorRead::Missing => {
+                removed_count += 1;
+                continue;
+            }
+            ContainedAnchorRead::UnsafePath | ContainedAnchorRead::Unavailable { .. } => {
+                any_unavailable = true;
+                continue;
+            }
         };
         let sym = clean_symbol_name(anc.symbol_name.as_deref());
         let sym_opt = (!sym.is_empty()).then_some(sym.as_str());
@@ -159,74 +352,29 @@ fn verify_shard_against_disk_with_resolver_cached(
         match resolver.verify_anchor_bytes(&input, bytes).state {
             AnchorState::AnchorUnchanged => {}
             AnchorState::CodeModifiedSinceSaved => any_modified = true,
+            AnchorState::PartialAnchorRemoved => any_partial_removed = true,
+            AnchorState::TargetRemoved => removed_count += 1,
             AnchorState::AmbiguousTarget => any_ambiguous = true,
-            AnchorState::VerificationUnavailable => any_unavailable = true,
-            AnchorState::TargetRemoved => missing_count += 1,
-            _ => any_modified = true,
+            AnchorState::VerificationUnavailable | AnchorState::RelocationCandidate => {
+                any_unavailable = true;
+            }
         }
     }
 
-    if existing_count == 0 {
-        return (AnchorState::TargetRemoved, "[TARGET_REMOVED]");
-    }
-    if missing_count > 0 {
-        return (
-            AnchorState::PartialAnchorRemoved,
-            "[PARTIAL_ANCHOR_REMOVED]",
-        );
-    }
-    if any_modified {
-        return (
-            AnchorState::CodeModifiedSinceSaved,
-            "[CODE_MODIFIED_SINCE_SAVED — re-read live function before trusting]",
-        );
-    }
-    if any_ambiguous {
-        return (AnchorState::AmbiguousTarget, "[AMBIGUOUS_TARGET]");
-    }
-    if any_unavailable {
-        return (
-            AnchorState::VerificationUnavailable,
-            "[VERIFICATION_UNAVAILABLE]",
-        );
-    }
-    (AnchorState::AnchorUnchanged, "[ANCHOR_UNCHANGED]")
-}
-
-fn evaluate_applicability(
-    shard: &MemoryShard,
-    anchor_state: AnchorState,
-    repo_root: &Path,
-) -> &'static str {
-    if shard.scope == ShardScope::Repository {
-        return if matches!(anchor_state, AnchorState::AnchorUnchanged) {
-            "APPLICABLE"
-        } else {
-            "UNCERTAIN"
-        };
-    }
-
-    let ancestry = shard
-        .source_commit
-        .as_deref()
-        .map(|sha| check_git_ancestry(repo_root, sha, "HEAD"))
-        .unwrap_or(AncestryStatus::Unknown);
-
-    if anchor_state == AnchorState::AnchorUnchanged {
-        return if ancestry == AncestryStatus::Ancestor {
-            "APPLICABLE"
-        } else {
-            "UNCERTAIN"
-        };
-    }
-    if matches!(
-        anchor_state,
-        AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved
-    ) && ancestry == AncestryStatus::NonAncestor
-    {
-        return "NOT_APPLICABLE";
-    }
-    "UNCERTAIN"
+    let state = if removed_count == total_anchors {
+        AnchorState::TargetRemoved
+    } else if removed_count > 0 || any_partial_removed {
+        AnchorState::PartialAnchorRemoved
+    } else if any_modified {
+        AnchorState::CodeModifiedSinceSaved
+    } else if any_ambiguous {
+        AnchorState::AmbiguousTarget
+    } else if any_unavailable {
+        AnchorState::VerificationUnavailable
+    } else {
+        AnchorState::AnchorUnchanged
+    };
+    (state, anchor_tag_for_state(state))
 }
 
 pub fn format_anchor_display(shard: &MemoryShard) -> String {
@@ -284,7 +432,9 @@ pub fn recall_shards_with_resolver(
         conflict: bool,
     }
 
-    let mut file_cache: HashMap<PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
+    let mut ancestry_cache: HashMap<String, AncestryStatus> = HashMap::new();
     let mut cands = Vec::new();
     for s in shards {
         if s.status != ShardStatus::Active {
@@ -329,15 +479,22 @@ pub fn recall_shards_with_resolver(
             &store_ctx.effective_code_root,
             resolver,
             &mut file_cache,
+            &mut child_repos_cache,
         );
         if anchor_state == AnchorState::TargetRemoved {
             continue;
         }
 
-        let applicability = evaluate_applicability(&s, anchor_state, &store_ctx.effective_code_root);
-        if applicability == "NOT_APPLICABLE" {
+        let (app_enum, _) = evaluate_shard_applicability_cached(
+            &s,
+            anchor_state,
+            &store_ctx.effective_code_root,
+            &mut ancestry_cache,
+        );
+        if app_enum == ShardApplicability::NotApplicable {
             continue;
         }
+        let applicability = app_enum.as_str();
 
         let lex_bonus = if !query.goal_text.trim().is_empty() {
             (jaccard(&query.goal_text, &s.statement) * 0.6).min(0.22)

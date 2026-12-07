@@ -10,20 +10,22 @@ pub use distill::{
 pub use maintenance::{
     doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
     import_shards, import_shards_detailed_with_resolver, import_shards_with_resolver, list_shards,
-    list_shards_with_resolver, parse_import_jsonl, prune_shards, prune_shards_with_resolver,
-    purge_shards, relocate_anchor_file, status_summary, status_summary_with_resolver,
-    upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate, ImportReport, MemoryStatusSummary,
-    PurgeReport,
+    list_shards_with_applicability_with_resolver, list_shards_with_resolver, parse_import_jsonl,
+    prune_shards, prune_shards_with_resolver, purge_shards, relocate_anchor_file, status_summary,
+    status_summary_with_resolver, upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate,
+    ImportReport, MemoryStatusSummary, PurgeReport,
 };
 pub use recall::{
-    classify_l4_authority, compute_l4_conservative_decay, mark_shards_delivered,
-    prepare_hook_file_recall, prepare_hook_file_recall_with_resolver,
-    prepare_hook_session_recall, prepare_hook_session_recall_with_resolver, recall_shards,
-    recall_shards_with_resolver, round_half_away_to_6_decimals, verify_shard_against_disk,
+    classify_l4_authority, compute_l4_conservative_decay, evaluate_shard_applicability,
+    evaluate_shard_applicability_in_repo, mark_shards_delivered, prepare_hook_file_recall,
+    prepare_hook_file_recall_with_resolver, prepare_hook_session_recall,
+    prepare_hook_session_recall_with_resolver, recall_shards, recall_shards_with_resolver,
+    round_half_away_to_6_decimals, verify_shard_against_disk,
     verify_shard_against_disk_with_resolver, DeliveredShardRef, HookRecallResult,
     HumanAuthorityStrength, L4AuthorityAssessment, L4ConservativeDecayResult,
-    L4DecaySuppressionReason, RecallQuery, RecalledShard, TechnicalEvidenceStrength,
-    L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD, L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
+    L4DecaySuppressionReason, RecallQuery, RecalledShard, ShardApplicability,
+    TechnicalEvidenceStrength, L4_DECAY_HALF_LIFE_DAYS, L4_DECAY_PRUNE_THRESHOLD,
+    L4_MAX_ALLOWED_FUTURE_SKEW_SECS,
 };
 pub use store::{
     has_legacy_protected_authority, has_verified_l5_authority,

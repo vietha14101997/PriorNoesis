@@ -3516,3 +3516,328 @@ fn l4_py_06_cand02_verified_session_aggregate_budget_drift_growth_cache_and_dirt
     assert_eq!(h3.validation.anchor_verification_quality, AnchorVerificationQuality::FullAstV2Verified);
     assert_eq!(h4.validation.anchor_verification_quality, AnchorVerificationQuality::FullAstV2Verified);
 }
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn memory_03a_locate_revision_bound_ancestry_and_applicability_parity() {
+    use jev_locate::{
+        analyze_l4_verified, evaluate_freshness_and_open, locate_verified_from_session,
+        FreshnessPolicy, HarvestRequest, LocateGitAncestryState, LocatePolicy, OpenViewMode,
+    };
+    use jev_memory::ShardApplicability;
+    use std::process::Command;
+
+    let v1 = "def check_item(x: int) -> int:\n    return x + 1\n";
+    let v2 = "def check_item(x: int) -> int:\n    return x + 2\n";
+    let repo = TempDir::new().unwrap();
+    let graphs = TempDir::new().unwrap();
+    py_session_harness::init_git_repo(repo.path());
+    py_session_harness::write_files(repo.path(), &[("src/mod_a.py", v1)]);
+    py_session_harness::commit_all(repo.path(), "c_base");
+
+    let git_out = |args: &[&str]| {
+        let o = Command::new("git").args(args).current_dir(repo.path()).output().unwrap();
+        assert!(o.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    let c_base = git_out(&["rev-parse", "HEAD"]);
+
+    // Diverged commit c_other on feat_a
+    git_out(&["checkout", "-b", "feat_a"]);
+    py_session_harness::write_files(repo.path(), &[("src/mod_a.py", v2)]);
+    py_session_harness::commit_all(repo.path(), "c_other");
+    let c_other = git_out(&["rev-parse", "HEAD"]);
+
+    // Move back to main (from c_base) so c_base IS an ancestor of HEAD, c_other is NOT an ancestor of HEAD
+    git_out(&["checkout", "-B", "main", &c_base]);
+    py_session_harness::publish_snapshot(repo.path(), graphs.path(), 1);
+
+    let unified = jev_graph::UnifiedSymbolResolver::new();
+    let fp_v1 = unified
+        .build_anchor_from_bytes("src/mod_a.py", v1.as_bytes(), Some("check_item"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+    let fp_v2 = unified
+        .build_anchor_from_bytes("src/mod_a.py", v2.as_bytes(), Some("check_item"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+    let dead_oid = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_path, db) = open_private_rollback_db(db_dir.path(), "state_03a_p5.db");
+    db.conn()
+        .execute_batch(&format!(
+            "PRAGMA ignore_check_constraints = ON;
+             INSERT INTO memory_shards (
+                id, store_key, kind, statement, scope, trust, status, source_commit,
+                recorded_branch, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at
+             ) VALUES
+             ('sh_anc_match', 'repo:p5', 'HIDDEN_INVARIANT', 'Ancestor match claim', 'revision_bound', 'TENTATIVE', 'active', '{c_base}', 'main', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_nonanc_unch', 'repo:p5', 'HIDDEN_INVARIANT', 'NonAncestor unchanged claim', 'revision_bound', 'TENTATIVE', 'active', '{c_other}', 'feat_a', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_nonanc_mod', 'repo:p5', 'HIDDEN_INVARIANT', 'NonAncestor modified claim', 'revision_bound', 'TENTATIVE', 'active', '{c_other}', 'feat_a', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_missing_oid_mod', 'repo:p5', 'HIDDEN_INVARIANT', 'Missing commit modified claim', 'revision_bound', 'TENTATIVE', 'active', '{dead_oid}', 'gone', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_no_commit', 'repo:p5', 'HIDDEN_INVARIANT', 'No commit claim', 'revision_bound', 'TENTATIVE', 'active', NULL, 'main', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_bad_scope', 'repo:p5', 'HIDDEN_INVARIANT', 'Malformed scope claim', 'bogus_scope', 'TENTATIVE', 'active', NULL, NULL, 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0);
+             PRAGMA ignore_check_constraints = OFF;
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, fp_v2_ast, last_state) VALUES
+             ('a_1', 'sh_anc_match', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v1}', 'ANCHOR_UNCHANGED'),
+             ('a_2', 'sh_nonanc_unch', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v1}', 'ANCHOR_UNCHANGED'),
+             ('a_3', 'sh_nonanc_mod', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v2}', 'ANCHOR_UNCHANGED'),
+             ('a_4', 'sh_missing_oid_mod', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v2}', 'ANCHOR_UNCHANGED'),
+             ('a_5', 'sh_no_commit', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v1}', 'ANCHOR_UNCHANGED'),
+             ('a_6', 'sh_bad_scope', 0, 'src/mod_a.py', 'check_item', 'src/mod_a.py::check_item#function', '{fp_v1}', 'ANCHOR_UNCHANGED');"
+        ))
+        .unwrap();
+    drop(db);
+
+    let sess = evaluate_freshness_and_open(
+        repo.path(),
+        graphs.path(),
+        &FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..FreshnessPolicy::default()
+        },
+    );
+    let verified_sl = locate_verified_from_session(
+        &sess,
+        &HarvestRequest {
+            query: "check_item".into(),
+            canonical_keys: vec!["src/mod_a.py::check_item#function".into()],
+            ..HarvestRequest::default()
+        },
+        &LocatePolicy::default(),
+        None,
+    )
+    .unwrap();
+
+    let req = L4Request {
+        store_key: "repo:p5".into(),
+        memory_db_path: Some(db_path),
+        memory_candidate_files: vec!["src/mod_a.py".into()],
+        ..L4Request::default()
+    };
+    let mut pol_enabled = L4Policy::l5_production_wal();
+    pol_enabled.now_unix_secs = Some(1_796_000_000);
+    assert!(pol_enabled.memory.enable_git_ancestry_check);
+
+    let out = analyze_l4_verified(&sess, &verified_sl, &req, &pol_enabled).unwrap();
+    assert_eq!(out.memory.diagnostics.git_ancestry_checks_run, 3, "deduped c_other check across two shards");
+    let find_adv = |id: &str| out.memory.advisories.iter().find(|a| a.shard_id == id).unwrap();
+
+    let s1 = find_adv("sh_anc_match");
+    assert_eq!(s1.validation.git_ancestry, LocateGitAncestryState::Ancestor);
+    assert_eq!(s1.validation.applicability, ShardApplicability::Applicable);
+    assert_eq!(s1.validation.influence_state, MemoryInfluenceState::AdmittedAdvisory);
+
+    let s2 = find_adv("sh_nonanc_unch");
+    assert_eq!(s2.validation.git_ancestry, LocateGitAncestryState::NonAncestor);
+    assert_eq!(s2.validation.applicability, ShardApplicability::Uncertain);
+    assert_eq!(s2.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+    assert!(s2.validation.reason_codes.contains(&MemoryReasonCode::RevisionNotAncestor));
+
+    let s3 = find_adv("sh_nonanc_mod");
+    assert_eq!(s3.validation.git_ancestry, LocateGitAncestryState::NonAncestor);
+    assert_eq!(s3.validation.applicability, ShardApplicability::NotApplicable);
+    assert_eq!(s3.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+    assert!(s3.validation.reason_codes.contains(&MemoryReasonCode::RevisionNotApplicable));
+
+    let s4 = find_adv("sh_missing_oid_mod");
+    assert_eq!(s4.validation.git_ancestry, LocateGitAncestryState::Unknown);
+    assert_eq!(s4.validation.applicability, ShardApplicability::Uncertain);
+    assert!(s4.validation.reason_codes.contains(&MemoryReasonCode::GitAncestryCheckSkippedOrUnavailable));
+
+    let s5 = find_adv("sh_no_commit");
+    assert_eq!(s5.validation.git_ancestry, LocateGitAncestryState::Unknown);
+    assert_eq!(s5.validation.applicability, ShardApplicability::Uncertain);
+    assert_eq!(s5.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+
+    let s6 = find_adv("sh_bad_scope");
+    assert_eq!(s6.validation.applicability, ShardApplicability::Uncertain);
+    assert_eq!(s6.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+    assert!(s6.validation.reason_codes.contains(&MemoryReasonCode::MalformedOrUnverifiedMetadata));
+
+    // When enable_git_ancestry_check = false, even sh_anc_match must stay Uncertain + AdvisoryWithCaveat
+    let mut pol_disabled = L4Policy::default();
+    pol_disabled.now_unix_secs = Some(1_796_000_000);
+    let out_dis = analyze_l4_verified(&sess, &verified_sl, &req, &pol_disabled).unwrap();
+    let d1 = out_dis.memory.advisories.iter().find(|a| a.shard_id == "sh_anc_match").unwrap();
+    assert_eq!(d1.validation.git_ancestry, LocateGitAncestryState::Unknown);
+    assert_eq!(d1.validation.applicability, ShardApplicability::Uncertain);
+    assert_eq!(d1.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn memory_03a_locate_multi_anchor_target_removed_ambiguous_legacy_and_parse_error() {
+    let clean_py = b"class Svc:\n    def handle(self):\n        return 1\n\ndef ambig():\n    return 1\n\ndef ambig():\n    return 2\n";
+    let broken_py = b"def broken(:\n    pass\n";
+
+    let repo = TempDir::new().unwrap();
+    fs::create_dir_all(repo.path().join("src")).unwrap();
+    fs::write(repo.path().join("src/clean.py"), clean_py).unwrap();
+    fs::write(repo.path().join("src/broken.py"), broken_py).unwrap();
+
+    let mut ir = GraphIr::default();
+    add_file(&mut ir, "src/clean.py", "clean", 0);
+    // Add Class.method node to verify qualified `Svc.handle` without canonical_key is NOT marked TargetRemoved
+    let qual_ck = "src/clean.py::Svc.handle#method".to_string();
+    ir.nodes.insert(
+        qual_ck.clone(),
+        IrNode {
+            canonical_key: qual_ck,
+            file_path: "src/clean.py".into(),
+            module_name: "clean".into(),
+            container: Some("Svc".into()),
+            name: "handle".into(),
+            qualified_name: "Svc.handle".into(),
+            kind: "method".into(),
+            start_line: 2,
+            end_line: 3,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: false,
+            ast_v2_fp: None,
+            resolution_fp: "r".into(),
+            docstring: None,
+        },
+    );
+    // Add `ambig` symbol node so view_sym_present is true and resolver returns AmbiguousTarget
+    let ambig_ck = "src/clean.py::ambig#function".to_string();
+    ir.nodes.insert(
+        ambig_ck.clone(),
+        IrNode {
+            canonical_key: ambig_ck,
+            file_path: "src/clean.py".into(),
+            module_name: "clean".into(),
+            container: None,
+            name: "ambig".into(),
+            qualified_name: "ambig".into(),
+            kind: "function".into(),
+            start_line: 5,
+            end_line: 6,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: false,
+            ast_v2_fp: None,
+            resolution_fp: "r".into(),
+            docstring: None,
+        },
+    );
+    // Add broken file with module node (Tier 1A requires >=1 module node) and parse_status = "partial_error"
+    add_file(&mut ir, "src/broken.py", "broken", 0);
+    if let Some(f) = ir.files.get_mut("src/broken.py") {
+        f.parse_error_count = 1;
+        f.capability = py_cap(0, "partial_error");
+        f.resolution_completeness = IrResolutionCompleteness::ConservativeApproximate;
+    }
+    let view = build_owned_view(ir, 1);
+
+    let unified = jev_graph::UnifiedSymbolResolver::new();
+    let qual_v2 = unified
+        .build_anchor_from_bytes("src/clean.py", clean_py, Some("Svc.handle"))
+        .unwrap()
+        .fp_v2_ast
+        .unwrap();
+
+    let mut digests = BTreeMap::new();
+    digests.insert(
+        "src/clean.py".to_string(),
+        (jev_graph::compute_source_content_blake3(clean_py), clean_py.len()),
+    );
+    digests.insert(
+        "src/broken.py".to_string(),
+        (jev_graph::compute_source_content_blake3(broken_py), broken_py.len()),
+    );
+
+    let db_dir = TempDir::new().unwrap();
+    let (db_path, db) = open_private_rollback_db(db_dir.path(), "state_03a_p6.db");
+    db.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at) VALUES
+             ('sh_2rem', 'repo:p6', 'HIDDEN_INVARIANT', 'Two anchors both absent', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_1of2', 'repo:p6', 'HIDDEN_INVARIANT', 'One absent one present', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_amb2', 'repo:p6', 'HIDDEN_INVARIANT', 'Ambiguous 2-anchor ordinal', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_leg_py', 'repo:p6', 'HIDDEN_INVARIANT', 'Legacy py sha1 without bridge', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_parse_err', 'repo:p6', 'HIDDEN_INVARIANT', 'Syntax error parse unavailable', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0),
+             ('sh_qual_ok', 'repo:p6', 'HIDDEN_INVARIANT', 'Qualified name without ckey', 'repository', 'TENTATIVE', 'active', 'manual', '{{}}', 1, 1, 1796000000.0, 1796000000.0);
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state) VALUES
+             ('a_2r_0', 'sh_2rem', 0, 'src/gone1.py', 'f1', NULL, NULL, NULL, NULL, 'ANCHOR_UNCHANGED'),
+             ('a_2r_1', 'sh_2rem', 1, 'src/gone2.py', 'f2', NULL, NULL, NULL, NULL, 'ANCHOR_UNCHANGED'),
+             ('a_1o2_0', 'sh_1of2', 0, 'src/gone1.py', 'f1', NULL, NULL, NULL, NULL, 'ANCHOR_UNCHANGED'),
+             ('a_1o2_1', 'sh_1of2', 1, 'src/clean.py', 'Svc.handle', 'src/clean.py::Svc.handle#method', NULL, NULL, '{qual_v2}', 'ANCHOR_UNCHANGED'),
+             ('a_amb_0', 'sh_amb2', 0, 'src/clean.py', 'Svc.handle', 'src/clean.py::Svc.handle#method', NULL, NULL, '{qual_v2}', 'ANCHOR_UNCHANGED'),
+             ('a_amb_1', 'sh_amb2', 1, 'src/clean.py', 'ambig', NULL, '00000000_0', NULL, '{qual_v2}', 'ANCHOR_UNCHANGED'),
+             ('a_leg_0', 'sh_leg_py', 0, 'src/clean.py', 'Svc.handle', NULL, NULL, 'sha1:0123456789abcdef', NULL, 'ANCHOR_UNCHANGED'),
+             ('a_pe_0', 'sh_parse_err', 0, 'src/broken.py', 'broken', 'src/broken.py::broken#function', NULL, NULL, 'ast-v2:python:1:1:112233445566778899aabbccddeeff00', 'ANCHOR_UNCHANGED'),
+             ('a_qk_0', 'sh_qual_ok', 0, 'src/clean.py', 'Svc.handle', NULL, NULL, NULL, '{qual_v2}', 'ANCHOR_UNCHANGED');"
+        ))
+        .unwrap();
+    drop(db);
+
+    let sl = make_synthetic_shortlist(
+        view.generation_id(),
+        &["src/clean.py", "src/broken.py", "src/gone1.py", "src/gone2.py"],
+    );
+    let req = L4Request {
+        store_key: "repo:p6".into(),
+        memory_db_path: Some(db_path),
+        memory_candidate_files: vec![
+            "src/clean.py".into(),
+            "src/broken.py".into(),
+            "src/gone1.py".into(),
+            "src/gone2.py".into(),
+        ],
+        ..L4Request::default()
+    };
+    let pol = L4Policy {
+        now_unix_secs: Some(1_796_000_000),
+        ..L4Policy::default()
+    };
+
+    let out = analyze_l4_unverified_external(
+        &sl,
+        &view,
+        None,
+        None,
+        Some(repo.path()),
+        Some(&digests),
+        false,
+        &req,
+        &pol,
+        None,
+    )
+    .unwrap();
+    let find_adv = |id: &str| out.memory.advisories.iter().find(|a| a.shard_id == id).unwrap();
+
+    // 2-of-2 removed -> TargetRemoved + RemovedInSession
+    let r2 = find_adv("sh_2rem");
+    assert_eq!(r2.validation.anchor_state, AnchorState::TargetRemoved);
+    assert_eq!(r2.validation.session_coherence, SessionCoherenceState::RemovedInSession);
+
+    // 1-of-2 removed -> PartialAnchorRemoved
+    let r1 = find_adv("sh_1of2");
+    assert_eq!(r1.validation.anchor_state, AnchorState::PartialAnchorRemoved);
+    assert_eq!(r1.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+
+    // 2-anchor AmbiguousTarget -> preserved + AdvisoryWithCaveat
+    let amb = find_adv("sh_amb2");
+    assert_eq!(amb.validation.anchor_state, AnchorState::AmbiguousTarget);
+    assert_eq!(amb.validation.influence_state, MemoryInfluenceState::AdvisoryWithCaveat);
+    assert!(amb.validation.reason_codes.contains(&MemoryReasonCode::AmbiguousAnchorTarget));
+
+    // Legacy py v1 VerificationUnavailable -> NOT coerced to CodeModifiedSinceSaved / LegacyV1Only
+    let leg = find_adv("sh_leg_py");
+    assert_eq!(leg.validation.anchor_state, AnchorState::VerificationUnavailable);
+    assert_eq!(leg.validation.anchor_verification_quality, AnchorVerificationQuality::VerificationUnavailable);
+
+    // Parse error file -> VerificationUnavailable (NEVER TargetRemoved!)
+    let pe = find_adv("sh_parse_err");
+    assert_eq!(pe.validation.anchor_state, AnchorState::VerificationUnavailable);
+    assert!(!pe.validation.reason_codes.contains(&MemoryReasonCode::TargetRemoved));
+
+    // Qualified Svc.handle without canonical_key -> AnchorUnchanged (NOT TargetRemoved!)
+    let qk = find_adv("sh_qual_ok");
+    assert_eq!(qk.validation.anchor_state, AnchorState::AnchorUnchanged);
+}

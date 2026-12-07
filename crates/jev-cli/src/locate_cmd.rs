@@ -402,8 +402,11 @@ fn project_brief_advisory(adv: &ValidatedMemoryAdvisory) -> Value {
         "store_key": adv.store_key,
         "shard_id": adv.shard_id,
         "kind_raw": adv.kind_raw,
+        "scope_raw": adv.scope_raw,
         "trust_raw": adv.trust_raw,
         "status_raw": adv.status_raw,
+        "source_commit": adv.source_commit,
+        "recorded_branch": adv.recorded_branch,
         "statement": adv.statement,
         "evidence_raw": adv.evidence_raw,
         "evidence_meta_json": adv.evidence_meta_json,
@@ -417,6 +420,8 @@ fn project_brief_advisory(adv: &ValidatedMemoryAdvisory) -> Value {
             "resolver_authority": v.resolver_authority,
             "anchor_verification_quality": v.anchor_verification_quality,
             "anchor_state": v.anchor_state,
+            "applicability": v.applicability,
+            "git_ancestry": v.git_ancestry,
             "technical_evidence": v.technical_evidence,
             "human_authority": v.human_authority,
             "binding_authority_granted": v.binding_authority_granted,
@@ -1822,8 +1827,19 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
                 } else {
                     String::new()
                 };
+                let curr_qual = if adv.validation.anchor_state != jev_symbol::AnchorState::AnchorUnchanged
+                    || adv.validation.applicability != jev_memory::ShardApplicability::Applicable
+                {
+                    format!(
+                        "|state={:?}|applicability={}",
+                        adv.validation.anchor_state,
+                        adv.validation.applicability.as_str()
+                    )
+                } else {
+                    String::new()
+                };
                 lines.push(format!(
-                    "    memory[{}|{}{qual}]: {}",
+                    "    memory[{}|{}{qual}{curr_qual}]: {}",
                     adv.shard_id, adv.trust_raw, adv.statement
                 ));
             }
@@ -2537,8 +2553,11 @@ mod tests {
                     store_key: "store_k_test".to_string(),
                     shard_id: "mem_test_1".to_string(),
                     kind_raw: "HIDDEN_INVARIANT".to_string(),
+                    scope_raw: "repository".to_string(),
                     trust_raw: "REFERENCE_CONFIRMED".to_string(),
                     status_raw: "active".to_string(),
+                    source_commit: Some("abcdef123456".to_string()),
+                    recorded_branch: None,
                     statement: "Keep retry backoff bounded | check \"line\" \nnextline".to_string(),
                     evidence_raw: "commit:abcdef123456".to_string(),
                     evidence_meta_json: "{\"commit\":\"abcdef123456\"}".to_string(),
@@ -2574,6 +2593,8 @@ mod tests {
                         resolver_authority: jev_locate::ResolverAuthority::VerifiedNativeUnifiedResolver,
                         anchor_verification_quality: jev_locate::AnchorVerificationQuality::FullAstV2Mismatch,
                         anchor_state: AnchorState::CodeModifiedSinceSaved,
+                        git_ancestry: jev_locate::LocateGitAncestryState::Unknown,
+                        applicability: jev_memory::ShardApplicability::Uncertain,
                         technical_evidence: TechnicalEvidenceStrength::WeakCommitAssociation,
                         human_authority: HumanAuthorityStrength::None,
                         binding_authority_granted: false,

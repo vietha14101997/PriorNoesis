@@ -2711,3 +2711,128 @@ fn memory_02c_r1_cli_distill_input_modes_withholding_and_docs_alignment() {
     assert!(!anc_skill.contains("anchor clear --repo . --distill"));
     assert!(anc_schema.contains("DISTILL_CLEAR_DECOUPLED"));
 }
+
+#[test]
+fn memory_03a_cli_end_to_end_recall_list_status_and_locate_applicability_parity() {
+    let env = V44Env::new("m03a_cli_parity");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+    let py_file = env.repo.join("src/mod_app.py");
+    fs::create_dir_all(py_file.parent().unwrap()).unwrap();
+    fs::write(&py_file, "def helper(x: int) -> int:\n    return x + 1\n").unwrap();
+    run_git(&env.repo, &["add", "."]);
+    run_git(&env.repo, &["commit", "-m", "base"]);
+    let base_sha = String::from_utf8_lossy(
+        &Command::new("git")
+            .args(["-C", &repo_s, "rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Create branch feat_a, save RevisionBound shard anchored to src/mod_app.py::helper
+    run_git(&env.repo, &["checkout", "-b", "feat_a"]);
+    fs::write(&py_file, "def helper(x: int) -> int:\n    return x * 10\n").unwrap();
+    run_git(&env.repo, &["add", "."]);
+    run_git(&env.repo, &["commit", "-m", "feat_a_helper"]);
+
+    let rem_rev = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "hidden_invariant",
+        "--statement",
+        "helper multiplies by ten only on feat_a branch",
+        "--file",
+        "src/mod_app.py",
+        "--symbol",
+        "helper",
+        "--scope",
+        "revision_bound",
+    ]);
+    assert!(rem_rev.status.success(), "{}", String::from_utf8_lossy(&rem_rev.stderr));
+
+    // Switch back to base_sha on main (feat_a is now non-ancestor AND code on disk differs from feat_a!)
+    run_git(&env.repo, &["checkout", "-B", "main", &base_sha]);
+
+    // 1. memory recall -> NOT_APPLICABLE filtered out
+    let rec_out = env.run(&[
+        "--offline",
+        "memory",
+        "recall",
+        "--repo",
+        &repo_s,
+        "--file",
+        "src/mod_app.py",
+        "--json",
+    ]);
+    assert!(rec_out.status.success());
+    let rec_v: Value = serde_json::from_slice(&rec_out.stdout).unwrap();
+    assert_eq!(rec_v["shards"].as_array().unwrap().len(), 0);
+
+    // 2. memory list --json -> reports NOT_APPLICABLE + CODE_MODIFIED_SINCE_SAVED
+    let list_out = env.run(&["--offline", "memory", "list", "--repo", &repo_s, "--json"]);
+    assert!(list_out.status.success());
+    let list_v: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let shards = list_v["shards"].as_array().unwrap();
+    assert_eq!(shards.len(), 1);
+    assert_eq!(shards[0]["applicability"], "NOT_APPLICABLE");
+    assert_eq!(shards[0]["verification_state"], "CODE_MODIFIED_SINCE_SAVED");
+
+    // 3. memory status -> not_applicable_shards == 1, code_modified_shards == 1
+    let st_out = env.run(&["--offline", "memory", "status", "--repo", &repo_s]);
+    assert!(st_out.status.success());
+    let st_v: Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_v["not_applicable_shards"], 1);
+    assert_eq!(st_v["code_modified_shards"], 1);
+
+    // 4. locate --detail brief --json -> reports git_ancestry=NON_ANCESTOR, applicability=NOT_APPLICABLE, influence_state=AdvisoryWithCaveat
+    let loc_brief = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "helper",
+        "--terms",
+        "helper",
+        "--no-jev",
+        "--detail",
+        "brief",
+        "--json",
+    ]);
+    assert!(loc_brief.status.success(), "{}", String::from_utf8_lossy(&loc_brief.stderr));
+    let lb_v: Value = serde_json::from_slice(&loc_brief.stdout).unwrap();
+    assert_eq!(lb_v["memory"]["advisory_count"], 1);
+    let adv = &lb_v["memory"]["advisories"][0];
+    assert_eq!(adv["scope_raw"], "revision_bound");
+    assert_eq!(adv["validation"]["anchor_state"], "CODE_MODIFIED_SINCE_SAVED");
+    assert_eq!(adv["validation"]["git_ancestry"], "NON_ANCESTOR");
+    assert_eq!(adv["validation"]["applicability"], "NOT_APPLICABLE");
+    assert_eq!(adv["validation"]["influence_state"], "AdvisoryWithCaveat");
+
+    // 5. locate --detail compact text -> displays state + applicability qualification
+    let loc_compact = env.run(&[
+        "--offline",
+        "locate",
+        "--repo",
+        &repo_s,
+        "--goal",
+        "helper",
+        "--terms",
+        "helper",
+        "--no-jev",
+        "--detail",
+        "compact",
+    ]);
+    assert!(loc_compact.status.success());
+    let lc_txt = String::from_utf8_lossy(&loc_compact.stdout);
+    assert!(
+        lc_txt.contains("state=CodeModifiedSinceSaved|applicability=NOT_APPLICABLE"),
+        "compact text missing currentness/applicability marker: {lc_txt}"
+    );
+}

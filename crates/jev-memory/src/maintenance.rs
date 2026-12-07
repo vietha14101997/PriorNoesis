@@ -1,13 +1,16 @@
-use crate::recall::{format_anchor_display, verify_shard_against_disk_with_resolver};
+use crate::recall::{
+    evaluate_shard_applicability_cached, format_anchor_display, read_contained_anchor_bytes,
+    verify_shard_against_disk_with_resolver_cached, ContainedAnchorRead, ShardApplicability,
+};
 use crate::store::{load_store_shards, with_namespace_write_tx};
 use crate::write_gate::{
     classify_evidence, has_polarity_conflict, normalize_and_validate_statement,
     normalize_statement, validate_import_anchor, validate_kind_anchor_requirement,
 };
 use crate::{MemoryAnchor, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
-use jev_core::git::resolve_store_context;
+use jev_core::git::{resolve_store_context, AncestryStatus};
 use jev_core::now_unix_secs;
-use jev_storage::{open_contained_regular_file_nofollow, LockWaitBudget, StorageError, StorageManager};
+use jev_storage::{LockWaitBudget, StorageManager};
 use jev_symbol::{
     AnchorId, AnchorResolver, AnchorState, AnchorVerifyInput, LegacyV1Resolver, SymbolKey,
 };
@@ -15,8 +18,7 @@ use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryStatusSummary {
@@ -28,6 +30,14 @@ pub struct MemoryStatusSummary {
     pub active_by_kind: BTreeMap<String, usize>,
     pub code_modified_shards: usize,
     pub missing_target_shards: usize,
+    #[serde(default)]
+    pub ambiguous_target_shards: usize,
+    #[serde(default)]
+    pub verification_unavailable_shards: usize,
+    #[serde(default)]
+    pub not_applicable_shards: usize,
+    #[serde(default)]
+    pub uncertain_applicability_shards: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,17 +99,49 @@ pub fn list_shards_with_resolver(
     include_all: bool,
     resolver: &dyn AnchorResolver,
 ) -> Result<Vec<(MemoryShard, AnchorState, &'static str)>, MemoryError> {
+    let items = list_shards_with_applicability_with_resolver(
+        storage,
+        repo_root,
+        include_all,
+        resolver,
+    )?;
+    Ok(items
+        .into_iter()
+        .map(|(s, vst, vtag, _)| (s, vst, vtag))
+        .collect())
+}
+
+pub fn list_shards_with_applicability_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    include_all: bool,
+    resolver: &dyn AnchorResolver,
+) -> Result<Vec<(MemoryShard, AnchorState, &'static str, ShardApplicability)>, MemoryError> {
     let ctx = resolve_store_context(repo_root);
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
+    let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
+    let mut ancestry_cache: HashMap<String, AncestryStatus> = HashMap::new();
     let mut out = Vec::new();
     for s in shards {
         if !include_all && s.status != ShardStatus::Active {
             continue;
         }
-        let (vst, vtag) =
-            verify_shard_against_disk_with_resolver(&s, &ctx.effective_code_root, resolver);
-        out.push((s, vst, vtag));
+        let (vst, vtag) = verify_shard_against_disk_with_resolver_cached(
+            &s,
+            &ctx.effective_code_root,
+            resolver,
+            &mut file_cache,
+            &mut child_repos_cache,
+        );
+        let (app, _) = evaluate_shard_applicability_cached(
+            &s,
+            vst,
+            &ctx.effective_code_root,
+            &mut ancestry_cache,
+        );
+        out.push((s, vst, vtag, app));
     }
     Ok(out)
 }
@@ -125,19 +167,46 @@ pub fn status_summary_with_resolver(
     let mut active_by_kind = BTreeMap::new();
     let mut modified_count = 0usize;
     let mut missing_count = 0usize;
+    let mut ambiguous_count = 0usize;
+    let mut unavailable_count = 0usize;
+    let mut not_applicable_count = 0usize;
+    let mut uncertain_app_count = 0usize;
+    let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
+    let mut ancestry_cache: HashMap<String, AncestryStatus> = HashMap::new();
 
     for s in &shards {
         *by_status.entry(s.status.as_str().to_string()).or_insert(0) += 1;
         if s.status == ShardStatus::Active {
             *active_by_kind.entry(s.kind.as_str().to_string()).or_insert(0) += 1;
-            let (vst, _) =
-                verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
+            let (vst, _) = verify_shard_against_disk_with_resolver_cached(
+                s,
+                &ctx.effective_code_root,
+                resolver,
+                &mut file_cache,
+                &mut child_repos_cache,
+            );
             match vst {
                 AnchorState::CodeModifiedSinceSaved | AnchorState::PartialAnchorRemoved => {
                     modified_count += 1;
                 }
                 AnchorState::TargetRemoved => missing_count += 1,
-                _ => {}
+                AnchorState::AmbiguousTarget => ambiguous_count += 1,
+                AnchorState::VerificationUnavailable | AnchorState::RelocationCandidate => {
+                    unavailable_count += 1;
+                }
+                AnchorState::AnchorUnchanged => {}
+            }
+            let (app, _) = evaluate_shard_applicability_cached(
+                s,
+                vst,
+                &ctx.effective_code_root,
+                &mut ancestry_cache,
+            );
+            match app {
+                ShardApplicability::NotApplicable => not_applicable_count += 1,
+                ShardApplicability::Uncertain => uncertain_app_count += 1,
+                ShardApplicability::Applicable => {}
             }
         }
     }
@@ -151,6 +220,10 @@ pub fn status_summary_with_resolver(
         active_by_kind,
         code_modified_shards: modified_count,
         missing_target_shards: missing_count,
+        ambiguous_target_shards: ambiguous_count,
+        verification_unavailable_shards: unavailable_count,
+        not_applicable_shards: not_applicable_count,
+        uncertain_applicability_shards: uncertain_app_count,
     })
 }
 
@@ -227,13 +300,20 @@ pub fn prune_shards_with_resolver(
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
     let now = now_unix_secs();
+    let mut file_cache: HashMap<(PathBuf, String), ContainedAnchorRead> = HashMap::new();
+    let mut child_repos_cache: Option<Vec<PathBuf>> = None;
     let mut to_archive = Vec::new();
     for s in &shards {
         if s.status != ShardStatus::Active {
             continue;
         }
-        let (vst, _) =
-            verify_shard_against_disk_with_resolver(s, &ctx.effective_code_root, resolver);
+        let (vst, _) = verify_shard_against_disk_with_resolver_cached(
+            s,
+            &ctx.effective_code_root,
+            resolver,
+            &mut file_cache,
+            &mut child_repos_cache,
+        );
         if vst == AnchorState::TargetRemoved
             || crate::effective_prune_decay_weight(s, now) < 0.12
         {
@@ -330,7 +410,12 @@ pub struct ImportReport {
     pub conflicting_ids: Vec<String>,
 }
 
-const MAX_IMPORT_ANCHOR_VERIFY_BYTES: usize = 16 * 1024 * 1024;
+fn anchor_state_sql_str(state: AnchorState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "VERIFICATION_UNAVAILABLE".to_string())
+}
 
 /// Strictly parse JSONL import payloads without silently dropping malformed records
 /// or echoing raw rejected line text (which may contain sensitive source snippets/tokens).
@@ -489,49 +574,6 @@ impl ValidatedImportShard {
             evidence_raw: self.evidence_raw.trim().to_string(),
             anchors: ancs,
         }
-    }
-}
-
-fn anchor_state_sql_str(state: AnchorState) -> String {
-    serde_json::to_value(state)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_string))
-        .unwrap_or_else(|| "VERIFICATION_UNAVAILABLE".to_string())
-}
-
-enum ContainedAnchorRead {
-    Present(Vec<u8>),
-    Missing,
-    UnsafePath,
-    Unavailable { platform_limited: bool },
-}
-
-fn read_contained_anchor_bytes(canonical_code_root: &Path, rel_path: &str) -> ContainedAnchorRead {
-    match open_contained_regular_file_nofollow(canonical_code_root, rel_path) {
-        Ok(file) => {
-            let mut buf = Vec::new();
-            match file
-                .take((MAX_IMPORT_ANCHOR_VERIFY_BYTES + 1) as u64)
-                .read_to_end(&mut buf)
-            {
-                Ok(_) if buf.len() <= MAX_IMPORT_ANCHOR_VERIFY_BYTES => {
-                    ContainedAnchorRead::Present(buf)
-                }
-                _ => ContainedAnchorRead::Unavailable {
-                    platform_limited: false,
-                },
-            }
-        }
-        Err(StorageError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            ContainedAnchorRead::Missing
-        }
-        Err(StorageError::UnsafePath(_)) => ContainedAnchorRead::UnsafePath,
-        Err(StorageError::UnsupportedPlatform(_)) => ContainedAnchorRead::Unavailable {
-            platform_limited: true,
-        },
-        Err(_) => ContainedAnchorRead::Unavailable {
-            platform_limited: false,
-        },
     }
 }
 
@@ -967,11 +1009,13 @@ pub fn upgrade_legacy_anchors(
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
 
+    let canonical_code_root =
+        fs::canonicalize(&ctx.effective_code_root).unwrap_or_else(|_| ctx.effective_code_root.clone());
     let mut report = AnchorUpgradeReport {
         ok: true,
         ..Default::default()
     };
-    let mut file_cache: HashMap<std::path::PathBuf, Option<Vec<u8>>> = HashMap::new();
+    let mut file_cache: HashMap<String, ContainedAnchorRead> = HashMap::new();
     let mut pending_updates: Vec<PendingAnchorUpgrade> = Vec::new();
 
     for s in &shards {
@@ -993,17 +1037,19 @@ pub fn upgrade_legacy_anchors(
                 report.skipped_unsupported += 1;
                 continue;
             }
-            let abs_p = ctx.effective_code_root.join(rel_f);
-            if !abs_p.is_file() {
-                report.skipped_missing += 1;
-                continue;
-            }
-            let bytes_opt = file_cache
-                .entry(abs_p.clone())
-                .or_insert_with(|| fs::read(&abs_p).ok());
-            let Some(bytes) = bytes_opt.as_deref() else {
-                report.skipped_unavailable += 1;
-                continue;
+            let cached = file_cache
+                .entry(rel_f.to_string())
+                .or_insert_with(|| read_contained_anchor_bytes(&canonical_code_root, rel_f));
+            let bytes = match cached {
+                ContainedAnchorRead::Present(b) => b.as_slice(),
+                ContainedAnchorRead::Missing => {
+                    report.skipped_missing += 1;
+                    continue;
+                }
+                ContainedAnchorRead::UnsafePath | ContainedAnchorRead::Unavailable { .. } => {
+                    report.skipped_unavailable += 1;
+                    continue;
+                }
             };
             let input = AnchorVerifyInput {
                 rel_path: rel_f,
@@ -1131,28 +1177,40 @@ pub fn doctor_relocations_with_resolver(
     resolver: &dyn AnchorResolver,
 ) -> Result<Vec<DoctorCandidate>, MemoryError> {
     let ctx = resolve_store_context(repo_root);
+    let canonical_code_root =
+        fs::canonicalize(&ctx.effective_code_root).unwrap_or_else(|_| ctx.effective_code_root.clone());
     let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL)?;
     let shards = load_store_shards(sdb.conn(), &ctx.store_key)?;
     let mut results = Vec::new();
 
-    // Collect repo files up to depth 5
+    // Collect repo files up to depth 5 (skipping symlinks)
     let mut repo_files = Vec::new();
-    collect_files(&ctx.effective_code_root, &ctx.effective_code_root, 0, 5, &mut repo_files);
+    collect_files(&canonical_code_root, &canonical_code_root, 0, 5, &mut repo_files);
+    let mut file_cache: HashMap<String, ContainedAnchorRead> = HashMap::new();
 
     for s in shards {
         if s.status != ShardStatus::Active {
             continue;
         }
         for anc in &s.anchors {
-            let abs_p = ctx.effective_code_root.join(&anc.file_path);
-            if abs_p.is_file() {
+            let rel_f = anc.file_path.trim();
+            if rel_f.is_empty() {
+                continue;
+            }
+            let is_missing = {
+                let entry = file_cache
+                    .entry(rel_f.to_string())
+                    .or_insert_with(|| read_contained_anchor_bytes(&canonical_code_root, rel_f));
+                matches!(entry, ContainedAnchorRead::Missing)
+            };
+            if !is_missing {
                 continue;
             }
             if anc.symbol_name.is_none() && anc.canonical_key.is_none() {
                 continue;
             }
             let input = AnchorVerifyInput {
-                rel_path: &anc.file_path,
+                rel_path: rel_f,
                 symbol_name: anc.symbol_name.as_deref(),
                 canonical_key: anc.canonical_key.as_deref(),
                 signature_hash: anc.signature_hash.as_deref(),
@@ -1160,10 +1218,13 @@ pub fn doctor_relocations_with_resolver(
                 fp_v2_ast: anc.fp_v2_ast.as_deref(),
             };
             let mut candidates = Vec::new();
-            for (rel, full) in &repo_files {
-                if let Ok(bytes) = fs::read(full) {
+            for rel in &repo_files {
+                let entry = file_cache
+                    .entry(rel.clone())
+                    .or_insert_with(|| read_contained_anchor_bytes(&canonical_code_root, rel));
+                if let ContainedAnchorRead::Present(bytes) = entry {
                     if resolver
-                        .matches_relocation_candidate(&input, rel, &bytes)
+                        .matches_relocation_candidate(&input, rel, bytes)
                         .is_some()
                     {
                         candidates.push(rel.clone());
@@ -1192,7 +1253,7 @@ fn collect_files(
     cur: &Path,
     depth: usize,
     max_depth: usize,
-    out: &mut Vec<(String, std::path::PathBuf)>,
+    out: &mut Vec<String>,
 ) {
     if depth > max_depth || out.len() >= 2000 {
         return;
@@ -1208,11 +1269,17 @@ fn collect_files(
         if name.starts_with('.') || name == "target" || name == "node_modules" {
             continue;
         }
-        if p.is_dir() {
+        let Ok(md) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if md.file_type().is_symlink() {
+            continue;
+        }
+        if md.is_dir() {
             collect_files(root, &p, depth + 1, max_depth, out);
-        } else if p.is_file() {
+        } else if md.is_file() {
             if let Ok(rel) = p.strip_prefix(root) {
-                out.push((rel.to_string_lossy().replace('\\', "/"), p));
+                out.push(rel.to_string_lossy().replace('\\', "/"));
             }
         }
     }

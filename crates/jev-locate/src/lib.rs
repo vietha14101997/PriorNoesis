@@ -104,8 +104,8 @@ pub use l4::{
 pub use memory_bridge::{
     memory_context_logical_bytes, memory_diagnostics_logical_bytes,
     validated_memory_advisory_logical_bytes, AnchorVerificationQuality, L4MemoryContext,
-    MemoryBridgeError, MemoryContextDiagnostics, MemoryInfluenceState, MemoryPolicy,
-    MemoryReasonCode, MemoryValidationStatus, MemoryValidationVector, ResolverAuthority,
-    SemanticConsistencyState, SessionCoherenceState, ValidatedAnchorRecord,
+    LocateGitAncestryState, MemoryBridgeError, MemoryContextDiagnostics, MemoryInfluenceState,
+    MemoryPolicy, MemoryReasonCode, MemoryValidationStatus, MemoryValidationVector,
+    ResolverAuthority, SemanticConsistencyState, SessionCoherenceState, ValidatedAnchorRecord,
     ValidatedMemoryAdvisory,
 };

@@ -2992,4 +2992,414 @@ fn memory_02c_r1_distill_empty_malformed_and_admission_failure_honesty() {
     assert_eq!(rem.shard.trust, TrustTier::Tentative);
 }
 
+#[cfg(unix)]
+#[test]
+fn memory_03a_contained_disk_verification_rejects_symlink_escape_and_non_regular_without_target_removed() {
+    use jev_symbol::{
+        AnchorResolver, AnchorVerifyInput, AnchorVerification, Fingerprint, ResolveError,
+        ResolvedAnchorSpec, ResolvedSymbol, SymbolKey, SymbolResolver,
+    };
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct SpyResolver(AtomicUsize);
+    impl SymbolResolver for SpyResolver {
+        fn resolve(&self, _code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
+            Err(ResolveError::NotFound(key.to_canonical_string()))
+        }
+        fn fingerprint(&self, _key: &SymbolKey, _bytes: &[u8]) -> Result<Fingerprint, ResolveError> {
+            Err(ResolveError::Unavailable("spy".into()))
+        }
+    }
+    impl AnchorResolver for SpyResolver {
+        fn build_anchor_from_bytes(
+            &self,
+            _rel_path: &str,
+            _bytes: &[u8],
+            _hint: Option<&str>,
+        ) -> Result<ResolvedAnchorSpec, ResolveError> {
+            Err(ResolveError::Unavailable("spy".into()))
+        }
+        fn verify_anchor_bytes(&self, _input: &AnchorVerifyInput<'_>, _bytes: &[u8]) -> AnchorVerification {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            AnchorVerification {
+                state: AnchorState::AnchorUnchanged,
+                upgrade: None,
+            }
+        }
+        fn is_ast_v2_compatible(&self, _raw: &str) -> bool {
+            false
+        }
+        fn matches_relocation_candidate(
+            &self,
+            _input: &AnchorVerifyInput<'_>,
+            _rel: &str,
+            _bytes: &[u8],
+        ) -> Option<Option<String>> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_secret = outside_dir.join("secret.rs");
+    std::fs::write(&outside_secret, "pub fn anchor_fn() {}\n").unwrap();
+
+    // Create leaf symlink, parent symlink, and directory target inside repo
+    symlink(&outside_secret, repo.join("leaf_escape.rs")).unwrap();
+    symlink(&outside_dir, repo.join("link_dir")).unwrap();
+    std::fs::create_dir_all(repo.join("sub_dir")).unwrap();
+
+    // Seed shards directly into state.sqlite covering every containment hazard + genuine deleted file
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+    let now = jev_core::now_unix_secs();
+    for (sid, aid, fp) in [
+        ("mem_esc_leaf", "anc_esc_leaf", "leaf_escape.rs"),
+        ("mem_esc_parent", "anc_esc_parent", "link_dir/secret.rs"),
+        ("mem_esc_dotdot", "anc_esc_dotdot", "../outside/secret.rs"),
+        ("mem_esc_dir", "anc_esc_dir", "sub_dir"),
+        ("mem_esc_empty", "anc_esc_empty", "   "),
+        ("mem_gen_missing", "anc_gen_missing", "deleted_real.rs"),
+    ] {
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at)
+                 VALUES (?1, ?2, 'HIDDEN_INVARIANT', 'Containment check shard', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{}', 1, 1, ?3, ?3)",
+                params![sid, &ctx.store_key, now],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state)
+                 VALUES (?1, ?2, 0, ?3, 'anchor_fn', 'ANCHOR_UNCHANGED')",
+                params![aid, sid, fp],
+            )
+            .unwrap();
+    }
+    drop(sdb);
+
+    let spy = SpyResolver(AtomicUsize::new(0));
+    let listed = jev_memory::list_shards_with_resolver(&storage, &repo, false, &spy).unwrap();
+    assert_eq!(spy.0.load(Ordering::SeqCst), 0, "unsafe/missing targets must perform 0 resolver reads");
+
+    let by_id: HashMap<String, AnchorState> =
+        listed.into_iter().map(|(s, st, _)| (s.id, st)).collect();
+    for unsafe_id in [
+        "mem_esc_leaf",
+        "mem_esc_parent",
+        "mem_esc_dotdot",
+        "mem_esc_dir",
+        "mem_esc_empty",
+    ] {
+        assert_eq!(
+            by_id.get(unsafe_id),
+            Some(&AnchorState::VerificationUnavailable),
+            "containment/unsafe path {unsafe_id} must map to VerificationUnavailable, never TargetRemoved"
+        );
+    }
+    assert_eq!(
+        by_id.get("mem_gen_missing"),
+        Some(&AnchorState::TargetRemoved),
+        "genuinely missing regular file must map to TargetRemoved"
+    );
+
+    let status = jev_memory::status_summary_with_resolver(&storage, &repo, &spy).unwrap();
+    assert_eq!(status.missing_target_shards, 1);
+    assert_eq!(status.verification_unavailable_shards, 5);
+
+    // upgrade_legacy_anchors must skip unsafe/escaping files as skipped_unavailable (0 external reads)
+    let upg = jev_memory::upgrade_legacy_anchors(&storage, &repo, &spy).unwrap();
+    assert_eq!(spy.0.load(Ordering::SeqCst), 0);
+    assert!(upg.skipped_unavailable >= 4);
+    assert_eq!(upg.skipped_missing, 1);
+
+    // doctor_relocations_with_resolver must NOT follow symlinked paths or read outside repo
+    std::fs::write(repo.join("moved_anchor.rs"), "pub fn anchor_fn() {}\n").unwrap();
+    let cands = jev_memory::doctor_relocations_with_resolver(&storage, &repo, &spy).unwrap();
+    assert!(cands.iter().all(|c| c.shard_id == "mem_gen_missing"));
+    assert!(cands.iter().all(|c| !c.candidate_files.iter().any(|p| p.contains("escape") || p.contains("link_dir"))));
+
+    // prune_shards_with_resolver must ONLY archive mem_gen_missing, NEVER symlink-escaped shards!
+    let pruned = jev_memory::prune_shards_with_resolver(&storage, &repo, &spy).unwrap();
+    assert_eq!(pruned, 1);
+    let after = jev_memory::list_shards_with_resolver(&storage, &repo, false, &spy).unwrap();
+    assert_eq!(after.len(), 5);
+    assert!(!after.iter().any(|(s, _, _)| s.id == "mem_gen_missing"));
+}
+
+#[test]
+fn memory_03a_multi_anchor_and_resolver_target_removed_aggregation_parity() {
+    use jev_symbol::{
+        AnchorResolver, AnchorVerifyInput, AnchorVerification, Fingerprint, ResolveError,
+        ResolvedAnchorSpec, ResolvedSymbol, SymbolKey, SymbolResolver,
+    };
+
+    struct ProgrammableResolver(HashMap<String, AnchorState>);
+    impl SymbolResolver for ProgrammableResolver {
+        fn resolve(&self, _code_root: &Path, key: &SymbolKey) -> Result<ResolvedSymbol, ResolveError> {
+            Err(ResolveError::NotFound(key.to_canonical_string()))
+        }
+        fn fingerprint(&self, _key: &SymbolKey, _bytes: &[u8]) -> Result<Fingerprint, ResolveError> {
+            Err(ResolveError::Unavailable("prog".into()))
+        }
+    }
+    impl AnchorResolver for ProgrammableResolver {
+        fn build_anchor_from_bytes(
+            &self,
+            _rel_path: &str,
+            _bytes: &[u8],
+            _hint: Option<&str>,
+        ) -> Result<ResolvedAnchorSpec, ResolveError> {
+            Err(ResolveError::Unavailable("prog".into()))
+        }
+        fn verify_anchor_bytes(&self, input: &AnchorVerifyInput<'_>, _bytes: &[u8]) -> AnchorVerification {
+            AnchorVerification {
+                state: self
+                    .0
+                    .get(input.rel_path)
+                    .copied()
+                    .unwrap_or(AnchorState::AnchorUnchanged),
+                upgrade: None,
+            }
+        }
+        fn is_ast_v2_compatible(&self, _raw: &str) -> bool {
+            true
+        }
+        fn matches_relocation_candidate(
+            &self,
+            _input: &AnchorVerifyInput<'_>,
+            _rel: &str,
+            _bytes: &[u8],
+        ) -> Option<Option<String>> {
+            None
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    std::fs::write(repo.join("a.rs"), "pub fn fa() {}\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "pub fn fb() {}\n").unwrap();
+    let ctx = jev_core::git::resolve_store_context(&repo);
+
+    let make_shard = |id: &str, anchors: Vec<(&str, &str)>| MemoryShard {
+        id: id.into(),
+        store_key: ctx.store_key.clone(),
+        kind: ShardKind::HiddenInvariant,
+        statement: "Aggregation invariant check".into(),
+        scope: ShardScope::Repository,
+        trust: TrustTier::Tentative,
+        status: ShardStatus::Active,
+        source_commit: None,
+        recorded_branch: None,
+        evidence_raw: "user_explicit".into(),
+        evidence_meta: json!({}),
+        corroboration_count: 1,
+        version: 1,
+        superseded_by: None,
+        created_at: 1_796_000_000.0,
+        updated_at: 1_796_000_000.0,
+        anchors: anchors
+            .into_iter()
+            .enumerate()
+            .map(|(i, (fp, sym))| MemoryAnchor {
+                anchor_id: format!("anc_{id}_{i}"),
+                file_path: fp.into(),
+                symbol_name: Some(sym.into()),
+                canonical_key: None,
+                signature_hash: None,
+                fp_v1_legacy: None,
+                fp_v2_ast: None,
+                last_state: AnchorState::AnchorUnchanged,
+            })
+            .collect(),
+        conflicts_with: vec![],
+        supersedes_candidates: vec![],
+        supersedes: vec![],
+    };
+
+    // 1. Single-anchor shard whose file exists but resolver returns TargetRemoved -> MUST return TargetRemoved (never PartialAnchorRemoved!)
+    let mut map = HashMap::new();
+    map.insert("a.rs".to_string(), AnchorState::TargetRemoved);
+    map.insert("b.rs".to_string(), AnchorState::TargetRemoved);
+    let r_both_removed = ProgrammableResolver(map);
+
+    let s1 = make_shard("s1", vec![("a.rs", "fa")]);
+    let (st1, tag1) = jev_memory::verify_shard_against_disk_with_resolver(&s1, &repo, &r_both_removed);
+    assert_eq!(st1, AnchorState::TargetRemoved);
+    assert_eq!(tag1, "[TARGET_REMOVED]");
+
+    // 2. Two-anchor shard where BOTH symbols removed -> TargetRemoved
+    let s2 = make_shard("s2", vec![("a.rs", "fa"), ("b.rs", "fb")]);
+    let (st2, _) = jev_memory::verify_shard_against_disk_with_resolver(&s2, &repo, &r_both_removed);
+    assert_eq!(st2, AnchorState::TargetRemoved);
+
+    // 3. Two-anchor shard: 1 removed + 1 VerificationUnavailable -> PartialAnchorRemoved
+    let mut map_mix = HashMap::new();
+    map_mix.insert("a.rs".to_string(), AnchorState::TargetRemoved);
+    map_mix.insert("b.rs".to_string(), AnchorState::VerificationUnavailable);
+    let r_mix = ProgrammableResolver(map_mix);
+    let (st3, _) = jev_memory::verify_shard_against_disk_with_resolver(&s2, &repo, &r_mix);
+    assert_eq!(st3, AnchorState::PartialAnchorRemoved);
+
+    // 4. Two-anchor shard: 1 AmbiguousTarget + 1 VerificationUnavailable -> AmbiguousTarget
+    let mut map_amb = HashMap::new();
+    map_amb.insert("a.rs".to_string(), AnchorState::AmbiguousTarget);
+    map_amb.insert("b.rs".to_string(), AnchorState::VerificationUnavailable);
+    let r_amb = ProgrammableResolver(map_amb);
+    let (st4, _) = jev_memory::verify_shard_against_disk_with_resolver(&s2, &repo, &r_amb);
+    assert_eq!(st4, AnchorState::AmbiguousTarget);
+
+    // 5. Prune archives s1 (TargetRemoved) via resolver, preserves 1-of-2 PartialAnchorRemoved
+    let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+    let now = jev_core::now_unix_secs();
+    sdb.conn()
+        .execute_batch(&format!(
+            "INSERT INTO memory_shards (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json, corroboration_count, version, created_at, updated_at) VALUES
+             ('sh_single_rem', '{sk}', 'HIDDEN_INVARIANT', 'Single symbol deleted by resolver', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now}),
+             ('sh_partial', '{sk}', 'HIDDEN_INVARIANT', 'Half removed half unavail', 'repository', 'TENTATIVE', 'active', 'user_explicit', '{{}}', 1, 1, {now}, {now});
+             INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, symbol_name, last_state) VALUES
+             ('a1', 'sh_single_rem', 0, 'a.rs', 'fa', 'ANCHOR_UNCHANGED'),
+             ('a2a', 'sh_partial', 0, 'a.rs', 'fa', 'ANCHOR_UNCHANGED'),
+             ('a2b', 'sh_partial', 1, 'b.rs', 'fb', 'ANCHOR_UNCHANGED');",
+            sk = ctx.store_key
+        ))
+        .unwrap();
+    drop(sdb);
+
+    let pruned = jev_memory::prune_shards_with_resolver(&storage, &repo, &r_mix).unwrap();
+    assert_eq!(pruned, 1);
+    let rem_active = jev_memory::list_shards_with_resolver(&storage, &repo, false, &r_mix).unwrap();
+    assert_eq!(rem_active.len(), 1);
+    assert_eq!(rem_active[0].0.id, "sh_partial");
+    assert_eq!(rem_active[0].1, AnchorState::PartialAnchorRemoved);
+}
+
+#[test]
+fn memory_03a_applicability_matrix_recall_hook_list_status_consistency() {
+    use jev_memory::ShardApplicability;
+
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    let c_base = init_git_repo(&repo);
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git").args(args).current_dir(&repo).output().unwrap();
+        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // Commit on feat_a introducing rev_fn v1
+    run_git(&["checkout", "-b", "feat_a"]);
+    std::fs::write(repo.join("mod_a.rs"), "pub fn rev_fn() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "mod_a.rs"]);
+    run_git(&["commit", "-m", "feat_a v1"]);
+    let c_feata = run_git(&["rev-parse", "HEAD"]);
+
+    // Shard 1: RevisionBound at c_feata on feat_a
+    let r_rev = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "rev_fn invariant on feat_a".into(),
+            anchors_raw: vec![("mod_a.rs".into(), Some("rev_fn".into()))],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::RevisionBound),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(r_rev.shard.source_commit.as_deref(), Some(c_feata.as_str()));
+
+    // Shard 2: Repository-scoped at c_feata
+    let _r_repo = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo.clone(),
+            kind: ShardKind::CostlyDeadEnd,
+            statement: "mod_a repo dead end".into(),
+            anchors_raw: vec![("mod_a.rs".into(), Some("rev_fn".into()))],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    // Diverge onto feat_b from c_base, modify mod_a.rs
+    run_git(&["checkout", "-b", "feat_b", &c_base]);
+    std::fs::write(repo.join("mod_a.rs"), "pub fn rev_fn() -> i32 { 2 }\n").unwrap();
+    run_git(&["add", "mod_a.rs"]);
+    run_git(&["commit", "-m", "feat_b v2"]);
+
+    // Verify list_shards_with_applicability_with_resolver + status_summary_with_resolver
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+    let listed = jev_memory::list_shards_with_applicability_with_resolver(
+        &storage, &repo, false, &resolver,
+    )
+    .unwrap();
+    let app_by_id: HashMap<String, ShardApplicability> =
+        listed.iter().map(|(s, _, _, app)| (s.id.clone(), *app)).collect();
+    // RevisionBound + CodeModifiedSinceSaved + NonAncestor -> NOT_APPLICABLE
+    assert_eq!(app_by_id.get(&r_rev.shard.id), Some(&ShardApplicability::NotApplicable));
+    // Repository + CodeModifiedSinceSaved -> UNCERTAIN
+    assert_eq!(
+        app_by_id.values().filter(|a| **a == ShardApplicability::Uncertain).count(),
+        1
+    );
+
+    let summary = jev_memory::status_summary_with_resolver(&storage, &repo, &resolver).unwrap();
+    assert_eq!(summary.not_applicable_shards, 1);
+    assert_eq!(summary.uncertain_applicability_shards, 1);
+
+    // recall & hook suppress NOT_APPLICABLE, keep Repository UNCERTAIN
+    let mut prim = HashMap::new();
+    prim.insert("mod_a.rs".into(), HashSet::from(["rev_fn".into()]));
+    let recalled = recall_shards(
+        &storage,
+        &RecallQuery {
+            repo_root: repo.clone(),
+            primary_files: prim,
+            include_preferences: false,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(recalled.len(), 1);
+    assert_eq!(recalled[0].scope, ShardScope::Repository);
+    assert_eq!(recalled[0].applicability, "UNCERTAIN");
+
+    let hook = prepare_hook_file_recall(&storage, &repo, &[repo.join("mod_a.rs")], None, None, false);
+    assert!(!hook.banner.contains("rev_fn invariant on feat_a"));
+    assert!(hook.banner.contains("mod_a repo dead end"));
+
+    // Now write exact same v1 content on a sibling commit of feat_b (RevisionBound + AnchorUnchanged + NonAncestor -> UNCERTAIN)
+    std::fs::write(repo.join("mod_a.rs"), "pub fn rev_fn() -> i32 { 1 }\n").unwrap();
+    let listed_unch = jev_memory::list_shards_with_applicability_with_resolver(
+        &storage, &repo, false, &resolver,
+    )
+    .unwrap();
+    let app_unch: HashMap<String, ShardApplicability> =
+        listed_unch.iter().map(|(s, _, _, app)| (s.id.clone(), *app)).collect();
+    assert_eq!(app_unch.get(&r_rev.shard.id), Some(&ShardApplicability::Uncertain));
+}
+
 
