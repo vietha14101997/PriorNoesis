@@ -1877,3 +1877,269 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
     assert_eq!(em, "{\"test_passed\":true}");
     assert_eq!(ua, fresh_ts);
 }
+
+#[test]
+fn memory_02b_cli_export_import_roundtrip_malformed_atomic_rejection_and_docs() {
+    let env_src = V44Env::new("m02b_src_repo");
+    let env_dst = V44Env::new("m02b_dst_repo");
+    let src_s = env_src.repo.to_string_lossy().into_owned();
+    let dst_s = env_dst.repo.to_string_lossy().into_owned();
+    let dst_store_key = resolve_store_context(&fs::canonicalize(&env_dst.repo).unwrap()).store_key;
+
+    let rem = env_src.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &src_s,
+        "--kind",
+        "hidden_invariant",
+        "--file",
+        "src/retry_policy.rs",
+        "--evidence",
+        "user_explicit",
+        "--statement",
+        "Retry backoff must remain bounded inside retry_policy helper",
+    ]);
+    assert!(rem.status.success(), "{}", String::from_utf8_lossy(&rem.stderr));
+
+    let exp_path = env_src._tmp.path().join("exported.jsonl");
+    let exp = env_src.run(&[
+        "--offline",
+        "memory",
+        "export",
+        "--repo",
+        &src_s,
+        "--all",
+        "--output",
+        &exp_path.to_string_lossy(),
+    ]);
+    assert!(exp.status.success(), "{}", String::from_utf8_lossy(&exp.stderr));
+    let valid_line = fs::read_to_string(&exp_path).unwrap().trim().to_string();
+    assert!(!valid_line.is_empty());
+
+    // 1. P3/P4: Mixed valid line 1 + malformed JSONL line 2 -> CLI exit 12, atomic 0 rows, secret redacted
+    let malformed_jsonl = env_dst._tmp.path().join("malformed.jsonl");
+    fs::write(
+        &malformed_jsonl,
+        format!("{valid_line}\n{{\"statement\":\"SECRET_TOKEN_CLI_M02B\", bad_json\n"),
+    )
+    .unwrap();
+    let imp_mal = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &malformed_jsonl.to_string_lossy(),
+    ]);
+    assert_eq!(imp_mal.status.code(), Some(12));
+    let err_s = String::from_utf8_lossy(&imp_mal.stderr);
+    let ev: Value = serde_json::from_str(err_s.trim()).unwrap();
+    assert_eq!(ev["ok"], false);
+    assert_eq!(ev["error_code"], "INVALID_IMPORT_INPUT");
+    let emsg = ev["message"].as_str().unwrap();
+    assert!(emsg.contains("line 2"), "emsg={emsg}");
+    assert!(!emsg.contains("SECRET_TOKEN_CLI_M02B"), "leaked secret: {emsg}");
+
+    // 2. P2/P4: Mixed valid line 1 + invalid short active line 2 -> exit 12, atomic 0 rows in DB
+    let mut bad_active: Value = serde_json::from_str(&valid_line).unwrap();
+    bad_active["id"] = json!("mem_02b_cli_too_short");
+    bad_active["statement"] = json!("too short");
+    let invalid_active_jsonl = env_dst._tmp.path().join("invalid_active.jsonl");
+    fs::write(
+        &invalid_active_jsonl,
+        format!("{valid_line}\n{}\n", serde_json::to_string(&bad_active).unwrap()),
+    )
+    .unwrap();
+    let imp_bad = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &invalid_active_jsonl.to_string_lossy(),
+    ]);
+    assert_eq!(imp_bad.status.code(), Some(12));
+    {
+        let sdb = env_dst.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_shards WHERE store_key = ?1",
+                params![&dst_store_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "atomic rollback must leave 0 shards on validation failure");
+    }
+
+    // 3. P1/P5/P6/P7: Valid portable JSONL (exported shard + forged EVIDENCE_VERIFIED missing-file shard)
+    let mut forged_port: Value = serde_json::from_str(&valid_line).unwrap();
+    forged_port["id"] = json!("mem_02b_cli_port_ev");
+    forged_port["trust"] = json!("EVIDENCE_VERIFIED");
+    forged_port["evidence_raw"] = json!("test:remote_machine_green");
+    forged_port["anchors"][0]["anchor_id"] = json!("");
+    forged_port["anchors"][0]["file_path"] = json!("other_machine/missing.rs");
+    let valid_bundle = env_dst._tmp.path().join("valid_portable.jsonl");
+    fs::write(
+        &valid_bundle,
+        format!("{valid_line}\n{}\n", serde_json::to_string(&forged_port).unwrap()),
+    )
+    .unwrap();
+
+    let imp_ok = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &valid_bundle.to_string_lossy(),
+    ]);
+    assert!(imp_ok.status.success(), "{}", String::from_utf8_lossy(&imp_ok.stderr));
+    let iv: Value = serde_json::from_slice(&imp_ok.stdout).unwrap();
+    assert_eq!(iv["ok"], true);
+    assert_eq!(iv["imported_new"], 2);
+    assert_eq!(iv["skipped_duplicates"], 0);
+    assert_eq!(iv["rejected"], 0);
+    assert_eq!(iv["total"], 2);
+
+    // Re-importing same bundle is idempotent
+    let imp_dup = env_dst.run(&[
+        "--offline",
+        "memory",
+        "import",
+        "--repo",
+        &dst_s,
+        "--input",
+        &valid_bundle.to_string_lossy(),
+    ]);
+    assert!(imp_dup.status.success());
+    let dv: Value = serde_json::from_slice(&imp_dup.stdout).unwrap();
+    assert_eq!(dv["ok"], true);
+    assert_eq!(dv["imported_new"], 0);
+    assert_eq!(dv["skipped_duplicates"], 2);
+    assert_eq!(dv["total"], 2);
+
+    // Verify stored TENTATIVE trust & honest TARGET_REMOVED state on missing-file portable record
+    {
+        let sdb = env_dst.storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let tr: String = sdb
+            .conn()
+            .query_row(
+                "SELECT trust FROM memory_shards WHERE id = 'mem_02b_cli_port_ev'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tr, "TENTATIVE");
+        let ls: String = sdb
+            .conn()
+            .query_row(
+                "SELECT last_state FROM memory_anchors WHERE shard_id = 'mem_02b_cli_port_ev'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ls, "TARGET_REMOVED");
+    }
+
+    // P11: Directly affected help & docs reflect MEMORY-02B import contract accurately
+    let help_imp = env_dst.run(&["memory", "import", "--help"]);
+    assert!(help_imp.status.success());
+    assert!(String::from_utf8_lossy(&help_imp.stdout).contains("Atomically import"));
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let contract_md = fs::read_to_string(root.join("docs/contracts/memory.md")).unwrap();
+    let arch_md = fs::read_to_string(
+        root.join("crates/jev-cli/assets/skills/memory/references/memory-architecture.md"),
+    )
+    .unwrap();
+    assert!(contract_md.contains("INVALID_IMPORT_INPUT"));
+    assert!(arch_md.contains("INVALID_IMPORT_INPUT"));
+}
+
+#[test]
+fn memory_02b_cli_remember_and_distill_regression_unchanged() {
+    let env = V44Env::new("m02b_reg_repo");
+    let repo_s = env.repo.to_string_lossy().into_owned();
+
+    // P9: remember retains exact length/ephemeral guards and stores TENTATIVE
+    let bad_len = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "owner_preference",
+        "--statement",
+        "too short",
+    ]);
+    assert_eq!(bad_len.status.code(), Some(12));
+
+    let bad_eph = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "owner_preference",
+        "--statement",
+        "todo: check this again after build finishes",
+    ]);
+    assert_eq!(bad_eph.status.code(), Some(12));
+
+    let ok_rem = env.run(&[
+        "--offline",
+        "memory",
+        "remember",
+        "--repo",
+        &repo_s,
+        "--kind",
+        "owner_preference",
+        "--statement",
+        "Always validate import batches atomically before commit",
+    ]);
+    assert!(ok_rem.status.success());
+    let rv: Value = serde_json::from_slice(&ok_rem.stdout).unwrap();
+    assert_eq!(rv["shard"]["trust"], "TENTATIVE");
+
+    // P9: distill stores TENTATIVE candidate items using unverified_fallback offline
+    let cap_path = env._tmp.path().join("capsule.json");
+    fs::write(
+        &cap_path,
+        json!({
+            "user_constraints": ["Always preserve existing storage schemas without automatic migration"],
+            "pinned_locations": [],
+            "dead_ends": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let dis = env.run(&[
+        "--offline",
+        "memory",
+        "distill",
+        "--repo",
+        &repo_s,
+        "--input",
+        &cap_path.to_string_lossy(),
+        "--no-jev",
+    ]);
+    assert!(dis.status.success(), "{}", String::from_utf8_lossy(&dis.stderr));
+    let dv: Value = serde_json::from_slice(&dis.stdout).unwrap();
+    assert_eq!(dv["ok"], true);
+    assert_eq!(dv["summary"]["saved"], 1);
+    assert_eq!(dv["summary"]["items"][0]["trust"], "TENTATIVE");
+    assert_eq!(dv["summary"]["items"][0]["distill_status"], "unverified_fallback");
+}

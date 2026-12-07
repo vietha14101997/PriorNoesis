@@ -11,8 +11,10 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
+
+pub const MIN_STATEMENT_CHARS: usize = 12;
 
 static COMMIT_SHA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[0-9a-fA-F]{7,40}$").expect("valid regex"));
@@ -25,6 +27,147 @@ static EPHEMERAL_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub fn is_ephemeral_statement(text: &str) -> bool {
     EPHEMERAL_RE.is_match(text.trim())
+}
+
+/// Normalize whitespace in a candidate MemoryShard statement cleanly.
+pub fn normalize_statement(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Shared deterministic admission validation for active MemoryShard statements (`12..=MAX_STATEMENT_CHARS`,
+/// non-ephemeral, no embedded NUL bytes) used across `remember` and `import`.
+pub fn normalize_and_validate_statement(raw: &str) -> Result<String, MemoryError> {
+    if raw.contains('\0') {
+        return Err(MemoryError::InvalidInput(
+            "Statement contains forbidden NUL byte.".to_string(),
+        ));
+    }
+    let clean_stmt = normalize_statement(raw);
+    let stmt_len = clean_stmt.chars().count();
+    if !(MIN_STATEMENT_CHARS..=crate::MAX_STATEMENT_CHARS).contains(&stmt_len) {
+        return Err(MemoryError::InvalidInput(format!(
+            "Statement must be {MIN_STATEMENT_CHARS}..{} characters (got {stmt_len}).",
+            crate::MAX_STATEMENT_CHARS
+        )));
+    }
+    if is_ephemeral_statement(&clean_stmt) {
+        return Err(MemoryError::InvalidInput(
+            "Statement rejected by unified write gate: ephemeral task/action item.".to_string(),
+        ));
+    }
+    Ok(clean_stmt)
+}
+
+/// Shared kind-based anchor requirement for active shards (`HIDDEN_INVARIANT` and `COSTLY_DEAD_END`
+/// require at least one anchor).
+pub fn validate_kind_anchor_requirement(
+    kind: ShardKind,
+    anchor_count: usize,
+) -> Result<(), MemoryError> {
+    if matches!(kind, ShardKind::HiddenInvariant | ShardKind::CostlyDeadEnd) && anchor_count == 0
+    {
+        return Err(MemoryError::InvalidInput(format!(
+            "{} requires at least one `--file` anchor so it can wake up on code contact.",
+            kind.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Validate durable anchor identity fields (no snapshot-local ordinal discriminators, no incompatible AST-v2).
+pub fn validate_anchor_durability_fields(
+    context_label: &str,
+    signature_hash: Option<&str>,
+    canonical_key: Option<&str>,
+    fp_v2_ast: Option<&str>,
+    resolver: &dyn AnchorResolver,
+) -> Result<(), MemoryError> {
+    if let Some(sh) = signature_hash {
+        if SymbolKey::is_ordinal_sig_hash(sh) {
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing {context_label}: snapshot-local ordinal signature_hash '{sh}' is not durable."
+            )));
+        }
+    }
+    if let Some(ck) = canonical_key {
+        if SymbolKey::from_canonical_string(ck).is_some_and(|k| k.has_ordinal_discriminator()) {
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing {context_label}: snapshot-local ordinal canonical_key '{ck}' is not durable."
+            )));
+        }
+    }
+    if let Some(fp2) = fp_v2_ast {
+        if !fp2.trim().is_empty() && !resolver.is_ast_v2_compatible(fp2) {
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing {context_label}: incompatible AST-v2 fingerprint '{fp2}'."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate and normalize a portable relative anchor `file_path` for imported shards (without requiring
+/// the target file to exist on local disk, while rejecting empty, control chars, absolute paths, and `..`).
+pub fn validate_import_anchor(
+    shard_id: &str,
+    file_path: &str,
+    signature_hash: Option<&str>,
+    canonical_key: Option<&str>,
+    fp_v2_ast: Option<&str>,
+    resolver: &dyn AnchorResolver,
+) -> Result<String, MemoryError> {
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return Err(MemoryError::InvalidInput(format!(
+            "Refusing import of shard '{shard_id}': anchor file_path cannot be empty."
+        )));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return Err(MemoryError::InvalidInput(format!(
+            "Refusing import of shard '{shard_id}': anchor file_path contains forbidden control characters."
+        )));
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    let stripped = slash_norm.trim_start_matches("./");
+    let has_win_drive = stripped.len() >= 2
+        && stripped.as_bytes()[0].is_ascii_alphabetic()
+        && stripped.as_bytes()[1] == b':';
+    if stripped.is_empty()
+        || slash_norm.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_win_drive
+        || Path::new(stripped).is_absolute()
+    {
+        return Err(MemoryError::InvalidInput(format!(
+            "Refusing import of shard '{shard_id}': anchor file_path must be repository-relative."
+        )));
+    }
+    let mut clean_parts = Vec::new();
+    for comp in Path::new(stripped).components() {
+        match comp {
+            Component::Normal(p) => clean_parts.push(p.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Refusing import of shard '{shard_id}': anchor file_path contains invalid traversal component."
+                )));
+            }
+        }
+    }
+    if clean_parts.is_empty() {
+        return Err(MemoryError::InvalidInput(format!(
+            "Refusing import of shard '{shard_id}': anchor file_path cannot be empty."
+        )));
+    }
+    let norm_rel = clean_parts.join("/");
+    validate_anchor_durability_fields(
+        &format!("import of shard '{shard_id}'"),
+        signature_hash,
+        canonical_key,
+        fp_v2_ast,
+        resolver,
+    )?;
+    Ok(norm_rel)
 }
 
 static NEG_WORDS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
@@ -126,29 +269,13 @@ pub fn build_validated_anchors_with_resolver(
                 )));
             }
         };
-        if let Some(ref sh) = spec.signature_hash {
-            if SymbolKey::is_ordinal_sig_hash(sh) {
-                return Err(MemoryError::InvalidInput(format!(
-                    "Snapshot-local ordinal discriminator '{sh}' cannot be stored as durable anchor identity."
-                )));
-            }
-        }
-        if let Some(ref ckey) = spec.canonical_key {
-            if SymbolKey::from_canonical_string(ckey)
-                .is_some_and(|k| k.has_ordinal_discriminator())
-            {
-                return Err(MemoryError::InvalidInput(format!(
-                    "Snapshot-local ordinal canonical key '{ckey}' cannot be stored as durable anchor identity."
-                )));
-            }
-        }
-        if let Some(ref fp2) = spec.fp_v2_ast {
-            if !resolver.is_ast_v2_compatible(fp2) {
-                return Err(MemoryError::InvalidInput(format!(
-                    "Incompatible AST-v2 fingerprint '{fp2}' for '{rel_f}'."
-                )));
-            }
-        }
+        validate_anchor_durability_fields(
+            &format!("anchor for '{rel_f}'"),
+            spec.signature_hash.as_deref(),
+            spec.canonical_key.as_deref(),
+            spec.fp_v2_ast.as_deref(),
+            resolver,
+        )?;
         built.push(MemoryAnchor {
             anchor_id: String::new(),
             file_path: rel_f,

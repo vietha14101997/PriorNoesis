@@ -1,7 +1,10 @@
 use crate::recall::{format_anchor_display, verify_shard_against_disk_with_resolver};
 use crate::store::{load_store_shards, with_namespace_write_tx};
-use crate::write_gate::classify_evidence;
-use crate::{MemoryError, MemoryShard, ShardStatus, TrustTier};
+use crate::write_gate::{
+    classify_evidence, has_polarity_conflict, normalize_and_validate_statement,
+    normalize_statement, validate_import_anchor, validate_kind_anchor_requirement,
+};
+use crate::{MemoryAnchor, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier};
 use jev_core::git::resolve_store_context;
 use jev_core::now_unix_secs;
 use jev_storage::{LockWaitBudget, StorageManager};
@@ -309,6 +312,270 @@ pub fn export_shards(
         .collect())
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub ok: bool,
+    pub imported_new: usize,
+    pub skipped_duplicates: usize,
+    pub rejected: usize,
+    pub conflicting_detected: usize,
+    pub total: usize,
+    pub imported_ids: Vec<String>,
+    pub duplicate_ids: Vec<String>,
+    pub conflicting_ids: Vec<String>,
+}
+
+/// Strictly parse JSONL import payloads without silently dropping malformed records
+/// or echoing raw rejected line text (which may contain sensitive source snippets/tokens).
+pub fn parse_import_jsonl(raw: &str) -> Result<Vec<MemoryShard>, MemoryError> {
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<MemoryShard>(trimmed) {
+            Ok(sh) => out.push(sh),
+            Err(err) => {
+                let line_no = idx + 1;
+                return Err(MemoryError::InvalidInput(format!(
+                    "Malformed JSONL shard record at line {line_no}, column {}: {:?} error (expected valid MemoryShard JSON object).",
+                    err.column(),
+                    err.classify()
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ValidatedImportAnchor {
+    anchor: MemoryAnchor,
+    resolved_id_hint: Option<String>,
+}
+
+#[derive(Clone, PartialEq)]
+struct ValidatedImportShard {
+    id: String,
+    kind: ShardKind,
+    statement: String,
+    scope: ShardScope,
+    status: ShardStatus,
+    source_commit: Option<String>,
+    recorded_branch: Option<String>,
+    evidence_raw: String,
+    claimed_trust: TrustTier,
+    corroboration_count: u32,
+    version: u32,
+    superseded_by: Option<String>,
+    created_at: f64,
+    anchors: Vec<ValidatedImportAnchor>,
+}
+
+impl ValidatedImportShard {
+    fn idempotency_signature(
+        &self,
+    ) -> (
+        ShardKind,
+        &str,
+        ShardScope,
+        ShardStatus,
+        Vec<(&str, Option<&str>, Option<&str>, Option<&str>)>,
+        &str,
+    ) {
+        let mut ancs: Vec<_> = self
+            .anchors
+            .iter()
+            .map(|a| {
+                (
+                    a.anchor.file_path.as_str(),
+                    a.anchor.symbol_name.as_deref(),
+                    a.anchor.canonical_key.as_deref(),
+                    a.anchor.fp_v1_legacy.as_deref(),
+                )
+            })
+            .collect();
+        ancs.sort();
+        (
+            self.kind,
+            self.statement.as_str(),
+            self.scope,
+            self.status,
+            ancs,
+            self.evidence_raw.trim(),
+        )
+    }
+}
+
+fn anchor_state_sql_str(state: AnchorState) -> String {
+    serde_json::to_value(state)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_else(|| "VERIFICATION_UNAVAILABLE".to_string())
+}
+
+fn compute_imported_anchor_state(
+    anc: &MemoryAnchor,
+    code_root: &Path,
+    resolver: &dyn AnchorResolver,
+    file_cache: &mut HashMap<std::path::PathBuf, Option<Vec<u8>>>,
+) -> AnchorState {
+    let abs_p = code_root.join(&anc.file_path);
+    if !abs_p.is_file() {
+        return AnchorState::TargetRemoved;
+    }
+    let bytes_opt = file_cache
+        .entry(abs_p.clone())
+        .or_insert_with(|| fs::read(&abs_p).ok());
+    let Some(bytes) = bytes_opt.as_deref() else {
+        return AnchorState::VerificationUnavailable;
+    };
+    let input = AnchorVerifyInput {
+        rel_path: &anc.file_path,
+        symbol_name: anc.symbol_name.as_deref(),
+        canonical_key: anc.canonical_key.as_deref(),
+        signature_hash: anc.signature_hash.as_deref(),
+        fp_v1_legacy: anc.fp_v1_legacy.as_deref(),
+        fp_v2_ast: anc.fp_v2_ast.as_deref(),
+    };
+    resolver.verify_anchor_bytes(&input, bytes).state
+}
+
+fn validate_import_batch(
+    incoming: &[MemoryShard],
+    resolver: &dyn AnchorResolver,
+) -> Result<(Vec<ValidatedImportShard>, Vec<String>), MemoryError> {
+    let mut unique: Vec<ValidatedImportShard> = Vec::new();
+    let mut seen_by_id: HashMap<String, usize> = HashMap::new();
+    let mut batch_duplicate_ids: Vec<String> = Vec::new();
+    let mut batch_anchor_owners: HashMap<String, String> = HashMap::new();
+
+    for inc in incoming {
+        let clean_id = inc.id.trim().to_string();
+        if clean_id.is_empty()
+            || clean_id.len() > 128
+            || clean_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(MemoryError::InvalidInput(
+                "Refusing import: shard id must be non-empty, <= 128 chars, and free of whitespace/control chars.".to_string(),
+            ));
+        }
+        if !inc.created_at.is_finite() || inc.created_at < 0.0 {
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing import of shard '{clean_id}': invalid non-finite or negative created_at."
+            )));
+        }
+
+        let clean_stmt = if inc.status == ShardStatus::Active {
+            normalize_and_validate_statement(&inc.statement).map_err(|e| {
+                MemoryError::InvalidInput(format!(
+                    "Refusing active import shard '{clean_id}': {e}"
+                ))
+            })?
+        } else {
+            if inc.statement.contains('\0') {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Refusing import of shard '{clean_id}': statement contains forbidden NUL byte."
+                )));
+            }
+            let norm = normalize_statement(&inc.statement);
+            if norm.is_empty() {
+                return Err(MemoryError::InvalidInput(format!(
+                    "Refusing import of shard '{clean_id}': statement cannot be empty."
+                )));
+            }
+            norm
+        };
+
+        let mut val_anchors = Vec::with_capacity(inc.anchors.len());
+        let mut shard_anchor_ids = HashSet::new();
+        for anc in &inc.anchors {
+            let norm_fp = validate_import_anchor(
+                &clean_id,
+                &anc.file_path,
+                anc.signature_hash.as_deref(),
+                anc.canonical_key.as_deref(),
+                anc.fp_v2_ast.as_deref(),
+                resolver,
+            )?;
+            let trimmed_aid = anc.anchor_id.trim();
+            let resolved_id_hint = if trimmed_aid.is_empty() {
+                None
+            } else {
+                if !shard_anchor_ids.insert(trimmed_aid.to_string()) {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import of shard '{clean_id}': duplicate anchor_id '{trimmed_aid}' within shard."
+                    )));
+                }
+                Some(trimmed_aid.to_string())
+            };
+            let mut norm_anc = anc.clone();
+            norm_anc.anchor_id = resolved_id_hint.clone().unwrap_or_default();
+            norm_anc.file_path = norm_fp;
+            val_anchors.push(ValidatedImportAnchor {
+                anchor: norm_anc,
+                resolved_id_hint,
+            });
+        }
+
+        if inc.status == ShardStatus::Active {
+            validate_kind_anchor_requirement(inc.kind, val_anchors.len()).map_err(|e| {
+                MemoryError::InvalidInput(format!(
+                    "Refusing active import shard '{clean_id}': {e}"
+                ))
+            })?;
+        }
+
+        let cand = ValidatedImportShard {
+            id: clean_id.clone(),
+            kind: inc.kind,
+            statement: clean_stmt,
+            scope: inc.scope,
+            status: inc.status,
+            source_commit: inc.source_commit.clone(),
+            recorded_branch: inc.recorded_branch.clone(),
+            evidence_raw: inc.evidence_raw.clone(),
+            claimed_trust: inc.trust,
+            corroboration_count: inc.corroboration_count.max(1),
+            version: inc.version.max(1),
+            superseded_by: inc.superseded_by.clone(),
+            created_at: inc.created_at,
+            anchors: val_anchors,
+        };
+
+        if let Some(&prev_idx) = seen_by_id.get(&clean_id) {
+            if unique[prev_idx].idempotency_signature() == cand.idempotency_signature() {
+                batch_duplicate_ids.push(clean_id);
+                continue;
+            }
+            return Err(MemoryError::InvalidInput(format!(
+                "Refusing import: conflicting duplicate shard id '{clean_id}' within import batch."
+            )));
+        }
+
+        for va in &cand.anchors {
+            if let Some(ref aid) = va.resolved_id_hint {
+                if let Some(prev_shard) = batch_anchor_owners.insert(aid.clone(), clean_id.clone())
+                {
+                    if prev_shard != clean_id {
+                        return Err(MemoryError::InvalidInput(format!(
+                            "Refusing import of shard '{clean_id}': anchor_id '{aid}' collides within batch."
+                        )));
+                    }
+                }
+            }
+        }
+
+        seen_by_id.insert(clean_id, unique.len());
+        unique.push(cand);
+    }
+
+    Ok((unique, batch_duplicate_ids))
+}
+
 pub fn import_shards(
     storage: &StorageManager,
     repo_root: &Path,
@@ -324,59 +591,79 @@ pub fn import_shards_with_resolver(
     incoming: &[MemoryShard],
     resolver: &dyn AnchorResolver,
 ) -> Result<(usize, usize), MemoryError> {
-    for inc in incoming {
-        for anc in &inc.anchors {
-            if let Some(ref sh) = anc.signature_hash {
-                if SymbolKey::is_ordinal_sig_hash(sh) {
-                    return Err(MemoryError::InvalidInput(format!(
-                        "Refusing import of shard '{}': snapshot-local ordinal signature_hash '{sh}' is not durable.",
-                        inc.id
-                    )));
-                }
-            }
-            if let Some(ref ck) = anc.canonical_key {
-                if SymbolKey::from_canonical_string(ck)
-                    .is_some_and(|k| k.has_ordinal_discriminator())
-                {
-                    return Err(MemoryError::InvalidInput(format!(
-                        "Refusing import of shard '{}': snapshot-local ordinal canonical_key '{ck}' is not durable.",
-                        inc.id
-                    )));
-                }
-            }
-            if let Some(ref fp2) = anc.fp_v2_ast {
-                if !fp2.trim().is_empty() && !resolver.is_ast_v2_compatible(fp2) {
-                    return Err(MemoryError::InvalidInput(format!(
-                        "Refusing import of shard '{}': incompatible AST-v2 fingerprint '{fp2}'.",
-                        inc.id
-                    )));
-                }
-            }
-        }
-    }
+    let rep = import_shards_detailed_with_resolver(storage, repo_root, incoming, resolver)?;
+    Ok((rep.imported_new, rep.total))
+}
+
+pub fn import_shards_detailed_with_resolver(
+    storage: &StorageManager,
+    repo_root: &Path,
+    incoming: &[MemoryShard],
+    resolver: &dyn AnchorResolver,
+) -> Result<ImportReport, MemoryError> {
+    let (unique, batch_dup_ids) = validate_import_batch(incoming, resolver)?;
     let ctx = resolve_store_context(repo_root);
     let mut sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE)?;
     let existing = load_store_shards(sdb.conn(), &ctx.store_key)?;
-    let existing_ids: HashSet<String> = existing.iter().map(|s| s.id.clone()).collect();
-    let added = with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
-        let mut added = 0usize;
-        for inc in incoming {
-            if existing_ids.contains(&inc.id) {
-                continue;
+
+    with_namespace_write_tx(&mut sdb, &ctx.store_key, |tx, now| {
+        let mut report = ImportReport {
+            ok: true,
+            skipped_duplicates: batch_dup_ids.len(),
+            duplicate_ids: batch_dup_ids.clone(),
+            ..Default::default()
+        };
+        let mut active_polarity_pool: Vec<(ShardKind, String, HashSet<String>)> = existing
+            .iter()
+            .filter(|s| s.status == ShardStatus::Active)
+            .map(|s| {
+                (
+                    s.kind,
+                    s.statement.clone(),
+                    s.anchors.iter().map(|a| a.file_path.clone()).collect(),
+                )
+            })
+            .collect();
+        let mut file_cache: HashMap<std::path::PathBuf, Option<Vec<u8>>> = HashMap::new();
+
+        for inc in &unique {
+            let existing_sk: Option<String> = tx
+                .query_row(
+                    "SELECT store_key FROM memory_shards WHERE id = ?1",
+                    params![&inc.id],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(found_sk) = existing_sk {
+                if found_sk == ctx.store_key {
+                    report.skipped_duplicates += 1;
+                    report.duplicate_ids.push(inc.id.clone());
+                    continue;
+                }
+                return Err(MemoryError::InvalidInput(format!(
+                    "Refusing import of shard '{}': shard id already exists in another repository namespace.",
+                    inc.id
+                )));
             }
+
             // Section 5: Re-verify provenance on import; never trust unverified high-trust labels from external JSONL
-            let anchor_files: HashSet<String> = inc.anchors.iter().map(|a| a.file_path.clone()).collect();
+            let anchor_files: HashSet<String> = inc
+                .anchors
+                .iter()
+                .map(|a| a.anchor.file_path.clone())
+                .collect();
             let (reverified_trust, mut re_meta) = classify_evidence(
                 &ctx.effective_code_root,
                 Some(&inc.evidence_raw),
                 &anchor_files,
                 false,
             );
-            if reverified_trust != inc.trust {
-                if let Some(obj) = re_meta.as_object_mut() {
+            if let Some(obj) = re_meta.as_object_mut() {
+                obj.insert("imported".to_string(), serde_json::Value::Bool(true));
+                if reverified_trust != inc.claimed_trust {
                     obj.insert(
                         "imported_original_trust".to_string(),
-                        serde_json::Value::String(inc.trust.as_str().to_string()),
+                        serde_json::Value::String(inc.claimed_trust.as_str().to_string()),
                     );
                 }
             }
@@ -405,23 +692,44 @@ pub fn import_shards_with_resolver(
                     now,
                 ],
             )?;
-            for (idx, anc) in inc.anchors.iter().enumerate() {
-                let anc_id = if anc.anchor_id.trim().is_empty() {
-                    AnchorId::generate(
+
+            for (idx, va) in inc.anchors.iter().enumerate() {
+                let anc = &va.anchor;
+                let anc_id = match va.resolved_id_hint {
+                    Some(ref explicit_id) => explicit_id.clone(),
+                    None => AnchorId::generate(
                         &inc.id,
                         &ctx.store_key,
                         &anc.file_path,
                         anc.symbol_name.as_deref(),
                         idx,
                     )
-                    .0
-                } else {
-                    anc.anchor_id.clone()
+                    .0,
                 };
+                let existing_anc: Option<String> = tx
+                    .query_row(
+                        "SELECT shard_id FROM memory_anchors WHERE anchor_id = ?1",
+                        params![&anc_id],
+                        |r| r.get(0),
+                    )
+                    .ok();
+                if existing_anc.is_some() {
+                    return Err(MemoryError::InvalidInput(format!(
+                        "Refusing import of shard '{}': anchor_id '{anc_id}' already exists in storage.",
+                        inc.id
+                    )));
+                }
+                let anc_state = compute_imported_anchor_state(
+                    anc,
+                    &ctx.effective_code_root,
+                    resolver,
+                    &mut file_cache,
+                );
+                let anc_state_s = anchor_state_sql_str(anc_state);
                 tx.execute(
                     "INSERT INTO memory_anchors
                      (anchor_id, shard_id, anchor_idx, file_path, symbol_name, canonical_key, signature_hash, fp_v1_legacy, fp_v2_ast, last_state)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ANCHOR_UNCHANGED')",
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                     params![
                         &anc_id,
                         &inc.id,
@@ -432,14 +740,38 @@ pub fn import_shards_with_resolver(
                         &anc.signature_hash,
                         &anc.fp_v1_legacy,
                         &anc.fp_v2_ast,
+                        &anc_state_s,
                     ],
                 )?;
             }
-            added += 1;
+
+            if inc.status == ShardStatus::Active {
+                let has_conflict = active_polarity_pool.iter().any(|(ek, estmt, efiles)| {
+                    *ek == inc.kind
+                        && ((anchor_files.is_empty() && efiles.is_empty())
+                            || !anchor_files.is_disjoint(efiles))
+                        && has_polarity_conflict(&inc.statement, estmt)
+                });
+                if has_conflict {
+                    report.conflicting_detected += 1;
+                    report.conflicting_ids.push(inc.id.clone());
+                }
+                active_polarity_pool.push((inc.kind, inc.statement.clone(), anchor_files));
+            }
+
+            report.imported_new += 1;
+            report.imported_ids.push(inc.id.clone());
         }
-        Ok((added, added > 0))
-    })?;
-    Ok((added, existing.len() + added))
+
+        let total_rows: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE store_key = ?1",
+            params![&ctx.store_key],
+            |r| r.get(0),
+        )?;
+        report.total = total_rows.max(0) as usize;
+        let mutated = report.imported_new > 0;
+        Ok((report, mutated))
+    })
 }
 
 /// Upgrade legacy anchors to AST-v2 on the exact same verified source buffer while preserving `anchor_id` and `fp_v1_legacy`.

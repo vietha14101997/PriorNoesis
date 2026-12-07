@@ -1,11 +1,11 @@
 use crate::write_gate::{
     anchors_compatible_with_ancestry_cache, assign_anchor_ids, build_validated_anchors_with_resolver,
     classify_evidence, evaluate_local_only_in_tx, evaluate_supersedes_and_duplicates,
-    is_ephemeral_statement, SemanticEvaluation,
+    normalize_and_validate_statement, validate_anchor_durability_fields,
+    validate_kind_anchor_requirement, SemanticEvaluation,
 };
 use crate::{
     MemoryAnchor, MemoryError, MemoryShard, ShardKind, ShardScope, ShardStatus, TrustTier,
-    MAX_STATEMENT_CHARS,
 };
 use jev_core::git::{git_snapshot, resolve_store_context};
 use jev_core::now_unix_secs;
@@ -1083,19 +1083,8 @@ fn upsert_memory_shard_inner(
     telemetry: &mut CasUpsertTelemetry,
     allow_distill_prevetted_durability: bool,
 ) -> Result<UpsertOutcome, MemoryError> {
-    let clean_stmt: String = req.statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    let stmt_len = clean_stmt.chars().count();
-    if !(12..=MAX_STATEMENT_CHARS).contains(&stmt_len) {
-        return Err(MemoryError::InvalidInput(format!(
-            "Statement must be 12..{MAX_STATEMENT_CHARS} characters (got {stmt_len})."
-        )));
-    }
-    // WP-MEM-01: Ephemeral statements are ALWAYS rejected regardless of `owner_confirmed`.
-    if is_ephemeral_statement(&clean_stmt) {
-        return Err(MemoryError::InvalidInput(
-            "Statement rejected by unified write gate: ephemeral task/action item.".to_string(),
-        ));
-    }
+    // WP-MEM-01: Unified statement validation (12..=MAX_STATEMENT_CHARS, non-ephemeral, no NUL).
+    let clean_stmt = normalize_and_validate_statement(&req.statement)?;
 
     let store_ctx = resolve_store_context(&req.repo_root);
     let (eff_root, built_anchors) = build_validated_anchors_with_resolver(
@@ -1105,23 +1094,16 @@ fn upsert_memory_shard_inner(
         resolver,
     )?;
     for anc in &built_anchors {
-        if let Some(ref fp2) = anc.fp_v2_ast {
-            if !resolver.is_ast_v2_compatible(fp2) {
-                return Err(MemoryError::InvalidInput(format!(
-                    "Refusing to persist incompatible AST-v2 fingerprint '{fp2}'."
-                )));
-            }
-        }
+        validate_anchor_durability_fields(
+            &format!("anchor for '{}'", anc.file_path),
+            anc.signature_hash.as_deref(),
+            anc.canonical_key.as_deref(),
+            anc.fp_v2_ast.as_deref(),
+            resolver,
+        )?;
     }
 
-    if matches!(req.kind, ShardKind::HiddenInvariant | ShardKind::CostlyDeadEnd)
-        && built_anchors.is_empty()
-    {
-        return Err(MemoryError::InvalidInput(format!(
-            "{} requires at least one `--file` anchor so it can wake up on code contact.",
-            req.kind.as_str()
-        )));
-    }
+    validate_kind_anchor_requirement(req.kind, built_anchors.len())?;
 
     let eff_scope = req.scope.unwrap_or(if built_anchors.is_empty() {
         ShardScope::Repository

@@ -2,10 +2,11 @@ use jev_judgment::{DecisionBackend, DecisionRequest, DecisionResponse, JudgmentE
 use jev_memory::{
     classify_l4_authority, compute_l4_conservative_decay, distill_capsule,
     effective_consumer_decay_weight, effective_consumer_trust, effective_prune_decay_weight,
-    has_legacy_protected_authority, has_verified_l5_authority, prepare_hook_file_recall,
-    prepare_hook_session_recall, prune_shards, recall_shards, upsert_memory_shard, RecallQuery,
-    ShardKind, ShardScope, TechnicalEvidenceStrength, TrustTier, UpsertRequest,
-    MAX_EVIDENCE_OBSERVATIONS,
+    export_shards, has_legacy_protected_authority, has_verified_l5_authority, import_shards,
+    import_shards_detailed_with_resolver, parse_import_jsonl, prepare_hook_file_recall,
+    prepare_hook_session_recall, prune_shards, recall_shards, upsert_memory_shard, AnchorState,
+    MemoryAnchor, MemoryShard, RecallQuery, ShardKind, ShardScope, ShardStatus,
+    TechnicalEvidenceStrength, TrustTier, UpsertRequest, MAX_EVIDENCE_OBSERVATIONS,
 };
 use jev_storage::{LockWaitBudget, StorageManager, StoragePaths};
 use rusqlite::params;
@@ -1403,4 +1404,466 @@ fn memory_02a_v2_a3_unreplayed_ev_suppressor_permits_eligible_tentative_target()
     assert_eq!(tgt_row.2, "active");
     assert_eq!(tgt_row.6, None);
 }
+
+#[test]
+fn memory_02b_import_valid_portable_historical_and_non_active_positive_controls() {
+    let tmp = TempDir::new().unwrap();
+    let src_storage = setup_storage(&tmp.path().join("src"));
+    let dst_storage = setup_storage(&tmp.path().join("dst"));
+    let src_repo = tmp.path().join("src_repo");
+    let dst_repo = tmp.path().join("dst_repo");
+    let src_sha = init_git_repo(&src_repo);
+    let _dst_sha = init_git_repo(&dst_repo);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+
+    // Seed source repo with a real shard anchored to lib.rs
+    let saved = upsert_memory_shard(
+        &src_storage,
+        &UpsertRequest {
+            repo_root: src_repo.clone(),
+            kind: ShardKind::HiddenInvariant,
+            statement: "Calibration sequence in lib.rs must remain deterministic".into(),
+            anchors_raw: vec![("lib.rs".into(), Some("anchor_fn".into()))],
+            evidence: Some(format!("commit:{src_sha}")),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let exported = export_shards(&src_storage, &src_repo, true).unwrap();
+    assert_eq!(exported.len(), 1);
+    let mut s_present = exported[0].clone();
+    s_present.id = "mem_02b_port_present".into();
+    s_present.trust = TrustTier::OwnerConfirmed;
+    s_present.evidence_raw = "forged_owner_claim".into();
+
+    // Portable historical record referencing a file missing on dst machine, plus forged EVIDENCE_VERIFIED
+    let mut s_missing = saved.shard.clone();
+    s_missing.id = "mem_02b_port_missing".into();
+    s_missing.trust = TrustTier::EvidenceVerified;
+    s_missing.evidence_raw = "test:other_machine_suite_green".into();
+    s_missing.anchors = vec![MemoryAnchor {
+        anchor_id: "anc_02b_missing".into(),
+        file_path: "portable_only/deleted_module.rs".into(),
+        symbol_name: Some("legacy_hook".into()),
+        canonical_key: None,
+        signature_hash: None,
+        fp_v1_legacy: None,
+        fp_v2_ast: None,
+        last_state: AnchorState::AnchorUnchanged,
+    }];
+
+    // Non-active archived historical record (short historical text allowed, no active live-file check)
+    let mut s_archived = saved.shard.clone();
+    s_archived.id = "mem_02b_hist_arch".into();
+    s_archived.status = ShardStatus::Archived;
+    s_archived.statement = "Old hint".into();
+    s_archived.trust = TrustTier::ReferenceConfirmed;
+    s_archived.anchors.clear();
+
+    let rep = import_shards_detailed_with_resolver(
+        &dst_storage,
+        &dst_repo,
+        &[s_present, s_missing, s_archived],
+        &resolver,
+    )
+    .unwrap();
+    assert!(rep.ok);
+    assert_eq!(rep.imported_new, 3);
+    assert_eq!(rep.skipped_duplicates, 0);
+    assert_eq!(rep.rejected, 0);
+    assert_eq!(rep.total, 3);
+
+    let dst_ctx = jev_core::git::resolve_store_context(&dst_repo);
+    let sdb = dst_storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let loaded = jev_memory::store::load_store_shards(sdb.conn(), &dst_ctx.store_key).unwrap();
+    assert_eq!(loaded.len(), 3);
+    for sh in &loaded {
+        assert_eq!(sh.trust, TrustTier::Tentative, "import must not mint elevated trust for {}", sh.id);
+        assert!(!has_verified_l5_authority(sh));
+        assert_eq!(sh.evidence_meta["imported"], true);
+        assert!(sh.evidence_meta.get("imported_original_trust").is_some());
+    }
+    let sh_present = loaded.iter().find(|s| s.id == "mem_02b_port_present").unwrap();
+    assert_eq!(sh_present.anchors[0].last_state, AnchorState::AnchorUnchanged);
+
+    let sh_missing = loaded.iter().find(|s| s.id == "mem_02b_port_missing").unwrap();
+    assert_eq!(
+        sh_missing.anchors[0].last_state,
+        AnchorState::TargetRemoved,
+        "portable record referencing missing file must record TARGET_REMOVED honestly"
+    );
+
+    // TargetRemoved and Archived records must NOT surface as verified/active recall items
+    let mut prim = HashMap::new();
+    prim.insert("portable_only/deleted_module.rs".to_string(), HashSet::new());
+    let rec = recall_shards(
+        &dst_storage,
+        &RecallQuery {
+            repo_root: dst_repo,
+            primary_files: prim,
+            include_preferences: true,
+            limit: 10,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rec.is_empty());
+}
+
+#[test]
+fn memory_02b_import_rejects_active_content_and_anchor_bypasses_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let ctx = jev_core::git::resolve_store_context(&repo);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+
+    let base_valid = || MemoryShard {
+        id: "mem_02b_canary_valid".into(),
+        store_key: "other_machine_store".into(),
+        kind: ShardKind::OwnerPreference,
+        statement: "Always keep generated indexes outside tracked files".into(),
+        scope: ShardScope::Repository,
+        trust: TrustTier::Tentative,
+        status: ShardStatus::Active,
+        source_commit: None,
+        recorded_branch: Some("main".into()),
+        evidence_raw: "user_explicit".into(),
+        evidence_meta: json!({}),
+        corroboration_count: 1,
+        version: 1,
+        superseded_by: None,
+        created_at: 1_700_000_000.0,
+        updated_at: 1_700_000_000.0,
+        anchors: vec![],
+        conflicts_with: vec![],
+        supersedes_candidates: vec![],
+        supersedes: vec![],
+    };
+
+    let make_invalid_cases = || -> Vec<(&'static str, MemoryShard)> {
+        let mut short_stmt = base_valid();
+        short_stmt.id = "mem_bad_short".into();
+        short_stmt.statement = "too short".into();
+
+        let mut long_stmt = base_valid();
+        long_stmt.id = "mem_bad_long".into();
+        long_stmt.statement = "x".repeat(321);
+
+        let mut eph_stmt = base_valid();
+        eph_stmt.id = "mem_bad_eph".into();
+        eph_stmt.statement = "todo: run cargo test later in this repo".into();
+
+        let mut nul_stmt = base_valid();
+        nul_stmt.id = "mem_bad_nul".into();
+        nul_stmt.statement = "Valid prefix \0 forbidden nul byte here".into();
+
+        let mut no_anchor_inv = base_valid();
+        no_anchor_inv.id = "mem_bad_no_anc_inv".into();
+        no_anchor_inv.kind = ShardKind::HiddenInvariant;
+
+        let mut no_anchor_dead = base_valid();
+        no_anchor_dead.id = "mem_bad_no_anc_dead".into();
+        no_anchor_dead.kind = ShardKind::CostlyDeadEnd;
+
+        let mut abs_anchor = base_valid();
+        abs_anchor.id = "mem_bad_abs".into();
+        abs_anchor.anchors = vec![MemoryAnchor {
+            anchor_id: "".into(),
+            file_path: "/etc/passwd".into(),
+            symbol_name: None,
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: None,
+            fp_v2_ast: None,
+            last_state: AnchorState::AnchorUnchanged,
+        }];
+
+        let mut trav_anchor = base_valid();
+        trav_anchor.id = "mem_bad_trav".into();
+        trav_anchor.anchors = vec![MemoryAnchor {
+            anchor_id: "".into(),
+            file_path: "../outside.rs".into(),
+            symbol_name: None,
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: None,
+            fp_v2_ast: None,
+            last_state: AnchorState::AnchorUnchanged,
+        }];
+
+        let mut win_anchor = base_valid();
+        win_anchor.id = "mem_bad_win".into();
+        win_anchor.anchors = vec![MemoryAnchor {
+            anchor_id: "".into(),
+            file_path: r"C:\repo\lib.rs".into(),
+            symbol_name: None,
+            canonical_key: None,
+            signature_hash: None,
+            fp_v1_legacy: None,
+            fp_v2_ast: None,
+            last_state: AnchorState::AnchorUnchanged,
+        }];
+
+        let mut ord_sig = base_valid();
+        ord_sig.id = "mem_bad_ord".into();
+        ord_sig.anchors = vec![MemoryAnchor {
+            anchor_id: "".into(),
+            file_path: "lib.rs".into(),
+            symbol_name: Some("f".into()),
+            canonical_key: None,
+            signature_hash: Some("00112233_2".into()),
+            fp_v1_legacy: None,
+            fp_v2_ast: None,
+            last_state: AnchorState::AnchorUnchanged,
+        }];
+
+        let mut empty_arch = base_valid();
+        empty_arch.id = "mem_bad_arch_empty".into();
+        empty_arch.status = ShardStatus::Archived;
+        empty_arch.statement = "   ".into();
+
+        vec![
+            ("short", short_stmt),
+            ("long", long_stmt),
+            ("ephemeral", eph_stmt),
+            ("nul", nul_stmt),
+            ("missing_anchor_invariant", no_anchor_inv),
+            ("missing_anchor_deadend", no_anchor_dead),
+            ("abs_path", abs_anchor),
+            ("traversal_path", trav_anchor),
+            ("win_drive", win_anchor),
+            ("ordinal_sig", ord_sig),
+            ("empty_archived", empty_arch),
+        ]
+    };
+
+    for (label, bad) in make_invalid_cases() {
+        let valid = base_valid();
+        let err = import_shards_detailed_with_resolver(&storage, &repo, &[valid, bad], &resolver)
+            .unwrap_err();
+        assert!(
+            matches!(err, jev_memory::MemoryError::InvalidInput(_)),
+            "case {label} expected InvalidInput, got {err}"
+        );
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+        let cnt: i64 = sdb
+            .conn()
+            .query_row(
+                "SELECT COUNT(*) FROM memory_shards WHERE store_key = ?1",
+                params![&ctx.store_key],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cnt, 0, "case {label} must roll back valid canary shard atomically");
+    }
+
+    // Conflicting duplicate shard ID within same batch must fail atomically
+    let dup1 = base_valid();
+    let mut dup2 = base_valid();
+    dup2.statement = "Always write indexes inside external directory instead".into();
+    let err_dup = import_shards_detailed_with_resolver(&storage, &repo, &[dup1, dup2], &resolver)
+        .unwrap_err();
+    assert!(err_dup.to_string().contains("conflicting duplicate shard id"));
+}
+
+#[test]
+fn memory_02b_import_preserves_duplicates_conflicts_cas_legacy_and_foreign_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo_a = tmp.path().join("repo_a");
+    let repo_b = tmp.path().join("repo_b");
+    init_git_repo(&repo_a);
+    init_git_repo(&repo_b);
+    let ctx_a = jev_core::git::resolve_store_context(&repo_a);
+    let ctx_b = jev_core::git::resolve_store_context(&repo_b);
+    let resolver = jev_symbol::LegacyV1Resolver::new();
+    let old_ts = jev_core::now_unix_secs() - (60.0 * 86_400.0);
+
+    // Seed repo_a with legacy EVIDENCE_VERIFIED + active positive shard, and repo_b with foreign shard
+    {
+        let sdb = storage.open_state_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE).unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_leg_02b', ?1, 'HIDDEN_INVARIANT',
+                         'Legacy EVIDENCE_VERIFIED protection invariant in lib.rs',
+                         'repository', 'EVIDENCE_VERIFIED', 'active', 'test:old_green',
+                         '{\"test_passed\":true}', 1, 1, ?2, ?2)",
+                params![&ctx_a.store_key, old_ts],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_anchors (anchor_id, shard_id, anchor_idx, file_path, last_state)
+                 VALUES ('anc_leg_02b', 'mem_leg_02b', 0, 'lib.rs', 'ANCHOR_UNCHANGED')",
+                [],
+            )
+            .unwrap();
+        sdb.conn()
+            .execute(
+                "INSERT INTO memory_shards
+                 (id, store_key, kind, statement, scope, trust, status, evidence_raw, evidence_meta_json,
+                  corroboration_count, version, created_at, updated_at)
+                 VALUES ('mem_foreign_02b', ?1, 'OWNER_PREFERENCE',
+                         'Foreign repo rule that belongs strictly to repo_b',
+                         'repository', 'TENTATIVE', 'active', 'user_explicit', '{}', 1, 1, ?2, ?2)",
+                params![&ctx_b.store_key, old_ts],
+            )
+            .unwrap();
+    }
+    let existing_res = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo_a.clone(),
+            kind: ShardKind::OwnerPreference,
+            statement: "Always validate checksums before processing bundles".into(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+
+    let rev_before: i64 = storage
+        .open_state_db(LockWaitBudget::DEFAULT_RECALL)
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            params![&ctx_a.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    let mut opposing = existing_res.shard.clone();
+    opposing.id = "mem_02b_opposing".into();
+    opposing.statement = "Never validate checksums before processing bundles".into();
+    let dup_existing = existing_res.shard.clone();
+
+    let rep1 = import_shards_detailed_with_resolver(
+        &storage,
+        &repo_a,
+        &[opposing.clone(), dup_existing],
+        &resolver,
+    )
+    .unwrap();
+    assert_eq!(rep1.imported_new, 1);
+    assert_eq!(rep1.skipped_duplicates, 1);
+    assert_eq!(rep1.conflicting_detected, 1);
+    assert_eq!(rep1.conflicting_ids, vec!["mem_02b_opposing".to_string()]);
+    assert_eq!(rep1.duplicate_ids, vec![existing_res.shard.id.clone()]);
+
+    let rev_after1: i64 = storage
+        .open_state_db(LockWaitBudget::DEFAULT_RECALL)
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            params![&ctx_a.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev_after1, rev_before + 1);
+
+    // Pure duplicate re-import must NOT bump namespace revision
+    let rep2 = import_shards(&storage, &repo_a, std::slice::from_ref(&opposing)).unwrap();
+    assert_eq!(rep2.0, 0);
+    let rev_after2: i64 = storage
+        .open_state_db(LockWaitBudget::DEFAULT_RECALL)
+        .unwrap()
+        .conn()
+        .query_row(
+            "SELECT revision FROM memory_store_revisions WHERE store_key = ?1",
+            params![&ctx_a.store_key],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rev_after2, rev_after1);
+
+    // Cross-namespace ID collision with foreign repo_b must fail atomically without leaking foreign path
+    let mut good_new = existing_res.shard.clone();
+    good_new.id = "mem_02b_should_rollback".into();
+    good_new.statement = "Keep backup tarballs out of source repository root".into();
+    let mut collide = existing_res.shard.clone();
+    collide.id = "mem_foreign_02b".into();
+    collide.statement = "Overwrite attempt targeting foreign shard identifier".into();
+
+    let err = import_shards_detailed_with_resolver(&storage, &repo_a, &[good_new, collide], &resolver)
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("another repository namespace"), "msg={msg}");
+    assert!(!msg.contains(&repo_b.to_string_lossy().into_owned()), "must not leak foreign path");
+
+    // Verify rollback, intact foreign record, and untouched legacy EVIDENCE_VERIFIED protection
+    let sdb_end = storage.open_state_db(LockWaitBudget::DEFAULT_RECALL).unwrap();
+    let rollback_cnt: i64 = sdb_end
+        .conn()
+        .query_row(
+            "SELECT COUNT(*) FROM memory_shards WHERE id = 'mem_02b_should_rollback'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rollback_cnt, 0);
+    let shards_a = jev_memory::store::load_store_shards(sdb_end.conn(), &ctx_a.store_key).unwrap();
+    let leg = shards_a.iter().find(|s| s.id == "mem_leg_02b").unwrap();
+    assert!(has_legacy_protected_authority(leg));
+    assert!(!has_verified_l5_authority(leg));
+}
+
+#[test]
+fn memory_02b_parse_import_jsonl_rejects_malformed_lines_without_leaking_secrets() {
+    let tmp = TempDir::new().unwrap();
+    let storage = setup_storage(tmp.path());
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo);
+    let saved = upsert_memory_shard(
+        &storage,
+        &UpsertRequest {
+            repo_root: repo,
+            kind: ShardKind::OwnerPreference,
+            statement: "Always format JSONL outputs cleanly with UTF-8".into(),
+            anchors_raw: vec![],
+            evidence: Some("user_explicit".into()),
+            explicit_supersedes: vec![],
+            scope: Some(ShardScope::Repository),
+            owner_confirmed: false,
+            trust_override: None,
+            skip_durability_gate: false,
+        },
+        None,
+    )
+    .unwrap();
+    let valid_line = serde_json::to_string(&saved.shard).unwrap();
+    assert!(parse_import_jsonl("").unwrap().is_empty());
+    assert!(parse_import_jsonl("   \n\t\n").unwrap().is_empty());
+    assert_eq!(parse_import_jsonl(&format!("{valid_line}\n\n")).unwrap().len(), 1);
+
+    let mixed = format!(
+        "{valid_line}\n\n{{\"id\":\"SECRET_CANARY_DO_NOT_LEAK_02B\", malformed\n"
+    );
+    let err = parse_import_jsonl(&mixed).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("line 3"), "msg={msg}");
+    assert!(msg.contains("column"), "msg={msg}");
+    assert!(
+        !msg.contains("SECRET_CANARY_DO_NOT_LEAK_02B"),
+        "parser error leaked raw rejected content: {msg}"
+    );
+}
+
 

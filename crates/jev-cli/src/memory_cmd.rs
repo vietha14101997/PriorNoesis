@@ -3,14 +3,14 @@ use jev_core::ExitCode;
 use jev_graph::UnifiedSymbolResolver;
 use jev_judgment::DecisionBackend;
 use jev_memory::maintenance::{
-    doctor_relocations_with_resolver, export_shards, forget_shard, import_shards_with_resolver,
-    list_shards_with_resolver, prune_shards_with_resolver, purge_shards,
-    status_summary_with_resolver, upgrade_legacy_anchors,
+    doctor_relocations_with_resolver, export_shards, forget_shard,
+    import_shards_detailed_with_resolver, list_shards_with_resolver, parse_import_jsonl,
+    prune_shards_with_resolver, purge_shards, status_summary_with_resolver, upgrade_legacy_anchors,
 };
 use jev_memory::recall::{format_anchor_display, recall_shards_with_resolver, RecallQuery};
 use jev_memory::store::{upsert_memory_shard_with_resolver, UpsertRequest};
 use jev_memory::write_gate::normalize_anchor_file;
-use jev_memory::{distill_capsule_with_resolver, MemoryShard, ShardKind, ShardScope};
+use jev_memory::{distill_capsule_with_resolver, ShardKind, ShardScope};
 use jev_storage::StorageManager;
 use jev_symbol::clean_symbol_name;
 use serde_json::json;
@@ -115,7 +115,7 @@ pub enum MemoryCommands {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
     },
-    /// Export shards to JSONL for backup or cross-machine sharing
+    /// Export shards to JSONL for portable interchange (not a full backup/restore)
     Export {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -124,7 +124,7 @@ pub enum MemoryCommands {
         #[arg(long)]
         all: bool,
     },
-    /// Import shards from a JSONL backup (re-evaluates evidence conservatively as TENTATIVE)
+    /// Atomically import shards from JSONL (validates admission rules, rejects malformed lines, stores TENTATIVE)
     Import {
         #[arg(short = 'r', long = "repo", default_value = ".")]
         repo: PathBuf,
@@ -466,29 +466,42 @@ pub fn handle_memory(
             let raw = match std::fs::read_to_string(&input) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()})
+                    );
                     return ExitCode::BadRequest;
                 }
             };
-            let mut incoming = Vec::new();
-            for line in raw.lines() {
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
+            let incoming = match parse_import_jsonl(&raw) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "INVALID_IMPORT_INPUT", "message": e.to_string()})
+                    );
+                    return ExitCode::BadRequest;
                 }
-                if let Ok(sh) = serde_json::from_str::<MemoryShard>(t) {
-                    incoming.push(sh);
-                }
-            }
+            };
             let storage = StorageManager::new(Some(&repo));
             let resolver = UnifiedSymbolResolver::new();
-            match import_shards_with_resolver(&storage, &repo, &incoming, &resolver) {
-                Ok((added, total)) => {
-                    println!("{}", json!({"ok": true, "imported_new": added, "total": total}));
+            match import_shards_detailed_with_resolver(&storage, &repo, &incoming, &resolver) {
+                Ok(rep) => {
+                    println!("{}", serde_json::to_string(&rep).unwrap_or_default());
                     ExitCode::Ok
                 }
+                Err(jev_memory::MemoryError::InvalidInput(msg)) => {
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "INVALID_IMPORT_INPUT", "message": msg})
+                    );
+                    ExitCode::BadRequest
+                }
                 Err(e) => {
-                    eprintln!("{}", json!({"ok": false, "message": e.to_string()}));
+                    eprintln!(
+                        "{}",
+                        json!({"ok": false, "error_code": "BAD_REQUEST", "message": e.to_string()})
+                    );
                     ExitCode::BadRequest
                 }
             }

@@ -7,10 +7,11 @@ pub mod write_gate;
 pub use distill::{distill_capsule, distill_capsule_with_resolver, DistillItem, DistillSummary};
 pub use maintenance::{
     doctor_relocations, doctor_relocations_with_resolver, export_shards, forget_shard,
-    import_shards, import_shards_with_resolver, list_shards, list_shards_with_resolver,
-    prune_shards, prune_shards_with_resolver, purge_shards, relocate_anchor_file, status_summary,
-    status_summary_with_resolver, upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate,
-    MemoryStatusSummary, PurgeReport,
+    import_shards, import_shards_detailed_with_resolver, import_shards_with_resolver, list_shards,
+    list_shards_with_resolver, parse_import_jsonl, prune_shards, prune_shards_with_resolver,
+    purge_shards, relocate_anchor_file, status_summary, status_summary_with_resolver,
+    upgrade_legacy_anchors, AnchorUpgradeReport, DoctorCandidate, ImportReport, MemoryStatusSummary,
+    PurgeReport,
 };
 pub use recall::{
     classify_l4_authority, compute_l4_conservative_decay, mark_shards_delivered,
