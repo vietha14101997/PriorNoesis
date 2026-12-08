@@ -29,6 +29,8 @@ pub struct AnchorArgs {
     pub cmd: AnchorCommands,
 }
 
+/// Online dispatch only: routes the retired `clear --distill` shape away from judgment-client setup.
+#[cfg(feature = "online")]
 pub fn is_decoupled_clear_distill(args: &AnchorArgs) -> bool {
     matches!(args.cmd, AnchorCommands::Clear { distill: true, .. })
 }

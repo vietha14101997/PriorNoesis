@@ -79,6 +79,8 @@ pub struct PoppedPendingRef {
     pub boundary_digest: String,
     pub text_hash: String,
     pub item_nonce: String,
+    /// Queued Memory recall (file/session recall or shard-bearing) vs Anchor/gate continuity item.
+    pub is_memory_recall: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +188,30 @@ pub fn dispatch_hook_to_writer_with_platform<W: Write>(
         resolver,
         explicit_platform,
     );
+    dispatch_prepared_to_writer(prepared, storage, writer, false)
+}
+
+/// Like [`dispatch_hook_to_writer_with_platform`], but `null_sink` marks a writer whose descriptor is the OS
+/// null device (`MEMORY-06A-R2`): Anchor/meter/dedup commits proceed as usual, while Memory delivery receipts
+/// are not recorded and popped queued Memory recall rows are retained for a later qualifying emission.
+pub fn dispatch_hook_to_writer_with_platform_and_sink<W: Write>(
+    raw_stdin: &str,
+    storage: &StorageManager,
+    resolver: &dyn AnchorResolver,
+    explicit_platform: Option<&str>,
+    writer: &mut W,
+    null_sink: bool,
+) -> HookEmitOutcome {
+    let prepared = prepare_hook_response_with_platform(raw_stdin, storage, resolver, explicit_platform);
+    dispatch_prepared_to_writer(prepared, storage, writer, null_sink)
+}
+
+fn dispatch_prepared_to_writer<W: Write>(
+    prepared: HookPreparedOutput,
+    storage: &StorageManager,
+    writer: &mut W,
+    null_sink: bool,
+) -> HookEmitOutcome {
     if let Err(e) = writeln!(writer, "{}", prepared.stdout_json) {
         return HookEmitOutcome::WriteFailed(e.to_string());
     }
@@ -194,7 +220,7 @@ pub fn dispatch_hook_to_writer_with_platform<W: Write>(
     }
     match prepared.commit_plan {
         Some(plan) => {
-            commit_emitted(storage, &plan);
+            commit_emitted_with_sink(storage, &plan, null_sink);
             HookEmitOutcome::EmittedAndCommitted
         }
         None => HookEmitOutcome::EmittedNoCommitPlan,
@@ -356,6 +382,7 @@ fn peek_agy_pending(
                             boundary_digest: b_dig,
                             text_hash: t_hash,
                             item_nonce: i_nonce,
+                            is_memory_recall,
                         },
                         item,
                     ));
@@ -1428,6 +1455,14 @@ fn delete_pending_refs_atomic(
 /// Commit delivered shards, pending queue deletions, capsule/shadow reinject clears,
 /// meter nudge markers, dedup entry, and telemetry ONLY after stdout write & flush succeeded (`C4` + `D5`).
 pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
+    commit_emitted_with_sink(storage, plan, false)
+}
+
+/// Post-emission commit. With `null_sink` (stdout is the OS null device) the bytes reached no consumer, so
+/// only Memory qualification changes: no `memory_seen_deliveries` receipts, no Antigravity preference-emitted
+/// marker, and popped queued Memory recall rows stay queued. Dedup rows, discarded (stale/ineligible/already
+/// delivered) row deletion, popped Anchor/gate rows, capsule/shadow CAS, meter ops and telemetry are unchanged.
+pub fn commit_emitted_with_sink(storage: &StorageManager, plan: &HookCommitPlan, null_sink: bool) {
     let Ok(mut cache_db) = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK) else {
         return;
     };
@@ -1464,7 +1499,12 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
         let mut to_delete = Vec::with_capacity(
             plan.popped_pending_refs.len() + plan.discarded_pending_refs.len(),
         );
-        to_delete.extend_from_slice(&plan.popped_pending_refs);
+        to_delete.extend(
+            plan.popped_pending_refs
+                .iter()
+                .filter(|r| !(null_sink && r.is_memory_recall))
+                .cloned(),
+        );
         to_delete.extend_from_slice(&plan.discarded_pending_refs);
         delete_pending_refs_atomic(&mut cache_db, plan.platform, sid, &to_delete);
 
@@ -1511,7 +1551,7 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
         // 4. Atomically apply deferred meter updates ONLY within the matching `compact_epoch` without erasing newer observations.
         if plan.meter_commit.is_some() || plan.agy_pref_emitted_epoch.is_some() {
             let _ = update_meter_atomic(&mut cache_db, plan.platform, sid, |meter| {
-                if let Some(ep) = plan.agy_pref_emitted_epoch {
+                if let Some(ep) = plan.agy_pref_emitted_epoch.filter(|_| !null_sink) {
                     if meter.lifecycle_tracked && meter.compact_epoch == ep {
                         meter.agy_pref_emitted_epoch = Some(ep);
                     }
@@ -1635,7 +1675,7 @@ pub fn commit_emitted(storage: &StorageManager, plan: &HookCommitPlan) {
         } else {
             PathBuf::from(&item.repo)
         };
-        if !item.delivered_shards.is_empty() {
+        if !item.delivered_shards.is_empty() && !null_sink {
             if let (Some(bound_ep), Some((resolved_platform, resolved_sid))) = (
                 item.compact_epoch,
                 resolve_delivery_scope_identity(

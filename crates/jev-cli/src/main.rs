@@ -403,13 +403,15 @@ fn cmd_hook(args: HookArgs) -> ExitCode {
     }
     let storage = jev_storage::StorageManager::new(None);
     let resolver = jev_graph::UnifiedSymbolResolver::new();
+    let null_sink = !jev_storage::output_sink::classify_stdout().qualifies_memory_emission();
     let mut out = std::io::stdout().lock();
-    let _ = jev_hooks::dispatch_hook_to_writer_with_platform(
+    let _ = jev_hooks::dispatch_hook_to_writer_with_platform_and_sink(
         &raw_stdin,
         &storage,
         &resolver,
         validated_platform.as_deref(),
         &mut out,
+        null_sink,
     );
     ExitCode::Ok
 }

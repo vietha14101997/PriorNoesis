@@ -2,6 +2,7 @@ pub mod cache_db;
 pub mod graph_store;
 pub mod ir_cache_db;
 pub mod locks;
+pub mod output_sink;
 pub mod state_db;
 
 pub use cache_db::{

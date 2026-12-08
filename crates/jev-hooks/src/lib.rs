@@ -3,7 +3,8 @@ pub mod dispatcher;
 
 pub use adapters::{detect_hook_host, format_hook_response, normalize_lifecycle_event, HookHost};
 pub use dispatcher::{
-    commit_emitted, dispatch_hook_to_writer, dispatch_hook_to_writer_with_platform,
+    commit_emitted, commit_emitted_with_sink, dispatch_hook_to_writer, dispatch_hook_to_writer_with_platform,
+    dispatch_hook_to_writer_with_platform_and_sink,
     prepare_hook_response, prepare_hook_response_with_platform,
     prepare_hook_response_with_resolver, HookCommitPlan, HookEmitOutcome, HookPreparedOutput,
     PoppedPendingRef,

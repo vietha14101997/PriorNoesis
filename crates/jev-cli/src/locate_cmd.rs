@@ -1966,10 +1966,12 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
         None
     };
 
+    // MEMORY-06A-R2: a write+flush to the OS null device is not a qualifying Memory emission.
+    let receipts_qualify = jev_storage::output_sink::classify_stdout().qualifies_memory_emission();
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     write_flush_and_maybe_commit(&mut writer, rendered.as_bytes(), || {
-        if let Some(ref target) = bound_target {
+        if let Some(target) = bound_target.as_ref().filter(|_| receipts_qualify) {
             commit_bound_delivery_receipts(
                 &storage,
                 &canonical_repo,
@@ -2601,11 +2603,13 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
         None
     };
 
+    // MEMORY-06A-R2: a write+flush to the OS null device is not a qualifying Memory emission.
+    let receipts_qualify = jev_storage::output_sink::classify_stdout().qualifies_memory_emission();
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     write_flush_and_maybe_commit(&mut writer, rendered.as_bytes(), || {
         // Delivery receipts commit ONLY when current (`!allow_stale` non-current) and `memory|full` requested
-        if let Some(ref target) = bound_target {
+        if let Some(target) = bound_target.as_ref().filter(|_| receipts_qualify) {
             commit_bound_delivery_receipts(
                 &storage,
                 &canonical_repo,
