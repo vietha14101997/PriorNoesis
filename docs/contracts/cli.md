@@ -14,6 +14,7 @@
 | `python3 jev_client.py verify\|lint\|decide\|batch\|policy` | `jev verify\|lint\|decide\|batch\|policy` | `lint` chạy trên cả `jev-offline` |
 | *(Mới)* | `jev index build\|update\|status\|inspect` | Quản trị `jev-graph` & generation snapshots |
 | *(Mới)* | `jev doctor`, `jev migrate`, `jev benchmark`, `jev install\|uninstall`, `jev key status\|set` | Chẩn đoán, nâng cấp, benchmark, cài đặt native (P4-I1), quản lý API key cục bộ |
+| *(Mới, CH-FINAL)* | `jev prepare [--repo <DIR>]` (request trên stdin) | Frame chuẩn bị tiền-suy-luận tất định, cục bộ (`0` network); exit `0`/`12`; tắt bằng `JEV_DISABLE_PREPARE=1`. Xem [prepare.md](./prepare.md) |
 
 ## 2. Global Flags & Exit Codes
 
