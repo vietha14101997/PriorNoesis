@@ -390,3 +390,44 @@ fn ch_e_request_is_not_persisted() {
         }
     }
 }
+
+#[test]
+fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
+    let env = Env::new();
+    let proj = env.home.join("proj");
+    let bin = env.home.join("bin");
+    fs::create_dir_all(&proj).unwrap();
+    fs::create_dir_all(&bin).unwrap();
+    let run = |args: &[&str]| {
+        let o = env.cmd(args, None).output().unwrap();
+        assert!(o.status.success(), "{args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        o
+    };
+    run(&["install", "--project", proj.to_str().unwrap(), "--bin-dir", bin.to_str().unwrap(), "--json"]);
+    for root in [".agents/skills", ".devin/skills", ".claude/skills", ".codex/skills"] {
+        let skill = fs::read_to_string(proj.join(root).join("prepare/SKILL.md")).unwrap();
+        assert!(skill.contains("prepare --repo . <<'JEV_REQUEST_EOF'") && !skill.contains("{{JEV_CMD}}"), "{root}");
+        assert!(proj.join(root).join("prepare/agents/openai.yaml").exists(), "{root}");
+    }
+    assert!(fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap().contains("JEV_REQUEST_EOF"));
+    let rule = fs::read_to_string(proj.join(".agents/rules/locate.md")).unwrap();
+    assert!(rule.contains("## 0. Pre-Deliberative Preparation (`/prepare`)"), "{rule}");
+
+    // Global install: always-on managed block carries the activation clause on every host rule file.
+    run(&["install", "--global", "--bin-dir", bin.to_str().unwrap(), "--json"]);
+    let rule_files = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".config/devin/AGENTS.md", ".gemini/config/GEMINI.md"];
+    for rf in rule_files {
+        let t = fs::read_to_string(env.home.join(rf)).unwrap();
+        assert!(t.contains("0. **Pre-Deliberative Preparation (`/prepare`):**") && t.contains("prepare --repo ."), "{rf}");
+    }
+    // A user-modified managed block is preserved on reinstall.
+    let claude = env.home.join(".claude/CLAUDE.md");
+    let modified = fs::read_to_string(&claude).unwrap().replace("One call, no retry", "One call (user edit), no retry");
+    fs::write(&claude, &modified).unwrap();
+    run(&["install", "--global", "--bin-dir", bin.to_str().unwrap(), "--json"]);
+    assert_eq!(fs::read_to_string(&claude).unwrap(), modified);
+    // Uninstall removes the owned prepare skill from the project scope.
+    run(&["uninstall", "--project", proj.to_str().unwrap(), "--json"]);
+    assert!(!proj.join(".devin/skills/prepare/SKILL.md").exists());
+    assert!(!proj.join(".agents/workflows/prepare.md").exists());
+}
