@@ -4,6 +4,7 @@ mod key_cmd;
 mod locate_cmd;
 mod memory_cmd;
 mod migrate;
+mod prepare_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jev_core::paths::ResolvedPaths;
@@ -66,6 +67,8 @@ enum Commands {
     Uninstall(install::UninstallArgs),
     /// Inspect or configure private JEV API credentials locally (zero network calls)
     Key(key_cmd::KeyArgs),
+    /// One-call pre-deliberative preparation: normalized request on stdin -> bounded advisory frame (0 network)
+    Prepare(prepare_cmd::PrepareArgs),
 }
 
 #[derive(Args)]
@@ -226,6 +229,7 @@ fn run(cli: Cli) -> ExitCode {
         Commands::Install(args) => install::handle_install(args),
         Commands::Uninstall(args) => install::handle_uninstall(args),
         Commands::Key(args) => key_cmd::handle_key(args, key_file, provider),
+        Commands::Prepare(args) => prepare_cmd::handle_prepare(args),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
         Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),
         Commands::Batch(args) => dispatch_batch(args, offline_flag, key_file, provider, base_url, timeout),

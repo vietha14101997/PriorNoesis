@@ -20,6 +20,9 @@ pub use maintenance::{
 };
 pub use recall::{
     bind_delivery_target_before_emission, classify_l4_authority, commit_bound_delivery_receipts,
+    discover_anchor_keys_readonly, prepare_structured_file_recall_selection, AnchorKey,
+    AnchorKeyDiscovery, RecallFileInput, RecallFileTier, StructuredRecallSelection,
+    StructuredRecallStatus, MAX_ANCHOR_KEY_DISCOVERY_ROWS,
     commit_bound_delivery_receipts_detailed, compute_delivery_identity_v1,
     compute_l4_conservative_decay, evaluate_shard_applicability,
     evaluate_shard_applicability_in_repo, mark_shards_delivered, prepare_hook_file_recall,

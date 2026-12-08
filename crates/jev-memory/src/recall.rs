@@ -322,6 +322,9 @@ pub struct RecalledShard {
     pub store_key: String,
     #[serde(default)]
     pub verified_l5_authority: bool,
+    /// Anchor file paths of the shard (store-relative). In-process provenance only; never serialized.
+    #[serde(default, skip_serializing)]
+    pub anchor_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1673,6 +1676,7 @@ fn evaluate_loaded_shards_with_budget(
             state_sig,
             store_key: store_ctx.store_key.clone(),
             verified_l5_authority,
+            anchor_files: item.shard.anchors.iter().map(|a| a.file_path.clone()).collect(),
         });
     }
 
@@ -2938,36 +2942,34 @@ fn render_file_recall_banner(chosen: &[&RecalledShard]) -> String {
     lines.join("\n")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_hook_recall_result(
-    storage: &StorageManager,
-    repo_root: &Path,
+struct UnitPartition {
+    eligible_units: Vec<Vec<usize>>,
+    suppressed_count: usize,
+    incomplete_omitted_count: usize,
+    selected_count: usize,
+}
+
+/// Shared epoch-receipt filtering and whole-unit completeness partition used by automatic hook
+/// recall and `jev prepare` structured selection (no writes).
+fn partition_unseen_atomic_units(
     cache_db: Option<&CacheDb>,
     scope_platform: Platform,
     scope_sid: Option<&str>,
-    session_id: Option<&str>,
-    platform: Option<&str>,
-    epoch: Option<i64>,
     channel: &str,
-    mark_seen: bool,
-    ordered: Vec<RecalledShard>,
-    max_emit_shards: usize,
-    max_banner_bytes: usize,
-    work_stats: HookRecallWorkStats,
-    render_fn: fn(&[&RecalledShard]) -> String,
-) -> HookRecallResult {
-    let candidate_count = ordered.len();
+    epoch: Option<i64>,
+    ordered: &[RecalledShard],
+) -> UnitPartition {
     let idx_by_id: HashMap<&str, usize> = ordered
         .iter()
         .enumerate()
         .map(|(i, s)| (s.id.as_str(), i))
         .collect();
-    let units = collect_atomic_conflict_units(&ordered);
+    let units = collect_atomic_conflict_units(ordered);
 
     let mut visible_ids = HashSet::new();
     if let Some(cdb) = cache_db {
         let mut by_store: HashMap<String, Vec<RecalledShard>> = HashMap::new();
-        for h in &ordered {
+        for h in ordered {
             by_store.entry(h.store_key.clone()).or_default().push(h.clone());
         }
         for (skey, grp) in by_store {
@@ -3012,6 +3014,39 @@ fn finalize_hook_recall_result(
         selected_count += unit.len();
         eligible_units.push(unit);
     }
+    UnitPartition {
+        eligible_units,
+        suppressed_count,
+        incomplete_omitted_count,
+        selected_count,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_hook_recall_result(
+    storage: &StorageManager,
+    repo_root: &Path,
+    cache_db: Option<&CacheDb>,
+    scope_platform: Platform,
+    scope_sid: Option<&str>,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    epoch: Option<i64>,
+    channel: &str,
+    mark_seen: bool,
+    ordered: Vec<RecalledShard>,
+    max_emit_shards: usize,
+    max_banner_bytes: usize,
+    work_stats: HookRecallWorkStats,
+    render_fn: fn(&[&RecalledShard]) -> String,
+) -> HookRecallResult {
+    let candidate_count = ordered.len();
+    let UnitPartition {
+        eligible_units,
+        suppressed_count,
+        incomplete_omitted_count,
+        selected_count,
+    } = partition_unseen_atomic_units(cache_db, scope_platform, scope_sid, channel, epoch, &ordered);
 
     if eligible_units.is_empty() {
         return HookRecallResult {
@@ -3560,20 +3595,107 @@ pub fn prepare_hook_file_recall_with_work_budget(
     max_banner_bytes: usize,
     work_budget: &HookRecallWorkBudget,
 ) -> HookRecallResult {
+    let inputs: Vec<RecallFileInput> = file_paths
+        .iter()
+        .map(|p| RecallFileInput {
+            path: p.clone(),
+            tier: RecallFileTier::Primary,
+            symbols: BTreeSet::new(),
+        })
+        .collect();
+    let collected = collect_bounded_file_recall_candidates(
+        storage,
+        repo_root,
+        &inputs,
+        "",
+        session_id,
+        platform,
+        resolver,
+        work_budget,
+    );
+    if collected.ordered.is_empty() {
+        return HookRecallResult::empty(collected.epoch, max_banner_bytes, collected.work_stats);
+    }
+    finalize_hook_recall_result(
+        storage,
+        repo_root,
+        collected.cache_db.as_ref(),
+        collected.scope_platform,
+        collected.scope_sid.as_deref(),
+        session_id,
+        platform,
+        collected.epoch,
+        "hook_file",
+        mark_seen,
+        collected.ordered,
+        MAX_HOOK_FILE_SHARDS,
+        max_banner_bytes,
+        collected.work_stats,
+        render_file_recall_banner,
+    )
+}
+
+/// Structural tier of one input file for bounded file-anchored recall (`CH-FINAL`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecallFileTier {
+    /// Directly associated file (accepted structural weight 1.0 named symbol / 0.82 file).
+    Primary,
+    /// One-hop neighbour file (accepted structural weight 0.56).
+    Neighbor,
+}
+
+/// One candidate file for bounded file-anchored recall.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallFileInput {
+    pub path: PathBuf,
+    pub tier: RecallFileTier,
+    /// Lower-cased last-segment symbol names named for this file (primary tier only).
+    pub symbols: BTreeSet<String>,
+}
+
+struct CollectedFileRecall {
+    cache_db: Option<CacheDb>,
+    scope_platform: Platform,
+    scope_sid: Option<String>,
+    epoch: Option<i64>,
+    ordered: Vec<RecalledShard>,
+    work_stats: HookRecallWorkStats,
+}
+
+/// Shared bounded read-only candidate collection for automatic file-anchored recall.
+#[allow(clippy::too_many_arguments)]
+fn collect_bounded_file_recall_candidates(
+    storage: &StorageManager,
+    repo_root: &Path,
+    inputs: &[RecallFileInput],
+    goal_text: &str,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    resolver: &dyn AnchorResolver,
+    work_budget: &HookRecallWorkBudget,
+) -> CollectedFileRecall {
     let scope_ident = resolve_delivery_scope_identity(session_id, platform, repo_root);
     let scope_platform = scope_ident
         .as_ref()
         .map(|(p, _)| *p)
         .unwrap_or_else(|| Platform::parse_lossy(platform.unwrap_or("cli")));
-    let scope_sid = scope_ident.as_ref().map(|(_, s)| s.as_str());
+    let scope_sid = scope_ident.as_ref().map(|(_, s)| s.clone());
     let cache_db = storage.open_cache_db(LockWaitBudget::DEFAULT_SILENT_HOOK).ok();
     let epoch = cache_db
         .as_ref()
-        .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid));
+        .and_then(|cdb| read_compact_epoch(cdb, scope_platform, scope_sid.as_deref()));
 
-    let mut work_stats = HookRecallWorkStats::default();
-    if file_paths.is_empty() {
-        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+    let mut out = CollectedFileRecall {
+        cache_db,
+        scope_platform,
+        scope_sid,
+        epoch,
+        ordered: Vec::new(),
+        work_stats: HookRecallWorkStats::default(),
+    };
+    let work_stats = &mut out.work_stats;
+    if inputs.is_empty() {
+        return out;
     }
 
     let ro_sdb = match StateDb::open_coordinated_wal_reader(
@@ -3582,7 +3704,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
     ) {
         ReadOnlyStateOpen::Opened(db) => db,
         ReadOnlyStateOpen::Absent | ReadOnlyStateOpen::Unavailable { .. } => {
-            return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+            return out;
         }
     };
     work_stats.state_db_opened_ro = true;
@@ -3590,32 +3712,42 @@ pub fn prepare_hook_file_recall_with_work_budget(
         work_budget.sqlite_query_work_timeout_ms.clamp(10, 2_000),
     ));
     let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
-        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+        return out;
     };
 
-    let capped_input_len = file_paths.len().min(work_budget.max_input_file_paths);
+    let capped_input_len = inputs.len().min(work_budget.max_input_file_paths);
     work_stats.input_paths_processed = capped_input_len;
-    work_stats.input_paths_truncated = file_paths.len() > work_budget.max_input_file_paths;
+    work_stats.input_paths_truncated = inputs.len() > work_budget.max_input_file_paths;
     if work_stats.input_paths_truncated {
         work_stats
             .budget_exhausted
             .get_or_insert_with(|| "max_input_file_paths".to_string());
     }
     if capped_input_len == 0 {
-        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+        return out;
     }
 
-    let mut grouped: BTreeMap<String, (StoreContext, BTreeSet<String>)> = BTreeMap::new();
+    type FileMeta = (RecallFileTier, BTreeSet<String>);
+    fn merge_meta(map: &mut BTreeMap<String, FileMeta>, rel: String, inp: &RecallFileInput) {
+        let e = map
+            .entry(rel)
+            .or_insert_with(|| (inp.tier, BTreeSet::new()));
+        if inp.tier < e.0 {
+            e.0 = inp.tier;
+        }
+        e.1.extend(inp.symbols.iter().cloned());
+    }
+    let mut grouped: BTreeMap<String, (StoreContext, BTreeMap<String, FileMeta>)> = BTreeMap::new();
     let mut resolved_container_cache: HashMap<PathBuf, Option<StoreContext>> = HashMap::new();
-    for fp in &file_paths[..capped_input_len] {
+    for inp in &inputs[..capped_input_len] {
+        let fp = &inp.path;
         let (eff_r, rel_f, abs_p) = normalize_anchor_file(repo_root, &fp.to_string_lossy());
         let ctx_path = if abs_p.exists() { &abs_p } else { &eff_r };
         if let Some(ctx) = resolve_direct_git_store_context(ctx_path) {
-            grouped
+            let entry = grouped
                 .entry(ctx.store_key.clone())
-                .or_insert_with(|| (ctx, BTreeSet::new()))
-                .1
-                .insert(rel_f);
+                .or_insert_with(|| (ctx, BTreeMap::new()));
+            merge_meta(&mut entry.1, rel_f, inp);
             continue;
         }
 
@@ -3659,11 +3791,10 @@ pub fn prepare_hook_file_recall_with_work_budget(
             res.resolved
         };
         if let Some(ctx) = maybe_ctx {
-            grouped
+            let entry = grouped
                 .entry(ctx.store_key.clone())
-                .or_insert_with(|| (ctx, BTreeSet::new()))
-                .1
-                .insert(rel_f);
+                .or_insert_with(|| (ctx, BTreeMap::new()));
+            merge_meta(&mut entry.1, rel_f, inp);
         }
     }
 
@@ -3678,7 +3809,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
     let limits = verification_limits_from_hook_budget(work_budget);
     let mut stores_visited = 0usize;
 
-    for (store_ctx, rel_set) in grouped.into_values() {
+    for (store_ctx, rel_map) in grouped.into_values() {
         if stores_visited >= work_budget.max_stores {
             work_stats.stores_omitted_budget += 1;
             work_stats
@@ -3687,7 +3818,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
             continue;
         }
         stores_visited += 1;
-        if rel_set.len() > work_budget.max_candidate_files {
+        if rel_map.len() > work_budget.max_candidate_files {
             work_stats.stores_omitted_budget += 1;
             work_stats
                 .budget_exhausted
@@ -3696,7 +3827,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
         }
 
         work_stats.store_probes += 1;
-        let files_vec: Vec<String> = rel_set.iter().cloned().collect();
+        let files_vec: Vec<String> = rel_map.keys().cloned().collect();
         let mut any_match = false;
         for chunk in files_vec.chunks(200) {
             let placeholders = (0..chunk.len())
@@ -3729,12 +3860,22 @@ pub fn prepare_hook_file_recall_with_work_budget(
         }
 
         let mut prim_map = HashMap::new();
-        for rf in rel_set {
-            prim_map.insert(rf, HashSet::new());
+        let mut neighbor_files = HashSet::new();
+        for (rf, (tier, syms)) in rel_map {
+            match tier {
+                RecallFileTier::Primary => {
+                    prim_map.insert(rf, syms.into_iter().collect::<HashSet<String>>());
+                }
+                RecallFileTier::Neighbor => {
+                    neighbor_files.insert(rf);
+                }
+            }
         }
         let q = RecallQuery {
             repo_root: store_ctx.effective_code_root.clone(),
             primary_files: prim_map,
+            neighbor_files,
+            goal_text: goal_text.to_string(),
             include_preferences: false,
             limit: MAX_HOOK_FILE_CANDIDATES,
             ..Default::default()
@@ -3750,7 +3891,7 @@ pub fn prepare_hook_file_recall_with_work_budget(
             work_budget,
             &limits,
             &mut eval_counters,
-            &mut work_stats,
+            work_stats,
         ) {
             for h in recalled {
                 let replace = hits_by_id
@@ -3764,10 +3905,10 @@ pub fn prepare_hook_file_recall_with_work_budget(
         }
     }
 
-    sync_hook_work_stats_from_eval_counters(&mut work_stats, &eval_counters);
+    sync_hook_work_stats_from_eval_counters(work_stats, &eval_counters);
 
     if hits_by_id.is_empty() {
-        return HookRecallResult::empty(epoch, max_banner_bytes, work_stats);
+        return out;
     }
 
     let mut ordered: Vec<RecalledShard> = hits_by_id.values().cloned().collect();
@@ -3778,24 +3919,201 @@ pub fn prepare_hook_file_recall_with_work_budget(
             .then_with(|| b.conflict.cmp(&a.conflict))
             .then_with(|| a.id.cmp(&b.id))
     });
+    out.ordered = ordered;
+    out
+}
 
-    finalize_hook_recall_result(
+/// Completion state of a bounded `jev prepare` Memory selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructuredRecallStatus {
+    /// Every input store was evaluated within budget (results may be empty).
+    Complete,
+    /// Some store or input was omitted by a work budget; results are a valid partial view.
+    Budget,
+    /// The state database is absent (no Memory recorded); not a negative finding.
+    StoreAbsent,
+    /// Read-only access to Memory was unavailable.
+    Unavailable,
+}
+
+/// Structured bounded recall selection result for `jev prepare` (`CH-FINAL`).
+#[derive(Debug, Clone)]
+pub struct StructuredRecallSelection {
+    pub status: StructuredRecallStatus,
+    /// Ranked, unseen, complete atomic conflict units (each emitted whole or not at all).
+    pub units: Vec<Vec<RecalledShard>>,
+    pub suppressed_count: usize,
+    pub incomplete_omitted_count: usize,
+    pub compact_epoch: Option<i64>,
+    pub work_stats: HookRecallWorkStats,
+}
+
+/// Bounded, read-only, file-anchored recall over primary and one-hop neighbour files with an
+/// optional goal-text ordering bonus. Shares candidate loading, verification, applicability,
+/// decay, supersession, conflict units and epoch-receipt filtering with automatic hook recall.
+/// Performs no writes; the caller commits delivery receipts only for units actually emitted.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_structured_file_recall_selection(
+    storage: &StorageManager,
+    repo_root: &Path,
+    inputs: &[RecallFileInput],
+    goal_text: &str,
+    session_id: Option<&str>,
+    platform: Option<&str>,
+    channel: &str,
+    resolver: &dyn AnchorResolver,
+    work_budget: &HookRecallWorkBudget,
+) -> StructuredRecallSelection {
+    let state_present = storage.paths.state_db_file.exists();
+    let collected = collect_bounded_file_recall_candidates(
         storage,
         repo_root,
-        cache_db.as_ref(),
-        scope_platform,
-        scope_sid,
+        inputs,
+        goal_text,
         session_id,
         platform,
-        epoch,
-        "hook_file",
-        mark_seen,
-        ordered,
-        MAX_HOOK_FILE_SHARDS,
-        max_banner_bytes,
-        work_stats,
-        render_file_recall_banner,
-    )
+        resolver,
+        work_budget,
+    );
+    let status = if !state_present {
+        StructuredRecallStatus::StoreAbsent
+    } else if !collected.work_stats.state_db_opened_ro && !inputs.is_empty() {
+        StructuredRecallStatus::Unavailable
+    } else if collected.work_stats.budget_exhausted.is_some() {
+        StructuredRecallStatus::Budget
+    } else {
+        StructuredRecallStatus::Complete
+    };
+    let part = partition_unseen_atomic_units(
+        collected.cache_db.as_ref(),
+        collected.scope_platform,
+        collected.scope_sid.as_deref(),
+        channel,
+        collected.epoch,
+        &collected.ordered,
+    );
+    let units = part
+        .eligible_units
+        .iter()
+        .map(|u| u.iter().map(|&i| collected.ordered[i].clone()).collect())
+        .collect();
+    StructuredRecallSelection {
+        status,
+        units,
+        suppressed_count: part.suppressed_count,
+        incomplete_omitted_count: part.incomplete_omitted_count,
+        compact_epoch: collected.epoch,
+        work_stats: collected.work_stats,
+    }
+}
+
+/// Maximum active anchor-key rows read by [`discover_anchor_keys_readonly`].
+pub const MAX_ANCHOR_KEY_DISCOVERY_ROWS: usize = 512;
+
+/// One active (non-preference) Memory anchor key in a store.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnchorKey {
+    /// Store-relative anchor file path.
+    pub file_path: String,
+    pub symbol_name: Option<String>,
+    pub canonical_key: Option<String>,
+}
+
+/// Outcome of bounded read-only anchor-key discovery. `Complete` with an empty list is a complete
+/// empty result; `Overflow` and `Unavailable` never imply absence or uniqueness.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorKeyDiscovery {
+    Complete {
+        store_key: String,
+        effective_code_root: PathBuf,
+        keys: Vec<AnchorKey>,
+    },
+    StoreAbsent,
+    Overflow,
+    Unavailable(String),
+}
+
+/// Discover active anchor keys of the repository's Memory namespace through the coordinated
+/// read-only WAL reader and query work guard. Never creates `state.sqlite`. More than `max_rows`
+/// distinct keys yields `Overflow` (no partial rows are returned).
+pub fn discover_anchor_keys_readonly(
+    storage: &StorageManager,
+    repo_root: &Path,
+    max_rows: usize,
+    work_budget: &HookRecallWorkBudget,
+) -> AnchorKeyDiscovery {
+    let max_rows = max_rows.clamp(1, MAX_ANCHOR_KEY_DISCOVERY_ROWS);
+    let ctx = match resolve_direct_git_store_context(repo_root) {
+        Some(c) => c,
+        None => {
+            let res = resolve_store_context_bounded_detailed(
+                repo_root,
+                2,
+                work_budget.max_stores.max(8),
+                work_budget.max_discovery_dirs,
+                work_budget.max_discovery_entries,
+            );
+            match res.resolved {
+                Some(c) => c,
+                None => return AnchorKeyDiscovery::Unavailable("namespace_unresolved".to_string()),
+            }
+        }
+    };
+    let ro_sdb = match StateDb::open_coordinated_wal_reader(
+        &storage.paths.state_db_file,
+        LockWaitBudget::DEFAULT_SILENT_HOOK,
+    ) {
+        ReadOnlyStateOpen::Opened(db) => db,
+        ReadOnlyStateOpen::Absent => return AnchorKeyDiscovery::StoreAbsent,
+        ReadOnlyStateOpen::Unavailable { .. } => {
+            return AnchorKeyDiscovery::Unavailable("state_db_readonly_unavailable".to_string())
+        }
+    };
+    let _guard = ro_sdb.arm_query_work_guard(Duration::from_millis(
+        work_budget.sqlite_query_work_timeout_ms.clamp(10, 2_000),
+    ));
+    let Ok(_read_tx) = QueuedReadTxGuard::begin_deferred(ro_sdb.conn()) else {
+        return AnchorKeyDiscovery::Unavailable("read_tx_unavailable".to_string());
+    };
+    let sql = "SELECT DISTINCT a.file_path, a.symbol_name, a.canonical_key
+               FROM memory_anchors a JOIN memory_shards s ON s.id = a.shard_id
+               WHERE s.store_key = ?1 AND s.status = 'active' AND s.kind != 'OWNER_PREFERENCE'
+                 AND length(a.file_path) <= 1024
+                 AND (a.symbol_name IS NULL OR length(a.symbol_name) <= 512)
+                 AND (a.canonical_key IS NULL OR length(a.canonical_key) <= 1024)
+               ORDER BY a.file_path, a.symbol_name, a.canonical_key
+               LIMIT ?2";
+    let mut stmt = match ro_sdb.conn().prepare(sql) {
+        Ok(s) => s,
+        Err(e) => return AnchorKeyDiscovery::Unavailable(format!("prepare_failed:{e}")),
+    };
+    let rows = stmt.query_map(params![&ctx.store_key, (max_rows + 1) as i64], |r| {
+        Ok(AnchorKey {
+            file_path: r.get::<_, String>(0)?,
+            symbol_name: r.get::<_, Option<String>>(1)?,
+            canonical_key: r.get::<_, Option<String>>(2)?,
+        })
+    });
+    let mut keys = Vec::new();
+    match rows {
+        Ok(iter) => {
+            for row in iter {
+                match row {
+                    Ok(k) => keys.push(k),
+                    Err(e) => return AnchorKeyDiscovery::Unavailable(format!("row_failed:{e}")),
+                }
+            }
+        }
+        Err(e) => return AnchorKeyDiscovery::Unavailable(format!("query_failed:{e}")),
+    }
+    if keys.len() > max_rows {
+        return AnchorKeyDiscovery::Overflow;
+    }
+    AnchorKeyDiscovery::Complete {
+        store_key: ctx.store_key,
+        effective_code_root: ctx.effective_code_root,
+        keys,
+    }
 }
 
 pub const L4_DECAY_HALF_LIFE_DAYS: f64 = 14.0;

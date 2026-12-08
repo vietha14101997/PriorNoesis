@@ -1191,7 +1191,7 @@ fn check_path_outside_workspace(
     }
 }
 
-fn preflight_locate_storage(
+pub(crate) fn preflight_locate_storage(
     storage: &StorageManager,
     canonical_repo: &Path,
     check_online_state_db: bool,
@@ -1235,7 +1235,7 @@ fn preflight_locate_storage(
     Ok(())
 }
 
-fn classify_unusable_session(sess: &Stage0Session) -> Option<(&'static str, String)> {
+pub(crate) fn classify_unusable_session(sess: &Stage0Session) -> Option<(&'static str, String)> {
     match &sess.state {
         GraphFreshnessState::UsableFresh { .. }
         | GraphFreshnessState::UsableWithDirtyOverlay { .. } => None,
@@ -1276,7 +1276,7 @@ fn classify_unusable_session(sess: &Stage0Session) -> Option<(&'static str, Stri
     }
 }
 
-fn session_allows_on_demand_build(sess: &Stage0Session) -> bool {
+pub(crate) fn session_allows_on_demand_build(sess: &Stage0Session) -> bool {
     matches!(
         &sess.state,
         GraphFreshnessState::Missing(_)
@@ -1294,7 +1294,7 @@ fn session_allows_on_demand_build(sess: &Stage0Session) -> bool {
     )
 }
 
-fn session_is_usable(sess: &Stage0Session) -> bool {
+pub(crate) fn session_is_usable(sess: &Stage0Session) -> bool {
     matches!(
         sess.state,
         GraphFreshnessState::UsableFresh { .. } | GraphFreshnessState::UsableWithDirtyOverlay { .. }
