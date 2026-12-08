@@ -1125,7 +1125,7 @@ impl<'a> Prepare<'a> {
         let _ = (ex, working);
         let header = format!("{FRAME_HEADER}\n{}", routes.line());
         let mut used = header.len() + 1;
-        let fits = |used: usize, add: &str| used + add.len() + 1 <= MAX_PREPARE_FRAME_BYTES;
+        let fits = |used: usize, add: &str| used + add.len() < MAX_PREPARE_FRAME_BYTES;
 
         // Recorded knowledge: whole units, provenance-qualified, caps on shards and neighbour-only.
         let mut knowledge: Vec<String> = Vec::new();
