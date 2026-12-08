@@ -1,7 +1,7 @@
 interface:
   display_name: "Prepare (Pre-Deliberative JEV Frame)"
   short_description: "One-call deterministic association frame before starting a new repository task"
-  default_prompt: "Use $prepare once at the start of a new substantive repository task: pass the user's request (faithfully normalized to English) on stdin to `jev prepare --repo .` with a quoted heredoc, wait for the advisory frame, then proceed. Skip trivial or same-task turns; never retry."
+  default_prompt: "Use $prepare for a new substantive repository task in any language: decide eligibility, faithfully normalize the request to English from the message alone (no repository inspection), run `jev prepare --repo .` once as a standalone call with a quoted heredoc on stdin (never parallel, batched or background), wait for and read the advisory frame, and only then explore. A known path, symbol or DIRECT/SKIP route does not bypass it. Skip trivial or same-task turns; never retry."
 
 policy:
   allow_implicit_invocation: true

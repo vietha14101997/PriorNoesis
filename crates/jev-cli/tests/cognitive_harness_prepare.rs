@@ -407,18 +407,45 @@ fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
     for root in [".agents/skills", ".devin/skills", ".claude/skills", ".codex/skills"] {
         let skill = fs::read_to_string(proj.join(root).join("prepare/SKILL.md")).unwrap();
         assert!(skill.contains("prepare --repo . <<'JEV_REQUEST_EOF'") && !skill.contains("{{JEV_CMD}}"), "{root}");
+        for needle in [
+            "## Preparation Barrier — strictly sequential",
+            "Non-English and mixed-language requests are eligible exactly like English ones",
+            "no repository inspection, search, analysis, planning or keyword expansion",
+            "Never run it in parallel, batched or in the background with any other operation",
+            "4. **Wait and read.**",
+            "5. **Only then** begin substantive exploration",
+            "does **not** bypass preparation for an eligible task",
+        ] {
+            assert!(skill.contains(needle), "{root}: {needle}");
+        }
         assert!(proj.join(root).join("prepare/agents/openai.yaml").exists(), "{root}");
     }
     assert!(fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap().contains("JEV_REQUEST_EOF"));
     let rule = fs::read_to_string(proj.join(".agents/rules/locate.md")).unwrap();
-    assert!(rule.contains("## 0. Pre-Deliberative Preparation (`/prepare`)"), "{rule}");
+    assert!(rule.contains("## 0. Pre-Deliberative Preparation (`/prepare`) — Preparation Barrier"), "{rule}");
+    let wf = fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap();
+    for t in [&rule, &wf] {
+        assert!(t.contains("never parallel, batched or background") && t.contains("does not bypass preparation"), "{t}");
+    }
 
     // Global install: always-on managed block carries the activation clause on every host rule file.
     run(&["install", "--global", "--bin-dir", bin.to_str().unwrap(), "--json"]);
     let rule_files = [".claude/CLAUDE.md", ".codex/AGENTS.md", ".config/devin/AGENTS.md", ".gemini/config/GEMINI.md"];
     for rf in rule_files {
         let t = fs::read_to_string(env.home.join(rf)).unwrap();
-        assert!(t.contains("0. **Pre-Deliberative Preparation (`/prepare`):**") && t.contains("prepare --repo ."), "{rf}");
+        assert!(t.contains("0. **Pre-Deliberative Preparation (`/prepare`) — Preparation Barrier:**") && t.contains("prepare --repo ."), "{rf}");
+        for needle in [
+            "in any language, strictly in order",
+            "without repository inspection, analysis, planning or keyword expansion",
+            "once as a standalone tool call",
+            "never parallel, batched or background with other operations",
+            "(4) wait for and read the result; (5) only then explore or execute",
+            "or a `DIRECT`/`SKIP` route, does not bypass preparation",
+            "One call, no retry",
+            "JEV_DISABLE_PREPARE=1",
+        ] {
+            assert!(t.contains(needle), "{rf}: {needle}");
+        }
     }
     // A user-modified managed block is preserved on reinstall.
     let claude = env.home.join(".claude/CLAUDE.md");
