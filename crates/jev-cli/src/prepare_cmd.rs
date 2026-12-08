@@ -369,6 +369,37 @@ fn canonical_symbol_part(ck: &str, rel_path: &str) -> String {
     sym.replace("::", ".")
 }
 
+/// Transient symbol identity `last\u{1}qualified` (qualified part empty when unknown).
+fn sym_ident(name: &str, ck_qual: Option<&str>) -> String {
+    let qn = normalize_qualified(name);
+    let qual = if qn.contains('.') {
+        Some(qn.as_str())
+    } else {
+        ck_qual.filter(|p| p.contains('.'))
+    };
+    format!("{}\u{1}{}", recall_symbol_key(&qn), qual.unwrap_or(""))
+}
+
+fn ident_last(id: &str) -> &str {
+    id.split('\u{1}').next().unwrap_or("")
+}
+
+/// Direct provenance needs the same last segment and, when both qualifiers are known, the same
+/// qualified identity. Known evidence qualifier vs unqualified anchor cannot be established.
+fn ident_matches_anchor(ev: &str, anchor_last: &str, anchor_full: &str) -> bool {
+    let (last, qual) = ev.split_once('\u{1}').unwrap_or((ev, ""));
+    if last != anchor_last {
+        return false;
+    }
+    match (!qual.is_empty(), anchor_full.contains('.')) {
+        (true, true) => {
+            qual == anchor_full || qual.ends_with(&format!(".{anchor_full}")) || anchor_full.ends_with(&format!(".{qual}"))
+        }
+        (true, false) => false,
+        (false, _) => true,
+    }
+}
+
 fn qualified_matches(symbol_part: &str, ident: &Identifier) -> bool {
     symbol_part == ident.full || symbol_part.ends_with(&format!(".{}", ident.full))
 }
@@ -642,9 +673,10 @@ impl<'a> Prepare<'a> {
                                 "short-name"
                             };
                             if let Some(rel) = to_root_rel(&k.file_path) {
-                                let e = files.entry(rel).or_insert((class, sym.to_string()));
+                                let idv = sym_ident(&qn, ck_part.as_deref());
+                                let e = files.entry(rel).or_insert((class, idv.clone()));
                                 if class == "qualified" {
-                                    *e = (class, sym.to_string());
+                                    *e = (class, idv);
                                 }
                             }
                         }
@@ -664,8 +696,8 @@ impl<'a> Prepare<'a> {
                         };
                         for (f, (class, sym)) in chosen {
                             matched_any = true;
-                            file_vias.entry(f.clone()).or_default().insert((Via::AnchorKey(class), Some(recall_symbol_key(&sym))));
-                            primary_syms.entry(f).or_default().insert(recall_symbol_key(&sym));
+                            file_vias.entry(f.clone()).or_default().insert((Via::AnchorKey(class), Some(sym.clone())));
+                            primary_syms.entry(f).or_default().insert(ident_last(&sym).to_string());
                         }
                     }
                     for name in &ex.file_names {
@@ -895,7 +927,7 @@ impl<'a> Prepare<'a> {
             };
             for (f, nodes) in chosen {
                 for n in nodes.into_iter().take(2) {
-                    file_vias.entry(f.clone()).or_default().insert((Via::NamedSymbol, Some(recall_symbol_key(&n.name))));
+                    file_vias.entry(f.clone()).or_default().insert((Via::NamedSymbol, Some(sym_ident(&n.name, Some(&canonical_symbol_part(&n.canonical_key, &f))))));
                     primary_syms.entry(f.clone()).or_default().insert(recall_symbol_key(&n.name));
                     if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
                         seeds.push(n.canonical_key.clone());
@@ -966,8 +998,7 @@ impl<'a> Prepare<'a> {
                     }
                 }
             }
-            let generic = qualifying_files.len() > MAX_GENERIC_QUALIFYING || saturated;
-            if !generic {
+            {
                 // R1: symbol-level evidence comes from the verified view search itself (actual
                 // node, file and canonical key); file-stem evidence from the verified shortlist.
                 let mut cands: Vec<(String, Option<GraphNodeRef>)> = Vec::new();
@@ -1001,7 +1032,11 @@ impl<'a> Prepare<'a> {
                         cands.push((c.rel_path.clone(), None));
                     }
                 }
-                for (rel_path, sym) in cands {
+                // Listing-fallback symbols share the same generic/saturation admission budget.
+                let mut all_q: BTreeSet<String> = qualifying_files.clone();
+                all_q.extend(cands.iter().map(|(f, _)| f.clone()));
+                let generic = all_q.len() > MAX_GENERIC_QUALIFYING || saturated;
+                for (rel_path, sym) in cands.into_iter().filter(|_| !generic) {
                     if related.len() >= MAX_RELATED_LINES {
                         break;
                     }
@@ -1011,11 +1046,11 @@ impl<'a> Prepare<'a> {
                     if sym.is_none() && working.contains(&rel_path) {
                         continue; // redundant known path with no new symbol
                     }
-                    let key = sym.as_ref().map(|n| recall_symbol_key(&n.name));
+                    let key = sym.as_ref().map(|n| sym_ident(&n.name, Some(&canonical_symbol_part(&n.canonical_key, &rel_path))));
                     file_vias.entry(rel_path.clone()).or_default().insert((Via::RelatedName, key.clone()));
                     let e = primary_syms.entry(rel_path.clone()).or_default();
                     if let (Some(n), Some(k)) = (sym.as_ref(), key) {
-                        e.insert(k);
+                        e.insert(ident_last(&k).to_string());
                         if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
                             seeds.push(n.canonical_key.clone());
                         }
@@ -1106,7 +1141,16 @@ impl<'a> Prepare<'a> {
                     kind: kind_label,
                     seed: seed_name.clone(),
                 },
-                Some(recall_symbol_key(&r.peer_name)),
+                Some(sym_ident(
+                    &r.peer_name,
+                    Some(&canonical_symbol_part(
+                        match r.direction {
+                            ImpactDirection::Outgoing => &r.dst_canonical_key,
+                            ImpactDirection::Incoming => &r.src_canonical_key,
+                        },
+                        &r.peer_rel_path,
+                    )),
+                )),
             ));
             relations.push(RelationLine {
                 text: format!(
@@ -1150,12 +1194,13 @@ impl<'a> Prepare<'a> {
                     kind: "test-caller",
                     seed: seed_name,
                 },
-                Some(recall_symbol_key(&support.peer_name)),
+                Some(sym_ident(
+                    &support.peer_name,
+                    Some(&canonical_symbol_part(&support.src_canonical_key, &support.peer_rel_path)),
+                )),
             ));
-            tests.push(match &lt.symbol_name {
-                Some(s) => format!("- test: {} :: {}", esc(&lt.rel_path), esc(s)),
-                None => format!("- test: {}", esc(&lt.rel_path)),
-            });
+            // The cue names the actual supporting caller, never an unsupported test symbol.
+            tests.push(format!("- test: {} :: {}", esc(&lt.rel_path), esc(&support.peer_name)));
         }
         let truncated = l4.impact.diagnostics.truncated_by_budget;
         routes.relations = match (relations.is_empty() && tests.is_empty(), truncated) {
@@ -1215,10 +1260,10 @@ impl<'a> Prepare<'a> {
                     ok = false;
                     break;
                 }
-                for (f, sym, _) in &sh.anchor_symbols {
+                for (f, sym, full) in &sh.anchor_symbols {
                     for (via, ev_sym) in file_vias.get(f).into_iter().flatten() {
                         all_relation &= matches!(via, Via::Relation { .. });
-                        if !sym.is_empty() && ev_sym.as_deref() == Some(sym.as_str()) {
+                        if !sym.is_empty() && ev_sym.as_deref().is_some_and(|e| ident_matches_anchor(e, sym, full)) {
                             direct.insert(via);
                         } else {
                             assoc.insert(via);

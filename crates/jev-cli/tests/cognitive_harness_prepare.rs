@@ -525,3 +525,15 @@ fn r5_epoch_transition_before_or_after_bind_never_qualifies_receipt() {
         assert!(hook.contains(BUDGET_STMT), "new-epoch hook delivery must not be suppressed ({var})");
     }
 }
+
+#[test]
+fn c01c_same_last_segment_distinct_symbols_keep_separate_identity() {
+    let env = Env::new();
+    fs::write(env.repo.join("pair2.py"), "class Client:\n    def send(self, d):\n        return d\n\n\nclass Other:\n    def send(self, d):\n        return d\n").unwrap();
+    env.remember(ShardKind::HiddenInvariant, "Client.send keeps one socket.", "pair2.py", Some("Client.send"));
+    env.remember(ShardKind::CostlyDeadEnd, "Other.send must not retry.", "pair2.py", Some("Other.send"));
+    let (_, out) = env.prepare("Refactor `Client.send` to batch.", None);
+    let l = |n: &str| out.lines().find(|x| x.contains(n)).unwrap_or("").to_string();
+    assert!(l("keeps one socket").contains("via=anchor-key(qualified)"), "{out}");
+    assert!(!l("must not retry").contains("via=anchor-key("), "other symbol must not get direct provenance: {out}");
+}

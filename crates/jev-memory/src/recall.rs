@@ -1686,7 +1686,20 @@ fn evaluate_loaded_shards_with_budget(
                 .anchors
                 .iter()
                 .map(|a| {
-                    let full = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
+                    let mut full = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
+                    // Keep a qualifier known only from the canonical key (`<file>::<Qual.name>#kind`).
+                    if !full.contains('.') {
+                        if let Some(ck) = a.canonical_key.as_deref() {
+                            let no_kind = ck.rsplit_once('#').map(|(x, _)| x).unwrap_or(ck);
+                            let part = no_kind
+                                .strip_prefix(&format!("{}::", a.file_path))
+                                .unwrap_or(no_kind)
+                                .replace("::", ".");
+                            if part.contains('.') && part.ends_with(&format!(".{full}")) {
+                                full = part;
+                            }
+                        }
+                    }
                     let last = full.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                     (a.file_path.clone(), last, full)
                 })
