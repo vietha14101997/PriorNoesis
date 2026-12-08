@@ -31,3 +31,7 @@ graphs/<worktree_id>/
 3. Kill sau publish `manifest.json` -> generation mới hợp lệ.
 4. Reader đang `mmap` khi GC chạy -> reader không crash.
 5. Hai writer cùng build -> tuần tự qua `build.lock`, không stale publication.
+
+## Builder semantics version 9 (`GRAPH-RC-01`)
+
+`CURRENT_BUILDER_SEMANTICS_VER = 9`. Crate-name-rooted Rust paths resolved while the target library root is absent record a negative probe on that root, so a later root addition re-resolves the unchanged dependent (incremental == cold). Version 9 is part of both the IR-cache compatibility key and published-manifest reuse: caches and snapshots written by builder version 8 are rejected and each worktree is rebuilt conservatively once, the next time it is processed; later incremental updates and no-change reuse behave as before. No schema change (state v5 / cache v4, JEVIDX 2). Production caches need no manual deletion.
