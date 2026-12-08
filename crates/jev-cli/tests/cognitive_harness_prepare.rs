@@ -431,3 +431,97 @@ fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
     assert!(!proj.join(".devin/skills/prepare/SKILL.md").exists());
     assert!(!proj.join(".agents/workflows/prepare.md").exists());
 }
+
+// ---------------------------------------------------------------- CH-FINAL-CORRECTION-01 controls
+
+fn commit_all(env: &Env, msg: &str) {
+    git(&env.repo, &["add", "."]);
+    git(&env.repo, &["commit", "-q", "-m", msg]);
+}
+
+#[test]
+fn r1_lexical_symbol_in_differently_named_file() {
+    let env = Env::new();
+    fs::write(env.repo.join("token_store.py"), "def refresh_session_expiry(token):\n    return token\n").unwrap();
+    fs::write(env.repo.join("split.py"), "def session_open():\n    return 1\n\n\ndef expiry_check():\n    return 2\n").unwrap();
+    commit_all(&env, "r1");
+    env.build_graph();
+    let (_, out) = env.prepare("Session expiry looks wrong after resume", None);
+    assert!(out.contains("related?: \"token_store.py\" :: \"refresh_session_expiry\""), "{out}");
+    assert!(!out.contains("split.py"), "split terms across names must not qualify: {out}");
+    let (_, out) = env.prepare("Explain resume behaviour in general", None);
+    assert!(out.starts_with("JEV PREPARE - no frame."), "{out}");
+}
+
+#[test]
+fn r2_direct_versus_colocated_provenance_and_receipts() {
+    let env = Env::new();
+    fs::write(env.repo.join("pair.py"), "def alpha_budget():\n    return 1\n\n\ndef beta_drain():\n    return 2\n").unwrap();
+    env.remember(ShardKind::HiddenInvariant, "alpha_budget stays idempotent.", "pair.py", Some("alpha_budget"));
+    env.remember(ShardKind::CostlyDeadEnd, "beta_drain cannot be batched.", "pair.py", Some("beta_drain"));
+    env.track("s-r2");
+    let (_, out) = env.prepare("Review `alpha_budget` please.", Some("s-r2"));
+    let line = |needle: &str| out.lines().find(|l| l.contains(needle)).unwrap_or("").to_string();
+    assert!(line("alpha_budget stays").contains("via=anchor-key(short-name)"), "{out}");
+    let beta = line("beta_drain cannot");
+    assert!(beta.contains("via=associated-file(anchor-key(short-name))"), "{out}");
+    assert!(!beta.contains("via=anchor-key("), "{out}");
+    assert_eq!(env.receipts("prepare"), 2, "exactly the two emitted units");
+}
+
+#[test]
+fn r3_linked_test_attributed_only_to_supporting_seed() {
+    let env = Env::new();
+    fs::write(env.repo.join("test_jobs.py"), "from a import schedule_jobs\n\n\ndef test_schedule():\n    schedule_jobs([1, 2])\n").unwrap();
+    commit_all(&env, "r3");
+    env.build_graph();
+    env.remember(ShardKind::HiddenInvariant, "test_schedule pins batch ordering.", "test_jobs.py", Some("test_schedule"));
+    let (_, out) = env.prepare("Why do `schedule_jobs` and `apply_retry_budget` disagree?", None);
+    assert!(out.contains("\"schedule_jobs\" calls \"b.py\" :: \"apply_retry_budget\""), "core relation kept: {out}");
+    for l in out.lines().filter(|l| l.contains("test_schedule pins")) {
+        assert!(!l.contains("of apply_retry_budget)"), "test must not be attributed to a non-supporting seed: {out}");
+    }
+    let (_, out) = env.prepare("Why does `apply_retry_budget` drop items?", None);
+    assert!(!out.contains("test-caller"), "no supporting call from the test to this seed: {out}");
+}
+
+#[test]
+fn r4_rejected_paths_and_known_qualifier() {
+    let env = Env::new();
+    fs::write(env.home.join("b.py"), B_PY).unwrap();
+    env.remember(ShardKind::HiddenInvariant, BUDGET_STMT, "b.py", Some("apply_retry_budget"));
+    let outside = env.home.join("b.py");
+    let (_, out) = env.prepare(&format!("Compare ../b.py with {} and ../../x/b.py", outside.display()), None);
+    assert!(!out.contains(BUDGET_STMT), "rejected path-like tokens must not nominate b.py: {out}");
+    let (_, out) = env.prepare("What is special about b.py here?", None);
+    assert!(out.contains(BUDGET_STMT) && out.contains("via=associated-file(path)"), "legitimate in-root name: {out}");
+    fs::write(env.repo.join("client.py"), "class Client:\n    def send(self, data):\n        return data\n").unwrap();
+    env.remember(ShardKind::HiddenInvariant, "Client send retries exactly once.", "client.py", Some("send"));
+    // Unqualified anchor with no known qualifier evidence: genuine short-name, never upgraded.
+    let (_, out) = env.prepare("Refactor `Server.send` to batch writes.", None);
+    let l = out.lines().find(|l| l.contains("retries exactly once")).unwrap_or("");
+    assert!(!l.contains("anchor-key(qualified)"), "{out}");
+    // Known qualifier evidence rejects an incompatible qualified request.
+    env.remember(ShardKind::HiddenInvariant, "Client.send keeps one socket.", "client.py", Some("Client.send"));
+    let (_, out) = env.prepare("Refactor `Server.send` to batch writes.", None);
+    assert!(!out.contains("keeps one socket"), "known qualifier mismatch: {out}");
+    let (_, out) = env.prepare("Refactor `Client.send` to batch writes.", None);
+    assert!(out.lines().any(|l| l.contains("keeps one socket") && l.contains("via=anchor-key(qualified)")), "{out}");
+}
+
+#[test]
+fn r5_epoch_transition_before_or_after_bind_never_qualifies_receipt() {
+    let env = Env::new();
+    env.remember(ShardKind::HiddenInvariant, BUDGET_STMT, "b.py", Some("apply_retry_budget"));
+    for (sid, var) in [("s-r5a", "JEV_PREPARE_TEST_BUMP_EPOCH_BEFORE_BIND"), ("s-r5b", "JEV_PREPARE_TEST_BUMP_EPOCH_AFTER_BIND")] {
+        env.track(sid);
+        let o = env.prepare_with(b"Check `apply_retry_budget`.", Some(sid), &[(var, "1")]);
+        assert!(String::from_utf8_lossy(&o.stdout).contains(BUDGET_STMT));
+        assert_eq!(env.receipts("prepare"), 0, "{var}");
+        let hook = env.hook(
+            json!({"hook_event_name": "PostToolUse", "session_id": sid, "cwd": env.repo, "tool_name": "read", "tool_input": {"file_path": env.repo.join("b.py")}, "tool_response": {"output": "x"}}),
+            sid,
+        );
+        assert!(hook.contains(BUDGET_STMT), "new-epoch hook delivery must not be suppressed ({var})");
+    }
+}

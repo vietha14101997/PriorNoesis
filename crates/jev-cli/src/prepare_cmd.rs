@@ -244,6 +244,10 @@ fn resolve_contained_file(root: &Path, rel: &str) -> Option<String> {
     if !md.is_file() {
         return None;
     }
+    // R4: a file inside a nested repository belongs to another repository/store.
+    if canon.parent().and_then(find_nearest_git_root).is_some_and(|g| g != root) {
+        return None;
+    }
     let s = rel_p.to_string_lossy().replace('\\', "/");
     (!s.is_empty()).then_some(s)
 }
@@ -302,14 +306,16 @@ pub(crate) fn extract(text: &str, root: &Path) -> Extraction {
                 }
                 continue;
             }
-            let base = loc.rsplit('/').next().unwrap_or(loc);
-            if file_name_shape(base) {
-                if ex.file_names.len() < MAX_FILE_NAMES && seen_names.insert(base.to_string()) {
-                    ex.file_names.push(base.to_string());
-                }
+            // R4: a path-like token that failed containment (traversal, outside root, escaping
+            // symlink, nested repository, missing) is rejected; it never falls back to a
+            // basename key. Only a bare file name (no separator) is a file-name key.
+            if loc.contains('/') || loc.contains('\\') {
                 continue;
             }
-            if loc.contains('/') {
+            if file_name_shape(loc) {
+                if ex.file_names.len() < MAX_FILE_NAMES && seen_names.insert(loc.to_string()) {
+                    ex.file_names.push(loc.to_string());
+                }
                 continue;
             }
         }
@@ -584,11 +590,11 @@ impl<'a> Prepare<'a> {
         drop(cache_db);
 
         // Candidate files with provenance.
-        let mut file_vias: BTreeMap<String, BTreeSet<Via>> = BTreeMap::new();
+        let mut file_vias: BTreeMap<String, BTreeSet<(Via, Option<String>)>> = BTreeMap::new();
         let mut primary_syms: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut neighbor_files: BTreeSet<String> = BTreeSet::new();
         for p in &ex.paths {
-            file_vias.entry(p.clone()).or_default().insert(Via::Path);
+            file_vias.entry(p.clone()).or_default().insert((Via::Path, None));
             primary_syms.entry(p.clone()).or_default();
         }
 
@@ -615,12 +621,14 @@ impl<'a> Prepare<'a> {
                             if anchor_last != id.last {
                                 continue;
                             }
-                            let anchor_qualified = qn.contains('.');
+                            let ck_part = k
+                                .canonical_key
+                                .as_deref()
+                                .map(|ck| canonical_symbol_part(ck, &k.file_path));
+                            // R4: a qualifier known from the anchor name OR its canonical key
+                            // rejects an incompatible qualified request (no short-name fallback).
+                            let anchor_qualified = qn.contains('.') || ck_part.as_deref().is_some_and(|p| p.contains('.'));
                             let class = if id.qualified {
-                                let ck_part = k
-                                    .canonical_key
-                                    .as_deref()
-                                    .map(|ck| canonical_symbol_part(ck, &k.file_path));
                                 if qualified_matches(&qn, id)
                                     || ck_part.as_deref().is_some_and(|p| qualified_matches(p, id))
                                 {
@@ -656,7 +664,7 @@ impl<'a> Prepare<'a> {
                         };
                         for (f, (class, sym)) in chosen {
                             matched_any = true;
-                            file_vias.entry(f.clone()).or_default().insert(Via::AnchorKey(class));
+                            file_vias.entry(f.clone()).or_default().insert((Via::AnchorKey(class), Some(recall_symbol_key(&sym))));
                             primary_syms.entry(f).or_default().insert(recall_symbol_key(&sym));
                         }
                     }
@@ -679,7 +687,7 @@ impl<'a> Prepare<'a> {
                         };
                         for f in chosen {
                             matched_any = true;
-                            file_vias.entry(f.clone()).or_default().insert(Via::AnchorKey("file-name"));
+                            file_vias.entry(f.clone()).or_default().insert((Via::AnchorKey("file-name"), None));
                             primary_syms.entry(f).or_default();
                         }
                     }
@@ -768,8 +776,8 @@ impl<'a> Prepare<'a> {
                 });
             }
         }
-        let receipt_scope = match (&bound_sid, tracked_epoch) {
-            (Some(sid), Some(_)) => Some((sid.clone(), ident.platform.as_str().to_string())),
+        let mut receipt_scope = match (&bound_sid, tracked_epoch) {
+            (Some(sid), Some(ep)) => Some((sid.clone(), ident.platform.as_str().to_string(), ep)),
             _ => None,
         };
         let mut units: Vec<Vec<RecalledShard>> = Vec::new();
@@ -779,8 +787,8 @@ impl<'a> Prepare<'a> {
                 self.root,
                 &inputs,
                 text,
-                receipt_scope.as_ref().map(|(s, _)| s.as_str()),
-                receipt_scope.as_ref().map(|(_, p)| p.as_str()),
+                receipt_scope.as_ref().map(|(s, _, _)| s.as_str()),
+                receipt_scope.as_ref().map(|(_, p, _)| p.as_str()),
                 "prepare",
                 self.resolver,
                 &budget,
@@ -797,6 +805,11 @@ impl<'a> Prepare<'a> {
                 StructuredRecallStatus::StoreAbsent => "absent".to_string(),
                 StructuredRecallStatus::Unavailable => "unavailable".to_string(),
             };
+            // R5: filtering/selection must have observed the same tracked epoch as identity
+            // resolution; otherwise no emitted unit may qualify a receipt.
+            if receipt_scope.as_ref().is_some_and(|(_, _, ep)| sel.compact_epoch != Some(*ep)) {
+                receipt_scope = None;
+            }
             units = sel.units;
         }
 
@@ -821,7 +834,7 @@ impl<'a> Prepare<'a> {
                 relations.clear();
                 tests.clear();
                 for vias in file_vias.values_mut() {
-                    vias.retain(|v| !v.graph_dependent());
+                    vias.retain(|(v, _)| !v.graph_dependent());
                 }
                 file_vias.retain(|_, v| !v.is_empty());
             }
@@ -842,7 +855,7 @@ impl<'a> Prepare<'a> {
         related: &mut Vec<RelatedLine>,
         relations: &mut Vec<RelationLine>,
         tests: &mut Vec<String>,
-        file_vias: &mut BTreeMap<String, BTreeSet<Via>>,
+        file_vias: &mut BTreeMap<String, BTreeSet<(Via, Option<String>)>>,
         primary_syms: &mut BTreeMap<String, BTreeSet<String>>,
         neighbor_files: &mut BTreeSet<String>,
     ) {
@@ -882,7 +895,7 @@ impl<'a> Prepare<'a> {
             };
             for (f, nodes) in chosen {
                 for n in nodes.into_iter().take(2) {
-                    file_vias.entry(f.clone()).or_default().insert(Via::NamedSymbol);
+                    file_vias.entry(f.clone()).or_default().insert((Via::NamedSymbol, Some(recall_symbol_key(&n.name))));
                     primary_syms.entry(f.clone()).or_default().insert(recall_symbol_key(&n.name));
                     if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
                         seeds.push(n.canonical_key.clone());
@@ -955,36 +968,62 @@ impl<'a> Prepare<'a> {
             }
             let generic = qualifying_files.len() > MAX_GENERIC_QUALIFYING || saturated;
             if !generic {
-                for c in &verified.result().shortlist {
-                    if related.len() >= MAX_RELATED_LINES {
-                        break;
+                // R1: symbol-level evidence comes from the verified view search itself (actual
+                // node, file and canonical key); file-stem evidence from the verified shortlist.
+                let mut cands: Vec<(String, Option<GraphNodeRef>)> = Vec::new();
+                let mut seen_files: BTreeSet<String> = BTreeSet::new();
+                for h in &hits {
+                    let Some(n) = view.node_by_id(h.node_id) else { continue };
+                    let Some(rp) = view.file_path(n.file_id) else { continue };
+                    if !seen_files.insert(rp.clone()) {
+                        continue;
                     }
+                    // Lexical hits may be file-level; the qualifying symbol is taken from the same
+                    // verified view's bounded symbol listing for that file (never fabricated).
+                    let sym = if n.kind != "module" && qualifies(&n.name) {
+                        Some(n)
+                    } else {
+                        view.symbols_in_file_bounded(&rp, NAME_LOOKUP_LIMIT)
+                            .symbols
+                            .into_iter()
+                            .find(|s| s.kind != "module" && qualifies(&s.name))
+                    };
+                    if let Some(sym) = sym {
+                        cands.push((rp, Some(sym)));
+                    }
+                }
+                for c in &verified.result().shortlist {
                     if !matches!(c.tier, RankTier::VerifiedLexicalOnly | RankTier::ShortNamePrefix | RankTier::PathPrefix) {
                         continue;
                     }
-                    if named.iter().any(|n| n.rel_path == c.rel_path) || ex.paths.contains(&c.rel_path) {
-                        continue;
-                    }
-                    let sym = c.matched_symbols.iter().find(|s| s.kind != "module" && qualifies(&s.name));
                     let stem = c.rel_path.rsplit('/').next().unwrap_or(&c.rel_path).split('.').next().unwrap_or("");
-                    if sym.is_none() && !qualifies(stem) {
+                    if qualifies(stem) && !cands.iter().any(|(f, _)| f == &c.rel_path) {
+                        cands.push((c.rel_path.clone(), None));
+                    }
+                }
+                for (rel_path, sym) in cands {
+                    if related.len() >= MAX_RELATED_LINES {
+                        break;
+                    }
+                    if named.iter().any(|n| n.rel_path == rel_path) || ex.paths.contains(&rel_path) {
                         continue;
                     }
-                    if sym.is_none() && working.contains(&c.rel_path) {
+                    if sym.is_none() && working.contains(&rel_path) {
                         continue; // redundant known path with no new symbol
                     }
-                    file_vias.entry(c.rel_path.clone()).or_default().insert(Via::RelatedName);
-                    let e = primary_syms.entry(c.rel_path.clone()).or_default();
-                    if let Some(s) = sym {
-                        e.insert(recall_symbol_key(&s.name));
-                        if seeds.len() < MAX_SEEDS && !seeds.contains(&s.canonical_key) {
-                            seeds.push(s.canonical_key.clone());
+                    let key = sym.as_ref().map(|n| recall_symbol_key(&n.name));
+                    file_vias.entry(rel_path.clone()).or_default().insert((Via::RelatedName, key.clone()));
+                    let e = primary_syms.entry(rel_path.clone()).or_default();
+                    if let (Some(n), Some(k)) = (sym.as_ref(), key) {
+                        e.insert(k);
+                        if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
+                            seeds.push(n.canonical_key.clone());
                         }
                     }
                     related.push(RelatedLine {
-                        rel_path: c.rel_path.clone(),
-                        symbol: sym.map(|s| s.name.clone()),
-                        canonical_key: sym.map(|s| s.canonical_key.clone()),
+                        rel_path,
+                        symbol: sym.as_ref().map(|n| n.name.clone()),
+                        canonical_key: sym.as_ref().map(|n| n.canonical_key.clone()),
                     });
                 }
             }
@@ -1062,10 +1101,13 @@ impl<'a> Prepare<'a> {
             }
             *k += 1;
             neighbor_files.insert(r.peer_rel_path.clone());
-            file_vias.entry(r.peer_rel_path.clone()).or_default().insert(Via::Relation {
-                kind: kind_label,
-                seed: seed_name.clone(),
-            });
+            file_vias.entry(r.peer_rel_path.clone()).or_default().insert((
+                Via::Relation {
+                    kind: kind_label,
+                    seed: seed_name.clone(),
+                },
+                Some(recall_symbol_key(&r.peer_name)),
+            ));
             relations.push(RelationLine {
                 text: format!(
                     "- {} {} {} :: {}",
@@ -1086,14 +1128,30 @@ impl<'a> Prepare<'a> {
             ) {
                 continue;
             }
+            // R3: a test cue needs a supporting current extracted cross-file incoming call from
+            // that test file to an actual admitted seed; otherwise the optional cue is omitted.
+            let support = l4.impact.incoming_relations.iter().find(|r| {
+                r.relation == RelationKind::Calls
+                    && r.confidence == Confidence::Extracted
+                    && r.provenance == ImpactRelationProvenance::CurrentEffectiveView
+                    && r.peer_rel_path == lt.rel_path
+                    && seed_info
+                        .get(&r.dst_canonical_key)
+                        .is_some_and(|(seed_file, _)| seed_file != &r.peer_rel_path)
+            });
+            let Some(support) = support else { continue };
+            let seed_name = seed_info[&support.dst_canonical_key].1.clone();
             if !neighbor_files.contains(&lt.rel_path) && neighbor_files.len() >= MAX_PEER_FILES {
                 continue;
             }
             neighbor_files.insert(lt.rel_path.clone());
-            file_vias.entry(lt.rel_path.clone()).or_default().insert(Via::Relation {
-                kind: "test",
-                seed: seed_info.values().next().map(|v| v.1.clone()).unwrap_or_default(),
-            });
+            file_vias.entry(lt.rel_path.clone()).or_default().insert((
+                Via::Relation {
+                    kind: "test-caller",
+                    seed: seed_name,
+                },
+                Some(recall_symbol_key(&support.peer_name)),
+            ));
             tests.push(match &lt.symbol_name {
                 Some(s) => format!("- test: {} :: {}", esc(&lt.rel_path), esc(s)),
                 None => format!("- test: {}", esc(&lt.rel_path)),
@@ -1114,15 +1172,15 @@ impl<'a> Prepare<'a> {
         routes: Routes,
         ex: &Extraction,
         working: &BTreeSet<String>,
-        file_vias: BTreeMap<String, BTreeSet<Via>>,
+        file_vias: BTreeMap<String, BTreeSet<(Via, Option<String>)>>,
         units: Vec<Vec<RecalledShard>>,
         named: Vec<NamedLine>,
         related: Vec<RelatedLine>,
         relations: Vec<RelationLine>,
         tests: Vec<String>,
-        receipt_scope: Option<(String, String)>,
+        receipt_scope: Option<(String, String, i64)>,
     ) -> PrepareOutput {
-        let _ = (ex, working);
+        let _ = working;
         let header = format!("{FRAME_HEADER}\n{}", routes.line());
         let mut used = header.len() + 1;
         let fits = |used: usize, add: &str| used + add.len() < MAX_PREPARE_FRAME_BYTES;
@@ -1139,17 +1197,43 @@ impl<'a> Prepare<'a> {
             let mut unit_neighbor_only = 0usize;
             let mut ok = true;
             for sh in unit {
-                let vias: BTreeSet<&Via> = sh
-                    .anchor_files
-                    .iter()
-                    .filter_map(|f| file_vias.get(f))
-                    .flatten()
-                    .collect();
-                let Some(best) = vias.iter().next() else {
-                    ok = false; // no surviving provenance: drop the whole unit
+                // R2: provenance is evaluated at the actual anchor. Symbol-specific evidence for
+                // the anchor's own symbol is a direct match; any other evidence for the anchor's
+                // file is a truthful file-level association.
+                let mut direct: BTreeSet<&Via> = BTreeSet::new();
+                let mut assoc: BTreeSet<&Via> = BTreeSet::new();
+                let mut all_relation = true;
+                // R4: a known anchor qualifier that contradicts a qualified request identifier
+                // with the same name is contradicting evidence: omit the whole unit.
+                let contradicts = sh.anchor_symbols.iter().any(|(_, last, full)| {
+                    full.contains('.')
+                        && ex.identifiers.iter().any(|id| {
+                            id.qualified && id.last.to_ascii_lowercase() == *last && !qualified_matches(full, id)
+                        })
+                });
+                if contradicts {
+                    ok = false;
+                    break;
+                }
+                for (f, sym, _) in &sh.anchor_symbols {
+                    for (via, ev_sym) in file_vias.get(f).into_iter().flatten() {
+                        all_relation &= matches!(via, Via::Relation { .. });
+                        if !sym.is_empty() && ev_sym.as_deref() == Some(sym.as_str()) {
+                            direct.insert(via);
+                        } else {
+                            assoc.insert(via);
+                        }
+                    }
+                }
+                let label = if let Some(v) = direct.iter().next() {
+                    v.label()
+                } else if let Some(v) = assoc.iter().next() {
+                    format!("associated-file({})", v.label())
+                } else {
+                    ok = false; // no surviving truthful provenance: drop the whole unit
                     break;
                 };
-                if vias.iter().all(|v| matches!(v, Via::Relation { .. })) {
+                if all_relation {
                     unit_neighbor_only += 1;
                 }
                 lines.push(format!(
@@ -1157,7 +1241,7 @@ impl<'a> Prepare<'a> {
                     sh.kind.as_str(),
                     bare(&sh.verification_tag),
                     esc(&sh.anchor_display),
-                    best.label(),
+                    label,
                     esc(&sh.statement)
                 ));
             }
@@ -1244,21 +1328,44 @@ impl<'a> Prepare<'a> {
         }
         let text = format!("{header}\n{}", body.join("\n"));
         debug_assert!(text.len() <= MAX_PREPARE_FRAME_BYTES);
+        #[cfg(debug_assertions)]
+        test_seam_bump_epoch(self.storage, &receipt_scope, "JEV_PREPARE_TEST_BUMP_EPOCH_BEFORE_BIND");
+        // R5: bind against the live tracked epoch (no explicit override) and qualify only when it
+        // equals the epoch observed for identity, filtering and selection.
         let receipt_target = match (&receipt_scope, emitted_refs.is_empty()) {
-            (Some((sid, plat)), false) => bind_delivery_target_before_emission(
+            (Some((sid, plat, ep)), false) => bind_delivery_target_before_emission(
                 self.storage,
                 self.root,
                 Some(sid),
                 Some(plat),
                 None,
-            ),
+            )
+            .filter(|t| !t.explicit_epoch_override && t.compact_epoch == *ep),
             _ => None,
         };
+        #[cfg(debug_assertions)]
+        test_seam_bump_epoch(self.storage, &receipt_scope, "JEV_PREPARE_TEST_BUMP_EPOCH_AFTER_BIND");
         PrepareOutput {
             text,
             refs: emitted_refs,
             receipt_target,
         }
+    }
+}
+
+/// Debug-build-only deterministic seam: advance the tracked compact epoch of the bound session.
+#[cfg(debug_assertions)]
+fn test_seam_bump_epoch(storage: &StorageManager, scope: &Option<(String, String, i64)>, var: &str) {
+    if std::env::var(var).as_deref() != Ok("1") {
+        return;
+    }
+    let Some((sid, plat, _)) = scope else { return };
+    if let Ok(cdb) = storage.open_cache_db(LockWaitBudget::DEFAULT_EXPLICIT_WRITE) {
+        let key = jev_core::HostSessionKey::new(jev_core::Platform::parse_lossy(plat), sid.as_str()).storage_key();
+        let _ = cdb.conn().execute(
+            "UPDATE anchor_meters SET compact_epoch = compact_epoch + 1 WHERE host_session_key = ?1",
+            [key],
+        );
     }
 }
 

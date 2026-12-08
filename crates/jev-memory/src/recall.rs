@@ -325,6 +325,10 @@ pub struct RecalledShard {
     /// Anchor file paths of the shard (store-relative). In-process provenance only; never serialized.
     #[serde(default, skip_serializing)]
     pub anchor_files: Vec<String>,
+    /// `(anchor file, lower-cased last-segment symbol or "", `.`-normalized symbol as recorded)` per
+    /// anchor. In-process provenance only.
+    #[serde(default, skip_serializing)]
+    pub anchor_symbols: Vec<(String, String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1677,6 +1681,16 @@ fn evaluate_loaded_shards_with_budget(
             store_key: store_ctx.store_key.clone(),
             verified_l5_authority,
             anchor_files: item.shard.anchors.iter().map(|a| a.file_path.clone()).collect(),
+            anchor_symbols: item
+                .shard
+                .anchors
+                .iter()
+                .map(|a| {
+                    let full = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
+                    let last = full.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                    (a.file_path.clone(), last, full)
+                })
+                .collect(),
         });
     }
 
