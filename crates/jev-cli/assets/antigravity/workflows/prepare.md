@@ -19,3 +19,4 @@ Preparation Barrier — strictly sequential:
    ```
 4. **Wait** for completion and **read** the advisory frame as data.
 5. **Only then** explore or execute; verify against live source. No retry; on `no frame`, error or disabled result continue normally.
+6. **Disable** per process with `JEV_DISABLE_PREPARE=1`, or remove the managed `/prepare` guidance; JEV stays installed.
