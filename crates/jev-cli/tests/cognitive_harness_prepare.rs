@@ -551,3 +551,43 @@ fn c01c_relation_peer_identity_not_shared_by_same_last_sibling() {
         assert!(!l.contains("via=relation("), "sibling must not acquire relation provenance: {out}");
     }
 }
+
+#[test]
+fn c02_top_level_function_vs_same_last_method_both_directions() {
+    let env = Env::new();
+    fs::write(env.repo.join("peers.py"), "def send(d):\n    return d\n\n\nclass Client:\n    def send(self, d):\n        return d\n").unwrap();
+    fs::write(env.repo.join("caller.py"), "from peers import send\n\n\ndef dispatch_frame(d):\n    return send(d)\n").unwrap();
+    fs::write(env.repo.join("target.py"), "def target_fn(d):\n    return d\n").unwrap();
+    fs::write(env.repo.join("relay.py"), "from target import target_fn\n\n\ndef relay(d):\n    return target_fn(d)\n\n\nclass Box:\n    def relay(self, d):\n        return d\n").unwrap();
+    commit_all(&env, "c02");
+    env.build_graph();
+    env.remember(ShardKind::CostlyDeadEnd, "Client.send must not retry.", "peers.py", Some("Client.send"));
+    env.remember(ShardKind::HiddenInvariant, "Box.relay is a no-op adapter.", "relay.py", Some("Box.relay"));
+    // Outgoing: dispatch_frame calls top-level peers.py::send, never Client.send.
+    let (_, out) = env.prepare("Why is `dispatch_frame` slow?", None);
+    assert!(out.contains("\"dispatch_frame\" calls \"peers.py\" :: \"send\""), "positive relation: {out}");
+    let l = out.lines().find(|l| l.contains("must not retry")).expect("co-located unit present with weaker provenance");
+    assert!(!l.contains("via=relation("), "method must not inherit top-level relation provenance: {out}");
+    assert!(l.contains("via=associated-file(relation("), "truthful weaker provenance: {out}");
+    // Incoming: target_fn is called by top-level relay.py::relay, never Box.relay.
+    let (_, out) = env.prepare("Why does `target_fn` get stale input?", None);
+    assert!(out.contains("\"target_fn\" is called by \"relay.py\" :: \"relay\""), "positive incoming relation: {out}");
+    let l = out.lines().find(|l| l.contains("no-op adapter")).expect("co-located unit present with weaker provenance");
+    assert!(!l.contains("via=relation(") && l.contains("via=associated-file(relation("), "incoming: {out}");
+}
+
+#[test]
+fn c02_linked_test_cue_needs_unique_supporting_caller() {
+    let env = Env::new();
+    fs::write(env.repo.join("test_single.py"), "from a import schedule_jobs\n\n\ndef test_only():\n    schedule_jobs([1])\n").unwrap();
+    fs::write(env.repo.join("test_multi.py"), "from a import schedule_jobs\n\n\ndef test_one():\n    schedule_jobs([1])\n\n\ndef test_two():\n    schedule_jobs([2])\n").unwrap();
+    commit_all(&env, "c02 tests");
+    env.build_graph();
+    let (_, out) = env.prepare("Why does `schedule_jobs` lose one job per batch?", None);
+    assert!(out.contains("\"schedule_jobs\" calls \"b.py\" :: \"apply_retry_budget\""), "core relation kept: {out}");
+    assert!(!out.contains("- test: \"test_multi.py\""), "ambiguous supporting caller must be omitted: {out}");
+    assert!(out.lines().filter(|l| l.starts_with("- test: \"test_single.py\"")).count() <= 1, "no duplicate cue: {out}");
+    if let Some(l) = out.lines().find(|l| l.starts_with("- test: \"test_single.py\"")) {
+        assert!(l.ends_with(":: \"test_only\""), "cue names the actual supporting caller: {out}");
+    }
+}

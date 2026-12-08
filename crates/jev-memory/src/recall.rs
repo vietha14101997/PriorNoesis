@@ -325,8 +325,8 @@ pub struct RecalledShard {
     /// Anchor file paths of the shard (store-relative). In-process provenance only; never serialized.
     #[serde(default, skip_serializing)]
     pub anchor_files: Vec<String>,
-    /// `(anchor file, lower-cased last-segment symbol or "", `.`-normalized symbol as recorded)` per
-    /// anchor. In-process provenance only.
+    /// `(anchor file, lower-cased last-segment symbol or "", transient identity `C:<canonical part>`
+    /// or `N:<recorded symbol>`)` per anchor. In-process provenance only.
     #[serde(default, skip_serializing)]
     pub anchor_symbols: Vec<(String, String, String)>,
 }
@@ -1686,21 +1686,21 @@ fn evaluate_loaded_shards_with_budget(
                 .anchors
                 .iter()
                 .map(|a| {
-                    let mut full = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
-                    // Keep a qualifier known only from the canonical key (`<file>::<Qual.name>#kind`).
-                    if !full.contains('.') {
-                        if let Some(ck) = a.canonical_key.as_deref() {
+                    let recorded = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
+                    let last = recorded.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                    // Transient identity: exact canonical part when a canonical key exists (top-level
+                    // included), else the recorded symbol (`N:`). Mirrored by `jev prepare`.
+                    let full = match a.canonical_key.as_deref().filter(|c| !c.trim().is_empty()) {
+                        Some(ck) => {
                             let no_kind = ck.rsplit_once('#').map(|(x, _)| x).unwrap_or(ck);
                             let part = no_kind
                                 .strip_prefix(&format!("{}::", a.file_path))
                                 .unwrap_or(no_kind)
                                 .replace("::", ".");
-                            if part.contains('.') && part.ends_with(&format!(".{full}")) {
-                                full = part;
-                            }
+                            format!("C:{part}")
                         }
-                    }
-                    let last = full.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+                        None => format!("N:{recorded}"),
+                    };
                     (a.file_path.clone(), last, full)
                 })
                 .collect(),

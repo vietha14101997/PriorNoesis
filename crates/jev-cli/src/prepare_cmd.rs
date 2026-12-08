@@ -14,7 +14,7 @@ use jev_core::git::{find_nearest_git_root, git_snapshot};
 use jev_core::session::resolve_session_identity;
 use jev_core::{AnchorScopeV2, ExitCode};
 use jev_graph::{
-    tokenize_index_terms, Confidence, GraphNodeRef, GraphPublisher, PublishOptions,
+    tokenize_index_terms, Confidence, GraphIndexView, GraphNodeRef, GraphPublisher, PublishOptions,
     RelationKind,
 };
 use jev_locate::impact::LinkedTestEvidenceKind;
@@ -369,35 +369,58 @@ fn canonical_symbol_part(ck: &str, rel_path: &str) -> String {
     sym.replace("::", ".")
 }
 
-/// Transient symbol identity `last\u{1}qualified` (qualified part empty when unknown).
-fn sym_ident(name: &str, ck_qual: Option<&str>) -> String {
-    let qn = normalize_qualified(name);
-    let qual = if qn.contains('.') {
-        Some(qn.as_str())
-    } else {
-        ck_qual.filter(|p| p.contains('.'))
-    };
-    format!("{}\u{1}{}", recall_symbol_key(&qn), qual.unwrap_or(""))
+/// Transient anchor identity: `C:<canonical symbol part>` when the anchor has a canonical key
+/// (exact, top-level parts included), else `N:<recorded symbol>` (qualified or short-name only).
+/// Must mirror `RecalledShard.anchor_symbols` identity in `jev-memory`.
+fn anchor_ident(file_path: &str, symbol: &str, canonical_key: Option<&str>) -> String {
+    match canonical_key.filter(|c| !c.trim().is_empty()) {
+        Some(ck) => format!("C:{}", canonical_symbol_part(ck, file_path)),
+        None => format!("N:{}", normalize_qualified(symbol)),
+    }
 }
 
-fn ident_last(id: &str) -> &str {
-    id.split('\u{1}').next().unwrap_or("")
+/// Transient graph evidence identity `C:<canonical part>\u{1}<U|A>`; `U` means the verified
+/// view's complete symbol listing of that file has exactly one symbol with this last segment.
+fn graph_ident(view: &dyn GraphIndexView, rel_path: &str, canonical_key: &str, name: &str) -> String {
+    let part = canonical_symbol_part(canonical_key, rel_path);
+    let last = recall_symbol_key(name);
+    let listing = view.symbols_in_file_bounded(rel_path, 256);
+    let unique = !listing.truncated
+        && listing
+            .symbols
+            .iter()
+            .filter(|s| s.kind != "module" && recall_symbol_key(&s.name) == last)
+            .count()
+            == 1;
+    format!("C:{part}\u{1}{}", if unique { "U" } else { "A" })
 }
 
-/// Direct provenance needs the same last segment and, when both qualifiers are known, the same
-/// qualified identity. Known evidence qualifier vs unqualified anchor cannot be established.
-fn ident_matches_anchor(ev: &str, anchor_last: &str, anchor_full: &str) -> bool {
-    let (last, qual) = ev.split_once('\u{1}').unwrap_or((ev, ""));
-    if last != anchor_last {
-        return false;
+/// Lower-cased last segment of a transient identity (`K:`, `C:` or `N:`).
+fn ident_last(id: &str) -> String {
+    let body = id.strip_prefix("K:").unwrap_or(id);
+    let body = body.get(2..).unwrap_or("");
+    recall_symbol_key(body.split('\u{1}').next().unwrap_or(""))
+}
+
+/// Exact-identity rule for direct provenance (no wildcard for missing qualification):
+/// - `K:` (an anchor-key match) is direct only for that same anchor identity;
+/// - canonical graph evidence matches a canonical anchor by exact canonical part, a qualified
+///   recorded anchor by equal qualified name, and an unqualified recorded anchor only when the
+///   verified listing proves the last segment unique in that file.
+fn ident_matches_anchor(ev: &str, anchor_id: &str) -> bool {
+    if let Some(own) = ev.strip_prefix("K:") {
+        return own == anchor_id;
     }
-    match (!qual.is_empty(), anchor_full.contains('.')) {
-        (true, true) => {
-            qual == anchor_full || qual.ends_with(&format!(".{anchor_full}")) || anchor_full.ends_with(&format!(".{qual}"))
-        }
-        (true, false) => false,
-        (false, _) => true,
+    let Some(body) = ev.strip_prefix("C:") else { return false };
+    let (part, flag) = body.split_once('\u{1}').unwrap_or((body, "A"));
+    if let Some(ap) = anchor_id.strip_prefix("C:") {
+        return ap == part;
     }
+    let Some(recorded) = anchor_id.strip_prefix("N:") else { return false };
+    if recorded.contains('.') {
+        return recorded == part;
+    }
+    flag == "U" && !recorded.is_empty() && recall_symbol_key(part) == recall_symbol_key(recorded)
 }
 
 fn qualified_matches(symbol_part: &str, ident: &Identifier) -> bool {
@@ -673,7 +696,7 @@ impl<'a> Prepare<'a> {
                                 "short-name"
                             };
                             if let Some(rel) = to_root_rel(&k.file_path) {
-                                let idv = sym_ident(&qn, ck_part.as_deref());
+                                let idv = format!("K:{}", anchor_ident(&k.file_path, sym, k.canonical_key.as_deref()));
                                 let e = files.entry(rel).or_insert((class, idv.clone()));
                                 if class == "qualified" {
                                     *e = (class, idv);
@@ -697,7 +720,7 @@ impl<'a> Prepare<'a> {
                         for (f, (class, sym)) in chosen {
                             matched_any = true;
                             file_vias.entry(f.clone()).or_default().insert((Via::AnchorKey(class), Some(sym.clone())));
-                            primary_syms.entry(f).or_default().insert(ident_last(&sym).to_string());
+                            primary_syms.entry(f).or_default().insert(ident_last(&sym));
                         }
                     }
                     for name in &ex.file_names {
@@ -927,7 +950,7 @@ impl<'a> Prepare<'a> {
             };
             for (f, nodes) in chosen {
                 for n in nodes.into_iter().take(2) {
-                    file_vias.entry(f.clone()).or_default().insert((Via::NamedSymbol, Some(sym_ident(&n.name, Some(&canonical_symbol_part(&n.canonical_key, &f))))));
+                    file_vias.entry(f.clone()).or_default().insert((Via::NamedSymbol, Some(graph_ident(view, &f, &n.canonical_key, &n.name))));
                     primary_syms.entry(f.clone()).or_default().insert(recall_symbol_key(&n.name));
                     if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
                         seeds.push(n.canonical_key.clone());
@@ -1046,11 +1069,11 @@ impl<'a> Prepare<'a> {
                     if sym.is_none() && working.contains(&rel_path) {
                         continue; // redundant known path with no new symbol
                     }
-                    let key = sym.as_ref().map(|n| sym_ident(&n.name, Some(&canonical_symbol_part(&n.canonical_key, &rel_path))));
+                    let key = sym.as_ref().map(|n| graph_ident(view, &rel_path, &n.canonical_key, &n.name));
                     file_vias.entry(rel_path.clone()).or_default().insert((Via::RelatedName, key.clone()));
                     let e = primary_syms.entry(rel_path.clone()).or_default();
                     if let (Some(n), Some(k)) = (sym.as_ref(), key) {
-                        e.insert(ident_last(&k).to_string());
+                        e.insert(ident_last(&k));
                         if seeds.len() < MAX_SEEDS && !seeds.contains(&n.canonical_key) {
                             seeds.push(n.canonical_key.clone());
                         }
@@ -1141,15 +1164,14 @@ impl<'a> Prepare<'a> {
                     kind: kind_label,
                     seed: seed_name.clone(),
                 },
-                Some(sym_ident(
+                Some(graph_ident(
+                    view,
+                    &r.peer_rel_path,
+                    match r.direction {
+                        ImpactDirection::Outgoing => &r.dst_canonical_key,
+                        ImpactDirection::Incoming => &r.src_canonical_key,
+                    },
                     &r.peer_name,
-                    Some(&canonical_symbol_part(
-                        match r.direction {
-                            ImpactDirection::Outgoing => &r.dst_canonical_key,
-                            ImpactDirection::Incoming => &r.src_canonical_key,
-                        },
-                        &r.peer_rel_path,
-                    )),
                 )),
             ));
             relations.push(RelationLine {
@@ -1174,7 +1196,10 @@ impl<'a> Prepare<'a> {
             }
             // R3: a test cue needs a supporting current extracted cross-file incoming call from
             // that test file to an actual admitted seed; otherwise the optional cue is omitted.
-            let support = l4.impact.incoming_relations.iter().find(|r| {
+            if tests.iter().any(|t| t.starts_with(&format!("- test: {} ::", esc(&lt.rel_path)))) {
+                continue; // one cue per test file
+            }
+            let supports: Vec<_> = l4.impact.incoming_relations.iter().filter(|r| {
                 r.relation == RelationKind::Calls
                     && r.confidence == Confidence::Extracted
                     && r.provenance == ImpactRelationProvenance::CurrentEffectiveView
@@ -1182,8 +1207,13 @@ impl<'a> Prepare<'a> {
                     && seed_info
                         .get(&r.dst_canonical_key)
                         .is_some_and(|(seed_file, _)| seed_file != &r.peer_rel_path)
-            });
-            let Some(support) = support else { continue };
+            }).collect();
+            // Omit when the supporting caller identity is missing or not unique.
+            let callers: BTreeSet<&String> = supports.iter().map(|r| &r.src_canonical_key).collect();
+            if callers.len() != 1 {
+                continue;
+            }
+            let support = supports[0];
             let seed_name = seed_info[&support.dst_canonical_key].1.clone();
             if !neighbor_files.contains(&lt.rel_path) && neighbor_files.len() >= MAX_PEER_FILES {
                 continue;
@@ -1194,10 +1224,7 @@ impl<'a> Prepare<'a> {
                     kind: "test-caller",
                     seed: seed_name,
                 },
-                Some(sym_ident(
-                    &support.peer_name,
-                    Some(&canonical_symbol_part(&support.src_canonical_key, &support.peer_rel_path)),
-                )),
+                Some(graph_ident(view, &support.peer_rel_path, &support.src_canonical_key, &support.peer_name)),
             ));
             // The cue names the actual supporting caller, never an unsupported test symbol.
             tests.push(format!("- test: {} :: {}", esc(&lt.rel_path), esc(&support.peer_name)));
@@ -1250,7 +1277,8 @@ impl<'a> Prepare<'a> {
                 let mut all_relation = true;
                 // R4: a known anchor qualifier that contradicts a qualified request identifier
                 // with the same name is contradicting evidence: omit the whole unit.
-                let contradicts = sh.anchor_symbols.iter().any(|(_, last, full)| {
+                let contradicts = sh.anchor_symbols.iter().any(|(_, last, aid)| {
+                    let full = aid.get(2..).unwrap_or("");
                     full.contains('.')
                         && ex.identifiers.iter().any(|id| {
                             id.qualified && id.last.to_ascii_lowercase() == *last && !qualified_matches(full, id)
@@ -1263,7 +1291,7 @@ impl<'a> Prepare<'a> {
                 for (f, sym, full) in &sh.anchor_symbols {
                     for (via, ev_sym) in file_vias.get(f).into_iter().flatten() {
                         all_relation &= matches!(via, Via::Relation { .. });
-                        if !sym.is_empty() && ev_sym.as_deref().is_some_and(|e| ident_matches_anchor(e, sym, full)) {
+                        if !sym.is_empty() && ev_sym.as_deref().is_some_and(|e| ident_matches_anchor(e, full)) {
                             direct.insert(via);
                         } else {
                             assoc.insert(via);
