@@ -2974,6 +2974,9 @@ fn resolve_rust_file(
                                         Some(DepResolution::Unsupported)
                                     )
                                 {
+                                    if let Some(own_id) = topology.file_crate.get(rel) {
+                                        record_absent_crate_root_probe(&mut probes, own_id, pkg, source_set);
+                                    }
                                     cur_inline_segs.clear();
                                     cur_file_opt = pkg.lib_root.clone();
                                     None
@@ -3000,6 +3003,7 @@ fn resolve_rust_file(
                             }
                             Some(DepResolution::Local(crate_id)) => {
                                 if let Some(target_pkg) = topology.crates.get(crate_id) {
+                                    record_absent_crate_root_probe(&mut probes, crate_id, target_pkg, source_set);
                                     cur_inline_segs.clear();
                                     cur_file_opt = target_pkg.lib_root.clone();
                                 }
@@ -3955,6 +3959,31 @@ fn resolve_rust_file(
     }
 }
 
+/// Crate-name-rooted paths (`use my_crate::..` from an integration test, or a local workspace dependency)
+/// resolve through the target package's library root. When that root file is absent from the current
+/// source set, record a Negative probe on the exact root path the package would use, so a later addition
+/// of that file wakes this dependent through the existing `probed_targets` invalidation path. Present roots
+/// need no probe: removal already wakes dependents via `forward_file_deps`.
+fn record_absent_crate_root_probe(
+    probes: &mut BTreeSet<ProbedTarget>,
+    crate_id: &str,
+    pkg: &CratePkg,
+    source_set: &BTreeSet<String>,
+) {
+    let root_path = match pkg.lib_root {
+        Some(ref p) => p.clone(),
+        None if crate_id.is_empty() => "src/lib.rs".to_string(),
+        None => format!("{crate_id}/src/lib.rs"),
+    };
+    if !source_set.contains(&root_path) {
+        probes.insert(ProbedTarget {
+            specifier: format!("crate-root:{}", pkg.crate_name),
+            probed_rel_path: root_path,
+            outcome: ProbeOutcome::Negative,
+        });
+    }
+}
+
 fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr {
     let _ = MAX_EXPORT_DEPTH;
     let mut ir = GraphIr::default();
@@ -4793,7 +4822,7 @@ mod tests {
     #[test]
     fn ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles() {
         assert_eq!(IR_CODEC_VERSION, 2);
-        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 8);
+        assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 9);
         assert_eq!(JEVIDX_FORMAT_VERSION, 2);
 
         let mut buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
@@ -4947,8 +4976,9 @@ mod tests {
         assert_eq!(obs_idle.file_parse_calls, 2);
 
         // 4) Core parallel full build (6 files, 71,841 B) with explicit worker budget 4
+        //    (frozen historical corpus: exact counts must not drift with evolving crates/jev-core)
         let mut core_srcs = BTreeMap::new();
-        for ent in std::fs::read_dir(root.join("crates/jev-core/src")).unwrap() {
+        for ent in std::fs::read_dir(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src")).unwrap() {
             let p = ent.unwrap().path();
             if p.extension().is_some_and(|e| e == "rs") {
                 let rel = format!("src/{}", p.file_name().unwrap().to_string_lossy());
@@ -5144,11 +5174,11 @@ mod tests {
         let mut srcs = BTreeMap::new();
         srcs.insert(
             "src/session.rs".to_string(),
-            std::fs::read(root.join("crates/jev-core/src/session.rs")).unwrap(),
+            std::fs::read(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src/session.rs")).unwrap(),
         );
         srcs.insert(
             "src/paths.rs".to_string(),
-            std::fs::read(root.join("crates/jev-core/src/paths.rs")).unwrap(),
+            std::fs::read(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src/paths.rs")).unwrap(),
         );
 
         let mut rb = RustGraphBuilder::build_full_from_map(&srcs).unwrap();

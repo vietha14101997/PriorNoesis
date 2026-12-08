@@ -1801,6 +1801,10 @@ fn p2a5_t32_real_corpus_crates_jev_core_publish_and_determinism() {
         }
     }
     collect_rs(&jev_core_dir, &jev_core_dir.join("src"), &mut files_vec);
+    // Same file set as `build_full_from_dir`, which scans the whole crate (incl. integration tests).
+    if jev_core_dir.join("tests").is_dir() {
+        collect_rs(&jev_core_dir, &jev_core_dir.join("tests"), &mut files_vec);
+    }
 
     // 1) Forward-ordered & reverse-ordered full map builds
     let mut fwd_map = BTreeMap::new();

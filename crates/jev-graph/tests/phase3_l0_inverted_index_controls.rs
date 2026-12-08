@@ -978,7 +978,7 @@ fn c07_w1_stale_v7_rejected() {
         } => {
             assert_eq!(*generation_id, 2);
             assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-            assert_eq!(manifest.builder_semantics_ver, 8);
+            assert_eq!(manifest.builder_semantics_ver, 9);
         }
         other => panic!("expected Published upgrade from v7->v8, got {other:?}"),
     }
@@ -992,7 +992,7 @@ fn c07_w1_stale_v7_rejected() {
             &layout.ir_cache_file,
             "SELECT last_generation_id, builder_semantics_ver FROM cache_meta WHERE id = 1"
         ),
-        (2, 8)
+        (2, 9)
     );
     assert!(layout.snapshot_path(1).exists());
     assert_eq!(
@@ -1037,7 +1037,7 @@ fn c07_w2_genuine_v8_reuse_no_rebuild() {
         &layout.ir_cache_file,
         "SELECT last_generation_id, builder_semantics_ver FROM cache_meta WHERE id = 1",
     );
-    assert_eq!(cache_row_before, (1, 8));
+    assert_eq!(cache_row_before, (1, 9));
 
     let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
     match &r2.outcome {
@@ -1046,7 +1046,7 @@ fn c07_w2_genuine_v8_reuse_no_rebuild() {
             manifest,
         } => {
             assert_eq!(*generation_id, 1);
-            assert_eq!(manifest.builder_semantics_ver, 8);
+            assert_eq!(manifest.builder_semantics_ver, 9);
             assert_eq!(manifest.payload_blake3, manifest_before.payload_blake3);
         }
         other => panic!("expected ReusedExisting gen 1, got {other:?}"),

@@ -302,12 +302,13 @@ fn p2a6_t36_rust_single_parse_and_macro_reuse() {
     // 2) Core full build (6 files, 71,841 B)
     let mut srcs = BTreeMap::new();
     let mut manifests = BTreeMap::new();
-    collect_dir_files(&root.join("crates/jev-core/src"), "src", &[".rs"], &mut srcs);
+    // Frozen historical corpus (jev-core @ v2.0-phase2a6-accepted, 71,841 B): exact counts are fixture-bound.
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src"), "src", &[".rs"], &mut srcs);
     manifests.insert(
         "Cargo.toml".to_string(),
-        std::fs::read(root.join("crates/jev-core/Cargo.toml")).expect("read jev-core Cargo.toml"),
+        std::fs::read(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/Cargo.toml")).expect("read historical core Cargo.toml"),
     );
-    assert_eq!(srcs.len(), 6, "expected 6 .rs files in crates/jev-core/src");
+    assert_eq!(srcs.len(), 6, "expected 6 .rs files in historical core fixture");
 
     for (rel, bytes) in &srcs {
         let expected = extract_rust_file(rel, bytes);
@@ -438,10 +439,10 @@ fn p2a6_t36_polyglot_equivalence_and_counts() {
         &["tsconfig.json", "package.json"],
         &mut manifests,
     );
-    collect_dir_files(&root.join("crates/jev-core/src"), "rs/src", &[".rs"], &mut srcs);
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src"), "rs/src", &[".rs"], &mut srcs);
     manifests.insert(
         "rs/Cargo.toml".to_string(),
-        std::fs::read(root.join("crates/jev-core/Cargo.toml")).expect("read jev-core Cargo.toml"),
+        std::fs::read(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/Cargo.toml")).expect("read historical core Cargo.toml"),
     );
 
     let py_cnt = srcs.keys().filter(|k| k.ends_with(".py")).count() as u64;
@@ -512,8 +513,8 @@ fn p2a6_ws4_a2_v03_production_equivalence_communities_and_cache() {
     collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/python_auth"), "py", &[".py"], &mut srcs);
     collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/ts_service"), "ts", &[".ts", ".tsx"], &mut srcs);
     collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/ts_service"), "ts", &["tsconfig.json", "package.json"], &mut manifests);
-    collect_dir_files(&root.join("crates/jev-core/src"), "rs/src", &[".rs"], &mut srcs);
-    manifests.insert("rs/Cargo.toml".to_string(), std::fs::read(root.join("crates/jev-core/Cargo.toml")).unwrap());
+    collect_dir_files(&root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/src"), "rs/src", &[".rs"], &mut srcs);
+    manifests.insert("rs/Cargo.toml".to_string(), std::fs::read(root.join("tests/golden_fixtures/sample_repos/rust_core_p2a6/Cargo.toml")).unwrap());
 
     for (rel, bytes) in srcs.iter().chain(manifests.iter()) {
         let p = wt_tmp.path().join(rel);
@@ -3739,7 +3740,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 8);
+                assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 9);
             }
             other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
         }
@@ -4190,7 +4191,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(manifest.builder_semantics_ver, 8);
+                assert_eq!(manifest.builder_semantics_ver, 9);
             }
             other => panic!("expected Published upgrade from stale v3->v5, got {other:?}"),
         }
@@ -4366,7 +4367,7 @@ mod checkpoint_d_w3_tests {
             PublishOutcome::Published { generation_id, manifest } => {
                 assert_eq!(generation_id, 2);
                 assert_eq!(manifest.builder_semantics_ver, CURRENT_BUILDER_SEMANTICS_VER);
-                assert_eq!(manifest.builder_semantics_ver, 8);
+                assert_eq!(manifest.builder_semantics_ver, 9);
                 assert_eq!(manifest.format_version, JEVIDX_FORMAT_VERSION);
                 assert_eq!(manifest.abi_flags, CURRENT_ABI_FLAGS);
             }
@@ -4379,7 +4380,7 @@ mod checkpoint_d_w3_tests {
         assert!(layout.snapshot_path(1).exists(), "gen-1 preserved per keep_recent=2");
         assert_eq!(
             query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-            8
+            9
         );
         assert_eq!(
             query_sqlite_i64(&layout.ir_cache_file, "SELECT last_generation_id FROM cache_meta WHERE id = 1"),
@@ -4483,7 +4484,7 @@ while True:
             assert!(matches!(
                 res.outcome,
                 PublishOutcome::Published { generation_id: 2, ref manifest }
-                    if manifest.builder_semantics_ver == 8
+                    if manifest.builder_semantics_ver == 9
             ));
             assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
             assert_eq!(res.cache_stats.reset_count, 0);
@@ -4530,7 +4531,7 @@ while True:
             assert_eq!((meta_post.dev(), meta_post.ino()), dev_ino_before);
             assert_eq!(
                 query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-                8
+                9
             );
         }
 
@@ -4566,7 +4567,7 @@ while True:
             assert!(matches!(
                 res.outcome,
                 PublishOutcome::Published { generation_id: 2, ref manifest }
-                    if manifest.builder_semantics_ver == 8
+                    if manifest.builder_semantics_ver == 9
             ));
             assert_eq!(res.cache_stats.load_outcome, CacheLoadOutcome::UnsafeResetBypass);
             assert_eq!(res.cache_stats.reset_count, 0);
@@ -4603,7 +4604,7 @@ while True:
             assert_eq!(res_rec.cache_stats.write_status, jev_graph::CacheWriteStatus::Written);
             assert_eq!(
                 query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
-                8
+                9
             );
 
             // Post-release non-reuse publish #2: compatible Hit
