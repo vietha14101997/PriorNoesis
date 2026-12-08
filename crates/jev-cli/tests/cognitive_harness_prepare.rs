@@ -537,3 +537,17 @@ fn c01c_same_last_segment_distinct_symbols_keep_separate_identity() {
     assert!(l("keeps one socket").contains("via=anchor-key(qualified)"), "{out}");
     assert!(!l("must not retry").contains("via=anchor-key("), "other symbol must not get direct provenance: {out}");
 }
+
+#[test]
+fn c01c_relation_peer_identity_not_shared_by_same_last_sibling() {
+    let env = Env::new();
+    fs::write(env.repo.join("peers.py"), "class Client:\n    def send(self, d):\n        return d\n\n\nclass Other:\n    def send(self, d):\n        return d\n\n\ndef only_other(d):\n    return Other().send(d)\n").unwrap();
+    fs::write(env.repo.join("caller.py"), "from peers import Client\n\n\ndef dispatch_frame(d):\n    return Client().send(d)\n").unwrap();
+    commit_all(&env, "c01c rel");
+    env.build_graph();
+    env.remember(ShardKind::CostlyDeadEnd, "Other.send must not retry.", "peers.py", Some("Other.send"));
+    let (_, out) = env.prepare("Why is `dispatch_frame` slow?", None);
+    for l in out.lines().filter(|l| l.contains("must not retry")) {
+        assert!(!l.contains("via=relation("), "sibling must not acquire relation provenance: {out}");
+    }
+}
