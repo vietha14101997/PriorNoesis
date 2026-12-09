@@ -470,7 +470,8 @@ fn ur_p1_mode_status_breaker_identity_matches_client() {
 /// refusal with zero requests. Mode files are never rewritten by evaluation.
 #[test]
 fn ur_p3_runtime_restriction_is_consistent_across_status_outbound_and_notice() {
-    let cases: &[(&str, Option<&str>, Option<&str>, Option<&str>, &str, Option<&str>)] = &[
+    type Case = (&'static str, Option<&'static str>, Option<&'static str>, Option<&'static str>, &'static str, Option<&'static str>);
+    let cases: &[Case] = &[
         // name, primary mode, adjacent mode, policy env var, expected effective, expected reason
         ("ordinary_online", Some("online"), None, None, "online", None),
         ("ordinary_offline", Some("offline"), None, None, "offline", Some("configured_offline")),
