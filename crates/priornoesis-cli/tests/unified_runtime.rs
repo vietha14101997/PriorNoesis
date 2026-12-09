@@ -920,7 +920,8 @@ fn ur_p7_locate_judgment_uses_effective_policy_file() {
         P::Malformed => fs::write(p, "{not json").unwrap(),
     };
     // name, default policy, relocated policy (None = no relocation env), adjacent runtime mode, repo policy, expect dispatch
-    let cases: Vec<(&str, P, Option<P>, Option<&str>, Option<&str>, bool)> = vec![
+    type Case = (&'static str, P, Option<P>, Option<&'static str>, Option<&'static str>, bool);
+    let cases: Vec<Case> = vec![
         ("A_default_permits", P::Online, None, None, None, true),
         ("B_relocated_permits_default_absent", P::Absent, Some(P::Online), None, None, true),
         ("C_default_permits_relocated_prohibits", P::Online, Some(P::Offline), None, None, false),
