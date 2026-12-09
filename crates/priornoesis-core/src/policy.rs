@@ -281,27 +281,16 @@ pub fn evaluate_outbound_policy_with_policy_file(
             "Outbound blocked: --offline flag enforces zero-network mode.".to_string(),
         ));
     }
-    // The preference is honored both beside the effective policy file and in the resolved config
-    // directory, so an alternate `JEV_POLICY_FILE`/`PRIORNOESIS_POLICY_FILE` location cannot bypass it.
-    let resolved_cfg = ResolvedPaths::resolve(None).config_dir;
-    let mut mode_dirs: Vec<&Path> = vec![resolved_cfg.as_path()];
-    if let Some(dir) = policy_file.parent() {
-        if dir != resolved_cfg.as_path() {
-            mode_dirs.push(dir);
+    match resolve_runtime_mode(policy_file).restriction {
+        Some(RuntimeRestriction { status: RuntimeModeStatus::Invalid(err), .. }) => {
+            return Err(PolicyError::Blocked(format!("Outbound blocked: invalid runtime mode file: {err}")))
         }
-    }
-    for dir in mode_dirs {
-        match load_runtime_mode(dir) {
-            RuntimeModeStatus::Offline => {
-                return Err(PolicyError::Blocked(
-                    "Outbound blocked: configured runtime mode is offline (`priornoesis mode online` enables optional online enrichment; policy restrictions still apply).".to_string(),
-                ))
-            }
-            RuntimeModeStatus::Invalid(err) => {
-                return Err(PolicyError::Blocked(format!("Outbound blocked: invalid runtime mode file: {err}")))
-            }
-            RuntimeModeStatus::Unset | RuntimeModeStatus::Online => {}
+        Some(_) => {
+            return Err(PolicyError::Blocked(
+                "Outbound blocked: configured runtime mode is offline (`priornoesis mode online` enables optional online enrichment; policy restrictions still apply).".to_string(),
+            ))
         }
+        None => {}
     }
 
     let m_cfg = match load_machine_policy_strict(policy_file) {
@@ -526,6 +515,42 @@ pub fn load_runtime_mode(config_dir: &Path) -> RuntimeModeStatus {
         Some("offline") => RuntimeModeStatus::Offline,
         other => RuntimeModeStatus::Invalid(format!("unsupported mode {other:?} in {}", path.display())),
     }
+}
+
+/// An applicable runtime-mode restriction: an `offline` or malformed `runtime_mode.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeRestriction {
+    pub status: RuntimeModeStatus,
+    pub dir: PathBuf,
+    /// `true` when found beside a relocated policy file rather than in the resolved config dir.
+    pub policy_adjacent: bool,
+}
+
+/// Authoritative runtime-mode resolution shared by outbound policy evaluation, `mode status` and
+/// the automatic update notice. The configured mode is the preference in the resolved config
+/// directory. A restriction applies if either that directory or the directory of the effective
+/// policy file holds an `offline` or malformed preference (config dir checked first), so a relocated
+/// `PRIORNOESIS_POLICY_FILE`/`JEV_POLICY_FILE` can neither bypass nor be bypassed. Never writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeModeResolution {
+    pub configured: RuntimeModeStatus,
+    pub restriction: Option<RuntimeRestriction>,
+}
+
+pub fn resolve_runtime_mode(policy_file: &Path) -> RuntimeModeResolution {
+    let cfg = ResolvedPaths::resolve(None).config_dir;
+    let configured = load_runtime_mode(&cfg);
+    let mut dirs: Vec<(PathBuf, bool)> = vec![(cfg.clone(), false)];
+    if let Some(dir) = policy_file.parent() {
+        if dir != cfg.as_path() {
+            dirs.push((dir.to_path_buf(), true));
+        }
+    }
+    let restriction = dirs.into_iter().find_map(|(dir, adjacent)| {
+        let st = if adjacent { load_runtime_mode(&dir) } else { configured.clone() };
+        matches!(st, RuntimeModeStatus::Offline | RuntimeModeStatus::Invalid(_)).then_some(RuntimeRestriction { status: st, dir, policy_adjacent: adjacent })
+    });
+    RuntimeModeResolution { configured, restriction }
 }
 
 /// Persist the runtime-mode preference (private atomic write). Never touches `policy.json`.

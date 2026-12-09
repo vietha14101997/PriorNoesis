@@ -473,7 +473,7 @@ pub fn maybe_notice(offline_flag: bool) {
         return;
     }
     let paths = ResolvedPaths::resolve(None);
-    if !matches!(priornoesis_core::policy::load_runtime_mode(&paths.config_dir), priornoesis_core::policy::RuntimeModeStatus::Online | priornoesis_core::policy::RuntimeModeStatus::Unset) {
+    if priornoesis_core::policy::resolve_runtime_mode(&paths.policy_file).restriction.is_some() {
         return;
     }
     if let priornoesis_core::policy::PolicyLoadStatus::Valid(p) = priornoesis_core::policy::load_machine_policy_strict(&paths.policy_file) {

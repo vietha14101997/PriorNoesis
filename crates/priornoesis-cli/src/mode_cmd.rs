@@ -6,7 +6,7 @@
 use clap::{Args, Subcommand};
 use priornoesis_core::paths::ResolvedPaths;
 use priornoesis_core::policy::{
-    load_machine_policy_strict, load_runtime_mode, write_runtime_mode, PolicyLoadStatus, RuntimeModeStatus,
+    load_machine_policy_strict, resolve_runtime_mode, write_runtime_mode, PolicyLoadStatus, RuntimeModeStatus,
 };
 use priornoesis_core::secrets::inspect_key_status;
 use priornoesis_core::ExitCode;
@@ -76,7 +76,8 @@ fn set_mode(paths: &ResolvedPaths, online: bool, as_json: bool, offline_flag: bo
 /// locally and is never probed.
 pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>, base_url: Option<&str>) -> serde_json::Value {
     let compiled = cfg!(feature = "online");
-    let configured = load_runtime_mode(&paths.config_dir);
+    let resolution = resolve_runtime_mode(&paths.policy_file);
+    let configured = resolution.configured.clone();
     let policy = match load_machine_policy_strict(&paths.policy_file) {
         PolicyLoadStatus::Missing => ("missing", None),
         PolicyLoadStatus::Invalid(_) => ("invalid", None),
@@ -88,10 +89,12 @@ pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::
         Some("zero_network_build")
     } else if offline_flag {
         Some("offline_flag")
-    } else if matches!(configured, RuntimeModeStatus::Offline) {
-        Some("configured_offline")
-    } else if matches!(configured, RuntimeModeStatus::Invalid(_)) {
-        Some("invalid_runtime_mode_file")
+    } else if let Some(r) = resolution.restriction.as_ref() {
+        Some(match (&r.status, r.policy_adjacent) {
+            (RuntimeModeStatus::Invalid(_), _) => "invalid_runtime_mode_file",
+            (_, false) => "configured_offline",
+            (_, true) => "policy_adjacent_runtime_offline",
+        })
     } else if policy.0 != "configured" {
         Some(if policy.0 == "missing" { "machine_policy_missing" } else { "machine_policy_invalid" })
     } else if policy.1.as_ref().is_some_and(|p| p.network_ceiling == "offline") {
@@ -111,6 +114,7 @@ pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::
         "fallback_reason": reason,
         "machine_policy": policy.0,
         "network_ceiling": policy.1.as_ref().map(|p| p.network_ceiling.clone()),
+        "runtime_restriction": resolution.restriction.as_ref().map(|r| json!({"mode": r.status.as_str(), "dir": r.dir, "policy_adjacent": r.policy_adjacent})),
         "repository_policy": "per_operation",
         "credential_present": key.present,
         "provider": key.provider,
