@@ -335,26 +335,44 @@ fn evaluate_bin_removal(plan: &UninstallPlan) -> Result<(PathBuf, String), Vec<S
         Err(_) => reasons.push("binary_missing".to_string()),
     }
     let path_s = m.binary.path.clone();
-    if let Ok(entries) = fs::read_dir(manifest_dir(&plan.data_dir)) {
-        for e in entries.flatten() {
-            let p = e.path();
-            if p == plan.manifest_path || p.extension().and_then(|x| x.to_str()) != Some("json") {
-                continue;
-            }
-            match load_manifest(&p) {
-                Ok(Some(other)) if same_target_path(Path::new(&other.binary.path), &path) => reasons.push(format!("required_by_other_scope:{}", p.display())),
-                Ok(_) => {}
-                Err(_) => reasons.push(format!("unreadable_install_manifest:{}", p.display())),
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("priornoesis").to_string();
+    let mdir = manifest_dir(&plan.data_dir);
+    match fs::read_dir(&mdir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => reasons.push(format!("install_manifest_dir_unreadable:{e}")),
+        Ok(entries) => {
+            for ent in entries {
+                let p = match ent {
+                    Ok(x) => x.path(),
+                    Err(e) => {
+                        reasons.push(format!("install_manifest_dir_entry_unreadable:{e}"));
+                        continue;
+                    }
+                };
+                if p == plan.manifest_path || p.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
+                }
+                match load_manifest(&p) {
+                    Ok(Some(other)) if same_target_path(Path::new(&other.binary.path), &path) => reasons.push(format!("required_by_other_scope:{}", p.display())),
+                    Ok(Some(_)) => {}
+                    Ok(None) => reasons.push(format!("install_manifest_vanished:{}", p.display())),
+                    Err(_) => reasons.push(format!("unreadable_install_manifest:{}", p.display())),
+                }
             }
         }
     }
+    // Preserved (user-modified) managed skills, workflows, rule blocks and hooks: a reference by
+    // absolute path or by the bare command name keeps the executable; unreadable assets also do.
     for f in plan.preserved_files.iter().map(|f| f.path.clone()).chain(plan.preserved_rule_blocks.iter().map(|r| r.path.clone())) {
-        if fs::read_to_string(&f).is_ok_and(|t| t.contains(&path_s)) {
-            reasons.push(format!("referenced_by_preserved_asset:{f}"));
+        match fs::read_to_string(&f) {
+            Ok(t) if references_executable(&t, &path_s, &base) => reasons.push(format!("referenced_by_preserved_asset:{f}")),
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => reasons.push(format!("preserved_asset_unreadable:{f}:{e}")),
         }
     }
     for h in &plan.preserved_hooks {
-        if h.command.contains(&path_s) {
+        if references_executable(&h.command, &path_s, &base) {
             reasons.push(format!("referenced_by_preserved_hook:{}", h.config_path));
         }
     }
@@ -363,6 +381,27 @@ fn evaluate_bin_removal(plan: &UninstallPlan) -> Result<(PathBuf, String), Vec<S
     } else {
         Err(reasons)
     }
+}
+
+/// Whether `text` references the executable by absolute path or as a bare command word
+/// (e.g. `priornoesis locate`, `` `priornoesis` ``). Conservative: any whole-word use counts.
+fn references_executable(text: &str, path: &str, base: &str) -> bool {
+    if text.contains(path) {
+        return true;
+    }
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(i) = text[from..].find(base) {
+        let s = from + i;
+        let e = s + base.len();
+        let before = text[..s].chars().next_back();
+        let after = text[e..].chars().next();
+        if !before.is_some_and(is_word) && !after.is_some_and(is_word) {
+            return true;
+        }
+        from = e;
+    }
+    false
 }
 
 fn remove_owned_binary(path: &Path, sha: &str) -> Result<(), String> {
