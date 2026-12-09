@@ -560,3 +560,115 @@ fn ur_p3_notice_suppressed_by_policy_adjacent_offline() {
     let t = run_tty("PRIORNOESIS_POLICY_FILE");
     assert!(t.contains("2.0.0-alpha.2 -> 2.0.0-alpha.9"), "positive control: {t}");
 }
+
+fn breaker_count(e: &Env) -> i64 {
+    rusqlite::Connection::open(e.cache.join("cache.sqlite"))
+        .ok()
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM jev_circuit_breaker", [], |r| r.get(0)).ok())
+        .unwrap_or(-1)
+}
+
+/// P4: explicit provider verification is refused locally (POLICY_BLOCKED, exit 14) under every
+/// applicable machine-level restriction, before credentials or transport are touched, for both
+/// providers and all endpoint overrides; the permitted case reaches the local provider.
+#[test]
+fn ur_p4_verify_honors_machine_outbound_authority_before_transport() {
+    type Setup = fn(&Env, &Path);
+    let restricted: &[(&str, Setup, Option<&str>, &[&str])] = &[
+        ("primary_offline", |e, _| fs::write(e.cfg.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap(), None, &[]),
+        ("adjacent_offline_modern", |_, alt| fs::write(alt.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap(), Some("PRIORNOESIS_POLICY_FILE"), &[]),
+        ("adjacent_offline_legacy", |_, alt| fs::write(alt.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap(), Some("JEV_POLICY_FILE"), &[]),
+        ("primary_offline_adjacent_online", |e, alt| {
+            fs::write(e.cfg.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap();
+            fs::write(alt.join("runtime_mode.json"), r#"{"version":1,"mode":"online"}"#).unwrap();
+        }, Some("PRIORNOESIS_POLICY_FILE"), &[]),
+        ("primary_malformed", |e, _| fs::write(e.cfg.join("runtime_mode.json"), "{bad").unwrap(), None, &[]),
+        ("adjacent_malformed", |_, alt| fs::write(alt.join("runtime_mode.json"), "{bad").unwrap(), Some("JEV_POLICY_FILE"), &[]),
+        ("machine_policy_missing", |e, _| fs::remove_file(e.cfg.join("policy.json")).unwrap(), None, &[]),
+        ("machine_policy_invalid", |e, _| fs::write(e.cfg.join("policy.json"), "{not json").unwrap(), None, &[]),
+        ("ceiling_offline", |e, _| fs::write(e.cfg.join("policy.json"), json!({"version": 1, "default_unconfigured_repo": "online", "network_ceiling": "offline", "allow_repo_exceptions": true}).to_string()).unwrap(), None, &[]),
+        ("explicit_offline_flag", |_, _| {}, None, &["--offline"]),
+        ("missing_key_while_blocked", |e, _| {
+            fs::write(e.cfg.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap();
+            fs::remove_file(e.cfg.join("api_key")).unwrap();
+        }, None, &[]),
+    ];
+    for provider in ["typesafe", "openrouter"] {
+        for (override_kind, idx) in [("cli", 0), ("modern_env", 1), ("legacy_env", 2)] {
+            let run = |e: &Env, base: &str, var: Option<&str>, alt: &Path, extra: &[&str]| -> Output {
+                let mut a: Vec<String> = extra.iter().map(|s| s.to_string()).collect();
+                if idx == 0 {
+                    a.extend(["--base-url".to_string(), base.to_string()]);
+                }
+                a.push("verify".to_string());
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                let mut c = e.cmd(&refs);
+                if idx == 1 {
+                    c.env("PRIORNOESIS_BASE_URL", base);
+                }
+                if idx == 2 {
+                    c.env("JEV_BASE_URL", base);
+                }
+                if let Some(v) = var {
+                    c.env(v, alt.join("policy.json"));
+                }
+                c.output().unwrap()
+            };
+            let fresh = || {
+                let e = Env::new();
+                e.online_ready();
+                let mut c = e.cmd(&["key", "set", "--stdin", "--provider", provider]).stdin(Stdio::piped()).spawn().unwrap();
+                c.stdin.take().unwrap().write_all(b"sk-synthetic-verify-key-P4-000000\n").unwrap();
+                assert!(c.wait().unwrap().success());
+                assert!(e.run(&["mode", "online"]).status.success());
+                let alt = e.root.join("relocated");
+                fs::create_dir_all(&alt).unwrap();
+                fs::copy(e.cfg.join("policy.json"), alt.join("policy.json")).unwrap();
+                (e, alt)
+            };
+            // Positive control: permitted verification reaches the local provider.
+            let (e, alt) = fresh();
+            let (base, n) = mock(200);
+            let o = run(&e, &base, None, &alt, &[]);
+            assert!(o.status.success() && n.load(Ordering::SeqCst) >= 1, "{provider}/{override_kind} positive control: {:?} {}", o.status.code(), String::from_utf8_lossy(&o.stderr));
+            for (name, setup, var, extra) in restricted {
+                let (e, alt) = fresh();
+                setup(&e, &alt);
+                let breakers = breaker_count(&e);
+                let (base, n) = mock(200);
+                let o = run(&e, &base, *var, &alt, extra);
+                let err: Value = serde_json::from_slice(&o.stderr).unwrap_or(json!({}));
+                let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                assert_eq!((o.status.code(), err["error_code"].as_str(), n.load(Ordering::SeqCst)), (Some(14), Some("POLICY_BLOCKED"), 0),
+                    "{provider}/{override_kind}/{name}: {all}");
+                assert!(o.stdout.is_empty(), "{provider}/{override_kind}/{name}: no verification result");
+                assert!(!all.contains("sk-synthetic-verify-key"), "{provider}/{override_kind}/{name}: no credential disclosure");
+                assert_eq!(breaker_count(&e), breakers, "{provider}/{override_kind}/{name}: breaker state untouched");
+            }
+        }
+    }
+}
+
+/// P4 preservation: decide and batch report policy refusal (exit 14) with zero requests even when
+/// the credential is missing, and a repository-level restriction still blocks decide.
+#[test]
+fn ur_p4_decide_and_batch_refusal_ordering_and_repository_policy() {
+    let e = Env::new();
+    e.online_ready();
+    fs::write(e.cfg.join("runtime_mode.json"), r#"{"version":1,"mode":"offline"}"#).unwrap();
+    fs::remove_file(e.cfg.join("api_key")).unwrap();
+    let (base, n) = mock(200);
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(14), "decide: policy refusal is not masked by a missing key");
+    let rows = e.root.join("rows.jsonl");
+    fs::write(&rows, format!("{}\n", json!({"id": "r1", "state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}))).unwrap();
+    let o = e.run(&["--base-url", &base, "batch", "--input", rows.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(14), "batch: {}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(n.load(Ordering::SeqCst), 0);
+    let e2 = Env::new();
+    e2.online_ready();
+    assert!(e2.run(&["mode", "online"]).status.success());
+    fs::write(e2.repo.join(".jevpolicy.json"), json!({"version": 1, "network": "offline"}).to_string()).unwrap();
+    let (base2, n2) = mock(200);
+    assert_eq!(e2.decide(&base2, &[]).status.code(), Some(14), "repository policy offline blocks decide");
+    assert_eq!(n2.load(Ordering::SeqCst), 0);
+}
