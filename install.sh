@@ -31,12 +31,31 @@ for t in curl shasum tar mktemp; do command -v "$t" >/dev/null 2>&1 || die "miss
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/priornoesis-install.XXXXXX")"
 chmod 700 "$TMP"
-ECHO_OFF=0
-cleanup() {
-  if [ "$ECHO_OFF" = "1" ]; then stty echo </dev/tty 2>/dev/null || true; fi
-  rm -rf "$TMP"
+STTY_SAVED=""
+STAGE="download"   # download -> installing -> installed -> onboarding
+restore_tty() {
+  if [ -n "$STTY_SAVED" ]; then stty "$STTY_SAVED" </dev/tty 2>/dev/null || true; STTY_SAVED=""; fi
 }
-trap cleanup EXIT INT TERM
+cleanup() {
+  restore_tty
+  if [ -n "${TMP:-}" ]; then rm -rf "$TMP"; TMP=""; fi
+}
+on_signal() {
+  trap - EXIT INT TERM
+  key=""
+  restore_tty
+  printf '\n' >&2
+  case "$STAGE" in
+    download) say "interrupted before installation; nothing was installed." ;;
+    installing) say "interrupted while the native installer was running; inspect with 'priornoesis install --global --dry-run' (installer backups are kept). No rollback was performed." ;;
+    *) say "interrupted after installation; PriorNoesis is installed. No API key or policy was written by the interrupted step." ;;
+  esac
+  cleanup
+  exit "$1"
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 
 # 2. Download the explicit release (tag v$VERSION) and its checksum manifest.
 url="${BASE_URL}/v${VERSION}"
@@ -105,22 +124,24 @@ if ! "$BIN" "${inst_args[@]}" --dry-run --json >"$TMP/dry.json" 2>"$TMP/dry.err"
     die "native installer dry-run refused; nothing was changed"
   fi
 fi
+STAGE="installing"
 "$BIN" "${inst_args[@]}" --json >"$TMP/install.json" 2>"$TMP/install.err" || { cat "$TMP/install.err" >&2 || true; die "native installer failed (see its report above; installer backups are kept)"; }
 INSTALLED="${PRIORNOESIS_BIN_DIR:-$HOME/.local/bin}/priornoesis"
 [ -x "$INSTALLED" ] || INSTALLED="$BIN"
 say "installed globally: ${INSTALLED}"
+STAGE="installed"
 
 # 7. Optional API configuration (fresh configurations only; existing credentials, policy and mode are kept).
 if [ "$fresh" = "1" ] && [ "$interactive" = "1" ] && ask 'Configure an API key for optional online enrichment now? [y/N] '; then
   printf 'Provider [typesafe/openrouter] (default typesafe): ' >/dev/tty
   read -r prov </dev/tty || prov=""
   case "$prov" in openrouter) ;; *) prov="typesafe" ;; esac
-  if stty -echo </dev/tty 2>/dev/null; then
-    ECHO_OFF=1
+  STAGE="onboarding"
+  saved="$(stty -g </dev/tty 2>/dev/null || true)"
+  if [ -n "$saved" ] && STTY_SAVED="$saved" && stty -echo </dev/tty 2>/dev/null; then
     printf 'API key (input hidden): ' >/dev/tty
     read -r key </dev/tty || key=""
-    stty echo </dev/tty 2>/dev/null || true
-    ECHO_OFF=0
+    restore_tty
     printf '\n' >/dev/tty
     if [ -n "$key" ] && printf '%s' "$key" | "$INSTALLED" key set --stdin --provider "$prov" >/dev/null 2>&1; then
       key=""
