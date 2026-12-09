@@ -60,6 +60,8 @@ pub struct InstallArgs {
 pub struct UninstallArgs {
     #[arg(long, help = "Uninstall global PriorNoesis integrations")]
     pub global: bool,
+    #[arg(long = "remove-bin", help = "Also remove the installer-owned executable when ownership and exact identity are verified and nothing else is known to need it (global scope only)")]
+    pub remove_bin: bool,
     #[arg(long = "project", value_name = "DIR", help = "Uninstall from a specific project directory")]
     pub project: Option<PathBuf>,
     #[arg(long = "dry-run", help = "Plan operations without modifying disk")]
@@ -276,6 +278,82 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
     }
 }
 
+static BIN_REMOVAL_NOTE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+
+fn set_bin_note(v: serde_json::Value) {
+    if let Ok(mut g) = BIN_REMOVAL_NOTE.lock() {
+        *g = Some(v);
+    }
+}
+
+/// `--remove-bin` eligibility, evaluated before any uninstall mutation. Removal requires the
+/// global manifest to record an installer-copied binary of this flavor whose bytes still match,
+/// no other install manifest bound to the same executable, and no preserved (user-modified)
+/// managed asset that references it. Arbitrary external scripts cannot be known.
+fn evaluate_bin_removal(plan: &UninstallPlan) -> Result<(PathBuf, String), Vec<String>> {
+    let mut reasons = Vec::new();
+    let Some(m) = plan.prior_manifest.as_ref() else {
+        return Err(vec!["no_verified_install_manifest".to_string()]);
+    };
+    let path = PathBuf::from(&m.binary.path);
+    if !m.binary.copied_by_installer {
+        reasons.push("binary_not_copied_by_installer".to_string());
+    }
+    if !plan.identity.matches_recorded(&m.binary.identity) {
+        reasons.push(format!("identity_mismatch:{}", m.binary.identity));
+    }
+    match fs::symlink_metadata(&path) {
+        Ok(md) if md.file_type().is_file() => match fs::read(&path) {
+            Ok(b) if sha256_hex(&b) == m.binary.sha256 => {}
+            Ok(_) => reasons.push("binary_modified_or_replaced".to_string()),
+            Err(e) => reasons.push(format!("binary_unreadable:{e}")),
+        },
+        Ok(_) => reasons.push("binary_not_a_regular_file".to_string()),
+        Err(_) => reasons.push("binary_missing".to_string()),
+    }
+    let path_s = m.binary.path.clone();
+    if let Ok(entries) = fs::read_dir(manifest_dir(&plan.data_dir)) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p == plan.manifest_path || p.extension().and_then(|x| x.to_str()) != Some("json") {
+                continue;
+            }
+            match load_manifest(&p) {
+                Ok(Some(other)) if same_target_path(Path::new(&other.binary.path), &path) => reasons.push(format!("required_by_other_scope:{}", p.display())),
+                Ok(_) => {}
+                Err(_) => reasons.push(format!("unreadable_install_manifest:{}", p.display())),
+            }
+        }
+    }
+    for f in plan.preserved_files.iter().map(|f| f.path.clone()).chain(plan.preserved_rule_blocks.iter().map(|r| r.path.clone())) {
+        if fs::read_to_string(&f).is_ok_and(|t| t.contains(&path_s)) {
+            reasons.push(format!("referenced_by_preserved_asset:{f}"));
+        }
+    }
+    for h in &plan.preserved_hooks {
+        if h.command.contains(&path_s) {
+            reasons.push(format!("referenced_by_preserved_hook:{}", h.config_path));
+        }
+    }
+    if reasons.is_empty() {
+        Ok((path, m.binary.sha256.clone()))
+    } else {
+        Err(reasons)
+    }
+}
+
+fn remove_owned_binary(path: &Path, sha: &str) -> Result<(), String> {
+    let md = fs::symlink_metadata(path).map_err(|e| format!("binary_missing:{e}"))?;
+    if !md.file_type().is_file() {
+        return Err("binary_not_a_regular_file".to_string());
+    }
+    let b = fs::read(path).map_err(|e| format!("binary_unreadable:{e}"))?;
+    if sha256_hex(&b) != sha {
+        return Err("binary_modified_or_replaced".to_string());
+    }
+    fs::remove_file(path).map_err(|e| format!("remove_failed:{e}"))
+}
+
 static RUNTIME_MODE_NOTE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
 /// Runtime-mode bookkeeping after a successful apply (never during dry-run or before apply):
@@ -314,6 +392,17 @@ pub fn handle_uninstall(args: UninstallArgs) -> ExitCode {
             return ExitCode::BadRequest;
         }
     };
+    if args.remove_bin && args.project.is_some() {
+        emit_install_err(as_json, InstallError::new("INVALID_FLAG_COMBINATION", "--remove-bin is only supported with --global.".to_string()));
+        return ExitCode::BadRequest;
+    }
+    let bin_eval = args.remove_bin.then(|| evaluate_bin_removal(&plan));
+    if let (Some(ev), true) = (&bin_eval, dry_run) {
+        set_bin_note(match ev {
+            Ok((p, _)) => json!({"status": "would_remove", "path": p}),
+            Err(r) => json!({"status": "withheld", "reasons": r}),
+        });
+    }
 
     if dry_run {
         print_uninstall_report(&plan, &[], plan.manifest_present, true, as_json);
@@ -322,6 +411,15 @@ pub fn handle_uninstall(args: UninstallArgs) -> ExitCode {
 
     match apply_uninstall_plan(&plan) {
         Ok(outcome) => {
+            if let Some(ev) = bin_eval {
+                set_bin_note(match ev {
+                    Ok((p, sha)) => match remove_owned_binary(&p, &sha) {
+                        Ok(()) => json!({"status": "removed", "path": p, "recovery": "reinstall with the release archive or the bootstrap; data and settings were not touched"}),
+                        Err(e) => json!({"status": "withheld", "path": p, "reasons": [e]}),
+                    },
+                    Err(r) => json!({"status": "withheld", "reasons": r}),
+                });
+            }
             print_uninstall_report(
                 &plan,
                 &outcome.created_backups,
@@ -2916,6 +3014,10 @@ fn print_uninstall_report(
                 "sha256": b.sha256,
             })).collect::<Vec<_>>(),
         });
+        let mut out = out;
+        if let Some(n) = BIN_REMOVAL_NOTE.lock().ok().and_then(|g| g.clone()) {
+            out["binary_removal"] = n;
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
     }
@@ -2935,6 +3037,9 @@ fn print_uninstall_report(
         rules_cleaned.len(),
         plan.skipped.len()
     );
+    if let Some(n) = BIN_REMOVAL_NOTE.lock().ok().and_then(|g| g.clone()) {
+        println!("binary_removal: {}", n);
+    }
     for s in &plan.skipped {
         println!("{prefix}[skip:{}] {} ({})", s.reason, s.path, s.kind);
     }
