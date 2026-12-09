@@ -4,6 +4,7 @@ mod key_cmd;
 mod locate_cmd;
 mod memory_cmd;
 mod migrate;
+mod mode_cmd;
 mod prepare_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -67,6 +68,8 @@ enum Commands {
     Uninstall(install::UninstallArgs),
     /// Inspect or configure private JEV API credentials locally (zero network calls)
     Key(key_cmd::KeyArgs),
+    /// Runtime mode: `online` / `offline` preference and local `status` (configured vs effective)
+    Mode(mode_cmd::ModeArgs),
     /// One-call pre-deliberative preparation: normalized request on stdin -> bounded advisory frame (0 network)
     Prepare(prepare_cmd::PrepareArgs),
 }
@@ -248,6 +251,7 @@ fn run(cli: Cli) -> ExitCode {
         Commands::Install(args) => install::handle_install(args),
         Commands::Uninstall(args) => install::handle_uninstall(args),
         Commands::Key(args) => key_cmd::handle_key(args, key_file, provider),
+        Commands::Mode(args) => mode_cmd::handle_mode(args, offline_flag, key_file.as_deref(), provider.as_deref()),
         Commands::Prepare(args) => prepare_cmd::handle_prepare(args),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
         Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),
