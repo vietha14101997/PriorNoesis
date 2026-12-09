@@ -91,3 +91,18 @@ Keys are stored only through `priornoesis key set --stdin` (private `0600` file;
   - the install-manifest directory, every other manifest and every preserved asset can be read (anything unreadable or malformed withholds removal).
 
   Otherwise removal is withheld and the reasons are reported (`binary_removal`). An executable kept by an earlier plain uninstall and reused by a later reinstall is not re-owned on the basis of identical bytes; `--remove-bin` then withholds removal (`binary_not_copied_by_installer`) and the file can be deleted manually. Arbitrary external scripts that call the binary cannot be detected. Memory, Anchor, caches, policy, credentials, backups and legacy binaries are never removed, and there is no purge-all operation.
+
+## 8. Provider outbound authority (enforcement boundary)
+Provider transport is reached only through `JevClient` in `priornoesis-client`: `request_json` (used only by `verify`) and the decision dispatch in `decide_internal`. Every production entry point evaluates outbound authority before any provider request:
+
+| Entry point | Outbound operation | Authorization | Enforcement location | Credential load | Retry / recovery | Restricted behavior | Evidence |
+|---|---|---|---|---|---|---|---|
+| `priornoesis verify` → `JevClient::verify` | GET provider verify URL | machine-level: `--offline`, runtime-mode restriction (shared resolver), machine policy (missing/invalid/ceiling offline). No repository data is sent, so repository policy does not apply | `policy::evaluate_machine_outbound_policy` in `verify()`; the CLI runs the same check before eagerly constructing the client | after the authority check | bounded transport retries; on success clears the breaker; trips it on disabled or exhausted key | `POLICY_BLOCKED`, exit 14, no transport, no key load, no breaker change | `ur_p4_verify_honors_machine_outbound_authority_before_transport` |
+| `priornoesis decide` | POST decisions | machine-level + repository policy + data classes (`evaluate_outbound_policy_with_policy_file`) | `JevClient::evaluate_policy_for_request` before key load; the CLI pre-check reports refusal before a missing key | after policy | bounded retries; breaker check before transport | exit 14, zero requests | `ur_offline_restrictions_…`, `ur_p3_…`, `ur_p4_decide_and_batch_…` |
+| `priornoesis batch` | POST decisions per row | as decide | as decide (per row) + CLI pre-check | after policy | as decide | exit 14, zero requests | `ur_p4_decide_and_batch_…` |
+| `locate` optional rerank (`--no-jev` skips) | POST decisions | repository identity + data classes | `priornoesis-locate` `judge.rs` `evaluate_policy` before dispatch, and again in the client | lazy (`new_lazy`) | existing Locate dispatch budget | deterministic native result with skip/fallback status | `ur_native_capabilities_…`, Locate suites |
+| Memory semantic checks / `memory distill` | POST decisions | as decide | client `decide` | client constructed `.ok()`; absent client means native path | as decide | semantic step withheld, never fabricated | Memory suites, `ur_native_capabilities_…` |
+| Anchor quality audit | POST decisions | as decide | client `decide` | as Memory | as decide | audit reported as not performed | Anchor suites |
+| `prepare`, `hook`, `mode status`, `lint` | none | — | no provider client | — | — | local only | `ur_mode_status_…`, prepare/hook suites |
+
+Breaker recovery is not a separate request: it happens only as a side effect of a permitted `verify` or decision, so it can never override `--offline`, a runtime-mode restriction or a machine/repository restriction. Software distribution (`update`, update notice) is a separate authority (§7) and never uses provider credentials.
