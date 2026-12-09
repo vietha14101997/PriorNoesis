@@ -463,3 +463,99 @@ fn ur_p1_mode_status_breaker_identity_matches_client() {
         assert_eq!((v["circuit_breaker"].as_str(), v["configured_mode"].as_str()), (Some("closed"), Some("online")), "{provider}: rotated key");
     }
 }
+
+/// P3: `mode status`, actual outbound evaluation and the automatic notice agree on runtime
+/// restrictions in the resolved config dir and beside a relocated policy file (modern and legacy
+/// env aliases). Effective online <=> the provider is actually contacted; effective offline <=>
+/// refusal with zero requests. Mode files are never rewritten by evaluation.
+#[test]
+fn ur_p3_runtime_restriction_is_consistent_across_status_outbound_and_notice() {
+    let cases: &[(&str, Option<&str>, Option<&str>, Option<&str>, &str, Option<&str>)] = &[
+        // name, primary mode, adjacent mode, policy env var, expected effective, expected reason
+        ("ordinary_online", Some("online"), None, None, "online", None),
+        ("ordinary_offline", Some("offline"), None, None, "offline", Some("configured_offline")),
+        ("primary_online_adjacent_offline_modern", Some("online"), Some("offline"), Some("PRIORNOESIS_POLICY_FILE"), "offline", Some("policy_adjacent_runtime_offline")),
+        ("primary_online_adjacent_offline_legacy", Some("online"), Some("offline"), Some("JEV_POLICY_FILE"), "offline", Some("policy_adjacent_runtime_offline")),
+        ("primary_offline_adjacent_online", Some("offline"), Some("online"), Some("PRIORNOESIS_POLICY_FILE"), "offline", Some("configured_offline")),
+        ("adjacent_malformed", Some("online"), Some("{bad"), Some("PRIORNOESIS_POLICY_FILE"), "offline", Some("invalid_runtime_mode_file")),
+        ("primary_malformed", Some("{bad"), Some("online"), Some("JEV_POLICY_FILE"), "offline", Some("invalid_runtime_mode_file")),
+        ("both_missing_relocated", None, None, Some("PRIORNOESIS_POLICY_FILE"), "online", None),
+        ("equal_online_relocated", Some("online"), Some("online"), Some("JEV_POLICY_FILE"), "online", None),
+    ];
+    let write_mode = |dir: &Path, m: &str| {
+        let body = if m.starts_with('{') { m.to_string() } else { json!({"version": 1, "mode": m}).to_string() };
+        fs::write(dir.join("runtime_mode.json"), body).unwrap();
+    };
+    for (name, primary, adjacent, var, want_eff, want_reason) in cases {
+        let e = Env::new();
+        e.online_ready();
+        let alt = e.root.join("relocated");
+        fs::create_dir_all(&alt).unwrap();
+        fs::copy(e.cfg.join("policy.json"), alt.join("policy.json")).unwrap();
+        if let Some(m) = primary {
+            write_mode(&e.cfg, m);
+        }
+        if let Some(m) = adjacent {
+            write_mode(&alt, m);
+        }
+        let envs: Vec<(String, String)> = var.map(|v| vec![(v.to_string(), alt.join("policy.json").display().to_string())]).unwrap_or_default();
+        let snap = || (fs::read(e.cfg.join("runtime_mode.json")).ok(), fs::read(alt.join("runtime_mode.json")).ok(), fs::read(e.cfg.join("policy.json")).unwrap(), fs::read(alt.join("policy.json")).unwrap());
+        let before = snap();
+        let (base, n) = mock(500);
+        let mut c = e.cmd(&["--base-url", &base, "mode", "status", "--json"]);
+        for (k, v) in &envs {
+            c.env(k, v);
+        }
+        let v: Value = serde_json::from_slice(&c.output().unwrap().stdout).unwrap();
+        assert_eq!((v["effective_mode"].as_str(), v["fallback_reason"].as_str()), (Some(*want_eff), *want_reason), "{name}: {v}");
+        let want_conf = match primary { None => "unset", Some(m) if m.starts_with('{') => "invalid", Some(m) => m };
+        assert_eq!(v["configured_mode"], *want_conf, "{name}: configured is the primary preference only");
+        assert_eq!(n.load(Ordering::SeqCst), 0, "{name}: status is local");
+        let input = e.cfg.join("decide.json");
+        let mut c = e.cmd(&["--base-url", &base, "decide", "--input", input.to_str().unwrap(), "--repo", e.repo.to_str().unwrap()]);
+        for (k, v) in &envs {
+            c.env(k, v);
+        }
+        let code = c.output().unwrap().status.code();
+        let reqs = n.load(Ordering::SeqCst);
+        if *want_eff == "online" {
+            assert!(reqs > 0 && code == Some(13), "{name}: effective online must actually reach the provider (code {code:?}, reqs {reqs})");
+        } else {
+            assert_eq!((code, reqs), (Some(14), 0), "{name}: effective offline must refuse with zero requests");
+        }
+        assert_eq!(before, snap(), "{name}: evaluation never rewrites mode or policy files");
+    }
+}
+
+/// P3: the automatic notice honors a policy-adjacent offline restriction (no lookup, no cache write).
+#[test]
+fn ur_p3_notice_suppressed_by_policy_adjacent_offline() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
+    assert!(e.run(&["mode", "online"]).status.success());
+    assert!(e.run(&["update", "--notify", "on"]).status.success());
+    let cache = e.cfg.join("update_check.json");
+    fs::write(&cache, json!({"version": 1, "enabled": true, "last_checked": 0}).to_string()).unwrap();
+    let meta = e.root.join("releases.json");
+    fs::write(&meta, json!([release("v2.0.0-alpha.9", false)]).to_string()).unwrap();
+    let alt = e.root.join("relocated");
+    fs::create_dir_all(&alt).unwrap();
+    fs::write(alt.join("policy.json"), json!({"version": 1, "default_unconfigured_repo": "offline", "network_ceiling": "online", "allow_repo_exceptions": false}).to_string()).unwrap();
+    fs::write(alt.join("runtime_mode.json"), json!({"version": 1, "mode": "offline"}).to_string()).unwrap();
+    let run_tty = |policy_var: &str| {
+        let full = ["-q", "/dev/null", env!("CARGO_BIN_EXE_priornoesis"), "install", "--global", "--bin-dir", b];
+        let out = Command::new("script").args(full).envs(e.cmd(&[]).get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned()))))
+            .env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).env(policy_var, alt.join("policy.json")).stdin(Stdio::null()).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    for var in ["PRIORNOESIS_POLICY_FILE", "JEV_POLICY_FILE"] {
+        let before = fs::read(&cache).unwrap();
+        let t = run_tty(var);
+        assert!(!t.contains("A new version"), "{var}: {t}");
+        assert_eq!(fs::read(&cache).unwrap(), before, "{var}: no lookup and no cache write");
+    }
+    fs::write(alt.join("runtime_mode.json"), json!({"version": 1, "mode": "online"}).to_string()).unwrap();
+    let t = run_tty("PRIORNOESIS_POLICY_FILE");
+    assert!(t.contains("2.0.0-alpha.2 -> 2.0.0-alpha.9"), "positive control: {t}");
+}
