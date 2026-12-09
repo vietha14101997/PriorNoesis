@@ -235,16 +235,6 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
         return ExitCode::BadRequest;
     }
     assets::set_offline_adoption(args.adopt_offline_installation);
-    if args.adopt_offline_installation && !dry_run {
-        let cfg = priornoesis_core::paths::ResolvedPaths::resolve(None).config_dir;
-        if matches!(priornoesis_core::policy::load_runtime_mode(&cfg), priornoesis_core::policy::RuntimeModeStatus::Unset) {
-            // Preserve the offline restriction of the adopted installation.
-            if let Err(e) = priornoesis_core::policy::write_runtime_mode(&cfg, false) {
-                emit_install_err(as_json, InstallError::new("BAD_REQUEST", format!("Failed preserving offline runtime mode: {e}")));
-                return ExitCode::BadRequest;
-            }
-        }
-    }
     if let Err(e) = validate_install_flag_combinations(&args) {
         emit_install_err(as_json, e);
         return ExitCode::BadRequest;
@@ -268,13 +258,49 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
 
     match apply_install_plan(&plan) {
         Ok(created_backups) => {
+            let (note, mode_ok) = finalize_runtime_mode(args.adopt_offline_installation);
+            if let Ok(mut g) = RUNTIME_MODE_NOTE.lock() {
+                *g = Some(note);
+            }
             print_install_report(&plan, &created_backups, false, as_json);
-            ExitCode::Ok
+            if mode_ok {
+                ExitCode::Ok
+            } else {
+                ExitCode::BadRequest
+            }
         }
         Err(e) => {
             emit_install_err(as_json, e);
             ExitCode::BadRequest
         }
+    }
+}
+
+static RUNTIME_MODE_NOTE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
+
+/// Runtime-mode bookkeeping after a successful apply (never during dry-run or before apply):
+/// - adopting an offline-flavor installation always records `offline` (an existing online
+///   preference must be re-enabled explicitly with `priornoesis mode online`);
+/// - a fresh configuration (no policy, credential or mode) records the `offline` default;
+/// - otherwise the configured mode is preserved untouched.
+fn finalize_runtime_mode(adopted_offline: bool) -> (serde_json::Value, bool) {
+    use priornoesis_core::policy::{load_runtime_mode, write_runtime_mode, RuntimeModeStatus};
+    let paths = ResolvedPaths::resolve(None);
+    let prev = load_runtime_mode(&paths.config_dir);
+    let fresh = matches!(prev, RuntimeModeStatus::Unset) && !paths.policy_file.exists() && !paths.api_key_file.exists();
+    let reason = if adopted_offline && prev != RuntimeModeStatus::Offline {
+        Some("adopted_offline_installation")
+    } else if fresh {
+        Some("fresh_installation_default")
+    } else {
+        None
+    };
+    match reason {
+        None => (json!({"action": "preserved", "configured_mode": prev.as_str()}), true),
+        Some(r) => match write_runtime_mode(&paths.config_dir, false) {
+            Ok(_) => (json!({"action": "set_offline", "reason": r, "previous": prev.as_str(), "configured_mode": "offline"}), true),
+            Err(e) => (json!({"action": "failed", "reason": r, "previous": prev.as_str(), "error": e.to_string(), "note": "installation was applied, but the offline runtime mode could not be recorded"}), false),
+        },
     }
 }
 
@@ -2774,6 +2800,10 @@ fn print_install_report(
                 })).collect::<Vec<_>>(),
             });
         }
+        let mut out = out;
+        if let Some(n) = RUNTIME_MODE_NOTE.lock().ok().and_then(|g| g.clone()) {
+            out["runtime_mode"] = n;
+        }
         println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
         return;
     }
@@ -2798,6 +2828,9 @@ fn print_install_report(
         hooks_unchanged.len(),
         rules_updated.len()
     );
+    if let Some(n) = RUNTIME_MODE_NOTE.lock().ok().and_then(|g| g.clone()) {
+        println!("runtime_mode: {}", n);
+    }
     for s in &plan.skipped {
         println!("{prefix}[skip:{}] {} ({})", s.reason, s.path, s.kind);
     }

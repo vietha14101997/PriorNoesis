@@ -281,7 +281,16 @@ pub fn evaluate_outbound_policy_with_policy_file(
             "Outbound blocked: --offline flag enforces zero-network mode.".to_string(),
         ));
     }
+    // The preference is honored both beside the effective policy file and in the resolved config
+    // directory, so an alternate `JEV_POLICY_FILE`/`PRIORNOESIS_POLICY_FILE` location cannot bypass it.
+    let resolved_cfg = ResolvedPaths::resolve(None).config_dir;
+    let mut mode_dirs: Vec<&Path> = vec![resolved_cfg.as_path()];
     if let Some(dir) = policy_file.parent() {
+        if dir != resolved_cfg.as_path() {
+            mode_dirs.push(dir);
+        }
+    }
+    for dir in mode_dirs {
         match load_runtime_mode(dir) {
             RuntimeModeStatus::Offline => {
                 return Err(PolicyError::Blocked(
