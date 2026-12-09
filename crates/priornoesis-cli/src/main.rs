@@ -447,7 +447,7 @@ fn emit_offline_blocked(cmd: &str) -> ExitCode {
             "ok": false,
             "error_code": "POLICY_BLOCKED",
             "http_status": serde_json::Value::Null,
-            "message": format!("Command '{cmd}' is disabled in jev-offline (zero-network build)."),
+            "message": format!("Command '{cmd}' is disabled in priornoesis-offline (zero-network build)."),
         })
     );
     ExitCode::PolicyBlocked
