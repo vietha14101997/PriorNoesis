@@ -1,0 +1,26 @@
+[package]
+name = "priornoesis-locate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["lang-python"]
+lang-python = ["priornoesis-graph/lang-python"]
+tier1a-langs = ["priornoesis-graph/tier1a-langs"]
+tier1b-langs = ["priornoesis-graph/tier1b-langs"]
+tier2-langs = ["priornoesis-graph/tier2-langs"]
+
+[dependencies]
+priornoesis-core.workspace = true
+priornoesis-graph = { path = "../priornoesis-graph", version = "2.0.0-alpha.1", default-features = false }
+priornoesis-judgment.workspace = true
+priornoesis-memory.workspace = true
+priornoesis-storage.workspace = true
+priornoesis-symbol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

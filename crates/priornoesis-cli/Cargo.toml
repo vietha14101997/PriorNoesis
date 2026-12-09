@@ -1,0 +1,36 @@
+[package]
+name = "priornoesis-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "priornoesis"
+path = "src/main.rs"
+
+[features]
+default = ["online", "tier1a-langs", "tier1b-langs"]
+online = ["dep:priornoesis-client"]
+tier1a-langs = ["priornoesis-graph/tier1a-langs"]
+tier1b-langs = ["priornoesis-graph/tier1b-langs"]
+tier2-langs = ["priornoesis-graph/tier2-langs"]
+daemon-experimental = []
+
+[dependencies]
+clap.workspace = true
+directories.workspace = true
+priornoesis-anchor.workspace = true
+priornoesis-client = { workspace = true, optional = true }
+priornoesis-core.workspace = true
+priornoesis-graph.workspace = true
+priornoesis-hooks.workspace = true
+priornoesis-judgment.workspace = true
+priornoesis-locate.workspace = true
+priornoesis-memory.workspace = true
+priornoesis-storage.workspace = true
+priornoesis-symbol.workspace = true
+rusqlite.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "priornoesis-judgment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# INVARIANT (ADR-006): priornoesis-judgment has ZERO network dependencies and is always built.
+[dependencies]
+priornoesis-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

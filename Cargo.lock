@@ -1038,204 +1038,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "jev-anchor"
-version = "2.0.0-alpha.0"
-dependencies = [
- "directories",
- "hex",
- "jev-core",
- "jev-judgment",
- "jev-storage",
- "jev-symbol",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "jev-cli"
-version = "2.0.0-alpha.0"
-dependencies = [
- "clap",
- "directories",
- "jev-anchor",
- "jev-client",
- "jev-core",
- "jev-graph",
- "jev-hooks",
- "jev-judgment",
- "jev-locate",
- "jev-memory",
- "jev-storage",
- "jev-symbol",
- "rusqlite",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "jev-client"
-version = "2.0.0-alpha.0"
-dependencies = [
- "blake3",
- "hex",
- "jev-core",
- "jev-graph",
- "jev-judgment",
- "jev-locate",
- "jev-storage",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "jev-core"
-version = "2.0.0-alpha.0"
-dependencies = [
- "blake3",
- "directories",
- "gix-discover",
- "gix-ref",
- "hex",
- "regex",
- "secrecy",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "zeroize",
-]
-
-[[package]]
-name = "jev-graph"
-version = "2.0.0-alpha.0"
-dependencies = [
- "blake3",
- "hex",
- "jev-core",
- "jev-storage",
- "jev-symbol",
- "libc",
- "memmap2",
- "rkyv",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-c",
- "tree-sitter-c-sharp",
- "tree-sitter-cpp",
- "tree-sitter-go",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-kotlin-ng",
- "tree-sitter-python",
- "tree-sitter-rust",
- "tree-sitter-swift",
- "tree-sitter-typescript",
-]
-
-[[package]]
-name = "jev-hooks"
-version = "2.0.0-alpha.0"
-dependencies = [
- "hex",
- "jev-anchor",
- "jev-core",
- "jev-memory",
- "jev-storage",
- "rusqlite",
- "serde",
- "serde_json",
- "sha1",
- "tempfile",
-]
-
-[[package]]
-name = "jev-judgment"
-version = "2.0.0-alpha.0"
-dependencies = [
- "jev-core",
- "regex",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "jev-locate"
-version = "2.0.0-alpha.0"
-dependencies = [
- "jev-core",
- "jev-graph",
- "jev-judgment",
- "jev-memory",
- "jev-storage",
- "jev-symbol",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "jev-memory"
-version = "2.0.0-alpha.0"
-dependencies = [
- "blake3",
- "hex",
- "jev-core",
- "jev-judgment",
- "jev-storage",
- "jev-symbol",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "jev-storage"
-version = "2.0.0-alpha.0"
-dependencies = [
- "fd-lock",
- "jev-core",
- "libc",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
-name = "jev-symbol"
-version = "2.0.0-alpha.0"
-dependencies = [
- "blake3",
- "hex",
- "regex",
- "serde",
- "sha1",
- "tempfile",
- "thiserror",
-]
-
-[[package]]
 name = "jiff"
 version = "0.2.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1490,6 +1292,204 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
  "zerovec",
+]
+
+[[package]]
+name = "priornoesis-anchor"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "directories",
+ "hex",
+ "priornoesis-core",
+ "priornoesis-judgment",
+ "priornoesis-storage",
+ "priornoesis-symbol",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "priornoesis-cli"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "clap",
+ "directories",
+ "priornoesis-anchor",
+ "priornoesis-client",
+ "priornoesis-core",
+ "priornoesis-graph",
+ "priornoesis-hooks",
+ "priornoesis-judgment",
+ "priornoesis-locate",
+ "priornoesis-memory",
+ "priornoesis-storage",
+ "priornoesis-symbol",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "priornoesis-client"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "priornoesis-core",
+ "priornoesis-graph",
+ "priornoesis-judgment",
+ "priornoesis-locate",
+ "priornoesis-storage",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "priornoesis-core"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "directories",
+ "gix-discover",
+ "gix-ref",
+ "hex",
+ "regex",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "zeroize",
+]
+
+[[package]]
+name = "priornoesis-graph"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "libc",
+ "memmap2",
+ "priornoesis-core",
+ "priornoesis-storage",
+ "priornoesis-symbol",
+ "rkyv",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-go",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-kotlin-ng",
+ "tree-sitter-python",
+ "tree-sitter-rust",
+ "tree-sitter-swift",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "priornoesis-hooks"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "hex",
+ "priornoesis-anchor",
+ "priornoesis-core",
+ "priornoesis-memory",
+ "priornoesis-storage",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha1",
+ "tempfile",
+]
+
+[[package]]
+name = "priornoesis-judgment"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "priornoesis-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "priornoesis-locate"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "priornoesis-core",
+ "priornoesis-graph",
+ "priornoesis-judgment",
+ "priornoesis-memory",
+ "priornoesis-storage",
+ "priornoesis-symbol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "priornoesis-memory"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "priornoesis-core",
+ "priornoesis-judgment",
+ "priornoesis-storage",
+ "priornoesis-symbol",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "priornoesis-storage"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "fd-lock",
+ "libc",
+ "priornoesis-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "priornoesis-symbol"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "blake3",
+ "hex",
+ "regex",
+ "serde",
+ "sha1",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

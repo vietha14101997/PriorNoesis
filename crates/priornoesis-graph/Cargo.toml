@@ -1,0 +1,54 @@
+[package]
+name = "priornoesis-graph"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["lang-python"]
+tier1a-langs = ["lang-python", "lang-typescript", "lang-javascript", "lang-rust"]
+tier1b-langs = ["lang-go", "lang-java", "lang-csharp", "lang-c", "lang-cpp", "lang-bash"]
+tier2-langs = ["lang-kotlin", "lang-swift"]
+lang-python = ["dep:tree-sitter", "dep:tree-sitter-python"]
+lang-typescript = ["dep:tree-sitter", "dep:tree-sitter-typescript"]
+lang-javascript = ["dep:tree-sitter", "dep:tree-sitter-javascript"]
+lang-rust = ["dep:tree-sitter", "dep:tree-sitter-rust"]
+lang-go = ["dep:tree-sitter", "dep:tree-sitter-go"]
+lang-java = ["dep:tree-sitter", "dep:tree-sitter-java"]
+lang-csharp = ["dep:tree-sitter", "dep:tree-sitter-c-sharp"]
+lang-c = ["dep:tree-sitter", "dep:tree-sitter-c"]
+lang-cpp = ["dep:tree-sitter", "dep:tree-sitter-cpp"]
+lang-bash = ["dep:tree-sitter", "dep:tree-sitter-bash"]
+lang-kotlin = ["dep:tree-sitter", "dep:tree-sitter-kotlin-ng"]
+lang-swift = ["dep:tree-sitter", "dep:tree-sitter-swift"]
+
+[dependencies]
+blake3.workspace = true
+hex.workspace = true
+priornoesis-core.workspace = true
+priornoesis-storage.workspace = true
+priornoesis-symbol.workspace = true
+memmap2.workspace = true
+rkyv.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tree-sitter = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-javascript = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-java = { workspace = true, optional = true }
+tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-c = { workspace = true, optional = true }
+tree-sitter-cpp = { workspace = true, optional = true }
+tree-sitter-bash = { workspace = true, optional = true }
+tree-sitter-kotlin-ng = { workspace = true, optional = true }
+tree-sitter-swift = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true

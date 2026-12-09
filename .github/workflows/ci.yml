@@ -1,6 +1,6 @@
 # Routine CI correctness, active Tier 1A, isolated-feature, and policy checks.
 # Note: CI uses `--locked` during dependency acquisition/build setup while enforcing the
-# zero-network offline runtime contract on `jev-offline`. It intentionally does NOT
+# zero-network offline runtime contract on `priornoesis-offline`. It intentionally does NOT
 # invoke `scripts/run_phase2a6_gate.sh` (which requires external sibling fixtures,
 # immutable evidence archives, and frozen Checkpoint F revision bindings), performance
 # benchmarks, or paid network calls.
@@ -34,46 +34,46 @@ jobs:
 
       - name: Tier 1A Graph & Storage Tests
         run: |
-          cargo test --locked -p jev-graph --features tier1a-langs --tests
-          cargo test --locked -p jev-storage
+          cargo test --locked -p priornoesis-graph --features tier1a-langs --tests
+          cargo test --locked -p priornoesis-storage
 
-      - name: Isolated Feature Library Tests (jev-graph)
+      - name: Isolated Feature Library Tests (priornoesis-graph)
         run: |
-          cargo test --locked -p jev-graph --lib --no-default-features
-          cargo test --locked -p jev-graph --lib --no-default-features --features lang-python
-          cargo test --locked -p jev-graph --lib --no-default-features --features lang-typescript
-          cargo test --locked -p jev-graph --lib --no-default-features --features lang-javascript
-          cargo test --locked -p jev-graph --lib --no-default-features --features lang-rust
+          cargo test --locked -p priornoesis-graph --lib --no-default-features
+          cargo test --locked -p priornoesis-graph --lib --no-default-features --features lang-python
+          cargo test --locked -p priornoesis-graph --lib --no-default-features --features lang-typescript
+          cargo test --locked -p priornoesis-graph --lib --no-default-features --features lang-javascript
+          cargo test --locked -p priornoesis-graph --lib --no-default-features --features lang-rust
 
       - name: Clippy Strict Gate (Workspace, Tier 1A & Isolated Features)
         run: |
           cargo clippy --locked --workspace --all-targets -- -D warnings
-          cargo clippy --locked -p jev-graph --all-targets --features tier1a-langs -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --no-default-features -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-python -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-typescript -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-javascript -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --no-default-features --features lang-rust -- -D warnings
-          cargo clippy --locked -p jev-graph --lib --tests --no-default-features --features lang-python -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --all-targets --features tier1a-langs -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --no-default-features -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --no-default-features --features lang-python -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --no-default-features --features lang-typescript -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --no-default-features --features lang-javascript -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --no-default-features --features lang-rust -- -D warnings
+          cargo clippy --locked -p priornoesis-graph --lib --tests --no-default-features --features lang-python -- -D warnings
 
-      - name: Offline Build (jev-offline)
-        run: cargo build --locked --release -p jev-cli --no-default-features --features tier1a-langs,tier1b-langs
+      - name: Offline Build (priornoesis-offline)
+        run: cargo build --locked --release -p priornoesis-cli --no-default-features --features tier1a-langs,tier1b-langs
 
-      - name: Zero-Network & Tier 1A Grammar Audit (jev-offline)
+      - name: Zero-Network & Tier 1A Grammar Audit (priornoesis-offline)
         run: |
           python3 - <<'PY'
           import re, subprocess, sys
           tree = subprocess.check_output(
-              ["cargo", "tree", "--locked", "-p", "jev-cli", "--no-default-features", "--features", "tier1a-langs,tier1b-langs"],
+              ["cargo", "tree", "--locked", "-p", "priornoesis-cli", "--no-default-features", "--features", "tier1a-langs,tier1b-langs"],
               text=True,
           )
-          forbidden = re.findall(r"jev-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol", tree)
+          forbidden = re.findall(r"priornoesis-client|reqwest|hyper|rustls|tokio|curl|gix-transport|gix-protocol", tree)
           if forbidden:
-              print(f"ERROR: Forbidden network dependency detected in jev-offline: {sorted(set(forbidden))}", file=sys.stderr)
+              print(f"ERROR: Forbidden network dependency detected in priornoesis-offline: {sorted(set(forbidden))}", file=sys.stderr)
               sys.exit(1)
           for g in ("tree-sitter-python", "tree-sitter-typescript", "tree-sitter-javascript", "tree-sitter-rust"):
               if g not in tree:
-                  print(f"ERROR: Missing Tier 1A grammar {g} in jev-offline", file=sys.stderr)
+                  print(f"ERROR: Missing Tier 1A grammar {g} in priornoesis-offline", file=sys.stderr)
                   sys.exit(1)
           print("OFFLINE_TREE_CLEAN")
           PY
@@ -82,7 +82,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, re, subprocess, sys
-          for crate in ("jev-symbol", "jev-memory", "jev-anchor", "jev-hooks"):
+          for crate in ("priornoesis-symbol", "priornoesis-memory", "priornoesis-anchor", "priornoesis-hooks"):
               tree = subprocess.check_output(["cargo", "tree", "--locked", "-p", crate], text=True)
               if re.search(r"tree-sitter|rkyv", tree):
                   print(f"ERROR: {crate} must not depend on tree-sitter or rkyv", file=sys.stderr)
@@ -98,10 +98,10 @@ jobs:
               for dep in node.get("deps", []):
                   if dep["pkg"] in memmap2_ids:
                       actual_memmap2.add(pname)
-                  if pname == "jev-graph" and dep["pkg"] in rusqlite_ids:
-                      print("ERROR: jev-graph must not depend directly on rusqlite", file=sys.stderr)
+                  if pname == "priornoesis-graph" and dep["pkg"] in rusqlite_ids:
+                      print("ERROR: priornoesis-graph must not depend directly on rusqlite", file=sys.stderr)
                       sys.exit(1)
-          unexpected = actual_memmap2 - {"jev-graph", "gix-ref"}
+          unexpected = actual_memmap2 - {"priornoesis-graph", "gix-ref"}
           if unexpected:
               print(f"ERROR: Unexpected direct dependents of memmap2: {sorted(unexpected)}", file=sys.stderr)
               sys.exit(1)

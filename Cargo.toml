@@ -1,21 +1,21 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/jev-core",
-    "crates/jev-storage",
-    "crates/jev-symbol",
-    "crates/jev-judgment",
-    "crates/jev-client",
-    "crates/jev-graph",
-    "crates/jev-locate",
-    "crates/jev-memory",
-    "crates/jev-anchor",
-    "crates/jev-hooks",
-    "crates/jev-cli",
+    "crates/priornoesis-core",
+    "crates/priornoesis-storage",
+    "crates/priornoesis-symbol",
+    "crates/priornoesis-judgment",
+    "crates/priornoesis-client",
+    "crates/priornoesis-graph",
+    "crates/priornoesis-locate",
+    "crates/priornoesis-memory",
+    "crates/priornoesis-anchor",
+    "crates/priornoesis-hooks",
+    "crates/priornoesis-cli",
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.0"
+version = "2.0.0-alpha.1"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -56,13 +56,13 @@ tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "0.23.2"
 zeroize = "1.8"
 
-jev-core = { version = "2.0.0-alpha.0", path = "crates/jev-core" }
-jev-storage = { version = "2.0.0-alpha.0", path = "crates/jev-storage" }
-jev-symbol = { version = "2.0.0-alpha.0", path = "crates/jev-symbol" }
-jev-judgment = { version = "2.0.0-alpha.0", path = "crates/jev-judgment" }
-jev-client = { version = "2.0.0-alpha.0", path = "crates/jev-client" }
-jev-graph = { version = "2.0.0-alpha.0", path = "crates/jev-graph" }
-jev-locate = { version = "2.0.0-alpha.0", path = "crates/jev-locate" }
-jev-memory = { version = "2.0.0-alpha.0", path = "crates/jev-memory" }
-jev-anchor = { version = "2.0.0-alpha.0", path = "crates/jev-anchor" }
-jev-hooks = { version = "2.0.0-alpha.0", path = "crates/jev-hooks" }
+priornoesis-core = { version = "2.0.0-alpha.1", path = "crates/priornoesis-core" }
+priornoesis-storage = { version = "2.0.0-alpha.1", path = "crates/priornoesis-storage" }
+priornoesis-symbol = { version = "2.0.0-alpha.1", path = "crates/priornoesis-symbol" }
+priornoesis-judgment = { version = "2.0.0-alpha.1", path = "crates/priornoesis-judgment" }
+priornoesis-client = { version = "2.0.0-alpha.1", path = "crates/priornoesis-client" }
+priornoesis-graph = { version = "2.0.0-alpha.1", path = "crates/priornoesis-graph" }
+priornoesis-locate = { version = "2.0.0-alpha.1", path = "crates/priornoesis-locate" }
+priornoesis-memory = { version = "2.0.0-alpha.1", path = "crates/priornoesis-memory" }
+priornoesis-anchor = { version = "2.0.0-alpha.1", path = "crates/priornoesis-anchor" }
+priornoesis-hooks = { version = "2.0.0-alpha.1", path = "crates/priornoesis-hooks" }
