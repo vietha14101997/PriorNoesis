@@ -258,9 +258,29 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
         return ExitCode::Ok;
     }
 
+    // R4: when adopting an offline-flavor installation, the offline restriction is recorded after
+    // successful preflight (plan built, not dry-run) and before any apply; if it cannot be recorded,
+    // nothing is applied.
+    let adopted_prev = if args.adopt_offline_installation {
+        use priornoesis_core::policy::{load_runtime_mode, write_runtime_mode, RuntimeModeStatus};
+        let cfg = ResolvedPaths::resolve(None).config_dir;
+        let prev = load_runtime_mode(&cfg);
+        if prev != RuntimeModeStatus::Offline {
+            if let Err(e) = write_runtime_mode(&cfg, false) {
+                emit_install_err(as_json, InstallError::new("RUNTIME_MODE_WRITE_FAILED", format!("Could not record the offline runtime mode required for adopting an offline-flavor installation ({e}); nothing was installed.")));
+                return ExitCode::BadRequest;
+            }
+        }
+        Some(prev)
+    } else {
+        None
+    };
     match apply_install_plan(&plan) {
         Ok(created_backups) => {
-            let (note, mode_ok) = finalize_runtime_mode(args.adopt_offline_installation);
+            let (note, mode_ok) = match &adopted_prev {
+                Some(prev) => (json!({"action": "set_offline", "reason": "adopted_offline_installation", "previous": prev.as_str(), "configured_mode": "offline", "recorded": "before_apply"}), true),
+                None => finalize_runtime_mode(),
+            };
             if let Ok(mut g) = RUNTIME_MODE_NOTE.lock() {
                 *g = Some(note);
             }
@@ -272,6 +292,9 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
             }
         }
         Err(e) => {
+            if adopted_prev.is_some() {
+                eprintln!("{}", json!({"runtime_mode": {"action": "set_offline", "reason": "adopted_offline_installation", "recorded": "before_apply", "note": "apply failed; the offline restriction is kept"}}));
+            }
             emit_install_err(as_json, e);
             ExitCode::BadRequest
         }
@@ -357,18 +380,15 @@ fn remove_owned_binary(path: &Path, sha: &str) -> Result<(), String> {
 static RUNTIME_MODE_NOTE: std::sync::Mutex<Option<serde_json::Value>> = std::sync::Mutex::new(None);
 
 /// Runtime-mode bookkeeping after a successful apply (never during dry-run or before apply):
-/// - adopting an offline-flavor installation always records `offline` (an existing online
-///   preference must be re-enabled explicitly with `priornoesis mode online`);
-/// - a fresh configuration (no policy, credential or mode) records the `offline` default;
-/// - otherwise the configured mode is preserved untouched.
-fn finalize_runtime_mode(adopted_offline: bool) -> (serde_json::Value, bool) {
+/// a fresh configuration (no policy, credential or mode) records the `offline` default; otherwise
+/// the configured mode is preserved untouched. (Offline-flavor adoption records `offline` before
+/// apply in `handle_install`.)
+fn finalize_runtime_mode() -> (serde_json::Value, bool) {
     use priornoesis_core::policy::{load_runtime_mode, write_runtime_mode, RuntimeModeStatus};
     let paths = ResolvedPaths::resolve(None);
     let prev = load_runtime_mode(&paths.config_dir);
     let fresh = matches!(prev, RuntimeModeStatus::Unset) && !paths.policy_file.exists() && !paths.api_key_file.exists();
-    let reason = if adopted_offline && prev != RuntimeModeStatus::Offline {
-        Some("adopted_offline_installation")
-    } else if fresh {
+    let reason = if fresh {
         Some("fresh_installation_default")
     } else {
         None
