@@ -286,14 +286,14 @@ fn p2a6_t30_track2_exhaustive_tier1a_4langs_4relations() {
 fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
     let root = repo_root();
     let cases = [
-        ("python_auth", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json", false, None),
-        ("ts_service", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/graphify_0_9_112/ts_service.graph.json", false, None),
-        ("rust_mini", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/graphify_0_9_112/rust_mini.graph.json", true, None),
-        ("phase2a6_py_service", "tests/golden_fixtures/phase2a6/py_service", "tests/golden_fixtures/phase2a6/py_service/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/py_service/ground_truth.json")),
-        ("phase2a6_ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/ts_workspace/ground_truth.json")),
-        ("phase2a6_js_workspace", "tests/golden_fixtures/phase2a6/js_workspace", "tests/golden_fixtures/phase2a6/js_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/js_workspace/ground_truth.json")),
-        ("phase2a6_rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace/graphify_0_9_112.graph.json", true, Some("tests/golden_fixtures/phase2a6/rust_workspace/ground_truth.json")),
-        ("phase2a6_polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace/graphify_0_9_112.graph.json", false, Some("tests/golden_fixtures/phase2a6/polyglot_workspace/ground_truth.json")),
+        ("python_auth", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/historical_reference_v1/python_auth.graph.json", false, None),
+        ("ts_service", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/historical_reference_v1/ts_service.graph.json", false, None),
+        ("rust_mini", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/historical_reference_v1/rust_mini.graph.json", true, None),
+        ("phase2a6_py_service", "tests/golden_fixtures/phase2a6/py_service", "tests/golden_fixtures/phase2a6/py_service/reference.graph.json", false, Some("tests/golden_fixtures/phase2a6/py_service/ground_truth.json")),
+        ("phase2a6_ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace", "tests/golden_fixtures/phase2a6/ts_workspace/reference.graph.json", false, Some("tests/golden_fixtures/phase2a6/ts_workspace/ground_truth.json")),
+        ("phase2a6_js_workspace", "tests/golden_fixtures/phase2a6/js_workspace", "tests/golden_fixtures/phase2a6/js_workspace/reference.graph.json", false, Some("tests/golden_fixtures/phase2a6/js_workspace/ground_truth.json")),
+        ("phase2a6_rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace", "tests/golden_fixtures/phase2a6/rust_workspace/reference.graph.json", true, Some("tests/golden_fixtures/phase2a6/rust_workspace/ground_truth.json")),
+        ("phase2a6_polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace", "tests/golden_fixtures/phase2a6/polyglot_workspace/reference.graph.json", false, Some("tests/golden_fixtures/phase2a6/polyglot_workspace/ground_truth.json")),
     ];
 
     for (name, ws_rel, ref_rel, is_rust, gt_rel) in cases {
@@ -357,7 +357,7 @@ fn p2a6_t31_track1_raw_and_audited_vs_graphify_0_9_112() {
         let out_p = parity_out_path("track1_jev_suite_v133_scripts.json");
         let rep = run_evaluator(
             &cand,
-            &root.join("tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json"),
+            &root.join("tests/golden_fixtures/historical_reference_v1/jev_suite_v133_scripts.graph.json"),
             "track1",
             "jev_suite_v133_scripts",
             false,

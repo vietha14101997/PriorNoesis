@@ -364,9 +364,9 @@ fn main() {
     // Required fixtures (NO silent skips!)
     let auth_dir = root.join("tests/golden_fixtures/sample_repos/python_auth");
     let gt_path = auth_dir.join("ground_truth.json");
-    let graphify_auth_path = root.join("tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json");
+    let graphify_auth_path = root.join("tests/golden_fixtures/historical_reference_v1/python_auth.graph.json");
     let graphify_scripts_path =
-        root.join("tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json");
+        root.join("tests/golden_fixtures/historical_reference_v1/jev_suite_v133_scripts.graph.json");
     let scripts_dir = root.parent().unwrap().join("jev-suite-installer/scripts");
     for req in [&gt_path, &graphify_auth_path, &graphify_scripts_path, &scripts_dir] {
         assert!(req.exists(), "missing required fixture: {}", req.display());
@@ -433,10 +433,10 @@ fn main() {
             "| Human `ground_truth.json` (`python_auth`) | `tests/golden_fixtures/sample_repos/python_auth/ground_truth.json` | `{gt_sha256}` |\n"
         ));
         md.push_str(&format!(
-            "| Graphify 0.9.112 (`python_auth`) | `tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json` | `{graphify_auth_sha256}` |\n"
+            "| Graphify 0.9.112 (`python_auth`) | `tests/golden_fixtures/historical_reference_v1/python_auth.graph.json` | `{graphify_auth_sha256}` |\n"
         ));
         md.push_str(&format!(
-            "| Graphify 0.9.112 (`jev-suite-installer/scripts`) | `tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json` | `{graphify_scripts_sha256}` |\n\n"
+            "| Graphify 0.9.112 (`jev-suite-installer/scripts`) | `tests/golden_fixtures/historical_reference_v1/jev_suite_v133_scripts.graph.json` | `{graphify_scripts_sha256}` |\n\n"
         ));
 
         md.push_str("## Graph IR-Specific Normalization Adaptations\n\n");

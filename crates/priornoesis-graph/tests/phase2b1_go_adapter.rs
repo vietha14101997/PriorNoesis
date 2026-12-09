@@ -1137,7 +1137,7 @@ fn ckpt2b1_go_r05_frozen_track2_fixtures_and_controls() {
         let diag_p = go_parity_out_path(&format!("track1_diag_{name}.json"));
         let _diag = run_evaluator(
             &cand,
-            &ws.join("graphify_0_9_112.graph.json"),
+            &ws.join("reference.graph.json"),
             "track1",
             name,
             diag_p.as_deref(),

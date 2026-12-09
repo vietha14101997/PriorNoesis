@@ -799,7 +799,7 @@ fn vg_2a1_01_differential_symbol_parity_python_auth_ground_truth_and_graphify() 
     // 2. Compare directly against Graphify 0.9.112 python_auth.graph.json
     let graph: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
-            root.join("tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json"),
+            root.join("tests/golden_fixtures/historical_reference_v1/python_auth.graph.json"),
         )
         .unwrap(),
     )
@@ -898,7 +898,7 @@ fn vg_2a1_01_differential_symbol_parity_v133_scripts_against_graphify() {
 
     let graph: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
-            repo_root().join("tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json"),
+            repo_root().join("tests/golden_fixtures/historical_reference_v1/jev_suite_v133_scripts.graph.json"),
         )
         .unwrap(),
     )

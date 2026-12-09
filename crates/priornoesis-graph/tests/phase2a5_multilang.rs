@@ -1746,9 +1746,9 @@ fn p2a5_t30_t31_dual_track_differential_parity_per_language_and_relation() {
 
     // Track 1: Raw unaggregated comparison against Graphify 0.9.112 outputs
     for (lang, repo_dir, graph_file, is_rust) in [
-        ("typescript", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/graphify_0_9_112/ts_service.graph.json", false),
-        ("rust", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/graphify_0_9_112/rust_mini.graph.json", true),
-        ("python", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json", false),
+        ("typescript", "tests/golden_fixtures/sample_repos/ts_service", "tests/golden_fixtures/historical_reference_v1/ts_service.graph.json", false),
+        ("rust", "tests/golden_fixtures/sample_repos/rust_mini", "tests/golden_fixtures/historical_reference_v1/rust_mini.graph.json", true),
+        ("python", "tests/golden_fixtures/sample_repos/python_auth", "tests/golden_fixtures/historical_reference_v1/python_auth.graph.json", false),
     ] {
         let builder = WorkspaceGraphBuilder::build_full_from_dir(&root.join(repo_dir)).unwrap();
         let cand = export_graph_ir_for_compare(builder.graph(), is_rust, true);

@@ -184,7 +184,7 @@ fn main() {
 
     let auth_graph: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
-            root.join("tests/golden_fixtures/graphify_0_9_112/python_auth.graph.json"),
+            root.join("tests/golden_fixtures/historical_reference_v1/python_auth.graph.json"),
         )
         .unwrap(),
     )
@@ -219,7 +219,7 @@ fn main() {
 
     let v133_graph: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(
-            root.join("tests/golden_fixtures/graphify_0_9_112/jev_suite_v133_scripts.graph.json"),
+            root.join("tests/golden_fixtures/historical_reference_v1/jev_suite_v133_scripts.graph.json"),
         )
         .unwrap(),
     )
@@ -354,8 +354,8 @@ fn main() {
 | Corpus | Reference | Expected Symbols | Matched | Native Extra | Recall |\n\
 |---|---|---:|---:|---:|---:|\n\
 | `python_auth` (`handlers.py`, `auth.py`, `tests/test_auth.py`) | `ground_truth.json` | {gt_n} | {gt_m} | 0 | 100.0% |\n\
-| `python_auth` (callable/class nodes) | `graphify_0_9_112/python_auth.graph.json` | {ag_n} | {ag_m} | 0 | 100.0% |\n\
-| `jev-suite-installer/scripts/*.py` | `graphify_0_9_112/jev_suite_v133_scripts.graph.json` | {vg_n} | {vg_m} | {extra} ({nested} nested functions) | 100.0% |\n",
+| `python_auth` (callable/class nodes) | `historical_reference_v1/python_auth.graph.json` | {ag_n} | {ag_m} | 0 | 100.0% |\n\
+| `jev-suite-installer/scripts/*.py` | `historical_reference_v1/jev_suite_v133_scripts.graph.json` | {vg_n} | {vg_m} | {extra} ({nested} nested functions) | 100.0% |\n",
             gt_n = gt_syms.len(),
             gt_m = if auth_extracted_syms == gt_syms { gt_syms.len() } else { 0 },
             ag_n = auth_graph_callables,

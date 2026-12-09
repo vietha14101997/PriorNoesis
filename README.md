@@ -56,7 +56,7 @@ Environment variables use the `PRIORNOESIS_*` namespace (for example `PRIORNOESI
 
 ## Upgrading from JEV Suite
 
-Existing Memory, Anchor, graph caches, policies, credentials and installer ownership records are used in place; storage locations and formats are unchanged. Running `priornoesis install` over a JEV Suite installation transfers ownership of its managed hooks, rules, skills and binary record to PriorNoesis without duplicates. The legacy `jev` binary file is left in place, unreferenced. Details: [docs/contracts/identity-migration.md](docs/contracts/identity-migration.md).
+Existing Memory, Anchor, graph caches, policies, credentials and installer ownership records are used in place; storage locations and formats are unchanged. Running `priornoesis install` over a JEV Suite installation transfers ownership of its managed hooks, rules, skills and binary record to PriorNoesis without duplicates. The legacy `jev` binary file is left in place. Assets you modified are preserved as-is and may still reference `jev`; inspect and update them before removing the legacy binary. Details: [docs/contracts/identity-migration.md](docs/contracts/identity-migration.md).
 
 ## Development
 

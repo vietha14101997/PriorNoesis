@@ -10,6 +10,6 @@ These files document the JEV Suite development phases that led to PriorNoesis. T
 | Cognitive Harness architecture consensus | `docs/JEV_Cognitive_Harness_Architecture_Consensus_2026-11-27.md` |
 | Phase gate logs and verification reports | `tests/verification/` |
 | Phase gate scripts (not run by CI) | `scripts/run_phase*_gate.sh` |
-| Comparator fixtures (`graphifyy` 0.9.112 outputs used by active regression tests) | `tests/golden_fixtures/**/graphify_0_9_112*` |
+| Comparator fixtures (`graphifyy` 0.9.112 outputs, byte-identical, used by active regression tests) | `tests/golden_fixtures/historical_reference_v1/*.graph.json`, `tests/golden_fixtures/phase2{a6,b}/*/reference.graph.json` (named `graphify_0_9_112*` at tag `v2.0.0-alpha.0`; historical gate scripts and reports cite the old paths) |
 
 Active contracts are in `docs/contracts/`; ADRs in `docs/adr/`.
