@@ -1419,7 +1419,9 @@ fn execute_judge_for_locate<'s>(
         validation_mode: priornoesis_judgment::ValidationMode::Strict,
         estimated_request_nano_usd: priornoesis_client::DEFAULT_LOCATE_ESTIMATED_REQUEST_NANO_USD,
     };
-    let policy_file = storage.paths.config_dir.join("policy.json");
+    // P7: the authoritative resolved effective machine policy (honors PRIORNOESIS_POLICY_FILE /
+    // JEV_POLICY_FILE), shared by the client and the Locate adapter — never reconstructed here.
+    let policy_file = priornoesis_core::paths::ResolvedPaths::resolve(None).policy_file;
     let validator = session.live_identity_validator().ok();
     let client_res = priornoesis_client::JevClient::new_lazy(cfg, storage.clone()).and_then(|c| {
         let mut built = c
