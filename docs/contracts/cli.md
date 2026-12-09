@@ -1,4 +1,6 @@
-# Contract: Unified CLI (`jev` / `jev-offline`)
+# Contract: Unified CLI (`priornoesis` / `priornoesis-offline`)
+
+> Since `2.0.0-alpha.1` the commands are invoked as `priornoesis` / `priornoesis-offline` (formerly `jev` / `jev-offline`); subcommands, flags and exit codes are unchanged. See [identity-migration.md](./identity-migration.md).
 
 - **Tham chiếu:** Blueprint §7, `install.sh`, `jev_client.py`, `locate.py`, `anchor.py`, `memory.py`.
 

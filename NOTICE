@@ -1,11 +1,11 @@
-JEV Suite v2.0 — Native Rust Cognitive Runtime
-Copyright 2026 JEV Suite Contributors
+PriorNoesis — The Cognitive Layer for AI Agents (formerly JEV Suite)
+Copyright 2026 PriorNoesis (formerly JEV Suite) Contributors
 
 This product includes code-intelligence rules and AST extraction designs
 selectively adapted from `graphifyy` (version 0.9.112), licensed under the
 Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
 
-Modifications in `jev-graph` (Phase 2+):
+Modifications in `priornoesis-graph` (formerly `jev-graph`, Phase 2+):
 - Selective porting of Tier 1/Tier 2 code-only AST extraction and resolution
   rules to Rust (`tree-sitter`), omitting multimedia, HTML visualization,
   graph database, and LLM extraction backends.
