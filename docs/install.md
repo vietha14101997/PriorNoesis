@@ -1,0 +1,47 @@
+# Installing PriorNoesis
+
+## One-line install (macOS arm64)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/main/install.sh | bash
+# version-pinned:
+curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-alpha.2/install.sh | bash
+```
+
+`install.sh` needs only base macOS tools (bash 3.2, curl, shasum, tar), no sudo, and no GitHub authentication once the repository is public. It:
+1. rejects platforms other than macOS arm64 before downloading or changing anything;
+2. downloads `priornoesis-<version>-macos-arm64.tar.gz` and `SHA256SUMS.txt` from release tag `v<version>` (the version is pinned in the script; override it with `PRIORNOESIS_VERSION`; no "latest" endpoint is used);
+3. verifies the archive SHA-256 before extraction, accepts only the exact expected file set (regular files and directories, no links), then verifies the executable against `BINARY_SHA256.txt` and its `--version`;
+4. runs the native installer as a dry-run and then for real (`priornoesis install --global`). The native installer alone manages hooks, rules, skills, backups and ownership, and preserves user-modified content;
+5. on a fresh installation only (no `policy.json`, `api_key` or `runtime_mode.json`), offers optional API key setup on the terminal, with the key read with echo disabled and stored through `key set --stdin`. Online mode is enabled only after a second explicit confirmation; skipping, or having no terminal, selects offline;
+6. leaves an existing installation's credentials, policy and mode unchanged, and reports scope, configured mode and effective availability.
+
+Environment: `PRIORNOESIS_VERSION`, `PRIORNOESIS_BIN_DIR` (binary directory, default `~/.local/bin`), `PRIORNOESIS_NONINTERACTIVE=1` (never prompt; fresh installs become offline), and `PRIORNOESIS_RELEASE_BASE_URL` (mirror; https or file URLs only). The temporary directory is private and is removed on exit.
+
+## Manual install
+
+Download the archive and `SHA256SUMS.txt` from the release page, then:
+
+```bash
+shasum -a 256 -c SHA256SUMS.txt --ignore-missing
+tar -xzf priornoesis-2.0.0-alpha.2-macos-arm64.tar.gz && cd priornoesis-2.0.0-alpha.2-macos-arm64
+shasum -a 256 -c BINARY_SHA256.txt
+./bin/priornoesis install --global --dry-run --json && ./bin/priornoesis install --global
+```
+
+## Security notes
+
+- **Signing:** binaries are ad-hoc signed only; they are not Developer ID signed and not notarized. Files downloaded with `curl` normally carry no quarantine attribute. If a browser download is blocked by Gatekeeper, verify the checksums first and then remove the attribute yourself (`xattr -d com.apple.quarantine <file>`). The installer never disables Gatekeeper or removes quarantine silently.
+- **Credentials:** API keys are never accepted as command arguments and are never written to logs or temporary files.
+- **Network:** the runtime makes outbound requests only for explicit online judgment operations, and only when configured mode, machine policy and repository policy all allow it. `mode status` never contacts a provider.
+
+## Upgrades
+
+- **Global:** rerunning the installer, or `priornoesis install --global`, upgrades the global scope in place.
+- **Project scopes:** upgrade each with `priornoesis install --project <DIR>`.
+- **Offline build to standard runtime:** moving from `priornoesis-offline` or `jev-offline` to the standard runtime requires `priornoesis install --global --adopt-offline-installation`, which keeps the installation offline until `priornoesis mode online`.
+- **Unmanaged assets:** user-modified assets and legacy binaries are left in place; update references before deleting old binaries.
+
+## Uninstall
+
+`priornoesis uninstall --global` (and `--project <DIR>`) removes managed integrations. The binary, Memory, Anchor, caches, policy and credentials are kept.
