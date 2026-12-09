@@ -36,7 +36,13 @@ shasum -a 256 -c BINARY_SHA256.txt
 
 - **Signing:** binaries are ad-hoc signed only; they are not Developer ID signed and not notarized. Files downloaded with `curl` normally carry no quarantine attribute. If a browser download is blocked by Gatekeeper, verify the checksums first and then remove the attribute yourself (`xattr -d com.apple.quarantine <file>`). The installer never disables Gatekeeper or removes quarantine silently.
 - **Credentials:** API keys are never accepted as command arguments and are never written to logs or temporary files.
-- **Network:** the runtime makes outbound requests only for explicit online judgment operations, and only when configured mode, machine policy and repository policy all allow it. `mode status` never contacts a provider.
+- **Network:**
+  - **Native local operations** (`prepare`, `locate`, `memory`, `anchor`, `hook`, `lint`, `mode status`, `doctor`) make no network requests.
+  - **Optional, explicit semantic judgment** (`decide`, `batch`, `verify`, and the optional Locate/Memory/Anchor judgment steps) contacts the configured provider only when the build is network-capable and `--offline` is not set, no runtime-mode restriction applies, and the machine policy (plus repository policy and data classes, for repository-derived data) allows it. Explicit judgment also requires a local credential.
+  - **Explicit software distribution** (`priornoesis update`, `update --check`, the bootstrap) downloads public release metadata and archives without an API key and without the data policy. It is forbidden by `--offline` and in the zero-network build.
+  - **Automatic update notice** is off unless enabled (`update --notify on`). It fetches release metadata at most once per 24 hours, only after interactive non-JSON install/uninstall, and never when a runtime-mode restriction applies or the machine ceiling is offline.
+  - **Configured offline mode** (`priornoesis mode offline`) blocks all provider requests and the automatic notice; explicit `update` remains available.
+  - **The zero-network build** (`priornoesis-offline`) has no network client compiled in.
 
 ## Upgrades
 
