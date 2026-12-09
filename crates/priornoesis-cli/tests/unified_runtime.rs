@@ -295,3 +295,88 @@ fn ur_update_rejects_checksum_mismatch_without_changes() {
     assert_eq!(fs::read(e.bin.join("priornoesis")).unwrap(), installed);
     assert!(!String::from_utf8_lossy(&o.stderr).contains("new version"), "no notice on JSON paths");
 }
+
+/// R1: with notices enabled and a due cache, an interactive non-JSON install/uninstall dry-run
+/// performs no release lookup (the cache is untouched) and writes no persistent state.
+#[test]
+fn ur_c1_dry_run_never_looks_up_releases_or_writes() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
+    assert!(e.run(&["mode", "online"]).status.success());
+    assert!(e.run(&["update", "--notify", "on"]).status.success());
+    let cache = e.cfg.join("update_check.json");
+    fs::write(&cache, json!({"version": 1, "enabled": true, "last_checked": 0}).to_string()).unwrap();
+    let meta = e.root.join("releases.json");
+    fs::write(&meta, json!([release("v2.0.0-alpha.9", false)]).to_string()).unwrap();
+    let snap = |d: &Path| -> Vec<(String, Vec<u8>)> {
+        let mut v: Vec<(String, Vec<u8>)> = walk(d).into_iter().map(|p| (p.display().to_string(), fs::read(&p).unwrap_or_default())).collect();
+        v.sort();
+        v
+    };
+    let before = (snap(&e.cfg), snap(&e.data), snap(&e.home), snap(&e.bin));
+    for args in [vec!["install", "--global", "--bin-dir", b, "--dry-run"], vec!["uninstall", "--global", "--dry-run"], vec!["update", "--check"]] {
+        let mut full = vec!["-q", "/dev/null", env!("CARGO_BIN_EXE_priornoesis")];
+        full.extend(args.iter().copied());
+        let out = Command::new("script").args(&full).envs(e.cmd(&[]).get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).stdin(Stdio::null()).output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        if args[0] != "update" {
+            assert!(!text.contains("A new version"), "no notice on dry-run: {text}");
+        }
+    }
+    assert_eq!(before, (snap(&e.cfg), snap(&e.data), snap(&e.home), snap(&e.bin)), "dry-run and explicit check write nothing (notice cache untouched => no lookup)");
+    // Positive control: the same interactive path without --dry-run does look up and notify.
+    let full = ["-q", "/dev/null", env!("CARGO_BIN_EXE_priornoesis"), "install", "--global", "--bin-dir", b];
+    let out = Command::new("script").args(full).envs(e.cmd(&[]).get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2.0.0-alpha.2 -> 2.0.0-alpha.9"), "positive control: {}", String::from_utf8_lossy(&out.stdout));
+    let c: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
+    assert!(c["last_checked"].as_f64().unwrap_or(0.0) > 0.0);
+}
+
+fn walk(d: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(d) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// R3: bare-command references in preserved assets and unreadable custody withhold removal.
+#[test]
+fn ur_c3_remove_bin_withholds_on_bare_reference_and_unreadable_custody() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
+    let bin_path = e.bin.join("priornoesis");
+    let claude = e.home.join(".claude/CLAUDE.md");
+    let t = fs::read_to_string(&claude).unwrap().replace(bin_path.to_str().unwrap(), "priornoesis");
+    fs::write(&claude, t.replace("One call, no retry", "One call (user edit), no retry")).unwrap();
+    let v: Value = serde_json::from_slice(&e.run(&["uninstall", "--global", "--remove-bin", "--dry-run", "--json"]).stdout).unwrap();
+    let r = v["binary_removal"]["reasons"].to_string();
+    assert!(v["binary_removal"]["status"] == "withheld" && r.contains("referenced_by_preserved_asset") && r.contains("CLAUDE.md"), "{v}");
+    let e2 = Env::new();
+    let b2 = e2.bin.to_str().unwrap();
+    assert!(e2.run(&["install", "--global", "--bin-dir", b2, "--json"]).status.success());
+    fs::write(e2.data.join("install_manifests/project_0000000000000000.json"), b"{not json").unwrap();
+    let v: Value = serde_json::from_slice(&e2.run(&["uninstall", "--global", "--remove-bin", "--dry-run", "--json"]).stdout).unwrap();
+    assert!(v["binary_removal"]["reasons"].to_string().contains("unreadable_install_manifest"), "{v}");
+    assert!(e2.bin.join("priornoesis").exists());
+}
+
+/// R5: an explicitly requested version that is not published is reported as unavailable.
+#[test]
+fn ur_c5_requested_unpublished_version_is_unavailable() {
+    let e = Env::new();
+    let meta = e.root.join("releases.json");
+    fs::write(&meta, json!([release("v2.0.0-alpha.3", false)]).to_string()).unwrap();
+    let o = e.cmd(&["update", "--check", "--version", "2.0.0-alpha.7", "--json"]).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((o.status.code(), v["error_code"].as_str(), v["availability"].as_str()), (Some(12), Some("VERSION_UNAVAILABLE"), Some("unavailable")));
+}
