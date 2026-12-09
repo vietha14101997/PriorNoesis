@@ -672,3 +672,131 @@ fn ur_p4_decide_and_batch_refusal_ordering_and_repository_policy() {
     assert_eq!(e2.decide(&base2, &[]).status.code(), Some(14), "repository policy offline blocks decide");
     assert_eq!(n2.load(Ordering::SeqCst), 0);
 }
+
+/// Loopback mock answering every request with `status` and a fixed JSON body; counts connections.
+fn mock_json(status: u16, body: Value) -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = n.clone();
+    let bytes = serde_json::to_vec(&body).unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            n2.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut b = vec![0u8; len];
+            let _ = r.read_exact(&mut b);
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+            let _ = s.write_all(&bytes);
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), n)
+}
+
+/// P5: for repository-derived judgment, repository policy and data-class restrictions take
+/// precedence over credential availability in `decide` and `batch` (POLICY_BLOCKED, exit 14, zero
+/// requests); authorized requests still reach the provider or report their genuine KEY_MISSING.
+#[test]
+fn ur_p5_repository_policy_precedes_credentials_for_decide_and_batch() {
+    let answer = json!({"answers": {"q": {"type": "noul", "noul": 0.9}}});
+    // scope: explicit --repo, or resolved from the working directory
+    for scope in ["explicit", "resolved"] {
+        for (name, repo_net, deny_class, key_present, policy_var, want, want_reqs) in [
+            ("A_permitted", "online", None, true, None, Some(0), true),
+            ("B_no_key", "online", None, false, None, Some(2), false),
+            ("C_repo_offline", "offline", None, true, None, Some(14), false),
+            ("D_repo_offline_no_key", "offline", None, false, None, Some(14), false),
+            ("D_repo_offline_no_key_relocated_policy", "offline", None, false, Some("PRIORNOESIS_POLICY_FILE"), Some(14), false),
+            ("D_repo_offline_no_key_legacy_policy", "offline", None, false, Some("JEV_POLICY_FILE"), Some(14), false),
+            ("F_data_class_denied_no_key", "restricted", Some("secrets"), false, None, Some(14), false),
+        ] {
+            let e = Env::new();
+            e.online_ready();
+            assert!(e.run(&["mode", "online"]).status.success());
+            let mut rp = json!({"version": 1, "network": repo_net});
+            if let Some(dc) = deny_class {
+                rp["deny"] = json!([dc]);
+            }
+            fs::write(e.repo.join(".jevpolicy.json"), rp.to_string()).unwrap();
+            let alt = e.root.join("relocated");
+            fs::create_dir_all(&alt).unwrap();
+            fs::copy(e.cfg.join("policy.json"), alt.join("policy.json")).unwrap();
+            if policy_var.is_some() {
+                fs::remove_file(e.cfg.join("policy.json")).unwrap();
+            }
+            if !key_present {
+                fs::remove_file(e.cfg.join("api_key")).unwrap();
+            }
+            let input = e.cfg.join("decide.json");
+            let rows = e.root.join("rows.jsonl");
+            fs::write(&rows, format!("{}\n", json!({"id": "r1", "state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}))).unwrap();
+            for cmd in ["decide", "batch"] {
+                let (base, n) = mock_json(200, answer.clone());
+                let mut a: Vec<String> = vec!["--base-url".into(), base.clone(), cmd.into(), "--input".into()];
+                a.push(if cmd == "decide" { input.display().to_string() } else { rows.display().to_string() });
+                if scope == "explicit" {
+                    a.extend(["--repo".into(), e.repo.display().to_string()]);
+                }
+                if let Some(dc) = deny_class {
+                    a.extend(["--data-class".into(), dc.into()]);
+                }
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                let mut c = e.cmd(&refs);
+                c.current_dir(&e.repo);
+                if let Some(v) = policy_var {
+                    c.env(v, alt.join("policy.json"));
+                }
+                let o = c.output().unwrap();
+                let reqs = n.load(Ordering::SeqCst);
+                let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                assert_eq!(o.status.code(), want, "{scope}/{name}/{cmd}: {all}");
+                assert_eq!(reqs > 0, want_reqs, "{scope}/{name}/{cmd}: requests {reqs}");
+                if want == Some(14) {
+                    assert!(all.contains("POLICY_BLOCKED") && !all.contains("KEY_MISSING"), "{scope}/{name}/{cmd}: {all}");
+                    assert!(!all.contains("\"answers\""), "{scope}/{name}/{cmd}: no semantic result");
+                }
+                if want == Some(2) {
+                    assert!(all.contains("KEY_MISSING"), "{scope}/{name}/{cmd}: genuine credential error: {all}");
+                }
+            }
+        }
+    }
+}
+
+/// P5 batch preservation: rows are evaluated independently, in order, with per-row errors.
+#[test]
+fn ur_p5_batch_multi_row_preserves_per_row_execution() {
+    let e = Env::new();
+    e.online_ready();
+    assert!(e.run(&["mode", "online"]).status.success());
+    let (base, n) = mock_json(200, json!({"answers": {"q": {"type": "noul", "noul": 0.9}}}));
+    let rows = e.root.join("rows.jsonl");
+    let good = json!({"id": "r1", "state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}});
+    let good2 = json!({"id": "r3", "state": {"x": 3}, "questions": {"q": {"type": "noul", "instructions": "Check"}}});
+    fs::write(&rows, format!("{good}\n{good2}\n")).unwrap();
+    let o = e.run(&["--base-url", &base, "batch", "--input", rows.to_str().unwrap(), "--repo", e.repo.to_str().unwrap(), "--workers", "1"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert_eq!(o.status.code(), Some(0), "{out}{}", String::from_utf8_lossy(&o.stderr));
+    let ids: Vec<String> = out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| v["id"].as_str().map(String::from)).collect();
+    assert_eq!(ids, vec!["r1", "r3"], "ordered per-row output: {out}");
+    assert!(n.load(Ordering::SeqCst) >= 2, "each row reached the provider");
+    // missing credential with permitted policy: genuine per-row KEY_MISSING, nothing sent
+    fs::remove_file(e.cfg.join("api_key")).unwrap();
+    let (base2, n2) = mock_json(200, json!({"answers": {}}));
+    let o = e.run(&["--base-url", &base2, "batch", "--input", rows.to_str().unwrap(), "--repo", e.repo.to_str().unwrap()]);
+    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(o.status.code(), Some(2), "{all}");
+    assert!(all.contains("KEY_MISSING"));
+    assert_eq!(n2.load(Ordering::SeqCst), 0);
+}
