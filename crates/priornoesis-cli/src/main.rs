@@ -5,6 +5,7 @@ mod locate_cmd;
 mod memory_cmd;
 mod migrate;
 mod mode_cmd;
+mod update_cmd;
 mod prepare_cmd;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -68,6 +69,8 @@ enum Commands {
     Uninstall(install::UninstallArgs),
     /// Inspect or configure private JEV API credentials locally (zero network calls)
     Key(key_cmd::KeyArgs),
+    /// Check for, verify and apply PriorNoesis releases (explicit; no API key needed)
+    Update(update_cmd::UpdateArgs),
     /// Runtime mode: `online` / `offline` preference and local `status` (configured vs effective)
     Mode(mode_cmd::ModeArgs),
     /// One-call pre-deliberative preparation: normalized request on stdin -> bounded advisory frame (0 network)
@@ -192,6 +195,14 @@ fn main() {
     process::exit(code.as_i32());
 }
 
+/// Optional update notice after a successful human-interactive command (stderr only).
+fn notice_after(human: bool, offline_flag: bool, code: ExitCode) -> ExitCode {
+    if human && code == ExitCode::Ok {
+        update_cmd::maybe_notice(offline_flag);
+    }
+    code
+}
+
 fn run(cli: Cli) -> ExitCode {
     let online_compiled = cfg!(feature = "online");
     let offline_flag = cli.offline;
@@ -248,9 +259,10 @@ fn run(cli: Cli) -> ExitCode {
                 timeout_secs: timeout,
             },
         ),
-        Commands::Install(args) => install::handle_install(args),
-        Commands::Uninstall(args) => install::handle_uninstall(args),
+        Commands::Install(args) => notice_after(!args.json, offline_flag, install::handle_install(args)),
+        Commands::Uninstall(args) => notice_after(!args.json, offline_flag, install::handle_uninstall(args)),
         Commands::Key(args) => key_cmd::handle_key(args, key_file, provider),
+        Commands::Update(args) => update_cmd::handle_update(args, offline_flag),
         Commands::Mode(args) => mode_cmd::handle_mode(args, offline_flag, key_file.as_deref(), provider.as_deref()),
         Commands::Prepare(args) => prepare_cmd::handle_prepare(args),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
