@@ -622,10 +622,10 @@ fn p2a3_real_corpus_jev_suite_installer_scripts_and_incremental_equivalence() {
         "expected Calls edges in jev-suite-installer/scripts"
     );
 
-    // Simulate in-memory incremental edit to a shared module (`priornoesis_client.py` or first .py file)
+    // Simulate in-memory incremental edit to a shared module (`jev_client.py` or first .py file)
     let target_file = sources
         .keys()
-        .find(|k| k.ends_with("priornoesis_client.py"))
+        .find(|k| k.ends_with("jev_client.py"))
         .or_else(|| sources.keys().next())
         .unwrap()
         .clone();

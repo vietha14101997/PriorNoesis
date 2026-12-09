@@ -537,7 +537,7 @@ fn p4_legacy_python_conflict_refusal_and_v1_data_advisory() {
     let env = TestEnv::new();
     let leg_pkg = env.home.join(".agents/skills/jev");
     fs::create_dir_all(leg_pkg.join("scripts")).unwrap();
-    for s in ["priornoesis_client.py", "locate.py", "anchor.py"] {
+    for s in ["jev_client.py", "locate.py", "anchor.py"] {
         fs::write(leg_pkg.join("scripts").join(s), "# legacy v1\n").unwrap();
     }
     fs::write(leg_pkg.join("SKILL.md"), "# JEV Legacy\n").unwrap();
@@ -1758,4 +1758,23 @@ fn p4_first_install_creates_private_data_root_0700_and_preserves_parent() {
         );
         assert!(!unsafe_root.join("install_manifests").exists());
     }
+}
+
+/// Identity-migration control: a legacy skill whose only indicator is the historical
+/// `jev_client.py` script (no marker, no other scripts, no hooks) is still detected, and
+/// installation refuses with zero mutations.
+#[test]
+fn p4_legacy_jev_client_py_only_is_detected_and_install_refuses() {
+    let env = TestEnv::new();
+    let leg_pkg = env.home.join(".agents/skills/jev");
+    fs::create_dir_all(leg_pkg.join("scripts")).unwrap();
+    fs::write(leg_pkg.join("scripts").join("jev_client.py"), "# legacy v1 client\n").unwrap();
+    let blk = env.run(&["install", "--global", "--json"]);
+    assert_eq!(blk.status.code(), Some(12), "{}", String::from_utf8_lossy(&blk.stderr));
+    let err: Value = serde_json::from_slice(&blk.stderr).unwrap();
+    assert_eq!(err["error_code"], "CONFLICTING_LEGACY_INSTALL");
+    assert!(err.to_string().contains("jev_client.py"), "{err}");
+    assert!(leg_pkg.join("scripts/jev_client.py").is_file());
+    assert!(!env.home.join(".local/bin").join(expected_exe_name()).exists());
+    assert!(!env.data.join("install_manifests/global.json").exists());
 }

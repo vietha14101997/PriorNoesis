@@ -18,7 +18,7 @@ pub struct LegacyDetectionReport {
     pub v1_data_advisories: Vec<String>,
 }
 
-const LEGACY_PY_SCRIPTS: [&str; 4] = ["priornoesis_client.py", "locate.py", "anchor.py", "memory.py"];
+const LEGACY_PY_SCRIPTS: [&str; 4] = ["jev_client.py", "locate.py", "anchor.py", "memory.py"];
 
 fn is_legacy_jev_hook_command(cmd: &str) -> bool {
     let norm = cmd.trim().replace('\\', "/").to_ascii_lowercase();
