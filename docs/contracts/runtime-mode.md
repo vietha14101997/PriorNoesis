@@ -88,4 +88,4 @@ Keys are stored only through `priornoesis key set --stdin` (private `0600` file;
   - no other install manifest is bound to it;
   - no preserved (user-modified) managed asset references it.
 
-  Otherwise removal is withheld and the reasons are reported (`binary_removal`). Arbitrary external scripts that call the binary cannot be detected. Memory, Anchor, caches, policy, credentials, backups and legacy binaries are never removed, and there is no purge-all operation.
+  Otherwise removal is withheld and the reasons are reported (`binary_removal`). An executable kept by an earlier plain uninstall and reused by a later reinstall is not re-owned on the basis of identical bytes; `--remove-bin` then withholds removal (`binary_not_copied_by_installer`) and the file can be deleted manually. Arbitrary external scripts that call the binary cannot be detected. Memory, Anchor, caches, policy, credentials, backups and legacy binaries are never removed, and there is no purge-all operation.
