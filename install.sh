@@ -7,7 +7,8 @@
 # The bootstrap only downloads, verifies and hands over to the native installer
 # (`priornoesis install`), which owns hooks, rules, skills, backups and ownership records.
 # Environment: PRIORNOESIS_VERSION, PRIORNOESIS_RELEASE_BASE_URL, PRIORNOESIS_BIN_DIR,
-# PRIORNOESIS_NONINTERACTIVE=1. Requires only macOS base tools (bash 3.2, curl, shasum, tar).
+# PRIORNOESIS_NONINTERACTIVE=1, PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION=1 (explicit non-interactive
+# adoption of an existing offline-build installation). Requires only macOS base tools.
 set -euo pipefail
 
 VERSION="${PRIORNOESIS_VERSION:-2.0.0-alpha.2}"
@@ -30,14 +31,18 @@ for t in curl shasum tar mktemp; do command -v "$t" >/dev/null 2>&1 || die "miss
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/priornoesis-install.XXXXXX")"
 chmod 700 "$TMP"
-cleanup() { rm -rf "$TMP"; }
+ECHO_OFF=0
+cleanup() {
+  if [ "$ECHO_OFF" = "1" ]; then stty echo </dev/tty 2>/dev/null || true; fi
+  rm -rf "$TMP"
+}
 trap cleanup EXIT INT TERM
 
 # 2. Download the explicit release (tag v$VERSION) and its checksum manifest.
 url="${BASE_URL}/v${VERSION}"
 say "downloading PriorNoesis ${VERSION} (macOS arm64)"
-curl -fsSL --proto '=https,file' -o "$TMP/SHA256SUMS.txt" "${url}/SHA256SUMS.txt" || die "cannot download SHA256SUMS.txt from ${url}"
-curl -fsSL --proto '=https,file' -o "$TMP/$ARCHIVE" "${url}/${ARCHIVE}" || die "cannot download ${ARCHIVE}"
+curl -q -fsSL --proto '=https,file' --proto-redir '=https' -o "$TMP/SHA256SUMS.txt" "${url}/SHA256SUMS.txt" || die "cannot download SHA256SUMS.txt from ${url}"
+curl -q -fsSL --proto '=https,file' --proto-redir '=https' -o "$TMP/$ARCHIVE" "${url}/${ARCHIVE}" || die "cannot download ${ARCHIVE}"
 
 # 3. Verify the archive checksum before extraction.
 expected="$(awk -v f="$ARCHIVE" '$2 == f {print $1}' "$TMP/SHA256SUMS.txt")"
@@ -59,55 +64,75 @@ tar -xzf "$TMP/$ARCHIVE" -C "$TMP/x"
 PKG="$TMP/x/$TOP"
 BIN="$PKG/bin/priornoesis"
 [ -f "$BIN" ] && [ ! -L "$BIN" ] || die "missing executable in archive"
-(cd "$PKG" && shasum -a 256 -c BINARY_SHA256.txt >/dev/null) || die "executable checksum mismatch"
+# Verify identity before executing anything from the archive: exact checksum line, Mach-O arm64.
+[ "$(wc -l <"$PKG/BINARY_SHA256.txt" | tr -d ' ')" = "1" ] || die "unexpected BINARY_SHA256.txt"
+bin_expected="$(awk '$2 == "bin/priornoesis" {print $1}' "$PKG/BINARY_SHA256.txt")"
+bin_actual="$(shasum -a 256 "$BIN" | awk '{print $1}')"
+[ -n "$bin_expected" ] && [ "$bin_expected" = "$bin_actual" ] || die "executable checksum mismatch"
+magic="$(head -c 8 "$BIN" | od -An -tx1 | tr -d ' \n')"
+[ "$magic" = "cffaedfe0c000001" ] || die "executable is not a Mach-O arm64 binary"
 ver="$("$BIN" --version 2>/dev/null || true)"
 [ "$ver" = "priornoesis ${VERSION}" ] || die "unexpected runtime identity '${ver}'"
 
-# 5. Detect a fresh installation (no policy, credential or mode yet) before installing.
-cfg_dir="${PRIORNOESIS_CONFIG_DIR:-${JEV_CONFIG_DIR:-$HOME/.config/jev}}"
+# 5. Detect a fresh configuration with the runtime's own path resolution (honors overrides).
+status="$("$BIN" mode status --json 2>/dev/null || true)"
 fresh=0
-if [ ! -e "$cfg_dir/policy.json" ] && [ ! -e "$cfg_dir/api_key" ] && [ ! -e "$cfg_dir/runtime_mode.json" ]; then fresh=1; fi
+case "$status" in
+  *'"configured_mode":"unset"'*'"credential_present":false'*'"machine_policy":"missing"'*) fresh=1 ;;
+esac
+
+interactive=0
+if [ "${PRIORNOESIS_NONINTERACTIVE:-0}" != "1" ] && (exec </dev/tty) 2>/dev/null; then interactive=1; fi
+ask() { printf '%s' "$1" >/dev/tty; read -r REPLY </dev/tty || REPLY=""; case "$REPLY" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac; }
 
 # 6. Native installer: dry-run first, then the real installation.
-bin_args=()
-[ -n "${PRIORNOESIS_BIN_DIR:-}" ] && bin_args=(--bin-dir "$PRIORNOESIS_BIN_DIR")
-"$BIN" install --global "${bin_args[@]+"${bin_args[@]}"}" --dry-run --json >"$TMP/dry.json" || { cat "$TMP/dry.json" >&2 || true; die "native installer dry-run refused; nothing was changed"; }
-"$BIN" install --global "${bin_args[@]+"${bin_args[@]}"}" --json >"$TMP/install.json" || { cat "$TMP/install.json" >&2 || true; die "native installer failed"; }
+inst_args=(install --global)
+[ -n "${PRIORNOESIS_BIN_DIR:-}" ] && inst_args+=(--bin-dir "$PRIORNOESIS_BIN_DIR")
+if ! "$BIN" "${inst_args[@]}" --dry-run --json >"$TMP/dry.json" 2>"$TMP/dry.err"; then
+  if grep -q BINARY_IDENTITY_MISMATCH "$TMP/dry.json" "$TMP/dry.err" 2>/dev/null; then
+    adopt=0
+    if [ "${PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION:-0}" = "1" ]; then
+      adopt=1
+    elif [ "$interactive" = "1" ] && ask 'An offline-build installation exists. Replace it with the standard runtime? It stays offline until you run "priornoesis mode online". [y/N] '; then
+      adopt=1
+    fi
+    [ "$adopt" = "1" ] || die "an offline-build installation exists; rerun interactively and confirm, or set PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION=1 (nothing was changed)"
+    inst_args+=(--adopt-offline-installation)
+    "$BIN" "${inst_args[@]}" --dry-run --json >"$TMP/dry.json" 2>"$TMP/dry.err" || { cat "$TMP/dry.err" >&2 || true; die "native installer dry-run refused; nothing was changed"; }
+    say "adopting the existing offline-build installation (runtime mode stays offline)"
+  else
+    cat "$TMP/dry.err" "$TMP/dry.json" >&2 2>/dev/null || true
+    die "native installer dry-run refused; nothing was changed"
+  fi
+fi
+"$BIN" "${inst_args[@]}" --json >"$TMP/install.json" 2>"$TMP/install.err" || { cat "$TMP/install.err" >&2 || true; die "native installer failed (see its report above; installer backups are kept)"; }
 INSTALLED="${PRIORNOESIS_BIN_DIR:-$HOME/.local/bin}/priornoesis"
 [ -x "$INSTALLED" ] || INSTALLED="$BIN"
 say "installed globally: ${INSTALLED}"
 
-# 7. Optional API configuration (fresh installs only; existing credentials and policy are kept).
-interactive=0
-if [ "${PRIORNOESIS_NONINTERACTIVE:-0}" != "1" ] && (exec </dev/tty) 2>/dev/null; then interactive=1; fi
-if [ "$fresh" = "1" ]; then
-  online=0
-  if [ "$interactive" = "1" ]; then
-    printf 'Configure an API key for optional online enrichment now? [y/N] ' >/dev/tty
-    read -r ans </dev/tty || ans=""
-    case "$ans" in y|Y|yes|YES)
-      printf 'Provider [typesafe/openrouter] (default typesafe): ' >/dev/tty
-      read -r prov </dev/tty || prov=""
-      case "$prov" in openrouter) ;; *) prov="typesafe" ;; esac
-      printf 'API key (input hidden): ' >/dev/tty
-      stty -echo </dev/tty 2>/dev/null || true
-      read -r key </dev/tty || key=""
-      stty echo </dev/tty 2>/dev/null || true
-      printf '\n' >/dev/tty
-      if [ -n "$key" ]; then
-        printf '%s' "$key" | "$INSTALLED" key set --stdin --provider "$prov" >/dev/null || say "warning: storing the API key failed"
-        key=""
-        printf 'Enable online mode? Project data may be sent to %s under your outbound policy. [y/N] ' "$prov" >/dev/tty
-        read -r ans2 </dev/tty || ans2=""
-        case "$ans2" in y|Y|yes|YES) online=1 ;; esac
-      fi ;;
-    esac
-  fi
-  if [ "$online" = "1" ]; then
-    "$INSTALLED" policy set --default online >/dev/null
-    "$INSTALLED" mode online >/dev/null
+# 7. Optional API configuration (fresh configurations only; existing credentials, policy and mode are kept).
+if [ "$fresh" = "1" ] && [ "$interactive" = "1" ] && ask 'Configure an API key for optional online enrichment now? [y/N] '; then
+  printf 'Provider [typesafe/openrouter] (default typesafe): ' >/dev/tty
+  read -r prov </dev/tty || prov=""
+  case "$prov" in openrouter) ;; *) prov="typesafe" ;; esac
+  if stty -echo </dev/tty 2>/dev/null; then
+    ECHO_OFF=1
+    printf 'API key (input hidden): ' >/dev/tty
+    read -r key </dev/tty || key=""
+    stty echo </dev/tty 2>/dev/null || true
+    ECHO_OFF=0
+    printf '\n' >/dev/tty
+    if [ -n "$key" ] && printf '%s' "$key" | "$INSTALLED" key set --stdin --provider "$prov" >/dev/null 2>&1; then
+      key=""
+      if ask "Enable online mode? Project data may be sent to ${prov} under your outbound policy. [y/N] "; then
+        "$INSTALLED" policy set --default online >/dev/null && "$INSTALLED" mode online >/dev/null || say "warning: online mode was not enabled"
+      fi
+    else
+      key=""
+      say "API key was not stored; staying offline."
+    fi
   else
-    "$INSTALLED" mode offline >/dev/null
+    say "cannot disable terminal echo; skipping API key setup (run 'priornoesis key set --stdin' later)."
   fi
 fi
 

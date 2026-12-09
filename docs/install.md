@@ -15,8 +15,11 @@ curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-a
 4. runs the native installer as a dry-run and then for real (`priornoesis install --global`). The native installer alone manages hooks, rules, skills, backups and ownership, and preserves user-modified content;
 5. on a fresh installation only (no `policy.json`, `api_key` or `runtime_mode.json`), offers optional API key setup on the terminal, with the key read with echo disabled and stored through `key set --stdin`. Online mode is enabled only after a second explicit confirmation; skipping, or having no terminal, selects offline;
 6. leaves an existing installation's credentials, policy and mode unchanged, and reports scope, configured mode and effective availability.
+7. if an offline-build installation (`priornoesis-offline`/`jev-offline`) already exists, refuses by default. It adopts only after an interactive confirmation or with `PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION=1`, passing `--adopt-offline-installation` to the native installer, which records offline mode before applying.
 
-Environment: `PRIORNOESIS_VERSION`, `PRIORNOESIS_BIN_DIR` (binary directory, default `~/.local/bin`), `PRIORNOESIS_NONINTERACTIVE=1` (never prompt; fresh installs become offline), and `PRIORNOESIS_RELEASE_BASE_URL` (mirror; https or file URLs only). The temporary directory is private and is removed on exit.
+Before running anything from the archive, the bootstrap checks the exact `BINARY_SHA256.txt` entry and the Mach-O arm64 header. It ignores any `~/.curlrc` (`curl -q`) and allows only https/file transfers and https redirects. Key entry is skipped if terminal echo cannot be disabled, and online is never enabled if storing the key fails.
+
+Environment: `PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION=1`, `PRIORNOESIS_VERSION`, `PRIORNOESIS_BIN_DIR` (binary directory, default `~/.local/bin`), `PRIORNOESIS_NONINTERACTIVE=1` (never prompt; fresh installs become offline), and `PRIORNOESIS_RELEASE_BASE_URL` (mirror; https or file URLs only). The temporary directory is private and is removed on exit.
 
 ## Manual install
 

@@ -55,7 +55,7 @@ The default is unchanged: a scope whose manifest records the other flavor (`prio
 - user-modified assets are preserved;
 - the old binary file is left in place.
 
-After a successful apply, and never during `--dry-run` or after a failed preflight, it records the runtime mode `offline`, even if an online preference existed. The JSON field `runtime_mode` reports the previous value. Online then requires an explicit `priornoesis mode online`.
+After successful preflight and **before** applying (never during `--dry-run` or after a failed preflight), it records the runtime mode `offline`, even if an online preference existed. If that write fails, nothing is installed (`RUNTIME_MODE_WRITE_FAILED`, exit 12). If the later apply fails, the offline restriction is kept, not rolled back, and is reported. The JSON field `runtime_mode` reports the previous value. Online then requires an explicit `priornoesis mode online`. The bootstrap exposes the same path (see docs/install.md).
 
 To reverse, uninstall and reinstall the offline build. Project scopes are upgraded separately.
 
@@ -77,15 +77,17 @@ Keys are stored only through `priornoesis key set --stdin` (private `0600` file;
   - Only the global scope is updated; project scopes are updated with `install --project`.
   - Runtime mode, policy and credentials are preserved.
 - **Update networking:** an explicit `update` / `update --check` needs no API key and does not consult or change the outbound data policy. `--offline` and the zero-network build forbid it (exit 14). The zero-network build is updated manually from the release archive.
+- **Explicit update and the notice cache:** `update`, `update --check` and `update --dry-run` never write the notice cache. `--version V` for an unpublished or ineligible version reports `VERSION_UNAVAILABLE` (exit 12), not up-to-date.
 - **Update notice:** opt-in with `priornoesis update --notify on|off`, stored in `<config_dir>/update_check.json`.
   - Release metadata is fetched at most once per 24 hours; otherwise the cached observation is used.
-  - The notice is shown on stderr only, only after successful non-JSON `install`/`uninstall` on a terminal.
+  - The notice is shown on stderr only, only after successful non-JSON, non-dry-run `install`/`uninstall` on a terminal; also suppressed when the machine policy ceiling is offline.
   - It is never shown in configured-offline mode, with `--offline`, in the zero-network build, or with `PRIORNOESIS_NO_UPDATE_NOTICE=1`.
   - Lookup failures are silent and never fail the command.
   - No repository, request, session, credential, Memory or Anchor data is sent.
 - **Uninstall:** `uninstall --global|--project DIR` is unchanged. `uninstall --global --remove-bin` also removes the executable only when all of the following hold:
   - the global manifest records it as installer-copied, of this flavor, with unchanged bytes;
   - no other install manifest is bound to it;
-  - no preserved (user-modified) managed asset references it.
+  - no preserved (user-modified) managed skill, workflow, rule block or hook references it, by absolute path or as the bare command name;
+  - the install-manifest directory, every other manifest and every preserved asset can be read (anything unreadable or malformed withholds removal).
 
   Otherwise removal is withheld and the reasons are reported (`binary_removal`). An executable kept by an earlier plain uninstall and reused by a later reinstall is not re-owned on the basis of identical bytes; `--remove-bin` then withholds removal (`binary_not_copied_by_installer`) and the file can be deleted manually. Arbitrary external scripts that call the binary cannot be detected. Memory, Anchor, caches, policy, credentials, backups and legacy binaries are never removed, and there is no purge-all operation.
