@@ -1,0 +1,297 @@
+//! Unified runtime, runtime mode, update resolution and package lifecycle controls (2.0.0-alpha.2).
+//! All network interaction is against a loopback mock provider or `file://` release fixtures.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use tempfile::TempDir;
+
+struct Env {
+    _tmp: TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    cfg: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    bin: PathBuf,
+    repo: PathBuf,
+}
+
+impl Env {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let d = |n: &str| root.join(n);
+        let env = Env { home: d("home"), cfg: d("cfg"), data: d("data"), cache: d("cache"), bin: d("bin"), repo: d("repo"), root, _tmp: tmp };
+        for p in [&env.home, &env.cfg, &env.data, &env.cache, &env.bin, &env.repo, &env.root.join("tmp")] {
+            fs::create_dir_all(p).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt;
+        for p in [&env.data, &env.root.join("tmp")] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::write(env.repo.join("a.py"), "from b import apply_retry_budget\n\n\ndef schedule_jobs(items):\n    return apply_retry_budget(list(items))\n").unwrap();
+        fs::write(env.repo.join("b.py"), "def apply_retry_budget(items):\n    return items[:-1]\n").unwrap();
+        for a in [&["init", "-q", "-b", "main"][..], &["config", "user.email", "u@pn.local"], &["config", "user.name", "U"], &["add", "."], &["commit", "-q", "-m", "f"]] {
+            assert!(Command::new("git").args(a).current_dir(&env.repo).status().unwrap().success());
+        }
+        env
+    }
+
+    fn cmd(&self, args: &[&str]) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_priornoesis"));
+        c.args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .env("HOME", &self.home)
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("XDG_CACHE_HOME", &self.cache)
+            .env("PRIORNOESIS_CONFIG_DIR", &self.cfg)
+            .env("PRIORNOESIS_DATA_DIR", &self.data)
+            .env("PRIORNOESIS_CACHE_DIR", &self.cache)
+            .env("PRIORNOESIS_CIRCUIT_BREAKER_TTL_SEC", "600")
+            .stdin(Stdio::null());
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.cmd(args).output().unwrap()
+    }
+
+    fn online_ready(&self) {
+        fs::write(self.cfg.join("policy.json"), json!({"version": 1, "default_unconfigured_repo": "online", "network_ceiling": "online", "allow_repo_exceptions": true}).to_string()).unwrap();
+        let mut c = self.cmd(&["key", "set", "--stdin", "--provider", "openrouter"]).stdin(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"sk-or-synthetic-loopback-key-000000\n").unwrap();
+        assert!(c.wait().unwrap().success());
+        fs::write(self.cfg.join("decide.json"), json!({"state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}).to_string()).unwrap();
+    }
+
+    fn decide(&self, base: &str, extra: &[&str]) -> Output {
+        let input = self.cfg.join("decide.json");
+        let mut a: Vec<&str> = extra.to_vec();
+        a.extend(["--base-url", base, "decide", "--input", input.to_str().unwrap(), "--repo", self.repo.to_str().unwrap()]);
+        self.run(&a)
+    }
+
+    fn mode_json(&self) -> Value {
+        serde_json::from_slice(&self.run(&["mode", "status", "--json"]).stdout).unwrap()
+    }
+}
+
+/// Loopback mock provider: answers every request with `status` and counts accepted connections.
+fn mock(status: u16) -> (String, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let n = Arc::new(AtomicUsize::new(0));
+    let n2 = n.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            n2.fetch_add(1, Ordering::SeqCst);
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; len];
+            let _ = r.read_exact(&mut body);
+            let msg = br#"{"error":{"message":"synthetic failure"}}"#;
+            let _ = write!(s, "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", msg.len());
+            let _ = s.write_all(msg);
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), n)
+}
+
+#[test]
+fn ur_mode_status_is_local_and_distinguishes_configured_and_effective() {
+    let e = Env::new();
+    let v = e.mode_json();
+    assert_eq!(v["configured_mode"], "unset");
+    assert_eq!(v["effective_mode"], "offline");
+    assert_eq!(v["fallback_reason"], "machine_policy_missing");
+    assert_eq!(v["provider_availability"], "unknown");
+    e.online_ready();
+    assert!(e.run(&["mode", "online"]).status.success());
+    let v = e.mode_json();
+    assert_eq!((v["configured_mode"].as_str(), v["effective_mode"].as_str(), v["credential_present"].as_bool()), (Some("online"), Some("online"), Some(true)));
+    let v: Value = serde_json::from_slice(&e.run(&["--offline", "mode", "status", "--json"]).stdout).unwrap();
+    assert_eq!((v["configured_mode"].as_str(), v["effective_mode"].as_str(), v["fallback_reason"].as_str()), (Some("online"), Some("offline"), Some("offline_flag")));
+    assert!(e.run(&["mode", "offline"]).status.success());
+    assert_eq!(e.mode_json()["configured_mode"], "offline");
+    assert!(fs::read_to_string(e.cfg.join("policy.json")).unwrap().contains("\"network_ceiling\":\"online\""), "mode switching never edits policy");
+}
+
+#[test]
+fn ur_offline_restrictions_block_with_zero_requests_and_failures_keep_preference() {
+    let e = Env::new();
+    e.online_ready();
+    let (base, n) = mock(500);
+    assert!(e.run(&["mode", "offline"]).status.success());
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(14));
+    assert!(e.run(&["mode", "online"]).status.success());
+    assert_eq!(e.decide(&base, &["--offline"]).status.code(), Some(14));
+    let alt = e.root.join("alt_policy.json");
+    fs::copy(e.cfg.join("policy.json"), &alt).unwrap();
+    assert!(e.run(&["mode", "offline"]).status.success());
+    let out = e.cmd(&["--base-url", &base, "decide", "--input", e.cfg.join("decide.json").to_str().unwrap(), "--repo", e.repo.to_str().unwrap()]).env("PRIORNOESIS_POLICY_FILE", &alt).output().unwrap();
+    assert_eq!(out.status.code(), Some(14), "relocated policy file must not bypass configured offline");
+    assert!(e.run(&["mode", "online"]).status.success());
+    fs::write(e.cfg.join("policy.json"), json!({"version": 1, "default_unconfigured_repo": "online", "network_ceiling": "offline", "allow_repo_exceptions": true}).to_string()).unwrap();
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(14));
+    assert_eq!(n.load(Ordering::SeqCst), 0, "no outbound request while any offline restriction applies");
+    e.online_ready();
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(13), "provider 5xx after bounded retries");
+    let used = n.load(Ordering::SeqCst);
+    assert!((1..=4).contains(&used), "bounded retries, got {used}");
+    assert_eq!(e.mode_json()["configured_mode"], "online", "a failure never changes the preference");
+}
+
+#[test]
+fn ur_invalid_key_trips_breaker_without_further_requests() {
+    let e = Env::new();
+    e.online_ready();
+    assert!(e.run(&["mode", "online"]).status.success());
+    let (base, n) = mock(401);
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(10));
+    let after_first = n.load(Ordering::SeqCst);
+    assert_eq!(e.decide(&base, &[]).status.code(), Some(10));
+    assert_eq!(n.load(Ordering::SeqCst), after_first, "open breaker sends no request");
+    assert_eq!(e.mode_json()["configured_mode"], "online");
+    let (base2, n2) = mock(429);
+    let e2 = Env::new();
+    e2.online_ready();
+    let code = e2.decide(&base2, &[]).status.code();
+    assert!(matches!(code, Some(11) | Some(10)), "rate limit or exhausted quota, got {code:?}");
+    assert!(n2.load(Ordering::SeqCst) <= 4);
+}
+
+#[test]
+fn ur_native_capabilities_and_semantic_boundary_in_offline_mode() {
+    let e = Env::new();
+    assert!(e.run(&["mode", "offline"]).status.success());
+    let r = e.repo.to_str().unwrap();
+    assert!(e.run(&["locate", "--repo", r, "--goal", "schedule jobs", "--no-cache-result"]).status.success());
+    assert!(e.run(&["memory", "remember", "--repo", r, "--kind", "HIDDEN_INVARIANT", "--statement", "apply_retry_budget keeps the final retry slot reserved.", "--file", "b.py", "--symbol", "apply_retry_budget", "--compact"]).status.success());
+    let mut p = e.cmd(&["prepare", "--repo", r]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    p.stdin.take().unwrap().write_all(b"Why does `schedule_jobs` lose one job per batch?").unwrap();
+    let o = p.wait_with_output().unwrap();
+    let t = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && t.contains("via=relation(calls of schedule_jobs)"), "{t}");
+    let input = e.cfg.join("decide.json");
+    fs::write(&input, json!({"state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}).to_string()).unwrap();
+    let d = e.run(&["decide", "--input", input.to_str().unwrap(), "--repo", r]);
+    assert_ne!(d.status.code(), Some(0), "explicit remote judgment never succeeds offline");
+    assert!(!String::from_utf8_lossy(&d.stdout).contains("\"answers\""));
+}
+
+#[test]
+fn ur_install_records_native_offline_default_and_preserves_existing_mode() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--dry-run", "--json"]).status.success());
+    assert!(!e.cfg.join("runtime_mode.json").exists(), "dry-run performs no mode write");
+    let v: Value = serde_json::from_slice(&e.run(&["install", "--global", "--bin-dir", b, "--json"]).stdout).unwrap();
+    assert_eq!(v["runtime_mode"]["reason"], "fresh_installation_default");
+    assert_eq!(e.mode_json()["configured_mode"], "offline");
+    e.online_ready();
+    assert!(e.run(&["mode", "online"]).status.success());
+    let v: Value = serde_json::from_slice(&e.run(&["install", "--global", "--bin-dir", b, "--json"]).stdout).unwrap();
+    assert_eq!(v["runtime_mode"]["action"], "preserved");
+    assert_eq!(e.mode_json()["configured_mode"], "online");
+    assert!(e.cfg.join("api_key").exists() || fs::read_dir(&e.cfg).unwrap().count() > 2);
+}
+
+#[test]
+fn ur_remove_bin_requires_ownership_identity_and_no_dependent_scope() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    let proj = e.root.join("proj");
+    fs::create_dir_all(&proj).unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
+    assert!(e.run(&["install", "--project", proj.to_str().unwrap(), "--bin-dir", b, "--json"]).status.success());
+    let v: Value = serde_json::from_slice(&e.run(&["uninstall", "--global", "--remove-bin", "--dry-run", "--json"]).stdout).unwrap();
+    assert_eq!(v["binary_removal"]["status"], "withheld");
+    assert!(v["binary_removal"]["reasons"].to_string().contains("required_by_other_scope"));
+    assert_eq!(e.run(&["uninstall", "--project", proj.to_str().unwrap(), "--remove-bin", "--json"]).status.code(), Some(12));
+    assert!(e.run(&["uninstall", "--project", proj.to_str().unwrap(), "--json"]).status.success());
+    let bin = e.bin.join("priornoesis");
+    let mut bytes = fs::read(&bin).unwrap();
+    bytes.push(0);
+    fs::write(&bin, &bytes).unwrap();
+    let v: Value = serde_json::from_slice(&e.run(&["uninstall", "--global", "--remove-bin", "--dry-run", "--json"]).stdout).unwrap();
+    assert!(v["binary_removal"]["reasons"].to_string().contains("binary_modified_or_replaced"), "{v}");
+    bytes.pop();
+    fs::write(&bin, &bytes).unwrap();
+    let state_before = fs::read_dir(&e.data).unwrap().count();
+    let v: Value = serde_json::from_slice(&e.run(&["uninstall", "--global", "--remove-bin", "--json"]).stdout).unwrap();
+    assert_eq!(v["binary_removal"]["status"], "removed", "{v}");
+    assert!(!bin.exists());
+    assert!(fs::read_dir(&e.data).unwrap().count() >= state_before.min(1), "data directory kept");
+    assert!(e.cfg.join("runtime_mode.json").exists(), "settings kept");
+}
+
+fn release(tag: &str, draft: bool) -> Value {
+    let v = tag.trim_start_matches('v');
+    json!({"tag_name": tag, "draft": draft, "prerelease": true, "assets": [{"name": format!("priornoesis-{v}-macos-arm64.tar.gz")}, {"name": "SHA256SUMS.txt"}]})
+}
+
+fn check(e: &Env, meta: &Value) -> (Option<i32>, Value) {
+    let f = e.root.join("releases.json");
+    fs::write(&f, meta.to_string()).unwrap();
+    let o = e.cmd(&["update", "--check", "--json"]).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", f.display())).output().unwrap();
+    (o.status.code(), serde_json::from_slice(&o.stdout).unwrap_or(json!({"stderr": String::from_utf8_lossy(&o.stderr)})))
+}
+
+#[test]
+fn ur_update_check_resolves_prerelease_channel_without_writes() {
+    let e = Env::new();
+    let snapshot = |p: &Path| -> Vec<String> { fs::read_dir(p).map(|d| d.flatten().map(|x| x.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default() };
+    let before = (snapshot(&e.cfg), snapshot(&e.data), snapshot(&e.bin));
+    let (c, v) = check(&e, &json!([release("v2.0.0-alpha.1", false), release("v2.0.0-alpha.3", false), release("v2.0.0-alpha.4", true), release("v2.0-memory-accepted", false), release("v2.0.0-alpha.02", false)]));
+    assert_eq!((c, v["availability"].as_str(), v["available_version"].as_str()), (Some(0), Some("update_available"), Some("2.0.0-alpha.3")));
+    for meta in [json!([release("v2.0.0-alpha.2", false)]), json!([release("v2.0.0-alpha.1", false)]), json!([])] {
+        let (c, v) = check(&e, &meta);
+        assert_eq!((c, v["availability"].as_str()), (Some(0), Some("up_to_date")));
+    }
+    let (c, v) = check(&e, &json!({"message": "API rate limit"}));
+    assert_eq!((c, v["error_code"].as_str()), (Some(13), Some("TRANSIENT_ERROR")));
+    assert_eq!(before, (snapshot(&e.cfg), snapshot(&e.data), snapshot(&e.bin)), "check writes nothing");
+    let o = e.run(&["--offline", "update", "--check", "--json"]);
+    assert_eq!(o.status.code(), Some(14));
+    let o = e.cmd(&["update", "--check", "--json"]).env("PRIORNOESIS_TEST_PLATFORM", "linux-x86_64").env("PRIORNOESIS_UPDATE_METADATA_URL", "file:///nonexistent/never-read.json").output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((o.status.code(), v["error_code"].as_str()), (Some(12), Some("UNSUPPORTED_PLATFORM")));
+    let o = e.run(&["update", "--version", "2.0.0-alpha.1", "--json"]);
+    assert_eq!(serde_json::from_slice::<Value>(&o.stdout).unwrap()["error_code"], "DOWNGRADE_REFUSED");
+}
+
+#[test]
+fn ur_update_rejects_checksum_mismatch_without_changes() {
+    let e = Env::new();
+    let b = e.bin.to_str().unwrap();
+    assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
+    let installed = fs::read(e.bin.join("priornoesis")).unwrap();
+    let rel = e.root.join("rel/v2.0.0-alpha.3");
+    fs::create_dir_all(&rel).unwrap();
+    fs::write(rel.join("priornoesis-2.0.0-alpha.3-macos-arm64.tar.gz"), b"not the published archive").unwrap();
+    fs::write(rel.join("SHA256SUMS.txt"), format!("{}  priornoesis-2.0.0-alpha.3-macos-arm64.tar.gz\n", "0".repeat(64))).unwrap();
+    let meta = e.root.join("releases.json");
+    fs::write(&meta, json!([release("v2.0.0-alpha.3", false)]).to_string()).unwrap();
+    let o = e.cmd(&["update", "--yes", "--json"]).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).env("PRIORNOESIS_RELEASE_BASE_URL", format!("file://{}", e.root.join("rel").display())).env("PRIORNOESIS_BIN_DIR", &e.bin).output().unwrap();
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!((o.status.code(), v["error_code"].as_str(), v["installation_changed"].as_bool()), (Some(12), Some("CHECKSUM_MISMATCH"), Some(false)));
+    assert_eq!(fs::read(e.bin.join("priornoesis")).unwrap(), installed);
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("new version"), "no notice on JSON paths");
+}
