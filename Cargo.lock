@@ -1296,7 +1296,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-anchor"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "directories",
  "hex",
@@ -1315,7 +1315,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-cli"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "clap",
  "directories",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-client"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "blake3",
  "hex",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-core"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "blake3",
  "directories",
@@ -1374,7 +1374,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-graph"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "blake3",
  "hex",
@@ -1405,7 +1405,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-hooks"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "hex",
  "priornoesis-anchor",
@@ -1421,7 +1421,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-judgment"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "priornoesis-core",
  "regex",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-locate"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "priornoesis-core",
  "priornoesis-graph",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-memory"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "blake3",
  "hex",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-storage"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "fd-lock",
  "libc",
@@ -1481,7 +1481,7 @@ dependencies = [
 
 [[package]]
 name = "priornoesis-symbol"
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 dependencies = [
  "blake3",
  "hex",

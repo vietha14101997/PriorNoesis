@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "2.0.0-alpha.1"
+version = "2.0.0-alpha.2"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -56,13 +56,13 @@ tree-sitter-swift = "=0.7.4"
 tree-sitter-typescript = "0.23.2"
 zeroize = "1.8"
 
-priornoesis-core = { version = "2.0.0-alpha.1", path = "crates/priornoesis-core" }
-priornoesis-storage = { version = "2.0.0-alpha.1", path = "crates/priornoesis-storage" }
-priornoesis-symbol = { version = "2.0.0-alpha.1", path = "crates/priornoesis-symbol" }
-priornoesis-judgment = { version = "2.0.0-alpha.1", path = "crates/priornoesis-judgment" }
-priornoesis-client = { version = "2.0.0-alpha.1", path = "crates/priornoesis-client" }
-priornoesis-graph = { version = "2.0.0-alpha.1", path = "crates/priornoesis-graph" }
-priornoesis-locate = { version = "2.0.0-alpha.1", path = "crates/priornoesis-locate" }
-priornoesis-memory = { version = "2.0.0-alpha.1", path = "crates/priornoesis-memory" }
-priornoesis-anchor = { version = "2.0.0-alpha.1", path = "crates/priornoesis-anchor" }
-priornoesis-hooks = { version = "2.0.0-alpha.1", path = "crates/priornoesis-hooks" }
+priornoesis-core = { version = "2.0.0-alpha.2", path = "crates/priornoesis-core" }
+priornoesis-storage = { version = "2.0.0-alpha.2", path = "crates/priornoesis-storage" }
+priornoesis-symbol = { version = "2.0.0-alpha.2", path = "crates/priornoesis-symbol" }
+priornoesis-judgment = { version = "2.0.0-alpha.2", path = "crates/priornoesis-judgment" }
+priornoesis-client = { version = "2.0.0-alpha.2", path = "crates/priornoesis-client" }
+priornoesis-graph = { version = "2.0.0-alpha.2", path = "crates/priornoesis-graph" }
+priornoesis-locate = { version = "2.0.0-alpha.2", path = "crates/priornoesis-locate" }
+priornoesis-memory = { version = "2.0.0-alpha.2", path = "crates/priornoesis-memory" }
+priornoesis-anchor = { version = "2.0.0-alpha.2", path = "crates/priornoesis-anchor" }
+priornoesis-hooks = { version = "2.0.0-alpha.2", path = "crates/priornoesis-hooks" }

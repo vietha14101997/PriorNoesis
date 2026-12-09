@@ -13,7 +13,7 @@ tier2-langs = ["priornoesis-graph/tier2-langs"]
 
 [dependencies]
 priornoesis-core.workspace = true
-priornoesis-graph = { path = "../priornoesis-graph", version = "2.0.0-alpha.1", default-features = false }
+priornoesis-graph = { path = "../priornoesis-graph", version = "2.0.0-alpha.2", default-features = false }
 priornoesis-judgment.workspace = true
 priornoesis-memory.workspace = true
 priornoesis-storage.workspace = true

@@ -9,7 +9,7 @@ blake3.workspace = true
 hex.workspace = true
 priornoesis-core.workspace = true
 priornoesis-judgment.workspace = true
-priornoesis-locate = { path = "../priornoesis-locate", version = "2.0.0-alpha.1", default-features = false }
+priornoesis-locate = { path = "../priornoesis-locate", version = "2.0.0-alpha.2", default-features = false }
 priornoesis-storage.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
@@ -18,6 +18,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-priornoesis-graph = { path = "../priornoesis-graph", version = "2.0.0-alpha.1", default-features = false, features = ["lang-python"] }
-priornoesis-locate = { path = "../priornoesis-locate", version = "2.0.0-alpha.1", default-features = false, features = ["lang-python"] }
+priornoesis-graph = { path = "../priornoesis-graph", version = "2.0.0-alpha.2", default-features = false, features = ["lang-python"] }
+priornoesis-locate = { path = "../priornoesis-locate", version = "2.0.0-alpha.2", default-features = false, features = ["lang-python"] }
 tempfile.workspace = true
