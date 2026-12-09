@@ -107,7 +107,7 @@ Updates follow the prerelease channel and never downgrade. Every archive and exe
 
 - **Upgrade:** rerun the Quick Start command, or `priornoesis install --global`. Credentials, policy, mode, Memory, Anchor and graph caches are kept; storage locations are unchanged.
 - **Project-scoped installs:** upgrade each one with `priornoesis install --project <DIR>`.
-- **JEV Suite and offline-build installations:** these are recognized. Moving an offline-build installation to the standard runtime requires the explicit `--adopt-offline-installation` flag, which keeps it offline until you switch.
+- **JEV Suite and offline-build installations:** these are recognized. Moving an offline-build installation to the standard runtime requires explicit consent: the bootstrap asks first (non-interactively it requires `PRIORNOESIS_ADOPT_OFFLINE_INSTALLATION=1`), and the native installer requires `--adopt-offline-installation`. The installation stays offline until you switch.
 - **Legacy binaries:** they are not removed. Assets you modified are preserved and may still reference them.
 - **Uninstall:** `priornoesis uninstall --global` removes managed integrations and keeps the binary and all data.
 
