@@ -61,9 +61,9 @@ enum Commands {
     Migrate(migrate::MigrateArgs),
     /// Bounded structural Locate & Expand pipeline
     Locate(locate_cmd::LocateArgs),
-    /// Install native JEV Suite skills, rules, workflows, and host lifecycle hooks
+    /// Install native PriorNoesis skills, rules, workflows, and host lifecycle hooks
     Install(install::InstallArgs),
-    /// Remove native JEV Suite managed integrations while preserving user data
+    /// Remove native PriorNoesis managed integrations while preserving user data
     Uninstall(install::UninstallArgs),
     /// Inspect or configure private JEV API credentials locally (zero network calls)
     Key(key_cmd::KeyArgs),

@@ -1,10 +1,10 @@
 ---
 name: anchor
 description: >-
-  Proactive phase-boundary context compaction & lossless working-memory anchor (`jev anchor`).
+  Proactive phase-boundary context compaction & lossless working-memory anchor (`priornoesis anchor`).
   Checkpoints a <=2,200-char (~550-token) 5-slot Anchor Capsule (constraints, pinned locations,
   dead-ends, 1-line completed outcomes, next steps) in durable `state.sqlite` outside the repo and
-  re-injects it automatically via `jev hook` after compaction or resume.
+  re-injects it automatically via `priornoesis hook` after compaction or resume.
 argument-hint: "[quick-save|save|show|list|claim|status|clear|telemetry]"
 allowed-tools:
   - read

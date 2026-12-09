@@ -592,7 +592,7 @@ fn build_brief_projection(
             result_id: Some(result_id.to_string()),
             sections: BRIEF_EXPAND_SECTIONS.to_vec(),
             command_template: Some(format!(
-                "jev locate expand {result_id} --repo {} --section <SECTION>",
+                "priornoesis locate expand {result_id} --repo {} --section <SECTION>",
                 quote_brief_repo_arg(repo_arg)
             )),
             retention_seconds: Some(LOCATE_ARTIFACT_TTL_SECS as u64),
@@ -996,7 +996,7 @@ fn validate_locate_flags(args: &LocateArgs) -> Result<String, (&'static str, Str
         .ok_or_else(|| {
             (
                 "BAD_REQUEST",
-                "Missing required non-empty --goal for `jev locate`.".to_string(),
+                "Missing required non-empty --goal for `priornoesis locate`.".to_string(),
             )
         })?
         .to_string();
@@ -1526,7 +1526,7 @@ fn cmd_locate(args: LocateArgs, rt: LocateRuntimeOpts) -> ExitCode {
                 ExitCode::BadRequest,
             );
         }
-        // L6-DEC-02: Default `jev locate` builds/refreshes local graph on demand inside authorized
+        // L6-DEC-02: Default `priornoesis locate` builds/refreshes local graph on demand inside authorized
         // external cache_dir (orthogonal to `--offline` and `--no-jev`).
         if let Err(e) = GraphPublisher::publish_worktree(
             &canonical_repo,
@@ -2117,7 +2117,7 @@ fn verify_cached_memory_freshness(
         }
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Cached artifact lacks Memory freshness binding; run a fresh `jev locate` to query current Memory advisories."
+            "Cached artifact lacks Memory freshness binding; run a fresh `priornoesis locate` to query current Memory advisories."
                 .to_string(),
         ));
     };
@@ -2125,7 +2125,7 @@ fn verify_cached_memory_freshness(
     let Some(mf_obj) = mf_val.as_object() else {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Malformed memory_freshness metadata on cached artifact; re-run `jev locate`."
+            "Malformed memory_freshness metadata on cached artifact; re-run `priornoesis locate`."
                 .to_string(),
         ));
     };
@@ -2133,14 +2133,14 @@ fn verify_cached_memory_freshness(
     let Some(mem_enabled) = mf_obj.get("memory_enabled").and_then(Value::as_bool) else {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Malformed memory_freshness.memory_enabled field; re-run `jev locate`.".to_string(),
+            "Malformed memory_freshness.memory_enabled field; re-run `priornoesis locate`.".to_string(),
         ));
     };
     if !mem_enabled {
         if has_advisories || has_delivery_refs {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                "Inconsistent memory_freshness metadata (memory_enabled=false with Memory advisories); re-run `jev locate`."
+                "Inconsistent memory_freshness metadata (memory_enabled=false with Memory advisories); re-run `priornoesis locate`."
                     .to_string(),
             ));
         }
@@ -2149,7 +2149,7 @@ fn verify_cached_memory_freshness(
         }
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Unsupported memory_freshness binding_version on cached artifact; re-run `jev locate`."
+            "Unsupported memory_freshness binding_version on cached artifact; re-run `priornoesis locate`."
                 .to_string(),
         ));
     }
@@ -2157,7 +2157,7 @@ fn verify_cached_memory_freshness(
     if binding_ver != Some(2) {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Cached artifact lacks MEMORY-05B generation/state fingerprint binding (`binding_version=2`); re-run `jev locate`."
+            "Cached artifact lacks MEMORY-05B generation/state fingerprint binding (`binding_version=2`); re-run `priornoesis locate`."
                 .to_string(),
         ));
     }
@@ -2169,20 +2169,20 @@ fn verify_cached_memory_freshness(
     else {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Missing or empty memory_freshness.store_key; re-run `jev locate`.".to_string(),
+            "Missing or empty memory_freshness.store_key; re-run `priornoesis locate`.".to_string(),
         ));
     };
     let Some(stored_rev_val) = mf_obj.get("observed_revision") else {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Missing memory_freshness.observed_revision; re-run `jev locate`.".to_string(),
+            "Missing memory_freshness.observed_revision; re-run `priornoesis locate`.".to_string(),
         ));
     };
     let stored_rev: MemoryRevisionObservation =
         serde_json::from_value(stored_rev_val.clone()).map_err(|_| {
             (
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                "Malformed memory_freshness.observed_revision; re-run `jev locate`.".to_string(),
+                "Malformed memory_freshness.observed_revision; re-run `priornoesis locate`.".to_string(),
             )
         })?;
 
@@ -2192,7 +2192,7 @@ fn verify_cached_memory_freshness(
         Some(_) => {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                "Malformed memory_freshness.state_fingerprint; re-run `jev locate`.".to_string(),
+                "Malformed memory_freshness.state_fingerprint; re-run `priornoesis locate`.".to_string(),
             ));
         }
     };
@@ -2201,7 +2201,7 @@ fn verify_cached_memory_freshness(
     if stored_store_key != live_store_key {
         return Err((
             "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-            "Cached artifact store_key does not match target repository namespace; re-run `jev locate`."
+            "Cached artifact store_key does not match target repository namespace; re-run `priornoesis locate`."
                 .to_string(),
         ));
     }
@@ -2213,7 +2213,7 @@ fn verify_cached_memory_freshness(
         } => {
             return Err((
                 "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                "Memory freshness was unestablished when cached artifact was created; re-run `jev locate`."
+                "Memory freshness was unestablished when cached artifact was created; re-run `priornoesis locate`."
                     .to_string(),
             ));
         }
@@ -2224,7 +2224,7 @@ fn verify_cached_memory_freshness(
             if has_advisories || has_delivery_refs || stored_fp.is_some() {
                 return Err((
                     "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                    "Inconsistent memory_freshness binding (empty store observation with advisories or state_fingerprint); re-run `jev locate`."
+                    "Inconsistent memory_freshness binding (empty store observation with advisories or state_fingerprint); re-run `priornoesis locate`."
                         .to_string(),
                 ));
             }
@@ -2233,7 +2233,7 @@ fn verify_cached_memory_freshness(
             if stored_fp.is_none() {
                 return Err((
                     "MEMORY_ARTIFACT_FRESHNESS_UNAVAILABLE",
-                    "Missing memory_freshness.state_fingerprint for present namespace revision; re-run `jev locate`."
+                    "Missing memory_freshness.state_fingerprint for present namespace revision; re-run `priornoesis locate`."
                         .to_string(),
                 ));
             }
@@ -2282,7 +2282,7 @@ fn verify_cached_memory_freshness(
         ) if s != l => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
-                "Cached Memory revision ({s}) no longer matches live namespace revision ({l}); run a fresh `jev locate`."
+                "Cached Memory revision ({s}) no longer matches live namespace revision ({l}); run a fresh `priornoesis locate`."
             ),
         )),
         (
@@ -2293,7 +2293,7 @@ fn verify_cached_memory_freshness(
         ) => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
-                "Cached Memory snapshot fingerprint no longer matches live namespace state at revision ({s}); run a fresh `jev locate`."
+                "Cached Memory snapshot fingerprint no longer matches live namespace state at revision ({s}); run a fresh `priornoesis locate`."
             ),
         )),
         (
@@ -2315,7 +2315,7 @@ fn verify_cached_memory_freshness(
         ) => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
-                "Cached Memory revision ({s}) no longer exists in live Memory store; run a fresh `jev locate`."
+                "Cached Memory revision ({s}) no longer exists in live Memory store; run a fresh `priornoesis locate`."
             ),
         )),
         (
@@ -2341,7 +2341,7 @@ fn verify_cached_memory_freshness(
         ) => Err((
             "MEMORY_ARTIFACT_STALE",
             format!(
-                "Namespace Memory revision changed from uninitialized/empty to revision ({l}) since Locate; run a fresh `jev locate`."
+                "Namespace Memory revision changed from uninitialized/empty to revision ({l}) since Locate; run a fresh `priornoesis locate`."
             ),
         )),
         (
@@ -2542,7 +2542,7 @@ fn cmd_expand(args: ExpandArgs) -> ExitCode {
             json_mode,
             "STALE_RESULT",
             &format!(
-                "STALE_RESULT: repository/graph/TTL drifted [{}]; re-run `jev locate` or pass --allow-stale",
+                "STALE_RESULT: repository/graph/TTL drifted [{}]; re-run `priornoesis locate` or pass --allow-stale",
                 drifted_fields.join(", ")
             ),
             ExitCode::BadRequest,

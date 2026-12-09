@@ -1,4 +1,4 @@
-//! CH-FINAL `jev prepare` integration controls on isolated synthetic repositories and stores.
+//! CH-FINAL `priornoesis prepare` integration controls on isolated synthetic repositories and stores.
 //! Expected observations are derived from fixture construction, never from candidate output.
 
 use priornoesis_memory::{upsert_memory_shard, ShardKind, ShardScope, UpsertRequest};
@@ -406,7 +406,7 @@ fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
     run(&["install", "--project", proj.to_str().unwrap(), "--bin-dir", bin.to_str().unwrap(), "--json"]);
     for root in [".agents/skills", ".devin/skills", ".claude/skills", ".codex/skills"] {
         let skill = fs::read_to_string(proj.join(root).join("prepare/SKILL.md")).unwrap();
-        assert!(skill.contains("prepare --repo . <<'JEV_REQUEST_EOF'") && !skill.contains("{{JEV_CMD}}"), "{root}");
+        assert!(skill.contains("prepare --repo . <<'PRIORNOESIS_REQUEST_EOF'") && !skill.contains("{{JEV_CMD}}"), "{root}");
         for needle in [
             "## Preparation Barrier — strictly sequential",
             "Non-English and mixed-language requests are eligible exactly like English ones",
@@ -420,7 +420,7 @@ fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
         }
         assert!(proj.join(root).join("prepare/agents/openai.yaml").exists(), "{root}");
     }
-    assert!(fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap().contains("JEV_REQUEST_EOF"));
+    assert!(fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap().contains("PRIORNOESIS_REQUEST_EOF"));
     let rule = fs::read_to_string(proj.join(".agents/rules/locate.md")).unwrap();
     assert!(rule.contains("## 0. Pre-Deliberative Preparation (`/prepare`) — Preparation Barrier"), "{rule}");
     let wf = fs::read_to_string(proj.join(".agents/workflows/prepare.md")).unwrap();
@@ -442,7 +442,7 @@ fn ch_f_installer_distributes_prepare_assets_and_preserves_modified_rule() {
             "(4) wait for and read the result; (5) only then explore or execute",
             "or a `DIRECT`/`SKIP` route, does not bypass preparation",
             "One call, no retry",
-            "JEV_DISABLE_PREPARE=1",
+            "PRIORNOESIS_DISABLE_PREPARE=1",
         ] {
             assert!(t.contains(needle), "{rf}: {needle}");
         }

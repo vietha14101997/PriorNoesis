@@ -1,4 +1,4 @@
-//! `jev prepare` — skill-triggered pre-deliberative preparation (Cognitive Harness, `CH-FINAL`).
+//! `priornoesis prepare` — skill-triggered pre-deliberative preparation (Cognitive Harness, `CH-FINAL`).
 //!
 //! Reads one normalized natural-language request on stdin and prints one bounded advisory frame
 //! (or a one-line `no frame` result). Deterministic and local: no provider call, no Locate/Expand
@@ -116,7 +116,7 @@ fn emit_line(text: &str) -> ExitCode {
 
 pub fn handle_prepare(args: PrepareArgs) -> ExitCode {
     if priornoesis_core::envcompat::var("JEV_DISABLE_PREPARE").map(|v| v.trim() == "1").unwrap_or(false) {
-        return emit_line("JEV PREPARE - no frame. routes: prepare=disabled(JEV_DISABLE_PREPARE). Not a finding.");
+        return emit_line("JEV PREPARE - no frame. routes: prepare=disabled(PRIORNOESIS_DISABLE_PREPARE). Not a finding.");
     }
     let mut buf = Vec::with_capacity(4096);
     if std::io::stdin()

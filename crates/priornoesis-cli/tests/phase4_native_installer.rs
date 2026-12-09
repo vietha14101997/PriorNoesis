@@ -564,7 +564,7 @@ fn p4_legacy_python_conflict_refusal_and_v1_data_advisory() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|a| a.as_str().unwrap().contains("jev migrate --from-v1")));
+        .any(|a| a.as_str().unwrap().contains("priornoesis migrate --from-v1")));
     assert!(v1_mem.join("shards.jsonl").is_file());
 }
 

@@ -1689,7 +1689,7 @@ fn evaluate_loaded_shards_with_budget(
                     let recorded = clean_symbol_name(a.symbol_name.as_deref()).replace("::", ".");
                     let last = recorded.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
                     // Transient identity: exact canonical part when a canonical key exists (top-level
-                    // included), else the recorded symbol (`N:`). Mirrored by `jev prepare`.
+                    // included), else the recorded symbol (`N:`). Mirrored by `priornoesis prepare`.
                     let full = match a.canonical_key.as_deref().filter(|c| !c.trim().is_empty()) {
                         Some(ck) => {
                             let no_kind = ck.rsplit_once('#').map(|(x, _)| x).unwrap_or(ck);
@@ -2977,7 +2977,7 @@ struct UnitPartition {
 }
 
 /// Shared epoch-receipt filtering and whole-unit completeness partition used by automatic hook
-/// recall and `jev prepare` structured selection (no writes).
+/// recall and `priornoesis prepare` structured selection (no writes).
 fn partition_unseen_atomic_units(
     cache_db: Option<&CacheDb>,
     scope_platform: Platform,
@@ -3950,7 +3950,7 @@ fn collect_bounded_file_recall_candidates(
     out
 }
 
-/// Completion state of a bounded `jev prepare` Memory selection.
+/// Completion state of a bounded `priornoesis prepare` Memory selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StructuredRecallStatus {
     /// Every input store was evaluated within budget (results may be empty).
@@ -3963,7 +3963,7 @@ pub enum StructuredRecallStatus {
     Unavailable,
 }
 
-/// Structured bounded recall selection result for `jev prepare` (`CH-FINAL`).
+/// Structured bounded recall selection result for `priornoesis prepare` (`CH-FINAL`).
 #[derive(Debug, Clone)]
 pub struct StructuredRecallSelection {
     pub status: StructuredRecallStatus,

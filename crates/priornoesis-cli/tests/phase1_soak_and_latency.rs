@@ -99,7 +99,7 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
     assert_eq!(persisted, 80);
     println!("16-thread soak: 80/80 upserts ok (total_cas_retries={total_cas_retries})");
 
-    // 1b. Multi-process CLI concurrency: 6 parallel `jev memory remember` child processes
+    // 1b. Multi-process CLI concurrency: 6 parallel `priornoesis memory remember` child processes
     let bin = env!("CARGO_BIN_EXE_priornoesis");
     let mut proc_children = Vec::new();
     for p in 0..6 {
@@ -138,7 +138,7 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
         .unwrap();
     assert_eq!(persisted_after_mp, 86);
 
-    // 2. 200 sequential `jev hook` CLI invocations measuring end-to-end process latency
+    // 2. 200 sequential `priornoesis hook` CLI invocations measuring end-to-end process latency
     let mut times_ms = Vec::with_capacity(200);
     for i in 0..200 {
         let payload = json!({
@@ -171,6 +171,6 @@ fn hook_cli_latency_p95_under_50ms_and_16_thread_soak() {
     let p50 = times_ms[100];
     let p95 = times_ms[189];
     let p99 = times_ms[197];
-    println!("jev hook latency (200 runs): p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms");
+    println!("priornoesis hook latency (200 runs): p50={p50:.2}ms p95={p95:.2}ms p99={p99:.2}ms");
     assert!(p95 < 50.0, "hook p95={p95:.2}ms exceeded 50ms budget!");
 }

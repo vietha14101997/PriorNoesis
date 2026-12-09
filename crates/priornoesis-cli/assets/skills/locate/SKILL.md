@@ -1,10 +1,10 @@
 ---
 name: locate
 description: >-
-  Native AST/CSR & JEV System One code and impact locator (`jev locate`). Use when structural
+  Native AST/CSR & JEV System One code and impact locator (`priornoesis locate`). Use when structural
   discovery or semantic navigation would materially improve the next action. Skip when current
   context is sufficient, use direct grep/glob/read when exact paths/symbols/literals are known or
-  exhaustive search is required, and use `jev locate expand` when additional context is needed after Locate.
+  exhaustive search is required, and use `priornoesis locate expand` when additional context is needed after Locate.
 argument-hint: "--goal \"<behavior>\" [--terms <csv>] [--scope <prefix>]"
 allowed-tools:
   - read
@@ -29,10 +29,10 @@ and active `/memory` advisories.
 
 Choose the lowest-overhead tool that answers the active question accurately; **do not require Locate for every task**:
 
-1. **`SKIP`:** Current context is sufficient (you have already inspected the relevant code or settled a deterministic question). Do not run `grep` or `jev locate`.
+1. **`SKIP`:** Current context is sufficient (you have already inspected the relevant code or settled a deterministic question). Do not run `grep` or `priornoesis locate`.
 2. **`DIRECT`:** The exact file path, symbol name, literal error/log string, config/env key, or route literal is known, OR an exhaustive line-by-line search across the repository is required (e.g., symbol rename). Use `grep` / `glob` / `read` directly.
 3. **`LOCATE`:** Structural discovery, cross-module behavioral search, architectural ownership, or blast-radius/impact navigation would materially improve the next action (or initial direct lookup missed or returned noisy unrelated hits). Run `{{JEV_CMD}} locate` once (`--detail compact` is default; choose `--detail brief --json` for the reduced structured ranked-path discovery envelope when selecting files to read directly—plain-text `--detail brief` is also supported and may be larger than `--detail compact` text because it preserves additional qualifications; choose `--detail impact` for relationship/change-impact analysis, or `--detail full` when rich accounting/diagnostics are needed).
-4. **`EXPAND`:** Additional local context (`impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`) is necessary *after* a `jev locate` run returned a `result_id`. Run `{{JEV_CMD}} locate expand <result_id> --section <sec>` to retrieve only the missing relationship or evidence needed for the next decision.
+4. **`EXPAND`:** Additional local context (`impact`, `callers`, `deps`, `tests`, `peers`, `memory`, `full`) is necessary *after* a `priornoesis locate` run returned a `result_id`. Run `{{JEV_CMD}} locate expand <result_id> --section <sec>` to retrieve only the missing relationship or evidence needed for the next decision.
 
 ---
 
@@ -85,7 +85,7 @@ When **`LOCATE`** is needed for structural discovery, keep task intent, the retr
 {{JEV_CMD}} locate expand <result_id> --repo . --section impact
 ```
 
-Verified native `jev locate` flags (full reference in [references/locate-architecture.md](./references/locate-architecture.md)):
+Verified native `priornoesis locate` flags (full reference in [references/locate-architecture.md](./references/locate-architecture.md)):
 - `--repo <PATH>` (default `.`), `--goal <TEXT>` (required), `--terms <CSV>` (comma-separated)
 - `--scope <PREFIX>`, `--top <1..=64>` (default `6`), `--wide-limit <1..=200>` (default `40`), `--deep-limit <1..=64>` (default `10`), `--threshold <0.0..=1.0>` (default `0.32`)
 - `--detail <brief|compact|impact|full>` (default `compact`), `--json`

@@ -1,7 +1,7 @@
 interface:
   display_name: "Locate (Native AST × JEV)"
   short_description: "Native Tree-sitter CSR graph + optional JEV code & impact locator"
-  default_prompt: "Use $locate with adaptive tool selection (SKIP/DIRECT/LOCATE/EXPAND) to run `jev locate` or `jev locate expand` when structural discovery or impact navigation improves the next action."
+  default_prompt: "Use $locate with adaptive tool selection (SKIP/DIRECT/LOCATE/EXPAND) to run `priornoesis locate` or `priornoesis locate expand` when structural discovery or impact navigation improves the next action."
 
 policy:
   allow_implicit_invocation: true

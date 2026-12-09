@@ -1,6 +1,6 @@
 ---
 name: memory
-description: Save, distill, recall, or inspect code-anchored long-term Memory shards via `jev memory`
+description: Save, distill, recall, or inspect code-anchored long-term Memory shards via `priornoesis memory`
 ---
 
 # Workflow: memory

@@ -1839,7 +1839,7 @@ fn p2a2_h4_cpython_v133_legacy_migration_and_upgrade_e2e() {
     assert_eq!(up_idem_v["skipped_ambiguous"], 1);
     assert_eq!(read_store_revision(&st1, &ctx.store_key), rev_before);
 
-    // Flow 2: Fresh storage with original auth.py, direct `jev migrate --from-v1` (bridge ON) + idempotent re-run
+    // Flow 2: Fresh storage with original auth.py, direct `priornoesis migrate --from-v1` (bridge ON) + idempotent re-run
     fs::write(repo.join("auth.py"), auth_src).unwrap();
     let s2 = TempDir::new().unwrap();
     let st2 = setup_storage(&s2);

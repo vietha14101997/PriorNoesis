@@ -1,7 +1,7 @@
 interface:
   display_name: "JEV System One"
   short_description: "Decompose complex judgments into atomic single-request JEV fan-outs"
-  default_prompt: "Use $jev to de-contextualize project rules into atomic questions, lint with `jev lint --strict`, fan out in one `jev decide` or `jev batch` request, and compose decisions deterministically."
+  default_prompt: "Use $jev to de-contextualize project rules into atomic questions, lint with `priornoesis lint --strict`, fan out in one `priornoesis decide` or `priornoesis batch` request, and compose decisions deterministically."
 
 policy:
   allow_implicit_invocation: true

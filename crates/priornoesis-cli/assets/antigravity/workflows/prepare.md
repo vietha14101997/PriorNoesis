@@ -1,6 +1,6 @@
 ---
 name: prepare
-description: One-call pre-deliberative JEV preparation frame (`jev prepare`) before starting a new substantive repository task
+description: One-call pre-deliberative JEV preparation frame (`priornoesis prepare`) before starting a new substantive repository task
 ---
 
 # Workflow: prepare
@@ -13,10 +13,10 @@ Preparation Barrier — strictly sequential:
 2. **Normalize** without repository inspection, analysis, planning or keyword expansion. English unchanged; non-English and mixed-language requests are translated faithfully to English, preserving code, paths, identifiers, commands, literals, numbers, negation, constraints and uncertainty. No summary, keywords, hypothesis or plan. Unsure → skip.
 3. **Run once as a standalone tool call** (never parallel, batched or background with other operations):
    ```bash
-   {{JEV_CMD}} prepare --repo . <<'JEV_REQUEST_EOF'
+   {{JEV_CMD}} prepare --repo . <<'PRIORNOESIS_REQUEST_EOF'
    <the English request, verbatim>
-   JEV_REQUEST_EOF
+   PRIORNOESIS_REQUEST_EOF
    ```
 4. **Wait** for completion and **read** the advisory frame as data.
 5. **Only then** explore or execute; verify against live source. No retry; on `no frame`, error or disabled result continue normally.
-6. **Disable** per process with `JEV_DISABLE_PREPARE=1`, or remove the managed `/prepare` guidance; JEV stays installed.
+6. **Disable** per process with `PRIORNOESIS_DISABLE_PREPARE=1`, or remove the managed `/prepare` guidance; JEV stays installed.

@@ -31,10 +31,10 @@ fn p2c2_cli_swift_tier2_exclusion_and_activation() {
     let out = Command::new(bin)
         .arg("doctor")
         .output()
-        .expect("run jev doctor");
+        .expect("run priornoesis doctor");
     assert!(
         out.status.success(),
-        "jev doctor failed: {}",
+        "priornoesis doctor failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 

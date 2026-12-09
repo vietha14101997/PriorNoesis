@@ -1,5 +1,5 @@
 pub mod assets;
-pub mod graphify;
+pub mod legacy_retirement;
 pub mod hosts;
 pub mod legacy;
 pub mod manifest;
@@ -56,7 +56,7 @@ pub struct InstallArgs {
 
 #[derive(Args)]
 pub struct UninstallArgs {
-    #[arg(long, help = "Uninstall global JEV Suite integrations")]
+    #[arg(long, help = "Uninstall global PriorNoesis integrations")]
     pub global: bool,
     #[arg(long = "project", value_name = "DIR", help = "Uninstall from a specific project directory")]
     pub project: Option<PathBuf>,
@@ -167,7 +167,7 @@ struct InstallPlan {
     prior_backups: Vec<BackupRecord>,
     skipped: Vec<SkippedItem>,
     advisories: Vec<String>,
-    graphify_retirement: Option<graphify::RetireGraphifyPlan>,
+    graphify_retirement: Option<legacy_retirement::RetireGraphifyPlan>,
 }
 
 struct RemoveFileTarget {
@@ -233,7 +233,7 @@ pub fn handle_install(args: InstallArgs) -> ExitCode {
         return ExitCode::BadRequest;
     }
     if let Some(ref bak_dir) = args.restore_standalone_graphify {
-        return graphify::handle_restore_graphify(bak_dir, args.force, dry_run, as_json);
+        return legacy_retirement::handle_restore_graphify(bak_dir, args.force, dry_run, as_json);
     }
 
     let plan = match build_install_plan(&args) {
@@ -405,7 +405,7 @@ fn validate_existing_private_dir(
     md: &fs::Metadata,
     err_code: &'static str,
 ) -> Result<(), InstallError> {
-    graphify::validate_dir_entry_security_with_code(dir, md, err_code, err_code)?;
+    legacy_retirement::validate_dir_entry_security_with_code(dir, md, err_code, err_code)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1316,7 +1316,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
                 "path": c.path,
                 "detail": c.detail,
             })).collect::<Vec<_>>(),
-            "remediation": "Remove active legacy Python skills/hooks before installing native JEV Suite. Run `jev migrate --from-v1` separately to migrate old Anchor/Memory data."
+            "remediation": "Remove active legacy Python skills/hooks before installing native PriorNoesis. Run `priornoesis migrate --from-v1` separately to migrate old Anchor/Memory data."
         });
         return Err(InstallError::new(
             "CONFLICTING_LEGACY_INSTALL",
@@ -1512,7 +1512,7 @@ fn build_install_plan(args: &InstallArgs) -> Result<InstallPlan, InstallError> {
         .collect();
     let run_stamp = format!("{}", now_unix_secs() as u64);
     let graphify_retirement = if args.retire_standalone_graphify {
-        Some(graphify::plan_graphify_retirement(
+        Some(legacy_retirement::plan_graphify_retirement(
             &scope,
             &home,
             &paths,
@@ -1936,14 +1936,14 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
     }
 
     if let Some(ref retire) = plan.graphify_retirement {
-        graphify::revalidate_retire_targets(retire)?;
+        legacy_retirement::revalidate_retire_targets(retire)?;
     }
 
     // Phase B: Ensure private data root & create ALL required backups BEFORE first mutation.
     ensure_private_app_dir(&plan.data_dir, "UNSAFE_TARGET_PATH")?;
     let created_backups = write_pending_backups(&plan.data_dir, &plan.run_stamp, pending_backups)?;
     if let Some(ref retire) = plan.graphify_retirement {
-        if let Err(err) = graphify::stage_retire_backups(retire) {
+        if let Err(err) = legacy_retirement::stage_retire_backups(retire) {
             for b in &created_backups {
                 let bp = Path::new(&b.backup_path);
                 let _ = fs::remove_file(bp);
@@ -2126,7 +2126,7 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
     }
 
     if let Some(ref retire) = plan.graphify_retirement {
-        if let Err(msg) = graphify::apply_retire_mutations(retire, &mut completed) {
+        if let Err(msg) = legacy_retirement::apply_retire_mutations(retire, &mut completed) {
             return Err(attach_retire_recovery(partial_apply_error(
                 "WRITE_FAILED",
                 msg,
@@ -2923,7 +2923,7 @@ mod tests {
         let cmd = format!("{q} hook");
         let entry = json!({"type": "command", "command": cmd, "timeout": 5});
 
-        // Without manifest ownership, even exact command or `jev`/`jev-offline` basename is NOT owned
+        // Without manifest ownership, even exact command or `jev`/`priornoesis-offline` basename is NOT owned
         assert!(!is_manifest_owned_hook_entry(&entry, None, "PostToolUse"));
 
         let rec = OwnedHookRecord {
@@ -3295,13 +3295,13 @@ mod tests {
                 OwnedHookRecord {
                     config_path: proj.join(".claude/settings.local.json").to_string_lossy().into_owned(),
                     flavor: "claude".to_string(),
-                    command: "jev hook".to_string(),
+                    command: "priornoesis hook".to_string(),
                     events: vec!["SessionStart".to_string()],
                 },
                 OwnedHookRecord {
                     config_path: proj.join(".codex/hooks.json").to_string_lossy().into_owned(),
                     flavor: "codex".to_string(),
-                    command: "jev hook".to_string(),
+                    command: "priornoesis hook".to_string(),
                     events: vec!["Stop".to_string()],
                 },
             ],

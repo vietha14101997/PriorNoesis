@@ -1,7 +1,7 @@
 interface:
   display_name: "Memory (Code-Anchored Long-Term Sidecar)"
   short_description: "Cross-session & cross-worktree invariant/dead-end memory with AST symbol verification"
-  default_prompt: "Use $memory to record, recall, or verify OWNER_PREFERENCE, HIDDEN_INVARIANT, and COSTLY_DEAD_END shards via `jev memory`."
+  default_prompt: "Use $memory to record, recall, or verify OWNER_PREFERENCE, HIDDEN_INVARIANT, and COSTLY_DEAD_END shards via `priornoesis memory`."
 
 policy:
   allow_implicit_invocation: true

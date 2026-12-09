@@ -363,7 +363,7 @@ pub fn render_shadow_capsule_checked(
         }
     }
     lines.push(
-        "Notice: Auto-captured from tool activity because no manual `jev anchor quick-save` / `save` was recorded before compaction. Re-read live files to verify exact line numbers and constraints."
+        "Notice: Auto-captured from tool activity because no manual `priornoesis anchor quick-save` / `save` was recorded before compaction. Re-read live files to verify exact line numbers and constraints."
             .to_string(),
     );
     lines.join("\n").chars().take(MAX_CAPSULE_CHARS).collect()
@@ -372,11 +372,11 @@ pub fn render_shadow_capsule_checked(
 fn format_memory_gate_nudge(reason: &str, is_first: bool) -> String {
     if is_first {
         format!(
-            "[Memory Gate] {reason}. If a non-obvious `HIDDEN_INVARIANT` or `COSTLY_DEAD_END` was uncovered, run `jev memory remember --compact --repo . --kind ... --file ... --evidence ... --statement \"...\"` (skip if routine)."
+            "[Memory Gate] {reason}. If a non-obvious `HIDDEN_INVARIANT` or `COSTLY_DEAD_END` was uncovered, run `priornoesis memory remember --compact --repo . --kind ... --file ... --evidence ... --statement \"...\"` (skip if routine)."
         )
     } else {
         format!(
-            "[Memory Gate] {reason}. Record verified non-obvious invariants via `jev memory remember --compact` (skip if routine)."
+            "[Memory Gate] {reason}. Record verified non-obvious invariants via `priornoesis memory remember --compact` (skip if routine)."
         )
     }
 }

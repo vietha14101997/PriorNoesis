@@ -1,6 +1,6 @@
 ---
 name: locate
-description: Pinpoint primary source files, 1-hop AST callers/deps, communities, and unit tests via native `jev locate`
+description: Pinpoint primary source files, 1-hop AST callers/deps, communities, and unit tests via native `priornoesis locate`
 ---
 
 # Workflow: locate

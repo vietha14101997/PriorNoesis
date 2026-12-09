@@ -1,6 +1,6 @@
 ---
 name: anchor
-description: Save, inspect, or clear the phase-boundary Context Anchor Capsule via `jev anchor`
+description: Save, inspect, or clear the phase-boundary Context Anchor Capsule via `priornoesis anchor`
 ---
 
 # Workflow: anchor

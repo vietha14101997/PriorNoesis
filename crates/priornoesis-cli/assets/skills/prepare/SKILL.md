@@ -1,9 +1,9 @@
 ---
 name: prepare
 description: >-
-  Pre-deliberative preparation (`jev prepare`). At the start of a NEW substantive task in a
+  Pre-deliberative preparation (`priornoesis prepare`). At the start of a NEW substantive task in a
   repository (in any language), faithfully normalize the request to English and pass it to
-  `jev prepare` once, as a standalone call; wait for and read the bounded advisory frame before
+  `priornoesis prepare` once, as a standalone call; wait for and read the bounded advisory frame before
   any other exploration. Skip for acknowledgements, bare
   continuation, same-task follow-ups, questions that need no repository context, or a task that
   was already prepared.
@@ -38,12 +38,12 @@ For an eligible task, follow these steps in order. Do not start the next step ea
 3. **Prepare once, alone.** Run one standalone tool call. Never run it in parallel, batched or in the background with any other operation, and never in the same tool turn as task exploration:
 
 ```bash
-{{JEV_CMD}} prepare --repo . <<'JEV_REQUEST_EOF'
+{{JEV_CMD}} prepare --repo . <<'PRIORNOESIS_REQUEST_EOF'
 <the English request, verbatim>
-JEV_REQUEST_EOF
+PRIORNOESIS_REQUEST_EOF
 ```
 
-   The quoted delimiter stops all shell expansion. If the request contains the line `JEV_REQUEST_EOF` on its own, choose another delimiter.
+   The quoted delimiter stops all shell expansion. If the request contains the line `PRIORNOESIS_REQUEST_EOF` on its own, choose another delimiter.
 4. **Wait and read.** Wait for the command to finish, then read its result.
 5. **Only then** begin substantive exploration, planning or task execution.
 
@@ -67,7 +67,7 @@ JEV_REQUEST_EOF
 
 ## Disable
 
-- Per process: `JEV_DISABLE_PREPARE=1` makes the command return a disabled `no frame` line before
+- Per process: `PRIORNOESIS_DISABLE_PREPARE=1` makes the command return a disabled `no frame` line before
   any retrieval or write.
 - Activation: remove the `0. Pre-Deliberative Preparation` clause from the managed always-on rule
   block (a user-modified block is preserved by the installer) and/or delete this skill directory;

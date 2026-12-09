@@ -321,7 +321,7 @@ fn worktree_isolation_auto_shadow_cooldown_and_memory_gate_milestones() {
     assert!(resume_out.stdout_json.contains("[AUTO_SHADOW_ANCHOR"));
     assert!(resume_out.stdout_json.contains("main.rs"));
 
-    // `--offline` / `jev-offline` blocks `decide` with exit code 14 while `lint` succeeds (0)
+    // `--offline` / `priornoesis-offline` blocks `decide` with exit code 14 while `lint` succeeds (0)
     let bin = env!("CARGO_BIN_EXE_priornoesis");
     let lint_ok = Command::new(bin)
         .args(["--offline", "lint"])

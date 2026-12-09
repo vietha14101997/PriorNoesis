@@ -474,7 +474,7 @@ impl StateDb {
         Ok(())
     }
 
-    /// Best-effort secure delete + WAL truncate + VACUUM for `jev memory purge --secure`.
+    /// Best-effort secure delete + WAL truncate + VACUUM for `priornoesis memory purge --secure`.
     pub fn secure_vacuum(&self) -> Result<(), StorageError> {
         self.conn
             .execute_batch(
@@ -518,7 +518,7 @@ impl StateDb {
         open_for_budget_ledger_impl(path, budget)
     }
 
-    /// Strictly non-mutating read-only state inspection for `jev migrate --from-v1 --dry-run`.
+    /// Strictly non-mutating read-only state inspection for `priornoesis migrate --from-v1 --dry-run`.
     /// Never creates directories, files, `-wal`/`-shm` sidecars, or implicit schema migrations,
     /// and supports `user_version` in `1..=5` across rollback-journal, quiescent WAL (`immutable=1`),
     /// and active coordinated WAL+SHM databases.

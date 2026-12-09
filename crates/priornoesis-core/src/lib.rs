@@ -351,7 +351,7 @@ impl DeliveryScope {
     }
 }
 
-/// Estimate token count consistently across JEV Suite without external tokenizers.
+/// Estimate token count consistently across PriorNoesis without external tokenizers.
 pub fn estimate_tokens(text: &str) -> usize {
     if text.is_empty() {
         return 0;

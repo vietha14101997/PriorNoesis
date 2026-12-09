@@ -103,7 +103,7 @@ fn cmd_key_status(
     } else if !status.present {
         println!("STATUS=MISSING");
         println!("KEY_FILE={}", status.key_file.display());
-        println!("SETUP_CMD=jev key set --stdin");
+        println!("SETUP_CMD=priornoesis key set --stdin");
         println!("POLICY_STATUS={}", policy_status.to_ascii_uppercase());
     } else {
         println!("STATUS=PRESENT");

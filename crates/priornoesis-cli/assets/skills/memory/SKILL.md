@@ -1,10 +1,10 @@
 ---
 name: memory
 description: >-
-  Code-anchored long-term Memory Sidecar (`jev memory`) for Antigravity, Claude Code, Codex, and
+  Code-anchored long-term Memory Sidecar (`priornoesis memory`) for Antigravity, Claude Code, Codex, and
   Devin. Stores `OWNER_PREFERENCE`, `HIDDEN_INVARIANT`, and `COSTLY_DEAD_END` shards in durable
   `state.sqlite` (shared across git worktrees), verifies live symbol fingerprints to detect drift,
-  and recalls automatically via `jev locate` and `jev hook`.
+  and recalls automatically via `priornoesis locate` and `priornoesis hook`.
 argument-hint: "[remember|distill|recall|list|status|prune|forget|purge|export|import|doctor|upgrade-anchors]"
 allowed-tools:
   - read
@@ -32,7 +32,7 @@ Never save temporary progress or speculative guesses.
 
 ---
 
-## 2. Core Native Commands (`jev memory`)
+## 2. Core Native Commands (`priornoesis memory`)
 
 ```bash
 # Save a non-obvious hidden invariant or dead-end anchored to a symbol (stored as TENTATIVE)
@@ -73,7 +73,7 @@ Never save temporary progress or speculative guesses.
 
 ## 3. Dual-Channel Recall & Verification Discipline
 
-1. **Channel 1 (`jev locate` Stage 3):** Joins active shards across shortlisted files, 1-hop AST neighbors, and communities (default on; opt out via `--no-memory`).
-2. **Channel 2 (`jev hook`):** `SessionStart` / `PreInvocation` surfaces active `OWNER_PREFERENCE` shards once per compaction epoch; `PostToolUse` surfaces file-anchored shards once per session epoch.
+1. **Channel 1 (`priornoesis locate` Stage 3):** Joins active shards across shortlisted files, 1-hop AST neighbors, and communities (default on; opt out via `--no-memory`).
+2. **Channel 2 (`priornoesis hook`):** `SessionStart` / `PreInvocation` surfaces active `OWNER_PREFERENCE` shards once per compaction epoch; `PostToolUse` surfaces file-anchored shards once per session epoch.
 
 Shards carry `[ANCHOR_UNCHANGED]`, `[CODE_MODIFIED_SINCE_SAVED]`, `[PARTIAL_ANCHOR_REMOVED]`, `[TARGET_REMOVED]`, or `[UNRESOLVED_CONFLICT]`. Legacy stored trust labels (`EVIDENCE_VERIFIED`, `OWNER_CONFIRMED`, `REFERENCE_CONFIRMED`) are historical claims evaluated conservatively (`effective_trust=TENTATIVE` unless backed by verified L5 provenance), not independently established authority. Always verify live source code before relying on any historical shard. Architecture details: [references/memory-architecture.md](./references/memory-architecture.md).

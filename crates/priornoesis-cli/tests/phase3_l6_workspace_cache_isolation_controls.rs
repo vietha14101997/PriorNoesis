@@ -355,7 +355,7 @@ fn l6_a1_53_default_locate_builds_external_cache_with_zero_repo_footprint() {
     let env = L6A1Env::new("default_build_repo");
     let repo_s = env.repo.to_string_lossy().into_owned();
 
-    // Default `jev locate` (WITHOUT `--allow-build` or `--no-build`) builds graph in external cache_dir.
+    // Default `priornoesis locate` (WITHOUT `--allow-build` or `--no-build`) builds graph in external cache_dir.
     let out = env.run(&["locate", "--repo", &repo_s, "--goal", "retry_backoff", "--json"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();

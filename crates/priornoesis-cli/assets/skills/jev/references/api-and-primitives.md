@@ -1,6 +1,6 @@
 # JEV API, Primitives & Native CLI Reference
 
-Technical specification for `{{JEV_CMD}}` (`jev` / `jev-offline`) and the two supported JEV providers:
+Technical specification for `{{JEV_CMD}}` (`jev` / `priornoesis-offline`) and the two supported JEV providers:
 **OpenRouter Decisions API** and **TypeSafe System One API**.
 
 ## 1. Providers, Endpoints & Limits
@@ -11,7 +11,7 @@ Technical specification for `{{JEV_CMD}}` (`jev` / `jev-offline`) and the two su
 | `typesafe` | `POST https://api.typesafe.ai/v1/systemone` | `GET https://api.typesafe.ai/v1/models` | `jev-1.14.0` |
 
 - **Authentication:** Private API key stored in `~/.config/jev/api_key` (`0600`) via `{{JEV_CMD}} key set --stdin` (never read or print the key contents).
-- **Zero-network safety:** `jev-offline` omits HTTP transport entirely (`POLICY_BLOCKED`, exit `14` on network commands) while retaining `jev lint` and local pipelines. `--offline` enforces zero network calls on `jev`.
+- **Zero-network safety:** `priornoesis-offline` omits HTTP transport entirely (`POLICY_BLOCKED`, exit `14` on network commands) while retaining `priornoesis lint` and local pipelines. `--offline` enforces zero network calls on `jev`.
 
 ## 2. Native CLI Commands
 

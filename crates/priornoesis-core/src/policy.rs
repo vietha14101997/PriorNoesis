@@ -286,7 +286,7 @@ pub fn evaluate_outbound_policy_with_policy_file(
         PolicyLoadStatus::Invalid(err) => return Err(PolicyError::Blocked(format!("Outbound blocked: {err}"))),
         PolicyLoadStatus::Missing => {
             return Err(PolicyError::Blocked(
-                "Outbound data policy not configured (R2-06). Run `jev policy set --default online|offline` before sending project data."
+                "Outbound data policy not configured (R2-06). Run `priornoesis policy set --default online|offline` before sending project data."
                     .to_string(),
             ))
         }

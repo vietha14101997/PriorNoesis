@@ -869,7 +869,7 @@ fn l6_a4_57_legacy_l5_artifact_decodes_cleanly_with_explicit_missing_l6_field_ma
     let repo_s = env.repo.to_string_lossy().into_owned();
 
     // Publish initial graph via GraphPublisher and capture applicability via Stage 0 ONLY
-    // (never invoking candidate `jev locate` to construct our legacy fixture!)
+    // (never invoking candidate `priornoesis locate` to construct our legacy fixture!)
     priornoesis_graph::GraphPublisher::publish_worktree(
         &env.repo,
         &env.storage.paths.graphs_dir,
@@ -1438,7 +1438,7 @@ fn l6_a4_57_memory_unavailable_preserves_valid_ranking_and_impact_results() {
     let env = V44Env::new("mem_unavail_repo");
     let repo_s = env.repo.to_string_lossy().into_owned();
 
-    // Corrupt state.sqlite on disk; `jev locate --no-jev --detail impact` MUST degrade Memory gracefully
+    // Corrupt state.sqlite on disk; `priornoesis locate --no-jev --detail impact` MUST degrade Memory gracefully
     // while preserving exit 0 valid shortlist & Stage-3 impact.
     fs::write(&env.storage.paths.state_db_file, b"NOT_A_VALID_SQLITE_HEADER").unwrap();
     let out = env.run(&[
@@ -1721,7 +1721,7 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
             .unwrap();
     }
 
-    // B1: Explicit `jev memory recall` text mode (no --json)
+    // B1: Explicit `priornoesis memory recall` text mode (no --json)
     let rec_txt = env.run(&[
         "--offline",
         "memory",
@@ -1754,7 +1754,7 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
 
     let state_bytes_before = fs::read(&env.storage.paths.state_db_file).unwrap();
 
-    // B2: `jev locate --detail brief --json`
+    // B2: `priornoesis locate --detail brief --json`
     let brief_json = env.run(&[
         "locate",
         "--repo",
@@ -1793,7 +1793,7 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
     assert_eq!(adv_json["validation"]["may_override_graph"], false);
     assert_eq!(adv_json["validation"]["decay"]["below_threshold"], false);
 
-    // B2: `jev locate --detail brief` text mode
+    // B2: `priornoesis locate --detail brief` text mode
     let brief_txt = env.run(&[
         "locate",
         "--repo",
@@ -1825,7 +1825,7 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
     assert_eq!(adv_txt_v["validation"]["binding_authority_granted"], false);
     assert_eq!(adv_txt_v["validation"]["may_override_graph"], false);
 
-    // B3: `jev locate expand <brief_id> --section memory --json`
+    // B3: `priornoesis locate expand <brief_id> --section memory --json`
     let exp_json = env.run(&[
         "locate",
         "expand",
@@ -1862,7 +1862,7 @@ fn memory_02a_v2_unreplayed_evidence_verified_recall_text_brief_and_expand_proje
     assert_eq!(exp_adv["validation"]["binding_authority_granted"], false);
     assert_eq!(exp_adv["validation"]["may_override_graph"], false);
 
-    // B3: `jev locate expand <brief_id> --section memory` text mode
+    // B3: `priornoesis locate expand <brief_id> --section memory` text mode
     let exp_txt = env.run(&[
         "locate",
         "expand",
@@ -2505,9 +2505,9 @@ fn memory_02c_r1_cli_anchor_clear_distill_decoupled_and_plain_clear_preserved() 
     assert_eq!(rej_v["cleared"], false);
     assert_eq!(rej_v["error_code"], "DISTILL_CLEAR_DECOUPLED");
     let msg = rej_v["message"].as_str().unwrap();
-    assert!(msg.contains("jev memory remember"));
-    assert!(msg.contains("jev memory distill --input"));
-    assert!(msg.contains("jev anchor clear"));
+    assert!(msg.contains("priornoesis memory remember"));
+    assert!(msg.contains("priornoesis memory distill --input"));
+    assert!(msg.contains("priornoesis anchor clear"));
 
     // Also verify `--offline --no-jev` shape rejects cleanly
     let rej_off = env.run(&[
@@ -3977,7 +3977,7 @@ fn memory_04b_cross_channel_locate_expand_and_hook_dedup_scopes_and_epochs() {
     );
     assert_eq!(String::from_utf8_lossy(&hook_aged_sup.stdout).trim(), "{}");
 
-    // P6 & P8: Explicit `jev memory recall`, `jev locate`, AND different session / platform still emit!
+    // P6 & P8: Explicit `priornoesis memory recall`, `priornoesis locate`, AND different session / platform still emit!
     let mem_recall = env.run(&[
         "memory",
         "recall",

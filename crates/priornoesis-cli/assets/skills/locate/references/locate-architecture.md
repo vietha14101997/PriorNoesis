@@ -1,4 +1,4 @@
-# `jev locate` — Native Architecture & CLI Reference
+# `priornoesis locate` — Native Architecture & CLI Reference
 
 Technical reference for `{{JEV_CMD}} locate` and `{{JEV_CMD}} locate expand`.
 

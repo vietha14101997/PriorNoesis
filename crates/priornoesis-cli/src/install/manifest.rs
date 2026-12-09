@@ -309,7 +309,7 @@ pub fn detect_opposite_scope_manifests(data_dir: &Path, scope: &InstallScope) ->
                             if let Ok(Some(m)) = load_manifest(&p) {
                                 if !m.owned_hooks.is_empty() {
                                     notes.push(format!(
-                                        "Existing project installation detected at '{}' ({}); host hook merging behavior is host-defined and not deduplicated by the installer beyond jev hook's 2.5s identical-stdin window.",
+                                        "Existing project installation detected at '{}' ({}); host hook merging behavior is host-defined and not deduplicated by the installer beyond priornoesis hook's 2.5s identical-stdin window.",
                                         m.project_root.unwrap_or_else(|| p.display().to_string()),
                                         m.binary.identity
                                     ));

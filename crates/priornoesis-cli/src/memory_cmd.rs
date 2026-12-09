@@ -362,7 +362,7 @@ pub fn handle_memory(
                                     "ok": false,
                                     "admitted": false,
                                     "error_code": code,
-                                    "message": "Extracted candidates were withheld because valid semantic selection was unavailable; use 'jev memory remember' for explicit offline admission.",
+                                    "message": "Extracted candidates were withheld because valid semantic selection was unavailable; use 'priornoesis memory remember' for explicit offline admission.",
                                     "summary": summary,
                                 }))
                                 .unwrap_or_default()

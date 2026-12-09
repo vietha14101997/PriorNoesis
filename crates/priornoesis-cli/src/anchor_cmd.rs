@@ -608,7 +608,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                         );
                     } else {
                         println!(
-                            "No active Anchor Capsule for {} ({}). Run `jev anchor list --repo .` to inspect stored checkpoints.",
+                            "No active Anchor Capsule for {} ({}). Run `priornoesis anchor list --repo .` to inspect stored checkpoints.",
                             root.display(),
                             snap.branch
                         );
@@ -1186,7 +1186,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                         "ok": false,
                         "cleared": false,
                         "error_code": "DISTILL_CLEAR_DECOUPLED",
-                        "message": "Combined 'anchor clear --distill' is retired: Memory admission and Anchor clearing are separate operations. No Anchor capsule, shadow state, or Memory shards were modified. Record durable knowledge explicitly via 'jev memory remember' or 'jev memory distill --input <capsule.json>', then clear working state separately via 'jev anchor clear --repo <path>'."
+                        "message": "Combined 'anchor clear --distill' is retired: Memory admission and Anchor clearing are separate operations. No Anchor capsule, shadow state, or Memory shards were modified. Record durable knowledge explicitly via 'priornoesis memory remember' or 'priornoesis memory distill --input <capsule.json>', then clear working state separately via 'priornoesis anchor clear --repo <path>'."
                     })
                 );
                 return ExitCode::BadRequest;
@@ -1255,7 +1255,7 @@ pub fn handle_anchor(args: AnchorArgs, backend: Option<&dyn DecisionBackend>) ->
                         println!("{}", serde_json::to_string_pretty(&sum).unwrap_or_default());
                     } else {
                         println!(
-                            "[JEV Suite Telemetry] total_events={}\n- jev:    {}\n- locate: {} (expand={}, full={})\n- anchor: {}\n- memory: {} (dedup_suppressed={})\n- context_est: tool_out~{} tok, hook_in~{} tok, silent_hooks={}",
+                            "[PriorNoesis Telemetry] total_events={}\n- jev:    {}\n- locate: {} (expand={}, full={})\n- anchor: {}\n- memory: {} (dedup_suppressed={})\n- context_est: tool_out~{} tok, hook_in~{} tok, silent_hooks={}",
                             sum.total_events,
                             sum.by_skill.get("jev").copied().unwrap_or(0),
                             sum.by_skill.get("locate").copied().unwrap_or(0),

@@ -1307,7 +1307,7 @@ pub fn upgrade_legacy_anchors(
     Ok(report)
 }
 
-/// Explicit-only relocation candidate scanner (`jev memory doctor`). NEVER called on hook hot path (ADR-004).
+/// Explicit-only relocation candidate scanner (`priornoesis memory doctor`). NEVER called on hook hot path (ADR-004).
 pub fn doctor_relocations(
     storage: &StorageManager,
     repo_root: &Path,

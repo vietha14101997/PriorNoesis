@@ -1,4 +1,4 @@
-# `jev anchor` — Schema, Quality Gate & Lifecycle Hooks Reference
+# `priornoesis anchor` — Schema, Quality Gate & Lifecycle Hooks Reference
 
 Technical reference for `{{JEV_CMD}} anchor` and `{{JEV_CMD}} hook`.
 

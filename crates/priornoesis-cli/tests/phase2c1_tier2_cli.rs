@@ -31,10 +31,10 @@ fn p2c1_cli_tier2_default_exclusion_and_activation_contract() {
     let out = Command::new(bin)
         .arg("doctor")
         .output()
-        .expect("run jev doctor");
+        .expect("run priornoesis doctor");
     assert!(
         out.status.success(),
-        "jev doctor failed: {}",
+        "priornoesis doctor failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
 
