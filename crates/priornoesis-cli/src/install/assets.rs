@@ -33,7 +33,11 @@ impl BinaryIdentity {
     /// Whether a recorded manifest identity denotes this same build flavor (current or its JEV
     /// Suite predecessor). The other flavor, current or legacy, never matches.
     pub fn matches_recorded(self, recorded: &str) -> bool {
-        recorded == self.as_str() || recorded == self.legacy_str()
+        recorded == self.as_str()
+            || recorded == self.legacy_str()
+            || (self == Self::PriorNoesis
+                && OFFLINE_ADOPTION.load(std::sync::atomic::Ordering::SeqCst)
+                && (recorded == "priornoesis-offline" || recorded == "jev-offline"))
     }
 
     pub fn exe_filename(self) -> &'static str {
@@ -49,6 +53,15 @@ impl BinaryIdentity {
             self.as_str()
         }
     }
+}
+
+/// Explicit, per-invocation authorization (`install --adopt-offline-installation`) for the unified
+/// `priornoesis` runtime to take over an existing offline-flavor installation record. Off by default:
+/// cross-flavor records otherwise remain a `BINARY_IDENTITY_MISMATCH`.
+static OFFLINE_ADOPTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_offline_adoption(enabled: bool) {
+    OFFLINE_ADOPTION.store(enabled, std::sync::atomic::Ordering::SeqCst);
 }
 
 pub const SKILL_NAMES: [&str; 5] = ["jev", "locate", "anchor", "memory", "prepare"];

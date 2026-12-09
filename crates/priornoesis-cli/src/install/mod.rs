@@ -46,6 +46,8 @@ pub struct InstallArgs {
     pub retire_standalone_graphify: bool,
     #[arg(long = "restore-standalone-graphify", value_name = "BACKUP_DIR", help = "Restore previously retired standalone Graphify integrations from a verified backup directory")]
     pub restore_standalone_graphify: Option<PathBuf>,
+    #[arg(long = "adopt-offline-installation", help = "Explicitly let the unified `priornoesis` runtime take over an existing offline-flavor (priornoesis-offline/jev-offline) installation in this scope; keeps runtime mode offline unless already set")]
+    pub adopt_offline_installation: bool,
     #[arg(long, help = "Authorize overwriting existing files for legacy backups missing post_retire_sha256 during --restore-standalone-graphify")]
     pub force: bool,
     #[arg(long = "dry-run", help = "Plan operations without modifying disk")]
@@ -228,6 +230,21 @@ fn validate_install_flag_combinations(args: &InstallArgs) -> Result<(), InstallE
 pub fn handle_install(args: InstallArgs) -> ExitCode {
     let as_json = args.json;
     let dry_run = args.dry_run;
+    if args.adopt_offline_installation && BinaryIdentity::current() != BinaryIdentity::PriorNoesis {
+        emit_install_err(as_json, InstallError::new("INVALID_FLAG_COMBINATION", "--adopt-offline-installation is only valid for the unified `priornoesis` runtime.".to_string()));
+        return ExitCode::BadRequest;
+    }
+    assets::set_offline_adoption(args.adopt_offline_installation);
+    if args.adopt_offline_installation && !dry_run {
+        let cfg = priornoesis_core::paths::ResolvedPaths::resolve(None).config_dir;
+        if matches!(priornoesis_core::policy::load_runtime_mode(&cfg), priornoesis_core::policy::RuntimeModeStatus::Unset) {
+            // Preserve the offline restriction of the adopted installation.
+            if let Err(e) = priornoesis_core::policy::write_runtime_mode(&cfg, false) {
+                emit_install_err(as_json, InstallError::new("BAD_REQUEST", format!("Failed preserving offline runtime mode: {e}")));
+                return ExitCode::BadRequest;
+            }
+        }
+    }
     if let Err(e) = validate_install_flag_combinations(&args) {
         emit_install_err(as_json, e);
         return ExitCode::BadRequest;
