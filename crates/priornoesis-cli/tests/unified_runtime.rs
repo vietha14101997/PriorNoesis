@@ -903,3 +903,77 @@ fn ur_p6_batch_mixed_cache_rows() {
     assert_eq!(ids, vec!["r1", "r2"]);
     assert_eq!(n.load(Ordering::SeqCst), 2, "only the uncached row reached the provider");
 }
+
+/// P7: optional Locate judgment authorizes against the resolved effective machine policy (modern
+/// and legacy relocation), never a reconstructed default path; restricted cases fall back natively
+/// with zero provider requests. Every case uses a fresh (cold) environment.
+#[test]
+fn ur_p7_locate_judgment_uses_effective_policy_file() {
+    let online = json!({"version": 1, "default_unconfigured_repo": "online", "network_ceiling": "online", "allow_repo_exceptions": true});
+    let offline = json!({"version": 1, "default_unconfigured_repo": "online", "network_ceiling": "offline", "allow_repo_exceptions": true});
+    #[derive(Clone, Copy)]
+    enum P { Absent, Online, Offline, Malformed }
+    let write = |p: &Path, v: P| match v {
+        P::Absent => { let _ = fs::remove_file(p); }
+        P::Online => fs::write(p, online.to_string()).unwrap(),
+        P::Offline => fs::write(p, offline.to_string()).unwrap(),
+        P::Malformed => fs::write(p, "{not json").unwrap(),
+    };
+    // name, default policy, relocated policy (None = no relocation env), adjacent runtime mode, repo policy, expect dispatch
+    let cases: Vec<(&str, P, Option<P>, Option<&str>, Option<&str>, bool)> = vec![
+        ("A_default_permits", P::Online, None, None, None, true),
+        ("B_relocated_permits_default_absent", P::Absent, Some(P::Online), None, None, true),
+        ("C_default_permits_relocated_prohibits", P::Online, Some(P::Offline), None, None, false),
+        ("D_default_prohibits_relocated_permits", P::Offline, Some(P::Online), None, None, true),
+        ("E_adjacent_runtime_offline", P::Online, Some(P::Online), Some(r#"{"version":1,"mode":"offline"}"#), None, false),
+        ("E_adjacent_runtime_malformed", P::Online, Some(P::Online), Some("{bad"), None, false),
+        ("F_relocated_missing", P::Online, Some(P::Absent), None, None, false),
+        ("F_relocated_malformed", P::Online, Some(P::Malformed), None, None, false),
+        ("G_relocated_permits_repo_offline", P::Absent, Some(P::Online), None, Some("offline"), false),
+    ];
+    for var in ["PRIORNOESIS_POLICY_FILE", "JEV_POLICY_FILE"] {
+        for (name, default, relocated, adjacent, repo_net, want_dispatch) in &cases {
+            if relocated.is_none() && var == "JEV_POLICY_FILE" {
+                continue;
+            }
+            let e = Env::new();
+            e.online_ready();
+            assert!(e.run(&["mode", "online"]).status.success());
+            fs::create_dir_all(e.repo.join("src")).unwrap();
+            for (f, body) in [("alpha_engine.rs", "pub fn alpha_handler_token(step: u32) -> u64 { (step as u64) * 3 }\n"),
+                ("beta_session.rs", "pub fn beta_handler_token(step: u32) -> u64 { (step as u64) * 5 }\n"),
+                ("gamma_limiter.rs", "pub fn gamma_handler_token(step: u32) -> u64 { (step as u64) * 7 }\n"),
+                ("lib.rs", "pub mod alpha_engine;\npub mod beta_session;\npub mod gamma_limiter;\n")] {
+                fs::write(e.repo.join("src").join(f), body).unwrap();
+            }
+            if let Some(net) = repo_net {
+                fs::write(e.repo.join(".jevpolicy.json"), json!({"version": 1, "network": net}).to_string()).unwrap();
+            }
+            for a in [&["add", "."][..], &["commit", "-q", "-m", "rust"]] {
+                assert!(Command::new("git").args(a).current_dir(&e.repo).status().unwrap().success());
+            }
+            write(&e.cfg.join("policy.json"), *default);
+            let alt = e.root.join("relocated");
+            fs::create_dir_all(&alt).unwrap();
+            if let Some(r) = relocated {
+                write(&alt.join("policy.json"), *r);
+            }
+            if let Some(m) = adjacent {
+                fs::write(alt.join("runtime_mode.json"), m).unwrap();
+            }
+            let (base, n) = mock_json(200, json!({"answers": {}}));
+            let r = e.repo.to_str().unwrap();
+            let mut c = e.cmd(&["--provider", "openrouter", "--base-url", &base, "locate", "--repo", r, "--goal", "alpha_handler_token beta_handler_token gamma_handler_token", "--json"]);
+            if relocated.is_some() {
+                c.env(var, alt.join("policy.json"));
+            }
+            let o = c.output().unwrap();
+            let tag = format!("{var}/{name}");
+            assert!(o.status.success(), "{tag}: native Locate must succeed: {}", String::from_utf8_lossy(&o.stderr));
+            let v: Value = serde_json::from_slice(&o.stdout).unwrap_or(json!({}));
+            let reqs = n.load(Ordering::SeqCst);
+            assert_eq!(reqs > 0, *want_dispatch, "{tag}: provider requests {reqs}; judgment {}", v["shortlist"]["judgment"]);
+            assert!(v["shortlist"]["candidates"].is_array() || v["shortlist"].is_object(), "{tag}: deterministic shortlist present");
+        }
+    }
+}
