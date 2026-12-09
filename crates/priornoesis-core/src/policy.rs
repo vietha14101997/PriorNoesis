@@ -281,6 +281,19 @@ pub fn evaluate_outbound_policy_with_policy_file(
             "Outbound blocked: --offline flag enforces zero-network mode.".to_string(),
         ));
     }
+    if let Some(dir) = policy_file.parent() {
+        match load_runtime_mode(dir) {
+            RuntimeModeStatus::Offline => {
+                return Err(PolicyError::Blocked(
+                    "Outbound blocked: configured runtime mode is offline (`priornoesis mode online` enables optional online enrichment; policy restrictions still apply).".to_string(),
+                ))
+            }
+            RuntimeModeStatus::Invalid(err) => {
+                return Err(PolicyError::Blocked(format!("Outbound blocked: invalid runtime mode file: {err}")))
+            }
+            RuntimeModeStatus::Unset | RuntimeModeStatus::Online => {}
+        }
+    }
 
     let m_cfg = match load_machine_policy_strict(policy_file) {
         PolicyLoadStatus::Invalid(err) => return Err(PolicyError::Blocked(format!("Outbound blocked: {err}"))),
@@ -457,6 +470,60 @@ pub fn write_machine_policy(
     });
     let bytes = serde_json::to_vec_pretty(&doc).unwrap_or_default();
     let mut out = bytes;
+    out.push(b'\n');
+    write_private_atomic(&target, &out)?;
+    Ok(target)
+}
+
+/// File name of the persistent runtime-mode preference inside the config directory.
+pub const RUNTIME_MODE_FILE: &str = "runtime_mode.json";
+
+/// Configured runtime-mode preference. It can only narrow outbound authorization: `Online`
+/// never overrides machine or repository policy; `Offline` blocks every outbound request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeModeStatus {
+    /// No preference recorded (installations created before 2.0.0-alpha.2): policy alone decides.
+    Unset,
+    Online,
+    Offline,
+    /// Unreadable or malformed preference: treated as offline (fail closed).
+    Invalid(String),
+}
+
+impl RuntimeModeStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unset => "unset",
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Invalid(_) => "invalid",
+        }
+    }
+}
+
+pub fn load_runtime_mode(config_dir: &Path) -> RuntimeModeStatus {
+    let path = config_dir.join(RUNTIME_MODE_FILE);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RuntimeModeStatus::Unset,
+        Err(e) => return RuntimeModeStatus::Invalid(format!("unreadable {}: {e}", path.display())),
+    };
+    let v: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return RuntimeModeStatus::Invalid(format!("malformed {}: {e}", path.display())),
+    };
+    match v.get("mode").and_then(|m| m.as_str()) {
+        Some("online") => RuntimeModeStatus::Online,
+        Some("offline") => RuntimeModeStatus::Offline,
+        other => RuntimeModeStatus::Invalid(format!("unsupported mode {other:?} in {}", path.display())),
+    }
+}
+
+/// Persist the runtime-mode preference (private atomic write). Never touches `policy.json`.
+pub fn write_runtime_mode(config_dir: &Path, online: bool) -> Result<PathBuf, crate::paths::PathError> {
+    let target = config_dir.join(RUNTIME_MODE_FILE);
+    let doc = json!({"version": 1, "mode": if online { "online" } else { "offline" }, "updated_at": now_unix_secs()});
+    let mut out = serde_json::to_vec_pretty(&doc).unwrap_or_default();
     out.push(b'\n');
     write_private_atomic(&target, &out)?;
     Ok(target)
