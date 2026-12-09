@@ -263,7 +263,7 @@ fn run(cli: Cli) -> ExitCode {
         Commands::Uninstall(args) => notice_after(!args.json && !args.dry_run, offline_flag, install::handle_uninstall(args)),
         Commands::Key(args) => key_cmd::handle_key(args, key_file, provider),
         Commands::Update(args) => update_cmd::handle_update(args, offline_flag),
-        Commands::Mode(args) => mode_cmd::handle_mode(args, offline_flag, key_file.as_deref(), provider.as_deref()),
+        Commands::Mode(args) => mode_cmd::handle_mode(args, offline_flag, key_file.as_deref(), provider.as_deref(), base_url.as_deref()),
         Commands::Prepare(args) => prepare_cmd::handle_prepare(args),
         Commands::Verify => dispatch_verify(offline_flag, key_file, provider, base_url, timeout),
         Commands::Decide(args) => dispatch_decide(args, offline_flag, key_file, provider, base_url, timeout),

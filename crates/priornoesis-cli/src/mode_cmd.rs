@@ -37,7 +37,7 @@ pub enum ModeCommands {
     },
 }
 
-pub fn handle_mode(args: ModeArgs, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>) -> ExitCode {
+pub fn handle_mode(args: ModeArgs, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>, base_url: Option<&str>) -> ExitCode {
     let paths = ResolvedPaths::resolve(None);
     match args.cmd {
         ModeCommands::Online { json: as_json } => {
@@ -45,21 +45,21 @@ pub fn handle_mode(args: ModeArgs, offline_flag: bool, key_file: Option<&std::pa
                 emit(as_json, &json!({"ok": false, "error_code": "POLICY_BLOCKED", "message": "This is the zero-network build (priornoesis-offline); online mode is not available. Install the standard `priornoesis` runtime to use online enrichment."}));
                 return ExitCode::PolicyBlocked;
             }
-            set_mode(&paths, true, as_json, offline_flag, key_file, provider)
+            set_mode(&paths, true, as_json, offline_flag, key_file, provider, base_url)
         }
-        ModeCommands::Offline { json: as_json } => set_mode(&paths, false, as_json, offline_flag, key_file, provider),
+        ModeCommands::Offline { json: as_json } => set_mode(&paths, false, as_json, offline_flag, key_file, provider, base_url),
         ModeCommands::Status { json: as_json } => {
-            let st = status(&paths, offline_flag, key_file, provider);
+            let st = status(&paths, offline_flag, key_file, provider, base_url);
             emit(as_json, &st);
             ExitCode::Ok
         }
     }
 }
 
-fn set_mode(paths: &ResolvedPaths, online: bool, as_json: bool, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>) -> ExitCode {
+fn set_mode(paths: &ResolvedPaths, online: bool, as_json: bool, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>, base_url: Option<&str>) -> ExitCode {
     match write_runtime_mode(&paths.config_dir, online) {
         Ok(_) => {
-            let st = status(paths, offline_flag, key_file, provider);
+            let st = status(paths, offline_flag, key_file, provider, base_url);
             emit(as_json, &st);
             ExitCode::Ok
         }
@@ -74,7 +74,7 @@ fn set_mode(paths: &ResolvedPaths, online: bool, as_json: bool, offline_flag: bo
 /// configured mode > machine policy > credential > circuit breaker. Repository policy is
 /// evaluated per operation and is reported as `per_operation`. Provider availability is unknown
 /// locally and is never probed.
-pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>) -> serde_json::Value {
+pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::path::Path>, provider: Option<&str>, base_url: Option<&str>) -> serde_json::Value {
     let compiled = cfg!(feature = "online");
     let configured = load_runtime_mode(&paths.config_dir);
     let policy = match load_machine_policy_strict(&paths.policy_file) {
@@ -83,7 +83,7 @@ pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::
         PolicyLoadStatus::Valid(p) => ("configured", Some(p)),
     };
     let key = inspect_key_status(key_file, provider);
-    let breaker = breaker_state(paths, &key);
+    let breaker = breaker_state(paths, &key, base_url);
     let reason: Option<&str> = if !compiled {
         Some("zero_network_build")
     } else if offline_flag {
@@ -120,15 +120,19 @@ pub fn status(paths: &ResolvedPaths, offline_flag: bool, key_file: Option<&std::
     })
 }
 
+/// Circuit-breaker state for exactly the identity the judgment client uses: the resolved key file,
+/// provider name and the provider *base URL* from `ProviderConfig::for_provider` (CLI `--base-url`
+/// > `PRIORNOESIS_BASE_URL`/`JEV_BASE_URL` > provider default). Read-only; no provider request.
 #[cfg(feature = "online")]
-fn breaker_state(paths: &ResolvedPaths, key: &priornoesis_core::secrets::KeyStatusInfo) -> &'static str {
-    let (Some(prov), Some(ep)) = (key.provider.as_deref(), key.endpoint.as_deref()) else { return "n/a" };
+fn breaker_state(paths: &ResolvedPaths, key: &priornoesis_core::secrets::KeyStatusInfo, base_url: Option<&str>) -> &'static str {
+    let Some(prov) = key.provider.as_deref() else { return "n/a" };
     if !paths.cache_db_file.exists() {
         return "closed";
     }
+    let cfg = priornoesis_client::ProviderConfig::for_provider(prov, base_url);
     let storage = priornoesis_storage::StorageManager::new(None);
     match storage.open_cache_db(priornoesis_storage::LockWaitBudget::DEFAULT_RECALL) {
-        Ok(db) => match priornoesis_client::breaker::check_circuit_breaker(&db, &key.key_file, prov, ep) {
+        Ok(db) => match priornoesis_client::breaker::check_circuit_breaker(&db, &key.key_file, &cfg.name, &cfg.base_url) {
             Ok(()) => "closed",
             Err(_) => "open",
         },
@@ -137,7 +141,7 @@ fn breaker_state(paths: &ResolvedPaths, key: &priornoesis_core::secrets::KeyStat
 }
 
 #[cfg(not(feature = "online"))]
-fn breaker_state(_: &ResolvedPaths, _: &priornoesis_core::secrets::KeyStatusInfo) -> &'static str {
+fn breaker_state(_: &ResolvedPaths, _: &priornoesis_core::secrets::KeyStatusInfo, _: Option<&str>) -> &'static str {
     "n/a"
 }
 
