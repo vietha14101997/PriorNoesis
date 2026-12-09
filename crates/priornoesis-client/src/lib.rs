@@ -201,6 +201,7 @@ pub struct JevClient {
     require_repo_identity: bool,
     strict_locate_budget_db: bool,
     pre_attempt_hook: Option<PreAttemptHook>,
+    require_credential_before_cache: bool,
     last_metrics: Mutex<DecisionExecutionMetrics>,
 }
 
@@ -238,6 +239,7 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
+            require_credential_before_cache: false,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         })
     }
@@ -278,6 +280,7 @@ impl JevClient {
             require_repo_identity: false,
             strict_locate_budget_db: false,
             pre_attempt_hook: None,
+            require_credential_before_cache: false,
             last_metrics: Mutex::new(DecisionExecutionMetrics::default()),
         }
     }
@@ -314,6 +317,15 @@ impl JevClient {
 
     pub fn with_strict_locate_budget_db(mut self, strict: bool) -> Self {
         self.strict_locate_budget_db = strict;
+        self
+    }
+
+    /// Explicit judgment commands (`decide`, `batch`): require the local credential after policy
+    /// authorization and before any response-cache reuse, so an authorized request without its
+    /// credential reports `KEY_MISSING` even when a cached answer exists. Optional judgment
+    /// consumers (Locate, Memory, Anchor) keep the default deferred behavior.
+    pub fn with_required_credential(mut self, require: bool) -> Self {
+        self.require_credential_before_cache = require;
         self
     }
 
@@ -686,6 +698,12 @@ impl JevClient {
             }
             validate_locate_metadata_only_payload(req)?;
             priornoesis_locate::verify_active_sealed_locate_dispatch(&req.repo_paths[0], req)?;
+        }
+
+        // 1b. Explicit judgment: local credential required before cache reuse (P6). Loading the
+        // key also resolves the provider from the credential, exactly as the eager client did.
+        if self.require_credential_before_cache {
+            self.ensure_key_loaded()?;
         }
 
         // 2. Build scrubbed canonical payload (local paths & classes are NEVER serialized!)

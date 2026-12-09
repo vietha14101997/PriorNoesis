@@ -736,7 +736,7 @@ fn cmd_decide_online(
     };
     // P5: deferred key loading so the client's repository-aware policy evaluation (machine +
     // repository + data classes) precedes credential loading (`policy_before_key`).
-    let client = match priornoesis_client::JevClient::new_lazy(cfg, storage) {
+    let client = match priornoesis_client::JevClient::new_lazy(cfg, storage).map(|c| c.with_required_credential(true)) {
         Ok(c) => c,
         Err(e) => return print_judgment_err(&e),
     };
@@ -899,7 +899,7 @@ fn cmd_batch_online(
         Err(e) => return print_judgment_err(&e),
     };
     // P5: deferred key loading; each row's repository-aware policy evaluation precedes credentials.
-    let client = match priornoesis_client::JevClient::new_lazy(cfg, storage) {
+    let client = match priornoesis_client::JevClient::new_lazy(cfg, storage).map(|c| c.with_required_credential(true)) {
         Ok(c) => Arc::new(c),
         Err(e) => return print_judgment_err(&e),
     };
