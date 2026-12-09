@@ -91,6 +91,18 @@ relations (extracted, 1 hop, current index; incomplete by construction):
 
 Knowledge recorded at a file nobody named is activated through a verified relation.
 
+## Package management
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/main/install.sh | bash   # install
+priornoesis update --check                  # installed vs newest eligible release (no changes)
+priornoesis update                          # verify and apply (asks for confirmation; --yes for scripts)
+priornoesis uninstall --global              # remove managed integrations; keep binary and data
+priornoesis uninstall --global --remove-bin # also remove the managed executable when safe
+```
+
+Updates follow the prerelease channel and never downgrade. Every archive and executable is checked against the release's SHA-256 checksums before anything runs; these are checksums, not publisher signatures or notarization. The optional update notice (`priornoesis update --notify on`) checks public release metadata at most once per 24 hours, only on interactive commands, never in offline mode, and never on agent paths such as prepare, hooks, locate, memory or anchor. The bootstrap URLs work once the corresponding release is published and the repository is public. See [docs/install.md](docs/install.md).
+
 ## Upgrade and uninstall
 
 - **Upgrade:** rerun the Quick Start command, or `priornoesis install --global`. Credentials, policy, mode, Memory, Anchor and graph caches are kept; storage locations are unchanged.

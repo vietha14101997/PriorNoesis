@@ -48,7 +48,44 @@ A provider failure never changes the configured mode. The existing bounded retri
 No command converts missing remote evidence into a successful semantic verification.
 
 ## 5. Installer flavor transition
-The default is unchanged: a scope whose manifest records the other flavor (`priornoesis-offline`/`jev-offline` vs `priornoesis`) is refused with `BINARY_IDENTITY_MISMATCH`. `priornoesis install … --adopt-offline-installation` (unified runtime only; exit 12 otherwise) explicitly allows the unified runtime to take over an offline-flavor record in that scope through the normal ownership checks: owned hooks, rules and skills are replaced without duplicates, user-modified assets are preserved, and the old binary file is left in place. If no runtime mode is configured yet, it writes `offline` first, so the adopted installation keeps its offline restriction until the user runs `priornoesis mode online` (and has a permitting policy). Reversal: run `priornoesis mode offline` (and remove `runtime_mode.json`) or reinstall the offline build with `uninstall` first. Project scopes are upgraded separately.
+The default is unchanged: a scope whose manifest records the other flavor (`priornoesis-offline`/`jev-offline` vs `priornoesis`) is refused with `BINARY_IDENTITY_MISMATCH`.
 
-## 6. Credentials and onboarding
-Keys are stored only through `priornoesis key set --stdin` (private `0600` file; never passed as arguments). The bootstrap asks for a key only on a fresh installation (no `policy.json`, `api_key` or `runtime_mode.json`), reads it from the terminal with echo disabled, and enables online only after an explicit second confirmation, which also writes `policy set --default online` because no policy exists yet. Skipping, or running without a terminal, writes `mode offline`. On upgrades and reinstalls, existing credentials, policy and mode are never changed.
+`priornoesis install … --adopt-offline-installation` (unified runtime only; exit 12 otherwise) lets the unified runtime take over an offline-flavor record in that scope through the normal ownership checks:
+- owned hooks, rules and skills are replaced without duplicates;
+- user-modified assets are preserved;
+- the old binary file is left in place.
+
+After a successful apply, and never during `--dry-run` or after a failed preflight, it records the runtime mode `offline`, even if an online preference existed. The JSON field `runtime_mode` reports the previous value. Online then requires an explicit `priornoesis mode online`.
+
+To reverse, uninstall and reinstall the offline build. Project scopes are upgraded separately.
+
+## 6. Credentials, onboarding and the offline default
+The native installer records `offline` after any successful install whose configuration is fresh (no `policy.json`, `api_key` or `runtime_mode.json`). It reports this as `runtime_mode: {action: set_offline, reason: fresh_installation_default}`. In every other case it leaves the configured mode, credentials and policy untouched (`action: preserved`). This holds for every entry point (bootstrap, archive, `update`).
+
+The runtime-mode gate reads the preference from the resolved config directory and from the directory of the effective policy file. A relocated `PRIORNOESIS_POLICY_FILE`/`JEV_POLICY_FILE` therefore cannot bypass it, and conflicting `PRIORNOESIS_*`/`JEV_*` config roots are refused (exit 12).
+
+Keys are stored only through `priornoesis key set --stdin` (private `0600` file; never passed as an argument). The bootstrap asks for a key only on a fresh installation, reads it with echo disabled, and enables online only after a second explicit confirmation, which also writes `policy set --default online`.
+
+## 7. Package lifecycle
+- **`update`:** `priornoesis update [--check | --dry-run] [--yes] [--version V] [--json]`, unified runtime only.
+  - Release metadata comes from the official GitHub releases list, which includes prereleases; the "latest stable" endpoint is not used.
+  - Eligible releases have a non-draft `v<semver>` tag that carries both `priornoesis-<v>-macos-arm64.tar.gz` and `SHA256SUMS.txt`, and are strictly newer by semver precedence. Downgrades and equal versions are refused.
+  - The archive is downloaded into a private (0700) temporary directory and verified before anything runs: checksum, then the exact archive layout (no links or special files), then the executable checksum, then Mach-O arm64, then `--version`.
+  - The new binary's native installer runs a dry-run first and then the real install, and the result is verified. Downloaded scripts are never executed.
+  - Applying needs a terminal confirmation or `--yes`. Without a terminal and without `--yes` it exits 12 (`UPDATE_AUTHORIZATION_REQUIRED`) and changes nothing.
+  - A verification failure before apply changes nothing. A failed apply reports `installation_changed: unknown` and leaves the native installer's backups in place; no extra rollback is claimed.
+  - Only the global scope is updated; project scopes are updated with `install --project`.
+  - Runtime mode, policy and credentials are preserved.
+- **Update networking:** an explicit `update` / `update --check` needs no API key and does not consult or change the outbound data policy. `--offline` and the zero-network build forbid it (exit 14). The zero-network build is updated manually from the release archive.
+- **Update notice:** opt-in with `priornoesis update --notify on|off`, stored in `<config_dir>/update_check.json`.
+  - Release metadata is fetched at most once per 24 hours; otherwise the cached observation is used.
+  - The notice is shown on stderr only, only after successful non-JSON `install`/`uninstall` on a terminal.
+  - It is never shown in configured-offline mode, with `--offline`, in the zero-network build, or with `PRIORNOESIS_NO_UPDATE_NOTICE=1`.
+  - Lookup failures are silent and never fail the command.
+  - No repository, request, session, credential, Memory or Anchor data is sent.
+- **Uninstall:** `uninstall --global|--project DIR` is unchanged. `uninstall --global --remove-bin` also removes the executable only when all of the following hold:
+  - the global manifest records it as installer-copied, of this flavor, with unchanged bytes;
+  - no other install manifest is bound to it;
+  - no preserved (user-modified) managed asset references it.
+
+  Otherwise removal is withheld and the reasons are reported (`binary_removal`). Arbitrary external scripts that call the binary cannot be detected. Memory, Anchor, caches, policy, credentials, backups and legacy binaries are never removed, and there is no purge-all operation.

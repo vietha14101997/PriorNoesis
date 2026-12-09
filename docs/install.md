@@ -42,6 +42,10 @@ shasum -a 256 -c BINARY_SHA256.txt
 - **Offline build to standard runtime:** moving from `priornoesis-offline` or `jev-offline` to the standard runtime requires `priornoesis install --global --adopt-offline-installation`, which keeps the installation offline until `priornoesis mode online`.
 - **Unmanaged assets:** user-modified assets and legacy binaries are left in place; update references before deleting old binaries.
 
+## Updates
+
+`priornoesis update --check` reports the installed and newest eligible version. `priornoesis update --dry-run` downloads and verifies the release and runs the installer dry-run. `priornoesis update` applies after confirmation (`--yes` for scripts). Releases are taken from the prerelease channel by semantic-version precedence, and downgrades are refused. Verification uses the release's SHA-256 checksums, which are not publisher signatures. Enable or disable the optional update notice with `priornoesis update --notify on|off`. The zero-network build is updated manually from the release archive.
+
 ## Uninstall
 
-`priornoesis uninstall --global` (and `--project <DIR>`) removes managed integrations. The binary, Memory, Anchor, caches, policy and credentials are kept.
+`priornoesis uninstall --global` (and `--project <DIR>`) removes managed integrations. The binary, Memory, Anchor, caches, policy and credentials are kept. `priornoesis uninstall --global --remove-bin` also removes the installer-owned executable when its ownership and exact bytes are verified and no other scope or preserved asset needs it; otherwise it reports why removal was withheld. Reinstalling later reuses all kept data.
