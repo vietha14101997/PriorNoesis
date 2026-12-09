@@ -225,7 +225,8 @@ fn sha256_hex(b: &[u8]) -> String {
 
 fn curl(url: &str, out: &Path, max_time: u32) -> Result<(), String> {
     let st = std::process::Command::new("curl")
-        .args(["-fsSL", "--proto", "=https,file", "--max-time", &max_time.to_string(), "-o"])
+        // `-q` first: ignore any curlrc so user configuration cannot weaken transport/integrity settings.
+        .args(["-q", "-fsSL", "--proto", "=https,file", "--proto-redir", "=https", "--max-time", &max_time.to_string(), "-o"])
         .arg(out)
         .arg(url)
         .stdin(std::process::Stdio::null())
@@ -334,8 +335,10 @@ pub fn handle_update(args: UpdateArgs, offline_flag: bool) -> ExitCode {
         Ok(t) => t,
         Err(e) => return fail(as_json, "TRANSIENT_ERROR", e, ExitCode::TransientError, json!({"availability": "unknown"})),
     };
-    record_observation(target.as_deref());
     let Some(target) = target else {
+        if let Some(p) = args.target_version.as_deref() {
+            return fail(as_json, "VERSION_UNAVAILABLE", format!("Requested version {p} is not an eligible published release."), ExitCode::BadRequest, json!({"availability": "unavailable", "requested_version": p}));
+        }
         emit(as_json, &json!({"ok": true, "installed_version": CURRENT_VERSION, "available_version": null, "availability": "up_to_date",
             "message": format!("PriorNoesis {CURRENT_VERSION} is the newest eligible release.")}));
         return ExitCode::Ok;
@@ -371,6 +374,9 @@ fn apply_update(target: &str, tmp: &Path, dry_run: bool, yes: bool, as_json: boo
     let (Ok(lv), Ok(ln)) = (tar(&["-tvzf"]), tar(&["-tzf"])) else {
         return fail(as_json, "INVALID_ARCHIVE", "Cannot list archive.".to_string(), ExitCode::BadRequest, st);
     };
+    if !lv.status.success() || !ln.status.success() {
+        return fail(as_json, "INVALID_ARCHIVE", "Archive listing failed; nothing was changed.".to_string(), ExitCode::BadRequest, st);
+    }
     if let Err(e) = validate_listing(&String::from_utf8_lossy(&lv.stdout), &String::from_utf8_lossy(&ln.stdout), target) {
         return fail(as_json, "INVALID_ARCHIVE", format!("{e}; nothing was changed."), ExitCode::BadRequest, st);
     }
@@ -446,6 +452,8 @@ fn read_notice_state(cfg: &Path) -> Value {
     std::fs::read(cfg.join(NOTICE_FILE)).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or_else(|| json!({}))
 }
 
+/// Persist a notice observation. Called only from the automatic notice path (never from explicit
+/// `update`, `update --check` or `--dry-run`, which leave the notice cache untouched).
 fn record_observation(latest: Option<&str>) {
     let paths = ResolvedPaths::resolve(None);
     let mut st = read_notice_state(&paths.config_dir);
@@ -467,6 +475,11 @@ pub fn maybe_notice(offline_flag: bool) {
     let paths = ResolvedPaths::resolve(None);
     if !matches!(priornoesis_core::policy::load_runtime_mode(&paths.config_dir), priornoesis_core::policy::RuntimeModeStatus::Online | priornoesis_core::policy::RuntimeModeStatus::Unset) {
         return;
+    }
+    if let priornoesis_core::policy::PolicyLoadStatus::Valid(p) = priornoesis_core::policy::load_machine_policy_strict(&paths.policy_file) {
+        if p.network_ceiling == "offline" {
+            return;
+        }
     }
     let st = read_notice_state(&paths.config_dir);
     if st.get("enabled").and_then(Value::as_bool) != Some(true) {
