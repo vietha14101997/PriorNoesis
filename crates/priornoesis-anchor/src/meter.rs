@@ -95,7 +95,7 @@ pub fn evaluate_pre_invocation_nudge(
     now_ts: f64,
 ) -> NudgeDecision {
     let p_usage = meter.provider_usage_tokens;
-    let configured_window = std::env::var("JEV_CONTEXT_WINDOW")
+    let configured_window = priornoesis_core::envcompat::var("JEV_CONTEXT_WINDOW")
         .ok()
         .and_then(|s| s.trim().parse::<i64>().ok())
         .filter(|&w| w > 0);

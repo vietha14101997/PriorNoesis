@@ -380,7 +380,7 @@ impl CacheDb {
         repo: Option<&str>,
         meta: &Value,
     ) -> Result<(), StorageError> {
-        if std::env::var("JEV_DISABLE_TELEMETRY").as_deref() == Ok("1") {
+        if priornoesis_core::envcompat::var("JEV_DISABLE_TELEMETRY").as_deref() == Ok("1") {
             return Ok(());
         }
         let meta_str = serde_json::to_string(meta)?;
@@ -409,7 +409,7 @@ impl CacheDb {
         repo: Option<&str>,
         ts_override: Option<f64>,
     ) -> Result<(), StorageError> {
-        if std::env::var("JEV_DISABLE_TELEMETRY").as_deref() == Ok("1") {
+        if priornoesis_core::envcompat::var("JEV_DISABLE_TELEMETRY").as_deref() == Ok("1") {
             return Ok(());
         }
         let now = ts_override.unwrap_or_else(now_unix_secs);

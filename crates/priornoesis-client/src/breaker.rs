@@ -8,7 +8,7 @@ use std::path::Path;
 pub const DEFAULT_CIRCUIT_BREAKER_TTL_SEC: f64 = 900.0;
 
 pub fn circuit_breaker_ttl() -> f64 {
-    std::env::var("JEV_CIRCUIT_BREAKER_TTL_SEC")
+    priornoesis_core::envcompat::var("JEV_CIRCUIT_BREAKER_TTL_SEC")
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())
         .map(|v| v.max(0.0))

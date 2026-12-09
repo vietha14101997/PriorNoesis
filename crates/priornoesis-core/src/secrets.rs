@@ -66,7 +66,7 @@ pub fn load_key_and_provider(
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty())
         .or_else(|| {
-            std::env::var("JEV_PROVIDER")
+            crate::envcompat::var("JEV_PROVIDER")
                 .ok()
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty())

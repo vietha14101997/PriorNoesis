@@ -83,7 +83,7 @@ pub struct ProviderConfig {
 
 impl ProviderConfig {
     pub fn for_provider(provider: &str, base_url_override: Option<&str>) -> Self {
-        let env_base = std::env::var("JEV_BASE_URL")
+        let env_base = priornoesis_core::envcompat::var("JEV_BASE_URL")
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -763,7 +763,7 @@ impl JevClient {
         let long_ctx = !is_locate_request
             && (req.long_context
                 || matches!(
-                    std::env::var("JEV_LONG_CONTEXT")
+                    priornoesis_core::envcompat::var("JEV_LONG_CONTEXT")
                         .unwrap_or_default()
                         .trim()
                         .to_ascii_lowercase()

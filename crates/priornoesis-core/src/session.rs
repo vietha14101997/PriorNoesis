@@ -55,12 +55,12 @@ enum PayloadSession {
 }
 
 fn env_clean(var: &str) -> Option<String> {
-    let v = std::env::var(var).ok()?;
+    let v = crate::envcompat::var(var).ok()?;
     clean_scope_token(Some(&v))
 }
 
 fn env_nonempty(var: &str) -> bool {
-    std::env::var(var)
+    crate::envcompat::var(var)
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false)
 }
@@ -96,7 +96,7 @@ fn parse_strict_session_str(raw: &str) -> NativeToken {
 }
 
 fn parse_native_session_token(var: &str) -> NativeToken {
-    let Ok(raw) = std::env::var(var) else {
+    let Ok(raw) = crate::envcompat::var(var) else {
         return NativeToken::Absent;
     };
     parse_strict_session_str(&raw)
@@ -169,7 +169,7 @@ pub fn detect_active_platform(explicit_host: Option<&str>) -> Platform {
             return Platform::parse_lossy(&low);
         }
     }
-    if let Ok(env_p) = std::env::var("JEV_PLATFORM") {
+    if let Ok(env_p) = crate::envcompat::var("JEV_PLATFORM") {
         let t = env_p.trim();
         if !t.is_empty() {
             return Platform::parse_lossy(t);
@@ -294,7 +294,7 @@ pub fn resolve_session_identity_with_mode(
     let mut platform_from_env = false;
 
     let explicit_platform_raw = explicit_platform.map(str::trim).filter(|s| !s.is_empty());
-    let env_platform_raw = std::env::var("JEV_PLATFORM")
+    let env_platform_raw = crate::envcompat::var("JEV_PLATFORM")
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());

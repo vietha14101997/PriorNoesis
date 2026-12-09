@@ -115,7 +115,7 @@ fn emit_line(text: &str) -> ExitCode {
 }
 
 pub fn handle_prepare(args: PrepareArgs) -> ExitCode {
-    if std::env::var("JEV_DISABLE_PREPARE").map(|v| v.trim() == "1").unwrap_or(false) {
+    if priornoesis_core::envcompat::var("JEV_DISABLE_PREPARE").map(|v| v.trim() == "1").unwrap_or(false) {
         return emit_line("JEV PREPARE - no frame. routes: prepare=disabled(JEV_DISABLE_PREPARE). Not a finding.");
     }
     let mut buf = Vec::with_capacity(4096);
@@ -871,7 +871,7 @@ impl<'a> Prepare<'a> {
         // Debug-build-only deterministic test seam: mutate a contained file immediately before
         // final revalidation (absent from release builds).
         #[cfg(debug_assertions)]
-        if let Ok(rel) = std::env::var("JEV_PREPARE_TEST_TOUCH_BEFORE_REVALIDATE") {
+        if let Ok(rel) = priornoesis_core::envcompat::var("JEV_PREPARE_TEST_TOUCH_BEFORE_REVALIDATE") {
             if let Some(rel) = resolve_contained_file(self.root, &rel) {
                 if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(self.root.join(rel)) {
                     let _ = f.write_all(b"\n# changed before revalidation\n");

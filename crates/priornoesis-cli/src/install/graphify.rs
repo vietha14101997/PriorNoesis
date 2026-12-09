@@ -1575,7 +1575,7 @@ fn resolve_fresh_backup_dir(
     paths: &ResolvedPaths,
     run_stamp: &str,
 ) -> Result<(PathBuf, bool), InstallError> {
-    let (cand, is_override) = match std::env::var("JEV_GRAPHIFY_BACKUP_DIR") {
+    let (cand, is_override) = match priornoesis_core::envcompat::var("JEV_GRAPHIFY_BACKUP_DIR") {
         Ok(raw) if !raw.trim().is_empty() => {
             let trimmed = raw.trim();
             if trimmed.contains('\0') {

@@ -101,7 +101,7 @@ impl BudgetLimits {
             }
         }
 
-        if let Ok(raw) = std::env::var("JEV_MAX_REQUESTS") {
+        if let Ok(raw) = priornoesis_core::envcompat::var("JEV_MAX_REQUESTS") {
             let val = raw.trim();
             if !val.is_empty() {
                 let parsed = val.parse::<i64>().map_err(|_| {
@@ -115,7 +115,7 @@ impl BudgetLimits {
                 limits.max_requests = Some(parsed);
             }
         }
-        if let Ok(raw) = std::env::var("JEV_MAX_INPUT_TOKENS") {
+        if let Ok(raw) = priornoesis_core::envcompat::var("JEV_MAX_INPUT_TOKENS") {
             let val = raw.trim();
             if !val.is_empty() {
                 let parsed = val.parse::<i64>().map_err(|_| {
@@ -129,7 +129,7 @@ impl BudgetLimits {
                 limits.max_input_tokens = Some(parsed);
             }
         }
-        if let Ok(raw) = std::env::var("JEV_MAX_COST_USD") {
+        if let Ok(raw) = priornoesis_core::envcompat::var("JEV_MAX_COST_USD") {
             let val = raw.trim();
             if !val.is_empty() {
                 let parsed = val.parse::<f64>().map_err(|_| {

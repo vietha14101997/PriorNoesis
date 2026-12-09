@@ -851,7 +851,7 @@ pub(super) fn validate_manifest_for_scope(
             ),
         ));
     }
-    if manifest.binary.identity != identity.as_str() {
+    if !identity.matches_recorded(&manifest.binary.identity) {
         return Err(InstallError::new(
             "BINARY_IDENTITY_MISMATCH",
             format!(
@@ -998,7 +998,7 @@ fn manifest_establishes_binary_ownership(
 ) -> bool {
     manifest_matches_scope(manifest, scope)
         && manifest.binary.copied_by_installer
-        && manifest.binary.identity == identity.as_str()
+        && identity.matches_recorded(&manifest.binary.identity)
         && same_exact_destination_path(Path::new(&manifest.binary.path), dst)
         && manifest.binary.sha256 == dst_sha
 }
@@ -1025,7 +1025,7 @@ fn find_cross_flavor_manifest_binding(
         let Ok(Some(m)) = load_manifest(&manifest_file) else {
             continue;
         };
-        if m.binary.identity == expected_identity.as_str() {
+        if expected_identity.matches_recorded(&m.binary.identity) {
             continue;
         }
         let recorded_path = Path::new(&m.binary.path);
@@ -1067,7 +1067,7 @@ fn plan_binary(
 ) -> Result<BinaryPlan, InstallError> {
     let exe_name = identity.exe_filename();
     let explicit_bin_override =
-        args.bin_dir.is_some() || std::env::var_os("JEV_BIN_DIR").is_some_and(|v| !v.is_empty());
+        args.bin_dir.is_some() || priornoesis_core::envcompat::var_os("JEV_BIN_DIR").is_some_and(|v| !v.is_empty());
     let bin_dir = resolve_bin_dir(args.bin_dir.as_deref());
 
     if let Some(proj_root) = scope.project_root() {
@@ -1854,7 +1854,7 @@ fn apply_install_plan(plan: &InstallPlan) -> Result<Vec<BackupRecord>, InstallEr
                 let fname = dst
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("jev")
+                    .unwrap_or("priornoesis")
                     .to_string();
                 pending_backups.push(PendingBackup {
                     kind: PendingBackupKind::PrivateSubdir {
@@ -3086,10 +3086,10 @@ mod tests {
         fs::create_dir_all(&proj_b).unwrap();
 
         let id = BinaryIdentity::current();
-        let other = if id == BinaryIdentity::Jev {
-            "jev-offline"
+        let other = if id == BinaryIdentity::PriorNoesis {
+            "priornoesis-offline"
         } else {
-            "jev"
+            "priornoesis"
         };
         let dst = bin_dir.join(id.exe_filename());
         fs::write(&dst, b"old-binary-bytes").unwrap();

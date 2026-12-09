@@ -2361,20 +2361,20 @@ mod go_hydrated_observation_tests {
     #[test]
     #[ignore]
     fn ckpt2b1a_hydrated_go_observation_cli() {
-        let ws_dir = std::env::var_os("JEV_HYDRATED_OBS_WORKSPACE_DIR")
+        let ws_dir = priornoesis_core::envcompat::var_os("JEV_HYDRATED_OBS_WORKSPACE_DIR")
             .map(PathBuf::from)
             .expect("JEV_HYDRATED_OBS_WORKSPACE_DIR must be set");
-        let graphs_dir = std::env::var_os("JEV_HYDRATED_OBS_GRAPHS_DIR")
+        let graphs_dir = priornoesis_core::envcompat::var_os("JEV_HYDRATED_OBS_GRAPHS_DIR")
             .map(PathBuf::from)
             .expect("JEV_HYDRATED_OBS_GRAPHS_DIR must be set");
-        let out_dir = std::env::var_os("JEV_HYDRATED_OBS_OUT_DIR")
+        let out_dir = priornoesis_core::envcompat::var_os("JEV_HYDRATED_OBS_OUT_DIR")
             .map(PathBuf::from)
             .expect("JEV_HYDRATED_OBS_OUT_DIR must be set");
         fs::create_dir_all(&out_dir).expect("create out_dir");
 
-        let action = std::env::var("JEV_HYDRATED_OBS_ACTION")
+        let action = priornoesis_core::envcompat::var("JEV_HYDRATED_OBS_ACTION")
             .unwrap_or_else(|_| "hydrate_and_update".to_string());
-        let lang_mask: u32 = match std::env::var("JEV_HYDRATED_OBS_LANG_MASK")
+        let lang_mask: u32 = match priornoesis_core::envcompat::var("JEV_HYDRATED_OBS_LANG_MASK")
             .unwrap_or_else(|_| "go".to_string())
             .as_str()
         {
@@ -2382,7 +2382,7 @@ mod go_hydrated_observation_tests {
             "tier1a+go" => enabled_tier1a_langs_mask() | LANG_MASK_GO,
             other => other.parse().expect("valid u32 lang mask"),
         };
-        let comm_policy = match std::env::var("JEV_HYDRATED_OBS_COMMUNITY_POLICY")
+        let comm_policy = match priornoesis_core::envcompat::var("JEV_HYDRATED_OBS_COMMUNITY_POLICY")
             .unwrap_or_else(|_| "incremental_hysteresis".to_string())
             .as_str()
         {
@@ -2390,7 +2390,7 @@ mod go_hydrated_observation_tests {
             "force_recompute" => CommunityPolicy::ForceRecompute,
             other => panic!("unsupported JEV_HYDRATED_OBS_COMMUNITY_POLICY: {other}"),
         };
-        let persist = std::env::var("JEV_HYDRATED_OBS_PERSIST").unwrap_or_else(|_| "0".to_string()) == "1";
+        let persist = priornoesis_core::envcompat::var("JEV_HYDRATED_OBS_PERSIST").unwrap_or_else(|_| "0".to_string()) == "1";
 
         let scan_opts = ScanOptions {
             enabled_langs_mask: lang_mask,
@@ -2398,7 +2398,7 @@ mod go_hydrated_observation_tests {
         };
 
         if action == "seed_persist" {
-            let seed_via = std::env::var("JEV_HYDRATED_OBS_SEED_VIA")
+            let seed_via = priornoesis_core::envcompat::var("JEV_HYDRATED_OBS_SEED_VIA")
                 .unwrap_or_else(|_| "direct_ir_cache_persist".to_string());
             if seed_via == "graph_publisher" {
                 let pub_res = GraphPublisher::publish_worktree_with_full_options(
@@ -2594,7 +2594,7 @@ mod go_hydrated_observation_tests {
         let deps_before = extract_builder_file_deps(&hydrated);
 
         let (upd_src, rem_src, upd_man, rem_man, hits, misses, mut_seq) =
-            if let Some(mut_path) = std::env::var_os("JEV_HYDRATED_OBS_MUTATION_JSON") {
+            if let Some(mut_path) = priornoesis_core::envcompat::var_os("JEV_HYDRATED_OBS_MUTATION_JSON") {
                 let raw = fs::read_to_string(mut_path).expect("read JEV_HYDRATED_OBS_MUTATION_JSON");
                 let spec: HydratedObsMutationSpec = serde_json::from_str(&raw).expect("parse mutation json");
                 let mut us = BTreeMap::new();

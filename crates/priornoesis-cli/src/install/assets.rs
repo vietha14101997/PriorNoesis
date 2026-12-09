@@ -2,32 +2,46 @@ use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BinaryIdentity {
-    Jev,
-    JevOffline,
+    PriorNoesis,
+    PriorNoesisOffline,
 }
 
 impl BinaryIdentity {
     pub fn current() -> Self {
         if cfg!(feature = "online") {
-            Self::Jev
+            Self::PriorNoesis
         } else {
-            Self::JevOffline
+            Self::PriorNoesisOffline
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Jev => "jev",
-            Self::JevOffline => "jev-offline",
+            Self::PriorNoesis => "priornoesis",
+            Self::PriorNoesisOffline => "priornoesis-offline",
         }
+    }
+
+    /// Identity recorded by JEV Suite (<= 2.0.0-alpha.0) installers for the same build flavor.
+    pub fn legacy_str(self) -> &'static str {
+        match self {
+            Self::PriorNoesis => "jev",
+            Self::PriorNoesisOffline => "jev-offline",
+        }
+    }
+
+    /// Whether a recorded manifest identity denotes this same build flavor (current or its JEV
+    /// Suite predecessor). The other flavor, current or legacy, never matches.
+    pub fn matches_recorded(self, recorded: &str) -> bool {
+        recorded == self.as_str() || recorded == self.legacy_str()
     }
 
     pub fn exe_filename(self) -> &'static str {
         #[cfg(windows)]
         {
             match self {
-                Self::Jev => "jev.exe",
-                Self::JevOffline => "jev-offline.exe",
+                Self::PriorNoesis => "priornoesis.exe",
+                Self::PriorNoesisOffline => "priornoesis-offline.exe",
             }
         }
         #[cfg(not(windows))]

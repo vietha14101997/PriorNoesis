@@ -1,3 +1,4 @@
+pub mod envcompat;
 pub mod git;
 pub mod paths;
 pub mod policy;

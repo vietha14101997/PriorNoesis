@@ -6648,10 +6648,10 @@ pub(crate) mod go_native_config_observation_tests {
     #[test]
     #[ignore]
     fn ckpt2b1a_go_native_config_observation_cli() {
-        let ws_dir = std::env::var_os("JEV_GO_CONFIG_OBS_WORKSPACE_DIR")
+        let ws_dir = priornoesis_core::envcompat::var_os("JEV_GO_CONFIG_OBS_WORKSPACE_DIR")
             .map(PathBuf::from)
             .expect("JEV_GO_CONFIG_OBS_WORKSPACE_DIR must be set");
-        let out_dir = std::env::var_os("JEV_GO_CONFIG_OBS_OUT_DIR")
+        let out_dir = priornoesis_core::envcompat::var_os("JEV_GO_CONFIG_OBS_OUT_DIR")
             .map(PathBuf::from)
             .expect("JEV_GO_CONFIG_OBS_OUT_DIR must be set");
         fs::create_dir_all(&out_dir).expect("create out_dir");

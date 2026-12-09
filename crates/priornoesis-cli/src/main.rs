@@ -166,6 +166,25 @@ impl PolicyNetArg {
 
 fn main() {
     let cli = Cli::parse();
+    // Fail closed before any storage/identity resolution when PRIORNOESIS_* and legacy JEV_*
+    // name different storage roots, credentials, binaries or session identities.
+    let conflicts = priornoesis_core::envcompat::identity_conflicts();
+    if !conflicts.is_empty() {
+        if matches!(cli.command, Commands::Hook(_)) {
+            println!("{{}}");
+            process::exit(ExitCode::Ok.as_i32());
+        }
+        let names: Vec<String> = conflicts.iter().map(|(m, l)| format!("{m} != {l}")).collect();
+        eprintln!(
+            "{}",
+            json!({
+                "ok": false,
+                "error_code": "ENV_NAMESPACE_CONFLICT",
+                "message": format!("Conflicting environment values: {}. Set only PRIORNOESIS_* (preferred) or make both equal.", names.join(", ")),
+            })
+        );
+        process::exit(ExitCode::BadRequest.as_i32());
+    }
     let code = run(cli);
     process::exit(code.as_i32());
 }

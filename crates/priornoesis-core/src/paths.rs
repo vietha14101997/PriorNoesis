@@ -116,7 +116,7 @@ impl ResolvedPaths {
 }
 
 fn env_path(var: &str) -> Option<PathBuf> {
-    let raw = std::env::var(var).ok()?;
+    let raw = crate::envcompat::var(var).ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -741,7 +741,7 @@ mod tests {
         if let Some(bd) = BaseDirs::new() {
             let home = bd.home_dir().to_path_buf();
             // Only assert when JEV_CACHE_DIR isn't externally set
-            if std::env::var_os("JEV_CACHE_DIR").is_none() {
+            if crate::envcompat::var_os("JEV_CACHE_DIR").is_none() {
                 let p = ResolvedPaths::resolve(Some(&home));
                 assert!(!p.cache_dir.starts_with(&home));
             }
