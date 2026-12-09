@@ -380,3 +380,86 @@ fn ur_c5_requested_unpublished_version_is_unavailable() {
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!((o.status.code(), v["error_code"].as_str(), v["availability"].as_str()), (Some(12), Some("VERSION_UNAVAILABLE"), Some("unavailable")));
 }
+
+fn breaker_rows(e: &Env) -> rusqlite::Connection {
+    rusqlite::Connection::open(e.cache.join("cache.sqlite")).unwrap()
+}
+
+fn trip(e: &Env, provider: &str, base: &str, tripped_at: f64) {
+    let sig = format!("{}|{provider}|{base}", priornoesis_core::secrets::key_stat_signature(&e.cfg.join("api_key")));
+    breaker_rows(e)
+        .execute("INSERT OR REPLACE INTO jev_circuit_breaker (breaker_key, tripped_at, http_status, message) VALUES (?1, ?2, 401, 'synthetic')", rusqlite::params![sig, tripped_at])
+        .unwrap();
+}
+
+fn clear_all(e: &Env) {
+    breaker_rows(e).execute("DELETE FROM jev_circuit_breaker", []).unwrap();
+}
+
+fn status_with(e: &Env, pre: &[&str], envs: &[(&str, &str)]) -> Value {
+    let mut a = pre.to_vec();
+    a.extend(["mode", "status", "--json"]);
+    let mut c = e.cmd(&a);
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    serde_json::from_slice(&c.output().unwrap().stdout).unwrap()
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()
+}
+
+/// P1: `mode status` reports the circuit breaker for exactly the identity the judgment client uses
+/// (resolved key file, provider, provider base URL incl. CLI and env overrides), locally.
+#[test]
+fn ur_p1_mode_status_breaker_identity_matches_client() {
+    for (provider, default_base) in [("typesafe", "https://api.typesafe.ai"), ("openrouter", "https://openrouter.ai")] {
+        let e = Env::new();
+        e.online_ready();
+        let mut c = e.cmd(&["key", "set", "--stdin", "--provider", provider]).stdin(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"synthetic-rotation-test-key-0001\n").unwrap();
+        assert!(c.wait().unwrap().success());
+        assert!(e.run(&["mode", "online"]).status.success());
+        // End-to-end: a real (mock) 401 trips the client breaker; status agrees and sends nothing.
+        let (mock_base, n) = mock(401);
+        assert_eq!(e.decide(&mock_base, &[]).status.code(), Some(10));
+        let sent = n.load(Ordering::SeqCst);
+        let v = status_with(&e, &["--base-url", &mock_base], &[]);
+        assert_eq!((v["circuit_breaker"].as_str(), v["effective_mode"].as_str(), v["fallback_reason"].as_str(), v["configured_mode"].as_str()),
+            (Some("open"), Some("offline"), Some("circuit_breaker_open"), Some("online")), "{provider} cli override: {v}");
+        assert_eq!(n.load(Ordering::SeqCst), sent, "mode status sends no provider request");
+        for (k, label) in [("PRIORNOESIS_BASE_URL", "modern env"), ("JEV_BASE_URL", "legacy env")] {
+            assert_eq!(status_with(&e, &[], &[(k, &mock_base)])["circuit_breaker"], "open", "{provider} {label}");
+        }
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "closed", "{provider}: default endpoint isolated from the mock endpoint");
+        // Default provider base URL (not the full decision endpoint).
+        clear_all(&e);
+        trip(&e, provider, &format!("{default_base}/v1/systemone"), now());
+        trip(&e, provider, &format!("{default_base}/api/alpha/decisions"), now());
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "closed", "{provider}: a full endpoint is not the breaker identity");
+        trip(&e, provider, default_base, now());
+        let v = status_with(&e, &[], &[]);
+        assert_eq!((v["circuit_breaker"].as_str(), v["fallback_reason"].as_str()), (Some("open"), Some("circuit_breaker_open")), "{provider} default: {v}");
+        // Provider isolation.
+        clear_all(&e);
+        let other = if provider == "typesafe" { ("openrouter", "https://openrouter.ai") } else { ("typesafe", "https://api.typesafe.ai") };
+        trip(&e, other.0, other.1, now());
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "closed", "{provider}: other provider's breaker does not apply");
+        // Expired and cleared.
+        trip(&e, provider, default_base, now() - 10_000.0);
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "closed", "{provider}: expired");
+        trip(&e, provider, default_base, now());
+        clear_all(&e);
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "closed", "{provider}: cleared");
+        // Key rotation changes the key signature and therefore the breaker identity.
+        trip(&e, provider, default_base, now());
+        assert_eq!(status_with(&e, &[], &[])["circuit_breaker"], "open");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut c = e.cmd(&["key", "set", "--stdin", "--provider", provider]).stdin(Stdio::piped()).spawn().unwrap();
+        c.stdin.take().unwrap().write_all(b"synthetic-rotation-test-key-0002-longer\n").unwrap();
+        assert!(c.wait().unwrap().success());
+        let v = status_with(&e, &[], &[]);
+        assert_eq!((v["circuit_breaker"].as_str(), v["configured_mode"].as_str()), (Some("closed"), Some("online")), "{provider}: rotated key");
+    }
+}
