@@ -141,7 +141,6 @@ Existing JEV Suite installations can upgrade in place using the same installer. 
 - [Runtime mode, provider authority and offline fallback](docs/contracts/runtime-mode.md)
 - [Identity migration from JEV Suite](docs/contracts/identity-migration.md)
 - [Architecture decisions and contracts](docs/)
-- [Historical development records](docs/history.md)
 - [Report an issue](https://github.com/vietha14101997/PriorNoesis/issues)
 
 ## License
