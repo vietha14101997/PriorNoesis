@@ -2898,7 +2898,6 @@ fn print_install_report(
                 })).collect::<Vec<_>>(),
             });
         }
-        let mut out = out;
         if let Some(n) = RUNTIME_MODE_NOTE.lock().ok().and_then(|g| g.clone()) {
             out["runtime_mode"] = n;
         }
