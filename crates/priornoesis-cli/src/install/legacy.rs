@@ -272,7 +272,7 @@ pub fn detect_legacy_conflicts(home: &Path, scope: &InstallScope) -> LegacyDetec
     let v1_anc = home.join(".cache").join("jev-anchor");
     if v1_mem.is_dir() || v1_anc.is_dir() {
         v1_data_advisories.push(
-            "Legacy v1 Anchor/Memory data detected under ~/.cache/jev-{memory,anchor}; existing data is preserved untouched. Run `jev migrate --from-v1` separately if you want to import it into durable state.sqlite."
+            "Legacy v1 Anchor/Memory data detected under ~/.cache/jev-{memory,anchor}; existing data is preserved untouched. Run `priornoesis migrate --from-v1` separately if you want to import it into durable state.sqlite."
                 .to_string(),
         );
     }

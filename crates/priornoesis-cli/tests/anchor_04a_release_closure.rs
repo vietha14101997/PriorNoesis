@@ -143,9 +143,9 @@ fn r1_shipped_anchor_skill_and_installed_instructions_match_native_binding_and_s
     let iso = setup_iso(&tmp);
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_priornoesis"));
     let staged_name = if cfg!(feature = "online") {
-        "jev"
+        "priornoesis"
     } else {
-        "jev-offline"
+        "priornoesis-offline"
     };
     let staged_bin = iso.bin_dir.join(staged_name);
     fs::copy(&bin, &staged_bin).unwrap();

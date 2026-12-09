@@ -308,10 +308,10 @@ fn n1r_generated_installer_codex_hook_closes_provenance_without_env_and_upgrades
             .ends_with(" hook --platform devin")
     );
 
-    let installed_bin = if iso.bin.join("jev-offline").is_file() {
-        iso.bin.join("jev-offline")
+    let installed_bin = if iso.bin.join("priornoesis-offline").is_file() {
+        iso.bin.join("priornoesis-offline")
     } else {
-        iso.bin.join("jev")
+        iso.bin.join("priornoesis")
     };
 
     // Ordinary automatic CLI quick-save in simulated Codex tool shell (CODEX_THREAD_ID present, NO --platform / --session)

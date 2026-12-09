@@ -1469,7 +1469,7 @@ fn d2_r01_cross_file_rust_trait_impl_public_hydration_and_parity() {
 #[test]
 fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     // Part 1: Proof clauses A-E on exact crates/priornoesis-core/src files.
-    let jev_core_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("jev-core");
+    let jev_core_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("priornoesis-core");
     let mut srcs = BTreeMap::new();
     for fname in ["git.rs", "lib.rs", "paths.rs", "policy.rs", "secrets.rs", "session.rs"] {
         srcs.insert(

@@ -170,10 +170,10 @@ fn install_project_and_get_claude_cmds(iso: &IsoEnv, repo: &Path) -> (PathBuf, V
     let claude_cfg: Value =
         serde_json::from_str(&fs::read_to_string(repo.join(".claude/settings.local.json")).unwrap())
             .unwrap();
-    let installed_bin = if iso.bin.join("jev-offline").is_file() {
-        iso.bin.join("jev-offline")
+    let installed_bin = if iso.bin.join("priornoesis-offline").is_file() {
+        iso.bin.join("priornoesis-offline")
     } else {
-        iso.bin.join("jev")
+        iso.bin.join("priornoesis")
     };
     (installed_bin, claude_cfg)
 }

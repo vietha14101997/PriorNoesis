@@ -11,9 +11,9 @@ fn jev_bin() -> &'static str {
 
 fn expected_identity() -> &'static str {
     if cfg!(feature = "online") {
-        "jev"
+        "priornoesis"
     } else {
-        "jev-offline"
+        "priornoesis-offline"
     }
 }
 
@@ -21,9 +21,9 @@ fn expected_exe_name() -> &'static str {
     #[cfg(windows)]
     {
         if cfg!(feature = "online") {
-            "jev.exe"
+            "priornoesis.exe"
         } else {
-            "jev-offline.exe"
+            "priornoesis-offline.exe"
         }
     }
     #[cfg(not(windows))]
@@ -801,9 +801,9 @@ fn p4_offline_identity_distinct_and_non_clobbering() {
     let env = TestEnv::new();
     // Pre-place an empty/foreign file under the OTHER binary name to verify jev and jev-offline never collide
     let other_name = if cfg!(feature = "online") {
-        "jev-offline"
+        "priornoesis-offline"
     } else {
-        "jev"
+        "priornoesis"
     };
     let other_path = env.bin.join(other_name);
     fs::write(&other_path, b"other-identity-binary-sentinel").unwrap();
@@ -1113,9 +1113,9 @@ fn p4_binary_identity_hash_and_manifest_trust_controls() {
     let m3_path = env3.data.join("install_manifests/global.json");
     let mut m3_val: Value = serde_json::from_slice(&fs::read(&m3_path).unwrap()).unwrap();
     let other_flavor = if cfg!(feature = "online") {
-        "jev-offline"
+        "priornoesis-offline"
     } else {
-        "jev"
+        "priornoesis"
     };
     let bin3 = env3.bin.join(expected_exe_name());
     let cross_bytes = b"#!/bin/sh\necho cross-flavor\n".to_vec();

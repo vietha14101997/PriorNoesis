@@ -238,7 +238,7 @@ fn g9_hyphenated_package_and_explicit_lib_path_identity_preserved() {
 #[test]
 fn g2_live_jev_core_corpus_same_input_order_equivalence() {
     // Same-input equivalence on the evolving production corpus (no corpus-dependent counts asserted).
-    let core = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("jev-core");
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("priornoesis-core");
     let mut srcs = Files::new();
     let mut mans = Files::new();
     fn walk(root: &Path, dir: &Path, s: &mut Files, m: &mut Files) {

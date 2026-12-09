@@ -10,9 +10,9 @@ fn jev_bin() -> &'static str {
 
 fn expected_identity() -> &'static str {
     if cfg!(feature = "online") {
-        "jev"
+        "priornoesis"
     } else {
-        "jev-offline"
+        "priornoesis-offline"
     }
 }
 
