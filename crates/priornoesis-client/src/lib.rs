@@ -525,12 +525,22 @@ impl JevClient {
         }
     }
 
+    /// Explicit credential/provider verification. It sends no repository data, so it is governed by
+    /// the machine-level outbound authority (`--offline`, runtime-mode restriction, machine policy),
+    /// evaluated before any credential is loaded or transport is touched. Breaker recovery (clear on
+    /// success) therefore only happens when that authority permits the request.
     pub fn verify(&self) -> Result<Value, JudgmentError> {
         if self.config.offline {
             return Err(JudgmentError::PolicyBlocked(
                 "Verify blocked: --offline mode is active.".to_string(),
             ));
         }
+        let policy_file = self
+            .policy_file_override
+            .clone()
+            .unwrap_or_else(|| priornoesis_core::paths::ResolvedPaths::resolve(None).policy_file);
+        priornoesis_core::policy::evaluate_machine_outbound_policy(&policy_file, self.config.offline)
+            .map_err(|e| JudgmentError::PolicyBlocked(e.to_string()))?;
         let (_, key_file, provider) = self.ensure_key_loaded()?;
         let verify_url = provider.verify_url();
 

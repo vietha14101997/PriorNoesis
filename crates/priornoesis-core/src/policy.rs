@@ -268,14 +268,12 @@ pub fn evaluate_outbound_policy(
     )
 }
 
-/// Enforce Round-2 outbound policy matrix against an explicit machine policy file path.
-pub fn evaluate_outbound_policy_with_policy_file(
-    policy_file: &Path,
-    repo_paths: Option<&[PathBuf]>,
-    data_classes: Option<&[String]>,
-    require_repo_identity: bool,
-    offline_flag: bool,
-) -> Result<PolicyEvaluation, PolicyError> {
+/// Machine-level outbound authority shared by every provider request, evaluated before any
+/// credential is loaded: `--offline`, the shared runtime-mode restriction, and the machine policy
+/// (missing, invalid or `network_ceiling=offline` all block). Repository policy and data classes are
+/// evaluated on top of this by `evaluate_outbound_policy_with_policy_file` for operations that send
+/// repository-derived data.
+pub fn evaluate_machine_outbound_policy(policy_file: &Path, offline_flag: bool) -> Result<MachinePolicy, PolicyError> {
     if offline_flag {
         return Err(PolicyError::Blocked(
             "Outbound blocked: --offline flag enforces zero-network mode.".to_string(),
@@ -309,6 +307,18 @@ pub fn evaluate_outbound_policy_with_policy_file(
             "Outbound blocked: machine policy enforces `network_ceiling=offline`.".to_string(),
         ));
     }
+    Ok(m_cfg)
+}
+
+/// Enforce Round-2 outbound policy matrix against an explicit machine policy file path.
+pub fn evaluate_outbound_policy_with_policy_file(
+    policy_file: &Path,
+    repo_paths: Option<&[PathBuf]>,
+    data_classes: Option<&[String]>,
+    require_repo_identity: bool,
+    offline_flag: bool,
+) -> Result<PolicyEvaluation, PolicyError> {
+    let m_cfg = evaluate_machine_outbound_policy(policy_file, offline_flag)?;
 
     let mut targets = Vec::new();
     match repo_paths {

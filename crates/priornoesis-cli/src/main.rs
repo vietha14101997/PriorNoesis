@@ -645,6 +645,9 @@ fn cmd_verify_online(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
+    if let Some(code) = machine_outbound_precheck(offline) {
+        return code;
+    }
     let storage = priornoesis_storage::StorageManager::new(None);
     let cfg = match make_client_cfg(offline, key_file, provider, base_url, timeout, "cli", None) {
         Ok(c) => c,
@@ -663,6 +666,16 @@ fn cmd_verify_online(
     }
 }
 
+/// Machine-level outbound refusal before the eagerly-keyed client is constructed, so a policy
+/// refusal is reported as POLICY_BLOCKED (exit 14) rather than masked by a missing-key error.
+#[cfg(feature = "online")]
+fn machine_outbound_precheck(offline: bool) -> Option<ExitCode> {
+    let pf = ResolvedPaths::resolve(None).policy_file;
+    priornoesis_core::policy::evaluate_machine_outbound_policy(&pf, offline)
+        .err()
+        .map(|e| print_judgment_err(&priornoesis_judgment::JudgmentError::PolicyBlocked(e.to_string())))
+}
+
 #[cfg(feature = "online")]
 fn cmd_decide_online(
     args: DecideArgs,
@@ -672,6 +685,9 @@ fn cmd_decide_online(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
+    if let Some(code) = machine_outbound_precheck(offline) {
+        return code;
+    }
     use priornoesis_judgment::{find_refusals, format_decide_compact, DecisionBackend, DecisionRequest};
     let payload = match read_json_input(args.input.as_ref()) {
         Ok(v) => v,
@@ -762,6 +778,9 @@ fn cmd_batch_online(
     base_url: Option<String>,
     timeout: f64,
 ) -> ExitCode {
+    if let Some(code) = machine_outbound_precheck(offline) {
+        return code;
+    }
     use priornoesis_client::batch::{run_batch, BatchRow};
     use priornoesis_judgment::{extract_questions_map, DecisionRequest};
     use std::sync::Arc;
