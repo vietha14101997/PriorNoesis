@@ -800,3 +800,106 @@ fn ur_p5_batch_multi_row_preserves_per_row_execution() {
     assert!(all.contains("KEY_MISSING"));
     assert_eq!(n2.load(Ordering::SeqCst), 0);
 }
+
+fn cache_rows(e: &Env) -> i64 {
+    rusqlite::Connection::open(e.cache.join("cache.sqlite"))
+        .ok()
+        .and_then(|c| c.query_row("SELECT COUNT(*) FROM jev_response_cache", [], |r| r.get(0)).ok())
+        .unwrap_or(-1)
+}
+
+/// P6: explicit `decide`/`batch` require the local credential after policy authorization and
+/// before response-cache reuse; policy refusal precedes both; cache reuse resumes when the
+/// credential is restored. Same request, provider, endpoint, scope and policy throughout.
+#[test]
+fn ur_p6_credential_precedes_cache_for_explicit_judgment() {
+    let answer = json!({"answers": {"q": {"type": "noul", "noul": 0.9}}});
+    for provider_sel in ["explicit", "resolved"] {
+        for cmd in ["decide", "batch"] {
+            let e = Env::new();
+            e.online_ready();
+            assert!(e.run(&["mode", "online"]).status.success());
+            let key_bytes = fs::read(e.cfg.join("api_key")).unwrap();
+            let (base, n) = mock_json(200, answer.clone());
+            let input = e.cfg.join("decide.json");
+            let rows = e.root.join("rows.jsonl");
+            fs::write(&rows, format!("{}\n", json!({"id": "r1", "state": {"x": 1}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}))).unwrap();
+            let run = |inp: &Path| -> Output {
+                let mut a: Vec<String> = vec!["--base-url".into(), base.clone()];
+                if provider_sel == "explicit" {
+                    a.extend(["--provider".into(), "openrouter".into()]);
+                }
+                a.extend([cmd.into(), "--input".into(), inp.display().to_string(), "--repo".into(), e.repo.display().to_string()]);
+                let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+                e.cmd(&refs).output().unwrap()
+            };
+            let src = if cmd == "decide" { input.clone() } else { rows.clone() };
+            let tag = format!("{provider_sel}/{cmd}");
+            let has_answer = |o: &Output| String::from_utf8_lossy(&o.stdout).contains("noul");
+            // A: cold, credential present -> provider invoked, valid result
+            let o = run(&src);
+            assert!(o.status.success() && has_answer(&o) && n.load(Ordering::SeqCst) == 1, "{tag} A: {:?}", String::from_utf8_lossy(&o.stderr));
+            let cached = cache_rows(&e);
+            assert!(cached >= 1, "{tag}: response cached");
+            // B: warm, credential present -> cached result, zero new requests
+            let o = run(&src);
+            assert!(o.status.success() && has_answer(&o) && n.load(Ordering::SeqCst) == 1, "{tag} B");
+            // D: warm, credential removed -> KEY_MISSING, no result, zero requests, cache kept
+            fs::remove_file(e.cfg.join("api_key")).unwrap();
+            let o = run(&src);
+            let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            assert_eq!(o.status.code(), Some(2), "{tag} D: {all}");
+            assert!(all.contains("KEY_MISSING") && !has_answer(&o) && n.load(Ordering::SeqCst) == 1 && cache_rows(&e) == cached, "{tag} D: {all}");
+            // C: cold, credential absent -> KEY_MISSING, zero requests
+            let cold = e.root.join(if cmd == "decide" { "cold.json" } else { "cold.jsonl" });
+            if cmd == "decide" {
+                fs::write(&cold, json!({"state": {"x": 77}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}).to_string()).unwrap();
+            } else {
+                fs::write(&cold, format!("{}\n", json!({"id": "c1", "state": {"x": 77}, "questions": {"q": {"type": "noul", "instructions": "Check"}}}))).unwrap();
+            }
+            let o = run(&cold);
+            assert_eq!(o.status.code(), Some(2), "{tag} C");
+            assert!(!has_answer(&o) && n.load(Ordering::SeqCst) == 1, "{tag} C");
+            // E: repository restriction with an existing cached response, credential absent and present
+            fs::write(e.repo.join(".jevpolicy.json"), json!({"version": 1, "network": "offline"}).to_string()).unwrap();
+            for key in [false, true] {
+                if key {
+                    fs::write(e.cfg.join("api_key"), &key_bytes).unwrap();
+                }
+                let o = run(&src);
+                let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                assert_eq!(o.status.code(), Some(14), "{tag} E key={key}: {all}");
+                assert!(all.contains("POLICY_BLOCKED") && !all.contains("KEY_MISSING") && !has_answer(&o) && n.load(Ordering::SeqCst) == 1, "{tag} E key={key}: {all}");
+            }
+            // F: restriction lifted, credential restored -> cache reuse, no new request
+            fs::remove_file(e.repo.join(".jevpolicy.json")).unwrap();
+            let o = run(&src);
+            assert!(o.status.success() && has_answer(&o) && n.load(Ordering::SeqCst) == 1, "{tag} F");
+            assert_eq!(cache_rows(&e), cached, "{tag}: cache preserved");
+        }
+    }
+}
+
+/// P6 batch preservation: a multi-row batch mixing a cached and an uncached row keeps order and
+/// row identity; only the uncached row reaches the provider.
+#[test]
+fn ur_p6_batch_mixed_cache_rows() {
+    let e = Env::new();
+    e.online_ready();
+    assert!(e.run(&["mode", "online"]).status.success());
+    let (base, n) = mock_json(200, json!({"answers": {"q": {"type": "noul", "noul": 0.9}}}));
+    let row = |id: &str, x: i64| json!({"id": id, "state": {"x": x}, "questions": {"q": {"type": "noul", "instructions": "Check"}}});
+    let first = e.root.join("first.jsonl");
+    fs::write(&first, format!("{}\n", row("r1", 1))).unwrap();
+    let r = e.repo.to_str().unwrap();
+    assert!(e.run(&["--base-url", &base, "batch", "--input", first.to_str().unwrap(), "--repo", r]).status.success());
+    assert_eq!(n.load(Ordering::SeqCst), 1);
+    let mixed = e.root.join("mixed.jsonl");
+    fs::write(&mixed, format!("{}\n{}\n", row("r1", 1), row("r2", 2))).unwrap();
+    let o = e.run(&["--base-url", &base, "batch", "--input", mixed.to_str().unwrap(), "--repo", r, "--workers", "1"]);
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    assert!(o.status.success(), "{out}");
+    let ids: Vec<String> = out.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| v["id"].as_str().map(String::from)).collect();
+    assert_eq!(ids, vec!["r1", "r2"]);
+    assert_eq!(n.load(Ordering::SeqCst), 2, "only the uncached row reached the provider");
+}
