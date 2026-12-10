@@ -2160,7 +2160,7 @@ mod go_hydrated_observation_tests {
         decide_or_recompute_communities, detect_communities, CommunityAssignment,
         CommunityCacheState, CommunityPolicy, LeidenConfig,
     };
-    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions};
+    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
     use crate::scanner::{
         enabled_tier1a_langs_mask, scan_workspace_worktree_with_options, ScanHooks, ScanOptions,
         LANG_MASK_GO, RESOLUTION_PROFILE_ID_V1,
@@ -2432,6 +2432,18 @@ mod go_hydrated_observation_tests {
                     "load_outcome": format!("{:?}", pub_res.cache_stats.load_outcome),
                     "write_status": format!("{:?}", pub_res.cache_stats.write_status),
                     "reset_count": pub_res.cache_stats.reset_count,
+                    "publish_generation_id": match &pub_res.outcome {
+                        PublishOutcome::Published { generation_id, .. }
+                        | PublishOutcome::ReusedExisting { generation_id, .. } => *generation_id,
+                    },
+                    "cache_hits": pub_res.cache_stats.cache_hits,
+                    "cache_misses": pub_res.cache_stats.cache_misses,
+                    "files_reparsed": pub_res.cache_stats.files_reparsed,
+                    "files_reresolved": pub_res.cache_stats.files_reresolved,
+                    "community_count": pub_res.cache_stats.community_count,
+                    "community_recomputed": pub_res.cache_stats.community_recomputed,
+                    "community_edge_delta": pub_res.cache_stats.community_edge_delta,
+                    "community_baseline_edges": pub_res.cache_stats.community_baseline_edges,
                 });
                 fs::write(
                     out_dir.join("hydrated_observation_manifest.json"),

@@ -1486,21 +1486,36 @@ fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     let mut live = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
     let g0 = live.graph();
 
-    // A/B/C: paths.rs has NO forward dep on rs/src/lib.rs and NO self-dep; no reverse_deps or RustGlobUseImport edge.
-    assert!(g0
+    // A/B/C: current paths.rs legitimately depends on rs/src/lib.rs through crate::envcompat,
+    // whose inline module is defined in lib.rs. That dependency must be present without
+    // self-dependency or spurious glob-import attribution.
+    let paths_forward = g0
         .dependencies
         .forward_deps
         .get("rs/src/paths.rs")
-        .is_none_or(|d| !d.contains("rs/src/lib.rs") && !d.contains("rs/src/paths.rs")));
+        .expect("paths.rs must have a forward dependency on lib.rs through crate::envcompat");
+    assert!(paths_forward.contains("rs/src/lib.rs"));
+    assert!(!paths_forward.contains("rs/src/paths.rs"));
     assert!(g0
         .dependencies
         .reverse_deps
         .get("rs/src/lib.rs")
-        .is_none_or(|r| !r.contains("rs/src/paths.rs")));
+        .is_some_and(|r| r.contains("rs/src/paths.rs")));
     assert!(!g0.edges.iter().any(|e| {
         e.provenance.site_file == "rs/src/paths.rs"
             && e.provenance.kind == EdgeProvenanceKind::RustGlobUseImport
-            && e.dst == "rs/src/lib.rs::<module>#module"
+    }));
+    assert!(g0.edges.iter().any(|e| {
+        e.src == "rs/src/paths.rs::env_path#function"
+            && e.dst == "rs/src/lib.rs::envcompat.var#function"
+            && e.relation == RelationKind::Calls
+            && e.provenance.kind == EdgeProvenanceKind::RustPathCall
+    }));
+    assert!(g0.edges.iter().any(|e| {
+        e.src == "rs/src/paths.rs::tests.home_as_workspace_routes_cache_outside_home#function"
+            && e.dst == "rs/src/lib.rs::envcompat.var_os#function"
+            && e.relation == RelationKind::Calls
+            && e.provenance.kind == EdgeProvenanceKind::RustPathCall
     }));
 
     // Persist and hydrate before body-only session.rs edit
@@ -1526,10 +1541,8 @@ fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     let mut hydrated = hopt.unwrap();
 
     let sess_str = String::from_utf8(srcs["rs/src/session.rs"].clone()).unwrap();
-    let sess_edited = sess_str.replacen(
-        "let s = val?.trim();",
-        "let s = val?.trim();\n    let _d2_r02_probe = 1usize + 2usize;",
-        1,
+    let sess_edited = format!(
+        "{sess_str}\n#[allow(dead_code)]\nfn d2_r02_body_only_probe() -> usize {{ 3 }}\n"
     );
     assert_ne!(sess_edited, sess_str);
     let mut upd = BTreeMap::new();
@@ -1545,10 +1558,13 @@ fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     let cold_after =
         WorkspaceGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap();
 
-    // D: Exact 5-file required re-resolution set
-    let expected_5: BTreeSet<String> = [
+    // D: Exact required re-resolution closure. Because paths.rs legitimately depends on
+    // lib.rs through crate::envcompat, and lib.rs depends on its module children, the
+    // body-only session.rs edit invalidates all six current core fixture files.
+    let expected_reresolved: BTreeSet<String> = [
         "rs/src/git.rs",
         "rs/src/lib.rs",
+        "rs/src/paths.rs",
         "rs/src/policy.rs",
         "rs/src/secrets.rs",
         "rs/src/session.rs",
@@ -1556,8 +1572,8 @@ fn d2_r02_paths_rs_dependency_proof_and_inline_vs_file_super() {
     .into_iter()
     .map(str::to_string)
     .collect();
-    assert_eq!(rep_live.reresolved_files, expected_5);
-    assert_eq!(rep_hyd.reresolved_files, expected_5);
+    assert_eq!(rep_live.reresolved_files, expected_reresolved);
+    assert_eq!(rep_hyd.reresolved_files, expected_reresolved);
 
     // E: Cold == live == hydrated exact graph & dependency agreement (paths.rs is not a missed dependent)
     assert_eq!(live.graph(), cold_after.graph());
