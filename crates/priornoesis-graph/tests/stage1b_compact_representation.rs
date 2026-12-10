@@ -356,30 +356,69 @@ fn s1b_compact_conversion_budget_rejection_releases_all_reservations() {
 }
 
 #[derive(Clone)]
-struct LogicalNodeSpec { name: String, start_line: u32 }
+struct LogicalNodeSpec {
+    name: String,
+    start_line: u32,
+}
 #[derive(Clone)]
-struct LogicalFileSpec { path: String, module: String, nodes: Vec<LogicalNodeSpec> }
+struct LogicalFileSpec {
+    path: String,
+    module: String,
+    nodes: Vec<LogicalNodeSpec>,
+}
 #[derive(Clone)]
 struct LogicalEdgeSpec {
-    src_file: usize, src_node: usize, dst_file: usize, dst_node: usize,
-    site_line: u32, evidence: String,
+    src_file: usize,
+    src_node: usize,
+    dst_file: usize,
+    dst_node: usize,
+    site_line: u32,
+    evidence: String,
 }
 struct LogicalWorkloadSpec {
     files: Vec<LogicalFileSpec>,
     edges: Vec<LogicalEdgeSpec>,
     dependency_groups: Vec<Vec<usize>>,
+    logical_dependency_pairs: Vec<(usize, usize)>,
+    extra_explicit_pairs: Vec<(usize, usize)>,
+    group_model: String,
+    go_roles: Vec<u8>,
     params: String,
 }
 
 fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn go_role_distribution(index: usize, distribution: &str) -> u8 {
+    match distribution {
+        "nontest" => 1,
+        "mixed" => [1u8, 2, 3][index % 3],
+        "testheavy" => [2u8, 3][index % 2],
+        "blackbox" => 3,
+        _ => [1u8, 1, 2, 3][index % 4],
+    }
 }
 
 fn logical_scaled_spec(file_count: usize) -> LogicalWorkloadSpec {
+    let model = std::env::var("S1B_GROUP_MODEL").unwrap_or_else(|_| "java".into());
+    let roles = std::env::var("S1B_GO_ROLE_DIST").unwrap_or_else(|_| "mixed".into());
+    logical_scaled_spec_config(file_count, &model, &roles)
+}
+
+fn logical_scaled_spec_config(
+    file_count: usize,
+    group_model: &str,
+    go_role_dist: &str,
+) -> LogicalWorkloadSpec {
     let nodes_per_file = env_usize("S1B_NODES_PER_FILE", 3).max(1);
     let reference_density = env_usize("S1B_REFERENCE_DENSITY", 1).max(1);
     let key_pad_len = env_usize("S1B_KEY_PAD_LEN", 0);
     let java_package_size = env_usize("S1B_JAVA_PACKAGE_SIZE", 20).max(1);
+    let explicit_density_divisor = env_usize("S1B_EXPLICIT_DENSITY_DIVISOR", 4);
     let pad = "k".repeat(key_pad_len);
     let mut files = Vec::new();
     let mut edges = Vec::new();
@@ -399,26 +438,86 @@ fn logical_scaled_spec(file_count: usize) -> LogicalWorkloadSpec {
         });
         for r in 0..reference_density.min(nodes_per_file.saturating_sub(1)) {
             edges.push(LogicalEdgeSpec {
-                src_file: f, src_node: 0, dst_file: f, dst_node: r + 1,
+                src_file: f,
+                src_node: 0,
+                dst_file: f,
+                dst_node: r + 1,
                 site_line: r as u32 + 1,
                 evidence: format!("generated evidence {f} {r}"),
             });
         }
         if f + 1 < file_count {
             edges.push(LogicalEdgeSpec {
-                src_file: f, src_node: 0, dst_file: f + 1, dst_node: 0,
+                src_file: f,
+                src_node: 0,
+                dst_file: f + 1,
+                dst_node: 0,
                 site_line: 2,
                 evidence: format!("cross evidence {f}"),
             });
         }
     }
-    let mut dependency_groups = Vec::new();
+    let mut dependency_groups: Vec<Vec<usize>> = Vec::new();
     for start in (0..file_count).step_by(java_package_size) {
         dependency_groups.push((start..(start + java_package_size).min(file_count)).collect());
     }
+    let go_roles: Vec<u8> = (0..file_count)
+        .map(|i| go_role_distribution(i, go_role_dist))
+        .collect();
+    let mut logical_pairs = std::collections::BTreeSet::new();
+    if group_model == "go" {
+        for group in &dependency_groups {
+            for f in group {
+                for g in group {
+                    if f == g {
+                        continue;
+                    }
+                    let include = match go_roles[*f] {
+                        1 => go_roles[*g] == 1,
+                        2 => go_roles[*g] == 1 || go_roles[*g] == 2,
+                        3 => go_roles[*g] == 3,
+                        _ => false,
+                    };
+                    if include {
+                        logical_pairs.insert((*f, *g));
+                    }
+                }
+            }
+        }
+    } else {
+        for group in &dependency_groups {
+            for f in group {
+                for g in group {
+                    if f != g {
+                        logical_pairs.insert((*f, *g));
+                    }
+                }
+            }
+        }
+    }
+    let mut extra_explicit_pairs = Vec::new();
+    if explicit_density_divisor != 0 {
+        for f in 0..file_count {
+            let target = f + java_package_size;
+            if f % explicit_density_divisor == 0 && target < file_count {
+                extra_explicit_pairs.push((f, target));
+                logical_pairs.insert((f, target));
+            }
+        }
+    }
+    extra_explicit_pairs.sort_unstable();
+    extra_explicit_pairs.dedup();
     LogicalWorkloadSpec {
-        files, edges, dependency_groups,
-        params: format!("files={file_count};nodes_per_file={nodes_per_file};reference_density={reference_density};key_pad_len={key_pad_len};java_package_size={java_package_size}"),
+        files,
+        edges,
+        dependency_groups,
+        logical_dependency_pairs: logical_pairs.into_iter().collect(),
+        extra_explicit_pairs,
+        group_model: group_model.to_string(),
+        go_roles,
+        params: format!(
+            "files={file_count};nodes_per_file={nodes_per_file};reference_density={reference_density};key_pad_len={key_pad_len};java_package_size={java_package_size};group_model={group_model};go_role_dist={go_role_dist};explicit_density_divisor={explicit_density_divisor}"
+        ),
     }
 }
 
@@ -434,30 +533,53 @@ fn generated_scaled_fixture(spec: &LogicalWorkloadSpec) -> GraphIr {
     let mut ir = GraphIr::default();
     for (f, file) in spec.files.iter().enumerate() {
         let path = file.path.clone();
-        ir.files.insert(path.clone(), FileIrSummary {
-            rel_path: path.clone(),
-            module_name: file.module.clone(),
-            content_blake3: "00".repeat(32),
-            body_fp: "11".repeat(16),
-            resolution_fp: "22".repeat(16),
-            resolution_completeness: IrResolutionCompleteness::Complete,
-            has_wildcard_import: false,
-            parse_error_count: 0,
-            capability: FileCapability {
-                language: "python".into(), analysis_tier: 1, parse_status: "ok".into(),
-                symbol_resolution: "complete".into(), call_graph: "complete".into(), unresolved_references: 0,
+        ir.files.insert(
+            path.clone(),
+            FileIrSummary {
+                rel_path: path.clone(),
+                module_name: file.module.clone(),
+                content_blake3: "00".repeat(32),
+                body_fp: "11".repeat(16),
+                resolution_fp: "22".repeat(16),
+                resolution_completeness: IrResolutionCompleteness::Complete,
+                has_wildcard_import: false,
+                parse_error_count: 0,
+                capability: FileCapability {
+                    language: "python".into(),
+                    analysis_tier: 1,
+                    parse_status: "ok".into(),
+                    symbol_resolution: "complete".into(),
+                    call_graph: "complete".into(),
+                    unresolved_references: 0,
+                },
             },
-        });
+        );
         for (n, node) in file.nodes.iter().enumerate() {
             let key = logical_node_key(spec, f, n);
-            ir.nodes.insert(key.clone(), Arc::new(IrNode {
-                canonical_key: key.clone(), file_path: path.clone(), module_name: file.module.clone(),
-                container: None, name: node.name.clone(), qualified_name: node.name.clone(), kind: "function".into(),
-                start_line: node.start_line, end_line: node.start_line + 1,
-                identity_kind: NodeIdentityKind::Symbol, identity_stability: IrIdentityStability::DurableCanonical,
-                has_parse_error: false, ast_v2_fp: Some("33".repeat(16)), resolution_fp: "22".repeat(16),
-                docstring: if n == 0 { Some("generated documentation".into()) } else { None },
-            }));
+            ir.nodes.insert(
+                key.clone(),
+                Arc::new(IrNode {
+                    canonical_key: key.clone(),
+                    file_path: path.clone(),
+                    module_name: file.module.clone(),
+                    container: None,
+                    name: node.name.clone(),
+                    qualified_name: node.name.clone(),
+                    kind: "function".into(),
+                    start_line: node.start_line,
+                    end_line: node.start_line + 1,
+                    identity_kind: NodeIdentityKind::Symbol,
+                    identity_stability: IrIdentityStability::DurableCanonical,
+                    has_parse_error: false,
+                    ast_v2_fp: Some("33".repeat(16)),
+                    resolution_fp: "22".repeat(16),
+                    docstring: if n == 0 {
+                        Some("generated documentation".into())
+                    } else {
+                        None
+                    },
+                }),
+            );
         }
     }
     for edge in &spec.edges {
@@ -471,38 +593,67 @@ fn generated_scaled_fixture(spec: &LogicalWorkloadSpec) -> GraphIr {
             vec![edge.evidence.clone()],
         )));
     }
-    for group in &spec.dependency_groups {
-        for f in group {
-            let path = spec.files[*f].path.clone();
-            for g in group {
-                if g != f {
-                    ir.dependencies.forward_deps.entry(path.clone()).or_default().insert(spec.files[*g].path.clone());
-                }
-            }
-            ir.dependencies.forward_deps.entry(path.clone()).or_default();
-        }
+    for (src, dst) in &spec.logical_dependency_pairs {
+        ir.dependencies
+            .forward_deps
+            .entry(spec.files[*src].path.clone())
+            .or_default()
+            .insert(spec.files[*dst].path.clone());
+    }
+    for file in &spec.files {
+        ir.dependencies
+            .forward_deps
+            .entry(file.path.clone())
+            .or_default();
     }
     ir.dependencies.rebuild_from_forward();
     ir
 }
 
-
-fn direct_compact_scaled_fixture(spec: &LogicalWorkloadSpec, gov: &mut ResourceGovernor, grouped: bool) -> CompactGraphStore {
+fn direct_compact_scaled_fixture(
+    spec: &LogicalWorkloadSpec,
+    gov: &mut ResourceGovernor,
+    grouped: bool,
+) -> CompactGraphStore {
     use priornoesis_graph::compact_ir::*;
     use priornoesis_graph::dep_store::CompactFileId;
     use priornoesis_graph::resource::CapacityClass;
     let mut interner = priornoesis_graph::arena::CompactInternIndex::new(gov).unwrap();
     let mut blobs = priornoesis_graph::arena::TextBlobArena::new(gov).unwrap();
-    let mut files = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "files").unwrap();
-    let file_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "file-aux").unwrap();
-    let mut nodes = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "nodes").unwrap();
-    let mut edges = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "edges").unwrap();
-    let mut edge_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "edge-aux").unwrap();
-    let mut edge_evidence = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "edge-evidence").unwrap();
-    let unresolved = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "unresolved").unwrap();
-    let unresolved_candidates = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "unresolved-candidates").unwrap();
-    let go_ownership = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "go-ownership").unwrap();
-    let mut kind_vocab = gov.budgeted_vec(CapacityClass::PersistentGraph, "measure", "kind-vocab").unwrap();
+    let mut files = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "files")
+        .unwrap();
+    let file_aux = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "file-aux")
+        .unwrap();
+    let mut nodes = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "nodes")
+        .unwrap();
+    let mut edges = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "edges")
+        .unwrap();
+    let mut edge_aux = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "edge-aux")
+        .unwrap();
+    let mut edge_evidence = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "edge-evidence")
+        .unwrap();
+    let unresolved = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "unresolved")
+        .unwrap();
+    let unresolved_candidates = gov
+        .budgeted_vec(
+            CapacityClass::PersistentGraph,
+            "measure",
+            "unresolved-candidates",
+        )
+        .unwrap();
+    let go_ownership = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "go-ownership")
+        .unwrap();
+    let mut kind_vocab = gov
+        .budgeted_vec(CapacityClass::PersistentGraph, "measure", "kind-vocab")
+        .unwrap();
     let lang = interner.intern_str("python", gov).unwrap();
     let ok = interner.intern_str("ok", gov).unwrap();
     let complete = interner.intern_str("complete", gov).unwrap();
@@ -516,27 +667,53 @@ fn direct_compact_scaled_fixture(spec: &LogicalWorkloadSpec, gov: &mut ResourceG
     for (f, file_spec) in spec.files.iter().enumerate() {
         let path = file_spec.path.clone();
         let module = file_spec.module.clone();
-        files.try_push(FileCompactRec {
-            path: interner.intern_str(&path, gov).unwrap(),
-            module_name: interner.intern_str(&module, gov).unwrap(),
-            content_blake3: [0; 32], body_fp: [0x11; 16], resolution_fp: [0x22; 16],
-            completeness: 1, has_wildcard_import: 0, analysis_tier: 1, fingerprint_flags: 0,
-            parse_error_count: 0, unresolved_references: 0,
-            cap_language: lang, parse_status: ok, symbol_resolution: complete, call_graph: complete,
-            node_range: (f as u32 * nodes_per_file as u32, (f as u32 + 1) * nodes_per_file as u32), aux_index: u32::MAX,
-        }).unwrap();
+        files
+            .try_push(FileCompactRec {
+                path: interner.intern_str(&path, gov).unwrap(),
+                module_name: interner.intern_str(&module, gov).unwrap(),
+                content_blake3: [0; 32],
+                body_fp: [0x11; 16],
+                resolution_fp: [0x22; 16],
+                completeness: 1,
+                has_wildcard_import: 0,
+                analysis_tier: 1,
+                fingerprint_flags: 0,
+                parse_error_count: 0,
+                unresolved_references: 0,
+                cap_language: lang,
+                parse_status: ok,
+                symbol_resolution: complete,
+                call_graph: complete,
+                node_range: (
+                    f as u32 * nodes_per_file as u32,
+                    (f as u32 + 1) * nodes_per_file as u32,
+                ),
+                aux_index: u32::MAX,
+            })
+            .unwrap();
         for (n, node_spec) in file_spec.nodes.iter().enumerate() {
             let n = n as u32;
             let name = node_spec.name.clone();
-            nodes.try_push(CompactNodeRec {
-                file_id: f as u32,
-                key_suffix: interner.intern_str(&format!("{name}#function"), gov).unwrap(),
-                name: interner.intern_str(&name, gov).unwrap(),
-                container: None, qname_override: None, module_override: None,
-                kind_id: 0, flags: 0, start_line: node_spec.start_line, end_line: node_spec.start_line + 1,
-                ast_fp: Some(ast), resolution_fp: resfp,
-                docstring: if n == 0 { Some(doc) } else { None }, canonical_override: None,
-            }).unwrap();
+            nodes
+                .try_push(CompactNodeRec {
+                    file_id: f as u32,
+                    key_suffix: interner
+                        .intern_str(&format!("{name}#function"), gov)
+                        .unwrap(),
+                    name: interner.intern_str(&name, gov).unwrap(),
+                    container: None,
+                    qname_override: None,
+                    module_override: None,
+                    kind_id: 0,
+                    flags: 0,
+                    start_line: node_spec.start_line,
+                    end_line: node_spec.start_line + 1,
+                    ast_fp: Some(ast),
+                    resolution_fp: resfp,
+                    docstring: if n == 0 { Some(doc) } else { None },
+                    canonical_override: None,
+                })
+                .unwrap();
         }
     }
     for edge in &spec.edges {
@@ -544,63 +721,178 @@ fn direct_compact_scaled_fixture(spec: &LogicalWorkloadSpec, gov: &mut ResourceG
         let dst = (edge.dst_file * nodes_per_file + edge.dst_node) as u32;
         let ev_handle = blobs.append(edge.evidence.as_bytes(), gov).unwrap();
         edge_evidence.try_push(ev_handle).unwrap();
-        edge_aux.try_push(EdgeAuxRec { start: edge_evidence.len() as u32 - 1, len: 1 }).unwrap();
-        edges.try_push(CompactEdgeRec {
-            src,
-            dst,
-            meta_packed: priornoesis_graph::compact_ir::pack_edge_meta(
-                priornoesis_graph::RelationKind::Calls,
-                priornoesis_graph::Confidence::Extracted,
-                priornoesis_graph::EdgeProvenanceKind::LexicalDirectCall,
-                true,
-            ),
-            site_file_id: edge.src_file as u32,
-            site_line: edge.site_line,
-            evidence_aux: edge_aux.len() as u32,
-        }).unwrap();
+        edge_aux
+            .try_push(EdgeAuxRec {
+                start: edge_evidence.len() as u32 - 1,
+                len: 1,
+            })
+            .unwrap();
+        edges
+            .try_push(CompactEdgeRec {
+                src,
+                dst,
+                meta_packed: priornoesis_graph::compact_ir::pack_edge_meta(
+                    priornoesis_graph::RelationKind::Calls,
+                    priornoesis_graph::Confidence::Extracted,
+                    priornoesis_graph::EdgeProvenanceKind::LexicalDirectCall,
+                    true,
+                ),
+                site_file_id: edge.src_file as u32,
+                site_line: edge.site_line,
+                evidence_aux: edge_aux.len() as u32,
+            })
+            .unwrap();
     }
-    let mut dependencies = priornoesis_graph::dep_store::DependencyStore::new(file_count as u32, gov).unwrap();
+    let mut dependencies = priornoesis_graph::dep_store::DependencyStore::new_for_canonical_paths(
+        spec.files.iter().map(|f| f.path.as_str()),
+        gov,
+    )
+    .unwrap();
     let mut fwd = Vec::new();
     let mut rev = Vec::new();
     let mut empty = Vec::new();
-    if grouped {
-        let root = interner.intern_str("generated-root", gov).unwrap();
-        for (group_idx, group) in spec.dependency_groups.iter().enumerate() {
-            let pkg = interner.intern_str(&format!("generated.pkg{group_idx}"), gov).unwrap();
-            let members: Vec<CompactFileId> = group.iter().map(|v| CompactFileId(*v as u32)).collect();
-            dependencies.install_java_group(root, pkg, &members, &[]).unwrap();
-            if members.len() == 1 {
-                empty.push(members[0]);
-            }
+    let mut has_outgoing = vec![false; file_count];
+    for (src, _) in &spec.logical_dependency_pairs {
+        has_outgoing[*src] = true;
+    }
+    for (idx, present) in has_outgoing.iter().enumerate() {
+        if !present {
+            empty.push(CompactFileId(idx as u32));
         }
-    } else {
-        for group in &spec.dependency_groups {
-            for f in group {
-                for g in group {
-                    if g != f {
-                        fwd.push((CompactFileId(*f as u32), CompactFileId(*g as u32)));
-                        rev.push((CompactFileId(*g as u32), CompactFileId(*f as u32)));
+    }
+    if grouped {
+        for (group_idx, group) in spec.dependency_groups.iter().enumerate() {
+            let pkg = interner
+                .intern_str(&format!("generated.pkg{group_idx}"), gov)
+                .unwrap();
+            if spec.group_model == "go" {
+                let mut non_test = Vec::new();
+                let mut white = Vec::new();
+                let mut black = Vec::new();
+                for file in group {
+                    match spec.go_roles[*file] {
+                        1 => non_test.push(CompactFileId(*file as u32)),
+                        2 => white.push(CompactFileId(*file as u32)),
+                        _ => black.push(CompactFileId(*file as u32)),
                     }
                 }
-                if group.len() == 1 {
-                    empty.push(CompactFileId(*f as u32));
-                }
+                let dir = interner
+                    .intern_str(&format!("generated-dir{group_idx}"), gov)
+                    .unwrap();
+                dependencies
+                    .install_go_group(dir, pkg, &non_test, &white, &black)
+                    .unwrap();
+            } else {
+                let root = interner.intern_str("generated-root", gov).unwrap();
+                let members: Vec<CompactFileId> =
+                    group.iter().map(|v| CompactFileId(*v as u32)).collect();
+                dependencies
+                    .install_java_group(root, pkg, &members, &[])
+                    .unwrap();
             }
         }
-        fwd.sort_unstable();
-        rev.sort_unstable();
+        for (src, dst) in &spec.extra_explicit_pairs {
+            fwd.push((CompactFileId(*src as u32), CompactFileId(*dst as u32)));
+            rev.push((CompactFileId(*dst as u32), CompactFileId(*src as u32)));
+        }
+    } else {
+        for (src, dst) in &spec.logical_dependency_pairs {
+            fwd.push((CompactFileId(*src as u32), CompactFileId(*dst as u32)));
+            rev.push((CompactFileId(*dst as u32), CompactFileId(*src as u32)));
+        }
     }
-    dependencies.replace_explicit(&fwd, &rev, &empty, &[]).unwrap();
+    fwd.sort_unstable();
+    fwd.dedup();
+    rev.sort_unstable();
+    rev.dedup();
+    dependencies
+        .replace_explicit(&fwd, &rev, &empty, &[])
+        .unwrap();
     CompactGraphStore {
-        interner, blobs, files, file_aux, nodes, edges, edge_aux, edge_evidence,
-        unresolved, unresolved_candidates, go_ownership, kind_vocab, dependencies,
+        interner,
+        blobs,
+        files,
+        file_aux,
+        nodes,
+        edges,
+        edge_aux,
+        edge_evidence,
+        unresolved,
+        unresolved_candidates,
+        go_ownership,
+        kind_vocab,
+        dependencies,
     }
+}
+
+fn spec_forward_pairs(spec: &LogicalWorkloadSpec, file: usize) -> Vec<u32> {
+    spec.logical_dependency_pairs
+        .iter()
+        .filter(|(src, _)| *src == file)
+        .map(|(_, dst)| *dst as u32)
+        .collect()
+}
+
+fn spec_reverse_pairs(spec: &LogicalWorkloadSpec, file: usize) -> Vec<u32> {
+    spec.logical_dependency_pairs
+        .iter()
+        .filter(|(_, dst)| *dst == file)
+        .map(|(src, _)| *src as u32)
+        .collect()
+}
+
+fn validate_compact_dependency_queries(
+    spec: &LogicalWorkloadSpec,
+    compact: &CompactGraphStore,
+) -> String {
+    let probes = (0..spec.files.len().min(4)).collect::<Vec<_>>();
+    let mut summary = Vec::new();
+    for file in probes {
+        let fid = priornoesis_graph::dep_store::CompactFileId(file as u32);
+        let mut fwd = Vec::new();
+        compact
+            .dependencies
+            .for_each_forward_dep_bounded(fid, usize::MAX, |d| {
+                fwd.push(d.0);
+                true
+            });
+        let mut rev = Vec::new();
+        compact
+            .dependencies
+            .for_each_reverse_dep_bounded(fid, usize::MAX, |d| {
+                rev.push(d.0);
+                true
+            });
+        assert_eq!(
+            fwd,
+            spec_forward_pairs(spec, file),
+            "large workload forward cardinality/query mismatch at {file}"
+        );
+        assert_eq!(
+            rev,
+            spec_reverse_pairs(spec, file),
+            "large workload reverse cardinality/query mismatch at {file}"
+        );
+        let mut bounded = 0usize;
+        let yielded = compact
+            .dependencies
+            .for_each_forward_dep_bounded(fid, 2, |_| {
+                bounded += 1;
+                true
+            });
+        assert_eq!(yielded, fwd.len().min(2));
+        assert_eq!(bounded, yielded);
+        summary.push(format!("f{file}:fwd{},rev{}", fwd.len(), rev.len()));
+    }
+    summary.join(",")
 }
 
 fn cpu_time_micros() -> u64 {
     unsafe {
         let mut usage: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 { return 0; }
+        if libc::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
+            return 0;
+        }
         (usage.ru_utime.tv_sec as u64 + usage.ru_stime.tv_sec as u64) * 1_000_000
             + (usage.ru_utime.tv_usec as u64 + usage.ru_stime.tv_usec as u64)
     }
@@ -612,16 +904,84 @@ fn s1b_measurement_workload_small_exact_equivalence() {
     let legacy = generated_scaled_fixture(&spec);
     let mut gov_explicit = governor();
     let compact = direct_compact_scaled_fixture(&spec, &mut gov_explicit, false);
-    assert_eq!(compact.to_legacy_graph_ir_for_test().unwrap(), legacy, "compact-explicit logical reconstruction mismatch");
+    assert_eq!(
+        compact.to_legacy_graph_ir_for_test().unwrap(),
+        legacy,
+        "compact-explicit logical reconstruction mismatch"
+    );
     let mut gov_group = governor();
     let grouped = direct_compact_scaled_fixture(&spec, &mut gov_group, true);
-    assert_eq!(grouped.to_legacy_graph_ir_for_test().unwrap(), legacy, "compact-group logical reconstruction mismatch");
+    assert_eq!(
+        grouped.to_legacy_graph_ir_for_test().unwrap(),
+        legacy,
+        "compact-group logical reconstruction mismatch"
+    );
     assert_eq!(compact.edges.len(), spec.edges.len());
-    assert_eq!(compact.nodes.len(), spec.files.iter().map(|f| f.nodes.len()).sum::<usize>());
+    assert_eq!(
+        compact.nodes.len(),
+        spec.files.iter().map(|f| f.nodes.len()).sum::<usize>()
+    );
+}
+
+#[test]
+fn s1b_go_measurement_workload_exact_equivalence_and_role_queries() {
+    let spec = logical_scaled_spec_config(9, "go", "mixed");
+    let legacy = generated_scaled_fixture(&spec);
+    let mut gov_explicit = governor();
+    let compact = direct_compact_scaled_fixture(&spec, &mut gov_explicit, false);
+    assert_eq!(
+        compact.to_legacy_graph_ir_for_test().unwrap(),
+        legacy,
+        "Go explicit logical reconstruction mismatch"
+    );
+    let mut gov_group = governor();
+    let grouped = direct_compact_scaled_fixture(&spec, &mut gov_group, true);
+    assert_eq!(
+        grouped.to_legacy_graph_ir_for_test().unwrap(),
+        legacy,
+        "Go grouped logical reconstruction mismatch"
+    );
+    for file in 0..9u32 {
+        let expected: Vec<u32> = legacy
+            .dependencies
+            .forward_deps
+            .get(&spec.files[file as usize].path)
+            .unwrap()
+            .iter()
+            .map(|p| spec.files.iter().position(|f| &f.path == p).unwrap() as u32)
+            .collect();
+        let mut actual = Vec::new();
+        grouped.dependencies.for_each_forward_dep_bounded(
+            priornoesis_graph::dep_store::CompactFileId(file),
+            usize::MAX,
+            |d| {
+                actual.push(d.0);
+                true
+            },
+        );
+        assert_eq!(
+            actual, expected,
+            "Go grouped forward mismatch for role {} file {file}",
+            spec.go_roles[file as usize]
+        );
+        let mut bounded = 0usize;
+        let yielded = grouped.dependencies.for_each_forward_dep_bounded(
+            priornoesis_graph::dep_store::CompactFileId(file),
+            2,
+            |_| {
+                bounded += 1;
+                true
+            },
+        );
+        assert_eq!(yielded, expected.len().min(2));
+        assert_eq!(bounded, yielded);
+    }
 }
 
 fn measurement_child_if_requested() -> bool {
-    let Ok(mode) = std::env::var("S1B_MEASURE_CHILD") else { return false };
+    let Ok(mode) = std::env::var("S1B_MEASURE_CHILD") else {
+        return false;
+    };
     let files: usize = std::env::var("S1B_MEASURE_FILES").unwrap().parse().unwrap();
     let mut gov = governor();
     let baseline = gov.sample_process_memory("s1-measure-baseline").unwrap();
@@ -635,10 +995,17 @@ fn measurement_child_if_requested() -> bool {
             std::hint::black_box(&ir);
             let after = gov.sample_process_memory("s1-measure-legacy").unwrap();
             println!(
-                "S1MEASURE mode=legacy files={files} rss_delta={} footprint_delta={} managed=0 peak_managed=0 nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} input_excluded_after_spec",
+                "S1MEASURE mode=legacy files={files} rss_delta={} footprint_delta={} managed=0 peak_managed=0 nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} dep_pairs={} input_excluded_after_spec",
                 after.resident_bytes.saturating_sub(baseline.resident_bytes),
-                after.physical_footprint_bytes.saturating_sub(baseline.physical_footprint_bytes),
-                ir.nodes.len(), ir.edges.len(), wall_start.elapsed().as_micros(), cpu_time_micros().saturating_sub(cpu_start), spec.params
+                after
+                    .physical_footprint_bytes
+                    .saturating_sub(baseline.physical_footprint_bytes),
+                ir.nodes.len(),
+                ir.edges.len(),
+                wall_start.elapsed().as_micros(),
+                cpu_time_micros().saturating_sub(cpu_start),
+                spec.params,
+                spec.logical_dependency_pairs.len()
             );
         }
         "compact" => {
@@ -647,16 +1014,25 @@ fn measurement_child_if_requested() -> bool {
             let wall_start = std::time::Instant::now();
             let cpu_start = cpu_time_micros();
             let compact = direct_compact_scaled_fixture(&spec, &mut gov, false);
+            let dep_queries = validate_compact_dependency_queries(&spec, &compact);
             std::hint::black_box(&compact);
             let after = gov.sample_process_memory("s1-measure-compact").unwrap();
             let snap = gov.ledger_snapshot();
             println!(
-                "S1MEASURE mode=compact files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} input_excluded_after_spec",
+                "S1MEASURE mode=compact files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} dep_pairs={} dep_queries={} input_excluded_after_spec",
                 after.resident_bytes.saturating_sub(baseline.resident_bytes),
-                after.physical_footprint_bytes.saturating_sub(baseline.physical_footprint_bytes),
+                after
+                    .physical_footprint_bytes
+                    .saturating_sub(baseline.physical_footprint_bytes),
                 snap.managed_total_bytes,
                 snap.peak_managed_total_bytes,
-                compact.nodes.len(), compact.edges.len(), wall_start.elapsed().as_micros(), cpu_time_micros().saturating_sub(cpu_start), spec.params
+                compact.nodes.len(),
+                compact.edges.len(),
+                wall_start.elapsed().as_micros(),
+                cpu_time_micros().saturating_sub(cpu_start),
+                spec.params,
+                spec.logical_dependency_pairs.len(),
+                dep_queries
             );
         }
         "compact-group" => {
@@ -665,23 +1041,36 @@ fn measurement_child_if_requested() -> bool {
             let wall_start = std::time::Instant::now();
             let cpu_start = cpu_time_micros();
             let compact = direct_compact_scaled_fixture(&spec, &mut gov, true);
+            let dep_queries = validate_compact_dependency_queries(&spec, &compact);
             std::hint::black_box(&compact);
-            let after = gov.sample_process_memory("s1-measure-compact-group").unwrap();
+            let after = gov
+                .sample_process_memory("s1-measure-compact-group")
+                .unwrap();
             let snap = gov.ledger_snapshot();
             println!(
-                "S1MEASURE mode=compact-group files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} input_excluded_after_spec",
+                "S1MEASURE mode=compact-group files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} dep_pairs={} dep_queries={} input_excluded_after_spec",
                 after.resident_bytes.saturating_sub(baseline.resident_bytes),
-                after.physical_footprint_bytes.saturating_sub(baseline.physical_footprint_bytes),
+                after
+                    .physical_footprint_bytes
+                    .saturating_sub(baseline.physical_footprint_bytes),
                 snap.managed_total_bytes,
                 snap.peak_managed_total_bytes,
-                compact.nodes.len(), compact.edges.len(), wall_start.elapsed().as_micros(), cpu_time_micros().saturating_sub(cpu_start), spec.params
+                compact.nodes.len(),
+                compact.edges.len(),
+                wall_start.elapsed().as_micros(),
+                cpu_time_micros().saturating_sub(cpu_start),
+                spec.params,
+                spec.logical_dependency_pairs.len(),
+                dep_queries
             );
         }
         "conversion" => {
             let spec = logical_scaled_spec(files);
             let _input_ready = gov.sample_process_memory("s1-measure-input-ready").unwrap();
             let ir = generated_scaled_fixture(&spec);
-            let conversion_baseline = gov.sample_process_memory("s1-measure-conversion-baseline").unwrap();
+            let conversion_baseline = gov
+                .sample_process_memory("s1-measure-conversion-baseline")
+                .unwrap();
             let wall_start = std::time::Instant::now();
             let cpu_start = cpu_time_micros();
             let compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
@@ -690,13 +1079,21 @@ fn measurement_child_if_requested() -> bool {
             drop(ir);
             let after = gov.sample_process_memory("s1-measure-conversion").unwrap();
             println!(
-                "S1MEASURE mode=conversion files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} input_excluded_after_spec",
-                after.resident_bytes.saturating_sub(conversion_baseline.resident_bytes),
-                after.physical_footprint_bytes.saturating_sub(conversion_baseline.physical_footprint_bytes),
+                "S1MEASURE mode=conversion files={files} rss_delta={} footprint_delta={} managed={} peak_managed={} nodes={} edges={} wall_us={} cpu_us={} disk_logical=0 disk_allocated=0 peak_rss_delta=unavailable workload={} dep_pairs={} input_excluded_after_spec",
+                after
+                    .resident_bytes
+                    .saturating_sub(conversion_baseline.resident_bytes),
+                after
+                    .physical_footprint_bytes
+                    .saturating_sub(conversion_baseline.physical_footprint_bytes),
                 gov.ledger_snapshot().managed_total_bytes,
                 peak.peak_managed_total_bytes,
-                compact.nodes.len(), compact.edges.len(),
-                wall_start.elapsed().as_micros(), cpu_time_micros().saturating_sub(cpu_start), spec.params
+                compact.nodes.len(),
+                compact.edges.len(),
+                wall_start.elapsed().as_micros(),
+                cpu_time_micros().saturating_sub(cpu_start),
+                spec.params,
+                spec.logical_dependency_pairs.len()
             );
         }
         _ => panic!("unknown measurement mode"),
@@ -706,38 +1103,85 @@ fn measurement_child_if_requested() -> bool {
 
 #[test]
 fn s1b_scaled_representation_measurements_in_separate_processes() {
-    if measurement_child_if_requested() { return; }
+    if measurement_child_if_requested() {
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
-    let mut matrix: Vec<(usize, Vec<(&str, usize)>)> = vec![
+    let mut matrix: Vec<(usize, Vec<(&str, &'static str)>)> = vec![
         (50, vec![]),
         (200, vec![]),
         (800, vec![]),
-        (200, vec![("S1B_NODES_PER_FILE", 6)]),
-        (200, vec![("S1B_REFERENCE_DENSITY", 2)]),
-        (200, vec![("S1B_KEY_PAD_LEN", 64)]),
-        (200, vec![("S1B_JAVA_PACKAGE_SIZE", 50)]),
+        (200, vec![("S1B_NODES_PER_FILE", "6")]),
+        (200, vec![("S1B_REFERENCE_DENSITY", "2")]),
+        (200, vec![("S1B_KEY_PAD_LEN", "64")]),
+        (200, vec![("S1B_JAVA_PACKAGE_SIZE", "50")]),
+        (
+            200,
+            vec![("S1B_GROUP_MODEL", "go"), ("S1B_GO_ROLE_DIST", "nontest")],
+        ),
+        (
+            200,
+            vec![("S1B_GROUP_MODEL", "go"), ("S1B_GO_ROLE_DIST", "mixed")],
+        ),
+        (
+            200,
+            vec![("S1B_GROUP_MODEL", "go"), ("S1B_GO_ROLE_DIST", "testheavy")],
+        ),
+        (
+            200,
+            vec![("S1B_GROUP_MODEL", "go"), ("S1B_GO_ROLE_DIST", "blackbox")],
+        ),
+        (
+            200,
+            vec![
+                ("S1B_GROUP_MODEL", "go"),
+                ("S1B_GO_ROLE_DIST", "mixed"),
+                ("S1B_EXPLICIT_DENSITY_DIVISOR", "1"),
+            ],
+        ),
     ];
-    if let Ok(v) = std::env::var("S1B_MEASURE_MATRIX_LIMIT") {
-        if v == "small" { matrix.truncate(1); }
-    }
     for (files, overrides) in matrix {
-        for mode in ["legacy", "compact", "compact-group", "conversion"] {
+        let go_case = overrides
+            .iter()
+            .any(|(k, v)| *k == "S1B_GROUP_MODEL" && *v == "go");
+        let modes: &[&str] = if go_case {
+            &["legacy", "compact", "compact-group"]
+        } else {
+            &["legacy", "compact", "compact-group", "conversion"]
+        };
+        for mode in modes.iter().copied() {
             let mut cmd = std::process::Command::new(&exe);
-            cmd.args(["--exact", "s1b_scaled_representation_measurements_in_separate_processes", "--nocapture"])
-                .env("S1B_MEASURE_CHILD", mode)
-                .env("S1B_MEASURE_FILES", files.to_string());
-            for (key, value) in &overrides { cmd.env(key, value.to_string()); }
+            cmd.args([
+                "--exact",
+                "s1b_scaled_representation_measurements_in_separate_processes",
+                "--nocapture",
+            ])
+            .env("S1B_MEASURE_CHILD", mode)
+            .env("S1B_MEASURE_FILES", files.to_string());
+            for (key, value) in &overrides {
+                cmd.env(key, value);
+            }
             let out = cmd.output().unwrap();
-            assert!(out.status.success(), "measurement child failed: {}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "measurement child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
             let text = String::from_utf8_lossy(&out.stdout);
-            let line = text.lines().find(|l| l.starts_with("S1MEASURE ")).expect(&text);
+            let line = text
+                .lines()
+                .find(|l| l.starts_with("S1MEASURE "))
+                .expect(&text);
             eprintln!("{line}");
             assert!(line.contains("nodes="));
             assert!(line.contains("wall_us="));
             assert!(line.contains("cpu_us="));
+            assert!(line.contains("dep_pairs="));
+            if mode.starts_with("compact") {
+                assert!(line.contains("dep_queries="));
+            }
         }
     }
-
 }
 
 fn fixture_root() -> std::path::PathBuf {

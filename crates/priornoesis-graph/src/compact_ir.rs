@@ -248,6 +248,70 @@ fn unresolved_reason_tag(reason: &UnresolvedRefReason) -> u8 {
     }
 }
 
+pub const COMPACT_ADAPTER_MAX_TEMP_ITEMS: usize = 1_000_000;
+
+/// Conservative upper-bound accounting for ordinary Vec temporaries used only by the
+/// test-support conversion adapter. Rust growth can transiently hold old and replacement
+/// allocations; a factor of three per logical item conservatively covers final overcapacity
+/// plus reallocation overlap for these bounded vectors. Allocator-internal fragmentation and
+/// non-heap inline/container overhead are explicitly outside this managed reservation.
+fn adapter_temporary_policy(
+    fwd_pair_count: usize,
+    rev_pair_count: usize,
+    empty_fwd_count: usize,
+    empty_rev_count: usize,
+    waiter_key_count: usize,
+    waiter_file_count: usize,
+) -> Result<u64, ResourceBudgetError> {
+    let max_count = fwd_pair_count
+        .max(rev_pair_count)
+        .max(waiter_file_count)
+        .max(empty_fwd_count)
+        .max(empty_rev_count);
+    if max_count > COMPACT_ADAPTER_MAX_TEMP_ITEMS {
+        return Err(ResourceBudgetError::CapacityExhausted {
+            kind: "compact-test-adapter-input-bound",
+            actual: max_count as u64,
+            max: COMPACT_ADAPTER_MAX_TEMP_ITEMS as u64,
+        });
+    }
+    let add = |acc: u64, items: usize, bytes: usize| -> Result<u64, ResourceBudgetError> {
+        let items =
+            u64::try_from(items).map_err(|_| ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-ir",
+                resource: "adapter-temp-estimate",
+            })?;
+        let bytes =
+            u64::try_from(bytes).map_err(|_| ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-ir",
+                resource: "adapter-temp-estimate",
+            })?;
+        let item_bytes = items
+            .checked_mul(bytes)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-ir",
+                resource: "adapter-temp-estimate",
+            })?;
+        acc.checked_add(item_bytes)
+            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-ir",
+                resource: "adapter-temp-estimate",
+            })
+    };
+    let pair = std::mem::size_of::<(CompactFileId, CompactFileId)>();
+    let fid = std::mem::size_of::<CompactFileId>();
+    let row = std::mem::size_of::<(StringId, Vec<CompactFileId>)>();
+    let mut total = 0u64;
+    total = add(total, fwd_pair_count, pair)?;
+    total = add(total, rev_pair_count, pair)?;
+    total = add(total, empty_fwd_count, fid)?;
+    total = add(total, empty_rev_count, fid)?;
+    total = add(total, waiter_key_count, row)?;
+    total = add(total, waiter_file_count, fid)?;
+    Ok(total)
+}
+
 pub fn pack_edge_meta(
     relation: RelationKind,
     confidence: Confidence,
@@ -324,7 +388,7 @@ impl CompactGraphStore {
         let blobs = TextBlobArena::new(gov)?;
         let mut files = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "files")?;
         let mut file_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "file-aux")?;
-        let file_count = u32::try_from(ir.files.len()).map_err(|_| ResourceBudgetError::CapacityExhausted {
+        let _file_count = u32::try_from(ir.files.len()).map_err(|_| ResourceBudgetError::CapacityExhausted {
             kind: "compact-file-count",
             actual: ir.files.len() as u64,
             max: u64::from(u32::MAX),
@@ -558,29 +622,43 @@ impl CompactGraphStore {
             })?;
         }
 
-        let mut dependencies = DependencyStore::new(file_count, gov)?;
+        let mut dependencies = DependencyStore::new_for_canonical_paths(ir.files.keys().map(String::as_str), gov)
+            .map_err(|e| match e {
+                crate::dep_store::GenerationReconcileError::Resource(r) => CompactIrError::Resource(r),
+                _ => CompactIrError::InvalidReference,
+            })?;
         let fwd_pair_count: usize = ir.dependencies.forward_deps.values().map(|v| v.len()).sum();
         let rev_pair_count: usize = ir.dependencies.reverse_deps.values().map(|v| v.len()).sum();
-        let waiter_file_count: usize = ir.dependencies.unresolved_module_waiters.values().map(|v| v.len()).sum();
-        const MAX_ADAPTER_TEMP_ITEMS: usize = 1_000_000;
-        if fwd_pair_count > MAX_ADAPTER_TEMP_ITEMS
-            || rev_pair_count > MAX_ADAPTER_TEMP_ITEMS
-            || waiter_file_count > MAX_ADAPTER_TEMP_ITEMS
-        {
-            return Err(ResourceBudgetError::CapacityExhausted {
-                kind: "compact-test-adapter-input-bound",
-                actual: fwd_pair_count.max(rev_pair_count).max(waiter_file_count) as u64,
-                max: MAX_ADAPTER_TEMP_ITEMS as u64,
-            }.into());
-        }
+        let empty_fwd_count: usize = ir
+            .dependencies
+            .forward_deps
+            .values()
+            .filter(|v| v.is_empty())
+            .count();
+        let empty_rev_count: usize = ir
+            .dependencies
+            .reverse_deps
+            .values()
+            .filter(|v| v.is_empty())
+            .count();
+        let waiter_key_count = ir.dependencies.unresolved_module_waiters.len();
+        let waiter_file_count: usize = ir
+            .dependencies
+            .unresolved_module_waiters
+            .values()
+            .map(|v| v.len())
+            .sum();
         // The compatibility adapter is test support, not a production construction path. Its
         // unavoidable ordinary Vec temporaries are explicitly input-bounded and separately
         // pre-admitted as transient capacity rather than described as fully managed allocation.
-        let conservative_temp_bytes = (fwd_pair_count + rev_pair_count)
-            .checked_mul(std::mem::size_of::<(CompactFileId, CompactFileId)>())
-            .and_then(|v| v.checked_add(waiter_file_count.checked_mul(std::mem::size_of::<CompactFileId>())?))
-            .and_then(|v| v.checked_add(ir.dependencies.unresolved_module_waiters.len().checked_mul(std::mem::size_of::<(StringId, Vec<CompactFileId>)>())?))
-            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase: "compact-ir", resource: "adapter-temp-estimate" })? as u64;
+        let conservative_temp_bytes = adapter_temporary_policy(
+            fwd_pair_count,
+            rev_pair_count,
+            empty_fwd_count,
+            empty_rev_count,
+            waiter_key_count,
+            waiter_file_count,
+        )?;
         let adapter_temp_reservation = gov.try_admit_guard(
             CapacityClass::TransientWorking,
             "compact-ir",
@@ -975,4 +1053,15 @@ mod tests {
         let roundtrip = compact.to_legacy_graph_ir_for_test().unwrap();
         assert_eq!(roundtrip, ir);
     }
+
+    #[test]
+    fn adapter_temporary_policy_covers_all_temporary_families_and_enforces_bound() {
+        let covered = adapter_temporary_policy(2, 3, 1, 1, 2, 4).unwrap();
+        assert!(covered > 0);
+        let omitted_empty = adapter_temporary_policy(2, 3, 0, 0, 2, 4).unwrap();
+        assert!(covered > omitted_empty, "empty-key vectors must be included in conservative accounting");
+        assert!(adapter_temporary_policy(COMPACT_ADAPTER_MAX_TEMP_ITEMS + 1, 0, 0, 0, 0, 0).is_err());
+        assert!(adapter_temporary_policy(0, 0, 0, 0, 0, COMPACT_ADAPTER_MAX_TEMP_ITEMS + 1).is_err());
+    }
+
 }
