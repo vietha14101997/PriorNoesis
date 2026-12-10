@@ -461,13 +461,13 @@ impl CGraphBuilder {
                 next.files.insert(file.clone(), summary.clone());
             }
             for (k, node) in &res.nodes {
-                next.nodes.insert(k.clone(), node.clone());
+                next.nodes.insert(k.clone(), std::sync::Arc::new(node.clone()));
             }
             for e in &res.edges {
-                next.edges.insert(e.clone());
+                next.edges.insert(std::sync::Arc::new(e.clone()));
             }
             for u in &res.unresolved {
-                next.unresolved_references.insert(u.clone());
+                next.unresolved_references.insert(std::sync::Arc::new(u.clone()));
             }
             if !res.deps.is_empty() {
                 self.rdeps

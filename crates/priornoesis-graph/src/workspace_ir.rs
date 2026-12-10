@@ -1613,18 +1613,18 @@ const FAST_DELTA_MAX_TOUCHED: usize = 32;
 struct GraphDeltaUndoLog {
     old_files: BTreeMap<String, FileIrSummary>,
     old_go_ownership_meta: BTreeMap<String, crate::ir::GoFileOwnershipMeta>,
-    old_nodes: BTreeMap<String, IrNode>,
-    old_edges: Vec<IrEdge>,
+    old_nodes: BTreeMap<String, std::sync::Arc<IrNode>>,
+    old_edges: Vec<std::sync::Arc<IrEdge>>,
     old_forward_deps: BTreeMap<String, BTreeSet<String>>,
-    old_unresolved_refs: Vec<UnresolvedReference>,
+    old_unresolved_refs: Vec<std::sync::Arc<UnresolvedReference>>,
     old_waiters: BTreeMap<String, BTreeSet<String>>,
     touched_waiter_keys: BTreeSet<String>,
     inserted_files: Vec<String>,
     inserted_go_ownership_meta: Vec<String>,
     inserted_node_keys: Vec<String>,
-    inserted_edges: Vec<IrEdge>,
+    inserted_edges: Vec<std::sync::Arc<IrEdge>>,
     inserted_forward_deps: Vec<String>,
-    inserted_unresolved_refs: Vec<UnresolvedReference>,
+    inserted_unresolved_refs: Vec<std::sync::Arc<UnresolvedReference>>,
 }
 
 impl GraphDeltaUndoLog {

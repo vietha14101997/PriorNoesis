@@ -514,13 +514,13 @@ impl BashGraphBuilder {
 
         for (file, res) in &self.per_file {
             for (k, node) in &res.nodes {
-                graph.nodes.insert(k.clone(), node.clone());
+                graph.nodes.insert(k.clone(), std::sync::Arc::new(node.clone()));
             }
             for e in &res.edges {
-                graph.edges.insert(e.clone());
+                graph.edges.insert(std::sync::Arc::new(e.clone()));
             }
             for u in &res.unresolved {
-                graph.unresolved_references.insert(u.clone());
+                graph.unresolved_references.insert(std::sync::Arc::new(u.clone()));
             }
             if let Some(summary) = &res.file_summary {
                 graph.files.insert(file.clone(), summary.clone());

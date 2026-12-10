@@ -4663,10 +4663,10 @@ fn assemble_go_graph_ir(
             },
         );
         for n in &r.nodes {
-            ir.nodes.insert(n.canonical_key.clone(), n.clone());
+            ir.nodes.insert(n.canonical_key.clone(), std::sync::Arc::new(n.clone()));
         }
-        ir.edges.extend(r.edges.iter().cloned());
-        ir.unresolved_references.extend(r.unresolved.iter().cloned());
+        ir.edges.extend(r.edges.iter().cloned().map(std::sync::Arc::new));
+        ir.unresolved_references.extend(r.unresolved.iter().cloned().map(std::sync::Arc::new));
         for wk in &r.unresolved_waiters {
             ir.dependencies
                 .unresolved_module_waiters

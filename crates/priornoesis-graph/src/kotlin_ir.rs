@@ -941,13 +941,13 @@ fn assemble_graph(per_file: &BTreeMap<String, FileResolutionOutput>) -> GraphIr 
     let mut g = GraphIr::default();
     for out in per_file.values() {
         for n in &out.nodes {
-            g.nodes.insert(n.canonical_key.clone(), n.clone());
+            g.nodes.insert(n.canonical_key.clone(), std::sync::Arc::new(n.clone()));
         }
         for e in &out.edges {
-            g.edges.insert(e.clone());
+            g.edges.insert(std::sync::Arc::new(e.clone()));
         }
         for u in &out.unresolved {
-            g.unresolved_references.insert(u.clone());
+            g.unresolved_references.insert(std::sync::Arc::new(u.clone()));
         }
         g.files
             .insert(out.summary.rel_path.clone(), out.summary.clone());

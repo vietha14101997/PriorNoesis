@@ -1,5 +1,6 @@
 use crate::{Confidence, FileCapability, RelationKind};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -558,9 +559,9 @@ pub enum IrInvariantError {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GraphIr {
     pub files: BTreeMap<String, FileIrSummary>,
-    pub nodes: BTreeMap<String, IrNode>,
-    pub edges: BTreeSet<IrEdge>,
-    pub unresolved_references: BTreeSet<UnresolvedReference>,
+    pub nodes: BTreeMap<String, Arc<IrNode>>,
+    pub edges: BTreeSet<Arc<IrEdge>>,
+    pub unresolved_references: BTreeSet<Arc<UnresolvedReference>>,
     pub dependencies: ReverseDependencyIndex,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub go_file_ownership_meta: BTreeMap<String, GoFileOwnershipMeta>,
@@ -568,28 +569,38 @@ pub struct GraphIr {
 
 impl GraphIr {
     pub fn node(&self, canonical_key: &str) -> Option<&IrNode> {
-        self.nodes.get(canonical_key)
+        self.nodes.get(canonical_key).map(AsRef::as_ref)
     }
 
     pub fn nodes_in_file(&self, rel_path: &str) -> Vec<&IrNode> {
         self.nodes
             .values()
             .filter(|n| n.file_path == rel_path)
+            .map(AsRef::as_ref)
             .collect()
     }
 
     pub fn outgoing_edges(&self, src_key: &str) -> Vec<&IrEdge> {
-        self.edges.iter().filter(|e| e.src == src_key).collect()
+        self.edges
+            .iter()
+            .filter(|e| e.src == src_key)
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     pub fn incoming_edges(&self, dst_key: &str) -> Vec<&IrEdge> {
-        self.edges.iter().filter(|e| e.dst == dst_key).collect()
+        self.edges
+            .iter()
+            .filter(|e| e.dst == dst_key)
+            .map(AsRef::as_ref)
+            .collect()
     }
 
     pub fn edges_from_file(&self, rel_path: &str) -> Vec<&IrEdge> {
         self.edges
             .iter()
             .filter(|e| e.provenance.site_file == rel_path)
+            .map(AsRef::as_ref)
             .collect()
     }
 
@@ -597,6 +608,7 @@ impl GraphIr {
         self.unresolved_references
             .iter()
             .filter(|u| u.file == rel_path)
+            .map(AsRef::as_ref)
             .collect()
     }
 

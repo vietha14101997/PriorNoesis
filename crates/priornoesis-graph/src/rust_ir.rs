@@ -3990,11 +3990,11 @@ fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr 
     for (rel, entry) in files {
         ir.files.insert(rel.clone(), entry.resolved.summary.clone());
         for node in &entry.resolved.nodes {
-            ir.nodes.insert(node.canonical_key.clone(), node.clone());
+            ir.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
         }
-        ir.edges.extend(entry.resolved.edges.iter().cloned());
+        ir.edges.extend(entry.resolved.edges.iter().cloned().map(std::sync::Arc::new));
         ir.unresolved_references
-            .extend(entry.resolved.unresolved_references.iter().cloned());
+            .extend(entry.resolved.unresolved_references.iter().cloned().map(std::sync::Arc::new));
         ir.dependencies
             .forward_deps
             .insert(rel.clone(), entry.resolved.forward_file_deps.clone());

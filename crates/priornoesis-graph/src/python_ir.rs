@@ -5290,11 +5290,23 @@ fn assemble_graph_ir(files: &BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
         ir.files
             .insert(rel_path.clone(), entry.resolved.summary.clone());
         for node in &entry.resolved.nodes {
-            ir.nodes.insert(node.canonical_key.clone(), node.clone());
+            ir.nodes
+                .insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
         }
-        ir.edges.extend(entry.resolved.edges.iter().cloned());
-        ir.unresolved_references
-            .extend(entry.resolved.unresolved_references.iter().cloned());
+        ir.edges.extend(
+            entry.resolved
+                .edges
+                .iter()
+                .cloned()
+                .map(std::sync::Arc::new),
+        );
+        ir.unresolved_references.extend(
+            entry.resolved
+                .unresolved_references
+                .iter()
+                .cloned()
+                .map(std::sync::Arc::new),
+        );
 
         if !entry.resolved.forward_file_deps.is_empty() {
             deps.forward_deps

@@ -466,13 +466,13 @@ impl CppGraphBuilder {
                 graph.files.insert(rel.clone(), sum.clone());
             }
             for node in &res.nodes {
-                graph.nodes.insert(node.canonical_key.clone(), node.clone());
+                graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
             }
             for edge in &res.edges {
-                graph.edges.insert(edge.clone());
+                graph.edges.insert(std::sync::Arc::new(edge.clone()));
             }
             for unres in &res.unresolved {
-                graph.unresolved_references.insert(unres.clone());
+                graph.unresolved_references.insert(std::sync::Arc::new(unres.clone()));
             }
             if !res.deps.is_empty() {
                 graph

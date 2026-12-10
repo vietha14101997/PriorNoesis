@@ -2438,9 +2438,12 @@ mod tests {
             let mod_ck = format!("{rel}::<module>");
             let cls_ck = format!("{rel}::C#class");
             let fn_ck = format!("{rel}::f#function");
-            ir.nodes.insert(mod_ck.clone(), mk_node(&mod_ck, None, "<module>", "<module>", "module", NodeIdentityKind::Module));
-            ir.nodes.insert(cls_ck.clone(), mk_node(&cls_ck, None, "C", "C", "class", NodeIdentityKind::Symbol));
-            ir.nodes.insert(fn_ck.clone(), mk_node(&fn_ck, f_container, "f", "f", "function", NodeIdentityKind::Symbol));
+            ir.nodes.insert(mod_ck.clone(), std::sync::Arc::new(mk_node(&mod_ck, None, "<module>", "<module>", "module", NodeIdentityKind::Module)
+    ));
+            ir.nodes.insert(cls_ck.clone(), std::sync::Arc::new(mk_node(&cls_ck, None, "C", "C", "class", NodeIdentityKind::Symbol)
+    ));
+            ir.nodes.insert(fn_ck.clone(), std::sync::Arc::new(mk_node(&fn_ck, f_container, "f", "f", "function", NodeIdentityKind::Symbol)
+    ));
             ir.edges.insert(IrEdge {
                 src: fn_ck,
                 dst: cls_ck,

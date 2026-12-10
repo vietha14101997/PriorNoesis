@@ -440,12 +440,12 @@ fn assemble_graph(per_file: &BTreeMap<String, FileResolutionOutput>) -> GraphIr 
     for (rel, out) in per_file {
         graph.files.insert(rel.clone(), out.summary.clone());
         for node in &out.nodes {
-            graph.nodes.insert(node.canonical_key.clone(), node.clone());
+            graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
         }
-        graph.edges.extend(out.edges.iter().cloned());
+        graph.edges.extend(out.edges.iter().cloned().map(std::sync::Arc::new));
         graph
             .unresolved_references
-            .extend(out.unresolved.iter().cloned());
+            .extend(out.unresolved.iter().cloned().map(std::sync::Arc::new));
     }
     graph.dependencies = ReverseDependencyIndex::default();
     graph

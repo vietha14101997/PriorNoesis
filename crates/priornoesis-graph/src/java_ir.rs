@@ -128,9 +128,9 @@ struct JavaParsedFile {
 #[derive(Debug, Clone)]
 struct JavaResolvedFile {
     summary: FileIrSummary,
-    nodes: BTreeMap<String, IrNode>,
-    edges: BTreeSet<IrEdge>,
-    unresolved: BTreeSet<UnresolvedReference>,
+    nodes: BTreeMap<String, std::sync::Arc<IrNode>>,
+    edges: BTreeSet<std::sync::Arc<IrEdge>>,
+    unresolved: BTreeSet<std::sync::Arc<UnresolvedReference>>,
     forward_file_deps: BTreeSet<String>,
     unresolved_waiters: BTreeSet<String>,
 }
@@ -3584,9 +3584,12 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
             parse_error_count: parsed.ext.parse_error_count,
             capability,
         },
-        nodes,
-        edges,
-        unresolved,
+        nodes: nodes
+            .into_iter()
+            .map(|(k, v)| (k, std::sync::Arc::new(v)))
+            .collect(),
+        edges: edges.into_iter().map(std::sync::Arc::new).collect(),
+        unresolved: unresolved.into_iter().map(std::sync::Arc::new).collect(),
         forward_file_deps: deps,
         unresolved_waiters: waiters,
     }
@@ -3598,13 +3601,13 @@ fn assemble_java_graph_ir(files: &BTreeMap<String, JavaFileCacheEntry>) -> Resul
         let res = &entry.resolved;
         ir.files.insert(rel.clone(), res.summary.clone());
         for (k, n) in &res.nodes {
-            ir.nodes.insert(k.clone(), n.clone());
+            ir.nodes.insert(k.clone(), std::sync::Arc::clone(n));
         }
         for e in &res.edges {
-            ir.edges.insert(e.clone());
+            ir.edges.insert(std::sync::Arc::clone(e));
         }
         for u in &res.unresolved {
-            ir.unresolved_references.insert(u.clone());
+            ir.unresolved_references.insert(std::sync::Arc::clone(u));
         }
         if !res.forward_file_deps.is_empty() {
             ir.dependencies
@@ -5198,11 +5201,15 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
                     unresolved_references: d.cap_unresolved,
                 },
             },
-            nodes,
-            edges,
-            unresolved,
+            nodes: nodes
+                .into_iter()
+                .map(|(k, v)| (k, std::sync::Arc::new(v)))
+                .collect(),
+            edges: edges.into_iter().map(std::sync::Arc::new).collect(),
+            unresolved: unresolved.into_iter().map(std::sync::Arc::new).collect(),
             forward_file_deps: d.forward_file_deps.into_iter().collect(),
             unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
         })
     }
 }
+

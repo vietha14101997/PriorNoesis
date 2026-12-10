@@ -5252,13 +5252,13 @@ impl CSharpGraphBuilder {
         for (file, rf) in &self.resolved_files {
             graph.files.insert(file.clone(), rf.summary.clone());
             for (k, n) in &rf.nodes {
-                graph.nodes.insert(k.clone(), n.clone());
+                graph.nodes.insert(k.clone(), std::sync::Arc::new(n.clone()));
             }
             for e in &rf.edges {
-                graph.edges.insert(e.clone());
+                graph.edges.insert(std::sync::Arc::new(e.clone()));
             }
             for u in &rf.unresolved {
-                graph.unresolved_references.insert(u.clone());
+                graph.unresolved_references.insert(std::sync::Arc::new(u.clone()));
             }
             if !rf.forward_file_deps.is_empty() {
                 rev.forward_deps
