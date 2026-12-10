@@ -203,3 +203,16 @@ Initial entries were derived from the following four archived Engineering eviden
 Relevant normative references (unchanged): `crates/priornoesis-cli/assets/skills/jev/SKILL.md`, its `references/` directory, `docs/contracts/judgment-api.md`, and `docs/contracts/runtime-mode.md`.
 
 The current journal is a retrospective synthesis of Engineering receipts and documented Reviewer findings. It does not independently replay provider requests or execute the macOS candidate. The campaign-level PASS/HOLD states remain as recorded in their own authorities. Do not promote this journal to acceptance evidence or silently apply it as a new skill contract. Keep it internal until an explicit publication review authorizes a sanitized version.
+
+### E22 — S2B infrastructure-recovery deterministic HOLD
+
+Date / campaign / entry ID: 2026-12-11 / S2B infrastructure recovery / E22  
+Engineering model and runtime identity: SWE2.1 verification-only recovery; no live JEV provider request.  
+Invocation or SKIP and reason: `SKIPPED_NO_DECISION_VALUE`; manifest schema, hashes, parsing, sequencing, deadlines and test counting were deterministic obligations.  
+Initial intended next action: construct a reusable canonical-manifest orchestrator, prove the complete synthetic positive and negative control matrix, freeze, then execute ten measurements and serial regression once.  
+Action after judgment and whether it changed: no judgment used. A runner skeleton and complete main()-level synthetic positive path were produced; all ten preserved development measurement outputs parsed and mode digests compared through the production schema/execution path.  
+Deterministic validation and evidence reference: retained CLI and measurement executable hashes matched reviewer identities; documentation continuity was exactly one journal-only commit over the frozen product candidate.  
+Classification: control refinement; verification-infrastructure corrections were not attributed to JEV.  
+Technical disposition: **HOLD**. The complete mandatory negative-control matrix was not established before freeze, so no formal freeze or formal campaign execution was legitimate. Zero formal measurements were run under this recovery.  
+Skill-craft lesson: a positive end-to-end rehearsal is not sufficient evidence for orchestration acceptance; negative sequencing, stale-output, exception and terminal-receipt controls must be complete before freeze.  
+Evidence archive and SHA-256: `PRIORNOESIS-MAINTENANCE-01-STAGE-1B-S2B-INFRASTRUCTURE-RECOVERY-evidence.tar.gz`, `9ece64b4165c64dd80375dd85a1f81e603f4232026fc76f36b13aed5f4c29465`.
