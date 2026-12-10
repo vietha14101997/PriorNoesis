@@ -216,3 +216,16 @@ Classification: control refinement; verification-infrastructure corrections were
 Technical disposition: **HOLD**. The complete mandatory negative-control matrix was not established before freeze, so no formal freeze or formal campaign execution was legitimate. Zero formal measurements were run under this recovery.  
 Skill-craft lesson: a positive end-to-end rehearsal is not sufficient evidence for orchestration acceptance; negative sequencing, stale-output, exception and terminal-receipt controls must be complete before freeze.  
 Evidence archive and SHA-256: `PRIORNOESIS-MAINTENANCE-01-STAGE-1B-S2B-INFRASTRUCTURE-RECOVERY-evidence.tar.gz`, `9ece64b4165c64dd80375dd85a1f81e603f4232026fc76f36b13aed5f4c29465`.
+
+### E23 — S2B orchestrator completion and verified deterministic recovery
+
+Date / campaign / entry ID: 2026-12-11 / S2B orchestrator completion / E23  
+Engineering model and runtime identity: SWE2.1 verification-only infrastructure completion; no live JEV provider request.  
+Invocation or SKIP and reason: `SKIPPED_NO_DECISION_VALUE`; schema validation, artifact hashing, output parsing, test counting, runner sequencing, resource-limit accounting and terminal acceptance were deterministic obligations.  
+Initial intended next action: complete the inherited runner rather than replace it, reproduce the Reviewer false acceptances, prove the full main()-level control matrix, freeze, and execute the frozen campaign exactly once.  
+Action after judgment and whether it changed: no judgment used. The existing runner was completed with semantic manifest validation, canonical output confinement, freeze authentication, fail-closed feature checks, typed executable binding, current terminal receipts and explicit rehearsal/formal separation.  
+Deterministic validation and evidence reference: the production-schema rehearsal passed; 31/31 orchestration negative controls passed; the measurement parser required digest, cardinality, phase, conversion, projection/consumer, handoff, cleanup, RSS, footprint and CPU records; the regression positive fixture plus all eight negative parser controls passed.  
+Classification: control refinement; deterministic verification-infrastructure corrections were not attributed to JEV.  
+Technical disposition: **PRIORNOESIS_RESOURCE_FIRST_STAGE_1B_S2B_VERIFIED**. The single formal campaign completed all ten measurements with exact digest/cardinality equality, passed both feature contracts and retained CLI observations, and the serial regression accepted 553 top-level passed, 0 failed, 4 exact pre-existing ignored identities, 0 filtered, 26 non-doc targets, 1 doc-test target and 2 separately accounted nested subprocess rows.  
+Skill-craft lesson: formal orchestration acceptance requires negative controls for identity, binding, path canonicalization, stale output, resource observations, process deadlines, exceptions and terminal receipts—not merely a successful positive rehearsal.  
+Evidence archive and SHA-256: `PRIORNOESIS-MAINTENANCE-01-STAGE-1B-S2B-ORCHESTRATOR-COMPLETION-evidence.tar.gz`, `126c005a78af27c272b4d78d23d3f61eff224906052363b4921db257518ef9a0`.
