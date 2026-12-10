@@ -106,12 +106,16 @@ pub enum PublishStageHook {
 
 pub type PostLockGcHook<'a> = &'a mut dyn FnMut(&GraphWorktreeLayout, u64, usize) -> GcReport;
 pub type StageHook<'a> = &'a mut dyn FnMut(PublishStageHook) -> Result<(), &'static str>;
+pub type FinalizeTmpHook<'a> = &'a mut dyn FnMut(&std::fs::File) -> Result<(), StorageError>;
 
 #[derive(Default)]
 pub struct PublishHooks<'a> {
     pub on_stage: Option<StageHook<'a>>,
     pub on_post_commit_dir_sync_override: Option<DurabilityStatus>,
     pub on_post_lock_gc_override: Option<PostLockGcHook<'a>>,
+    /// Narrow fault-injection seam for pre-commit read-only finalize/fsync failure controls.
+    /// Production behavior is unchanged when the hook is absent.
+    pub on_finalize_tmp_override: Option<FinalizeTmpHook<'a>>,
 }
 
 pub struct GraphPublisher;
@@ -517,7 +521,12 @@ impl GraphPublisher {
                 // Serialization is complete before validation; drop the owned CSR representation
                 // so the only full snapshot bytes are those read back from the tmp file.
                 drop(snapshot);
-                if let Err(e) = finalize_readonly_file(&tmp_file) {
+                let finalize_result = if let Some(cb) = hooks.on_finalize_tmp_override.as_mut() {
+                    cb(&tmp_file)
+                } else {
+                    finalize_readonly_file(&tmp_file)
+                };
+                if let Err(e) = finalize_result {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(PublishError::Storage(e));
                 }

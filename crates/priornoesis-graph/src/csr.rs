@@ -5520,4 +5520,92 @@ mod tests {
         assert!(validate_framed_snapshot(&actual, None).is_ok());
     }
 
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StreamingFaultMode {
+        InitialSeek,
+        PayloadWrite,
+        FinalSeek,
+        ShortThenPayloadWrite,
+    }
+
+    struct FaultySeekWriter {
+        mode: StreamingFaultMode,
+        pos: u64,
+        writes: usize,
+        seeks: usize,
+        payload_writes_seen: usize,
+    }
+
+    impl FaultySeekWriter {
+        fn new(mode: StreamingFaultMode) -> Self {
+            Self { mode, pos: 0, writes: 0, seeks: 0, payload_writes_seen: 0 }
+        }
+    }
+
+    impl std::io::Write for FaultySeekWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            if self.pos >= PREAMBLE_SIZE as u64 {
+                self.payload_writes_seen += 1;
+                if matches!(self.mode, StreamingFaultMode::PayloadWrite) {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "injected payload write failure"));
+                }
+                if matches!(self.mode, StreamingFaultMode::ShortThenPayloadWrite) {
+                    if self.payload_writes_seen == 1 {
+                        let n = (buf.len() / 2).max(1);
+                        self.pos += n as u64;
+                        return Ok(n);
+                    }
+                    return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "injected post-short-write failure"));
+                }
+            }
+            self.pos += buf.len() as u64;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+
+    impl std::io::Seek for FaultySeekWriter {
+        fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.seeks += 1;
+            let next = match pos {
+                std::io::SeekFrom::Start(n) => n,
+                std::io::SeekFrom::End(_n) => return Err(std::io::Error::other("end unsupported")),
+                std::io::SeekFrom::Current(n) => self.pos.saturating_add_signed(n),
+            };
+            if matches!(self.mode, StreamingFaultMode::InitialSeek) && self.seeks == 1 {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotSeekable, "injected initial seek failure"));
+            }
+            if matches!(self.mode, StreamingFaultMode::FinalSeek) && next == 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotSeekable, "injected final framing seek failure"));
+            }
+            self.pos = next;
+            Ok(next)
+        }
+    }
+
+    fn streaming_fault_result(mode: StreamingFaultMode) -> FramedSnapshotWriteError {
+        let ir = make_synthetic_doc_ir(&[("a.py", &[("streamed_term", None)])]);
+        let snap = compile_graph_ir_to_csr(&ir, sample_unit_meta(1)).unwrap();
+        let mut writer = FaultySeekWriter::new(mode);
+        serialize_framed_snapshot_to_seekable_writer(&snap, &mut writer).unwrap_err()
+    }
+
+    #[test]
+    fn streaming_serialization_payload_and_short_write_errors_are_typed_io() {
+        for mode in [StreamingFaultMode::PayloadWrite, StreamingFaultMode::ShortThenPayloadWrite] {
+            let err = streaming_fault_result(mode);
+            assert!(matches!(err, FramedSnapshotWriteError::Io(_)), "unexpected error classification: {err:?}");
+        }
+    }
+
+    #[test]
+    fn streaming_serialization_initial_and_final_seek_errors_are_typed_io() {
+        for mode in [StreamingFaultMode::InitialSeek, StreamingFaultMode::FinalSeek] {
+            let err = streaming_fault_result(mode);
+            assert!(matches!(err, FramedSnapshotWriteError::Io(_)), "unexpected error classification: {err:?}");
+        }
+    }
+
 }

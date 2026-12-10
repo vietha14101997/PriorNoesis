@@ -19,7 +19,7 @@ use priornoesis_graph::{
     PythonGraphBuilder, RelationKind, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 #[cfg(feature = "lang-python")]
-use priornoesis_storage::{gc_old_generations, DurabilityStatus, GcReport, GraphWorktreeLayout};
+use priornoesis_storage::{gc_old_generations, DurabilityStatus, GcReport, GraphWorktreeLayout, StorageError};
 #[cfg(feature = "lang-python")]
 use rkyv::rancor;
 #[cfg(feature = "lang-python")]
@@ -668,6 +668,7 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
             message: "simulated_dir_sync_err".to_string(),
         }),
         on_post_lock_gc_override: Some(&mut post_gc_cb),
+        on_finalize_tmp_override: None,
     };
     let post_res = GraphPublisher::publish_worktree_with_hooks(
         &ws,
@@ -704,6 +705,7 @@ fn p2a4_t14_t15_t16_t25_real_subprocess_crash_recovery_and_commit_point_faults()
         on_stage: None,
         on_post_commit_dir_sync_override: None,
         on_post_lock_gc_override: Some(&mut confirmed_gc_cb),
+        on_finalize_tmp_override: None,
     };
     let confirmed_res = GraphPublisher::publish_worktree_with_hooks(
         &ws,
@@ -1356,6 +1358,51 @@ fn p2a4_plan_review_matrix_completions_t04_t08_t09_t18_t20_t24_t27_t28_t30() {
     }
 }
 
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn s0_finalize_tmp_failure_is_precommit_typed_and_preserves_prior_generation() {
+    let td = TempDir::new().unwrap();
+    let ws = td.path().join("ws");
+    let graphs = td.path().join("graphs");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("app.py"), "def before():
+    return 1
+").unwrap();
+    let first = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    assert!(matches!(first.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+    let layout = GraphPublisher::layout_for_worktree(&ws, &graphs).unwrap();
+    let manifest_before = fs::read(&layout.manifest_file).unwrap();
+    let gen1_before = fs::read(layout.snapshot_path(1)).unwrap();
+
+    fs::write(ws.join("app.py"), "def after():
+    return 2
+").unwrap();
+    let mut finalize_cb = |_file: &std::fs::File| -> Result<(), StorageError> {
+        Err(StorageError::UnsupportedPlatform("injected finalize/sync failure".to_string()))
+    };
+    let mut hooks = PublishHooks {
+        on_finalize_tmp_override: Some(&mut finalize_cb),
+        ..Default::default()
+    };
+    let err = GraphPublisher::publish_worktree_with_hooks(
+        &ws,
+        &graphs,
+        &PublishOptions::default(),
+        &mut hooks,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PublishError::Storage(StorageError::UnsupportedPlatform(_))));
+    assert_eq!(fs::read(&layout.manifest_file).unwrap(), manifest_before);
+    assert_eq!(fs::read(layout.snapshot_path(1)).unwrap(), gen1_before);
+    assert!(!layout.snapshot_tmp_path(2).exists(), "failed finalize left temporary generation behind");
+    assert!(!layout.snapshot_path(2).exists(), "incomplete generation became authoritative");
+    assert_eq!(unsafe { MmapCsrView::open_latest(&layout) }.unwrap().generation_id(), "gen-000001");
+
+    let second = GraphPublisher::publish_worktree(&ws, &graphs, &PublishOptions::default()).unwrap();
+    assert!(matches!(second.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+}
+
 #[cfg(feature = "lang-python")]
 #[test]
 fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
@@ -1384,6 +1431,7 @@ fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
             message: "simulated dir_sync failure".to_string(),
         }),
         on_post_lock_gc_override: None,
+        on_finalize_tmp_override: None,
     };
     let r2 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut stage_hooks)
         .unwrap();
@@ -1414,6 +1462,7 @@ fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
             message: "simulated dir_sync failure 2".to_string(),
         }),
         on_post_lock_gc_override: Some(&mut gc_cb),
+        on_finalize_tmp_override: None,
     };
     let r3 =
         GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut cb_hooks).unwrap();
@@ -1431,6 +1480,7 @@ fn p2a4_h1_dirsync_failed_skips_gc_and_retains_prior_gen() {
         on_stage: None,
         on_post_commit_dir_sync_override: None,
         on_post_lock_gc_override: Some(&mut warn_cb),
+        on_finalize_tmp_override: None,
     };
     let r4 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut warn_hooks)
         .unwrap();
@@ -1465,6 +1515,7 @@ fn p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc() {
             message: "keep gen-1".to_string(),
         }),
         on_post_lock_gc_override: None,
+        on_finalize_tmp_override: None,
     };
     let _r2 = GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut fail_hooks)
         .unwrap();
@@ -1480,6 +1531,7 @@ fn p2a4_h2_reuse_reports_unconfirmed_reuse_and_skips_gc() {
         on_stage: None,
         on_post_commit_dir_sync_override: None,
         on_post_lock_gc_override: Some(&mut gc_cb),
+        on_finalize_tmp_override: None,
     };
     let r3 =
         GraphPublisher::publish_worktree_with_hooks(&ws, &graphs, &opts, &mut reuse_hooks).unwrap();

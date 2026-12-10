@@ -11,6 +11,21 @@ use thiserror::Error;
 #[cfg(test)]
 thread_local! {
     static TEST_REPORTED_EXTRA_CAPACITY_ELEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_FORCE_RESERVATION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_FORCE_WATCHDOG_SAMPLE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn sample_process_memory_for_watchdog(pid: u32) -> Result<ProcessMemoryObservation, ProcessMeasurementError> {
+    if TEST_FORCE_WATCHDOG_SAMPLE_FAILURE.with(|v| v.get()) {
+        return Err(ProcessMeasurementError::SysCallFailed { pid: pid as i32, errno: 3 });
+    }
+    sample_process_memory(pid)
+}
+
+#[cfg(not(test))]
+fn sample_process_memory_for_watchdog(pid: u32) -> Result<ProcessMemoryObservation, ProcessMeasurementError> {
+    sample_process_memory(pid)
 }
 
 pub const DEFAULT_MAX_WORKING_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
@@ -422,9 +437,45 @@ impl ResourceGovernor {
 /// requested exact capacity, the excess is reconciled immediately before use; platforms/allocators
 /// that make such over-granting visible are therefore never silently treated as proof of the
 /// requested reservation size.
+struct AdmissionGuard {
+    ledger: Arc<Mutex<LedgerInner>>,
+    class: CapacityClass,
+    bytes: u64,
+    armed: bool,
+}
+
+impl AdmissionGuard {
+    fn new(ledger: Arc<Mutex<LedgerInner>>, class: CapacityClass, bytes: u64) -> Self {
+        Self { ledger, class, bytes, armed: true }
+    }
+    fn disarm(&mut self) { self.armed = false; }
+    fn add_owned_bytes(&mut self, bytes: u64) {
+        self.bytes = self
+            .bytes
+            .checked_add(bytes)
+            .expect("reservation guard ownership arithmetic overflow");
+    }
+    fn release_part(&mut self, bytes: u64) {
+        BudgetedVec::<u8>::release_delta(&self.ledger, self.class, bytes);
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .expect("reservation guard release exceeds owned bytes");
+    }
+}
+
+impl Drop for AdmissionGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            BudgetedVec::<u8>::release_delta(&self.ledger, self.class, self.bytes);
+        }
+    }
+}
+
 pub struct BudgetedVec<T> {
     vec: Vec<T>,
     accounted_heap_bytes: u64,
+    metadata_accounted: bool,
     ledger: Arc<Mutex<LedgerInner>>,
     config: ResourceBudgetConfig,
     class: CapacityClass,
@@ -455,6 +506,7 @@ impl<T> BudgetedVec<T> {
         Self {
             vec: Vec::new(),
             accounted_heap_bytes: 0,
+            metadata_accounted: false,
             ledger,
             config,
             class,
@@ -505,7 +557,11 @@ impl<T> BudgetedVec<T> {
 
     fn release_delta(ledger: &Arc<Mutex<LedgerInner>>, class: CapacityClass, bytes: u64) {
         let mut inner = lock_inner(ledger);
-        let _ = ResourceGovernor::release_locked(&mut inner, class, bytes);
+        let result = ResourceGovernor::release_locked(&mut inner, class, bytes);
+        debug_assert!(
+            result.is_ok(),
+            "managed allocation release underflowed exact ownership invariant: {result:?}"
+        );
     }
 
     fn try_new(
@@ -515,9 +571,10 @@ impl<T> BudgetedVec<T> {
         phase: &'static str,
         resource: &'static str,
     ) -> Result<Self, ResourceBudgetError> {
-        let out = Self::new(ledger, config, class, phase, resource);
+        let mut out = Self::new(ledger, config, class, phase, resource);
         let metadata = Self::metadata_bytes();
         Self::admit_delta(&out.ledger, &out.config, class, phase, resource, metadata)?;
+        out.metadata_accounted = true;
         Ok(out)
     }
 
@@ -584,9 +641,17 @@ impl<T> BudgetedVec<T> {
             self.resource,
             requested_cap_bytes,
         )?;
+        let mut admission_guard = AdmissionGuard::new(
+            Arc::clone(&self.ledger),
+            self.class,
+            requested_cap_bytes,
+        );
         let mut replacement: Vec<T> = Vec::new();
-        if replacement.try_reserve_exact(required_cap).is_err() {
-            Self::release_delta(&self.ledger, self.class, requested_cap_bytes);
+        #[cfg(test)]
+        let forced_failure = TEST_FORCE_RESERVATION_FAILURE.with(|v| v.get());
+        #[cfg(not(test))]
+        let forced_failure = false;
+        if forced_failure || replacement.try_reserve_exact(required_cap).is_err() {
             return Err(ResourceBudgetError::AllocatorReserveFailed {
                 phase: self.phase,
                 resource: self.resource,
@@ -605,15 +670,11 @@ impl<T> BudgetedVec<T> {
                 excess,
             ) {
                 drop(replacement);
-                Self::release_delta(&self.ledger, self.class, requested_cap_bytes);
                 return Err(e);
             }
+            admission_guard.add_owned_bytes(excess);
         } else if requested_cap_bytes > actual_new_bytes {
-            Self::release_delta(
-                &self.ledger,
-                self.class,
-                requested_cap_bytes - actual_new_bytes,
-            );
+            admission_guard.release_part(requested_cap_bytes - actual_new_bytes);
         }
 
         // At this point the ledger owns exactly actual_new_bytes for replacement. Moving into
@@ -623,6 +684,7 @@ impl<T> BudgetedVec<T> {
         drop(old);
         Self::release_delta(&self.ledger, self.class, old_accounted_bytes);
         self.accounted_heap_bytes = actual_new_bytes;
+        admission_guard.disarm();
         Ok(())
     }
 
@@ -653,7 +715,9 @@ impl<T> BudgetedVec<T> {
 impl<T> Drop for BudgetedVec<T> {
     fn drop(&mut self) {
         Self::release_delta(&self.ledger, self.class, self.accounted_heap_bytes);
-        Self::release_delta(&self.ledger, self.class, Self::metadata_bytes());
+        if self.metadata_accounted {
+            Self::release_delta(&self.ledger, self.class, Self::metadata_bytes());
+        }
     }
 }
 
@@ -662,8 +726,10 @@ pub struct ProcessMemoryObservation {
     pub pid: i32,
     pub resident_bytes: u64,
     pub physical_footprint_bytes: u64,
-    pub diskio_bytes_read: u64,
-    pub diskio_bytes_written: u64,
+    /// Cumulative process I/O is not validated as allocated disk usage in S0. These fields are
+    /// therefore explicitly unavailable (`None`) rather than usable as resource-acceptance evidence.
+    pub diskio_bytes_read: Option<u64>,
+    pub diskio_bytes_written: Option<u64>,
 }
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -781,8 +847,8 @@ pub fn sample_process_memory(
         pid: pid as i32,
         resident_bytes: info.ri_resident_size,
         physical_footprint_bytes: info.ri_phys_footprint,
-        diskio_bytes_read: info.ri_diskio_bytesread,
-        diskio_bytes_written: info.ri_diskio_byteswritten,
+        diskio_bytes_read: None,
+        diskio_bytes_written: None,
     })
 }
 
@@ -797,6 +863,8 @@ pub fn sample_process_memory(
 pub struct ExperimentalWatchdogConfig {
     pub hard_physical_footprint_bytes: u64,
     pub poll_interval: std::time::Duration,
+    pub max_consecutive_measurement_failures: u32,
+    pub max_execution_duration: std::time::Duration,
 }
 
 impl Default for ExperimentalWatchdogConfig {
@@ -804,6 +872,8 @@ impl Default for ExperimentalWatchdogConfig {
         Self {
             hard_physical_footprint_bytes: DEFAULT_HARD_PROCESS_FOOTPRINT_BYTES,
             poll_interval: std::time::Duration::from_millis(20),
+            max_consecutive_measurement_failures: 20,
+            max_execution_duration: std::time::Duration::from_secs(30),
         }
     }
 }
@@ -816,6 +886,8 @@ pub struct ExperimentalWatchdogOutcome {
     pub peak_resident_bytes: u64,
     pub peak_physical_footprint_bytes: u64,
     pub samples: u64,
+    pub consecutive_measurement_failures: u32,
+    pub deadline_exceeded: bool,
 }
 
 /// Run one child process under an independent, experimental parent watchdog. This is intentionally
@@ -832,15 +904,26 @@ pub fn run_child_with_experimental_watchdog(
         peak_resident_bytes: 0,
         peak_physical_footprint_bytes: 0,
         samples: 0,
+        consecutive_measurement_failures: 0,
+        deadline_exceeded: false,
     };
+    let started = std::time::Instant::now();
     loop {
+        if started.elapsed() >= config.max_execution_duration {
+            outcome.deadline_exceeded = true;
+            outcome.killed_by_watchdog = true;
+            let _ = child.kill();
+            outcome.exit_status = Some(child.wait()?);
+            return Ok(outcome);
+        }
         if let Some(status) = child.try_wait()? {
             outcome.exit_status = Some(status);
             return Ok(outcome);
         }
-        match sample_process_memory(child.id()) {
+        match sample_process_memory_for_watchdog(child.id()) {
             Ok(obs) => {
                 outcome.samples += 1;
+                outcome.consecutive_measurement_failures = 0;
                 outcome.peak_resident_bytes = outcome.peak_resident_bytes.max(obs.resident_bytes);
                 outcome.peak_physical_footprint_bytes = outcome
                     .peak_physical_footprint_bytes
@@ -864,7 +947,20 @@ pub fn run_child_with_experimental_watchdog(
                 return Ok(outcome);
             }
             Err(ProcessMeasurementError::SysCallFailed { .. }) => {
-                // The child may have exited between try_wait and sample; try_wait on the next turn.
+                // A single failure can be an ordinary child-exit race. Repeated failure while the
+                // child remains alive is not allowed to become unbounded unobserved execution.
+                outcome.consecutive_measurement_failures = outcome
+                    .consecutive_measurement_failures
+                    .saturating_add(1);
+                if outcome.consecutive_measurement_failures
+                    >= config.max_consecutive_measurement_failures
+                {
+                    outcome.measurement_supported = false;
+                    outcome.killed_by_watchdog = true;
+                    let _ = child.kill();
+                    outcome.exit_status = Some(child.wait()?);
+                    return Ok(outcome);
+                }
             }
         }
         std::thread::sleep(config.poll_interval);
@@ -1037,6 +1133,8 @@ mod tests {
             ExperimentalWatchdogConfig {
                 hard_physical_footprint_bytes: 1,
                 poll_interval: std::time::Duration::from_millis(5),
+                max_consecutive_measurement_failures: 20,
+                max_execution_duration: std::time::Duration::from_secs(2),
             },
         )
         .unwrap();
@@ -1107,6 +1205,110 @@ mod tests {
         let after_a = gov.ledger_snapshot().transient_working_bytes;
         assert!(after_a < occupied);
         drop(b);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+
+    #[test]
+    fn forced_allocator_reservation_failure_rolls_back_and_preserves_vector() {
+        let metadata = std::mem::size_of::<Vec<u64>>() as u64;
+        let config = test_config(metadata + 512);
+        let gov = ResourceGovernor::new(config);
+        let mut v: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "alloc-failure")
+            .unwrap();
+        v.try_push(11).unwrap();
+        let before = gov.ledger_snapshot();
+        let before_cap = v.capacity();
+        TEST_FORCE_RESERVATION_FAILURE.with(|x| x.set(true));
+        let err = v.try_reserve_exact(8).unwrap_err();
+        TEST_FORCE_RESERVATION_FAILURE.with(|x| x.set(false));
+        assert!(matches!(err, ResourceBudgetError::AllocatorReserveFailed { .. }));
+        assert_eq!(v.as_slice(), &[11]);
+        assert_eq!(v.capacity(), before_cap);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, before.transient_working_bytes);
+        assert!(v.try_push(12).is_ok() || v.capacity() > before_cap);
+        drop(v);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn forced_observed_capacity_arithmetic_failure_rolls_back_reservation() {
+        let config = test_config(4096);
+        let gov = ResourceGovernor::new(config);
+        let mut v: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "capacity-arithmetic-failure")
+            .unwrap();
+        v.try_push(5).unwrap();
+        let before = gov.ledger_snapshot().transient_working_bytes;
+        let before_cap = v.capacity();
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(usize::MAX));
+        let err = v.try_reserve_exact(2).unwrap_err();
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(0));
+        assert!(matches!(err, ResourceBudgetError::CapacityArithmeticOverflow { .. }));
+        assert_eq!(v.as_slice(), &[5]);
+        assert_eq!(v.capacity(), before_cap);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, before);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn experimental_watchdog_persistent_measurement_failure_fails_closed() {
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("5");
+        TEST_FORCE_WATCHDOG_SAMPLE_FAILURE.with(|x| x.set(true));
+        let outcome = run_child_with_experimental_watchdog(
+            &mut cmd,
+            ExperimentalWatchdogConfig {
+                hard_physical_footprint_bytes: u64::MAX,
+                poll_interval: std::time::Duration::from_millis(1),
+                max_consecutive_measurement_failures: 3,
+                max_execution_duration: std::time::Duration::from_secs(2),
+            },
+        )
+        .unwrap();
+        TEST_FORCE_WATCHDOG_SAMPLE_FAILURE.with(|x| x.set(false));
+        assert!(outcome.killed_by_watchdog);
+        assert!(!outcome.measurement_supported);
+        assert!(outcome.consecutive_measurement_failures >= 3);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn experimental_watchdog_total_deadline_fails_closed() {
+        let mut cmd = std::process::Command::new("/bin/sleep");
+        cmd.arg("5");
+        let outcome = run_child_with_experimental_watchdog(
+            &mut cmd,
+            ExperimentalWatchdogConfig {
+                hard_physical_footprint_bytes: u64::MAX,
+                poll_interval: std::time::Duration::from_millis(5),
+                max_consecutive_measurement_failures: 20,
+                max_execution_duration: std::time::Duration::from_millis(30),
+            },
+        )
+        .unwrap();
+        assert!(outcome.killed_by_watchdog);
+        assert!(outcome.deadline_exceeded);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disk_io_counters_are_explicitly_unavailable_for_acceptance_measurement() {
+        let obs = sample_process_memory(std::process::id()).unwrap();
+        assert_eq!(obs.diskio_bytes_read, None);
+        assert_eq!(obs.diskio_bytes_written, None);
+    }
+
+
+    #[test]
+    fn initial_metadata_admission_rejection_does_not_underflow_drop() {
+        let gov = ResourceGovernor::new(test_config(1));
+        let err = gov
+            .budgeted_vec::<u64>(CapacityClass::TransientWorking, "test", "metadata-reject")
+            .unwrap_err();
+        assert!(matches!(err, ResourceBudgetError::WorkingBudgetExceeded { .. }));
         assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
         assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
     }
