@@ -6,6 +6,7 @@ license.workspace = true
 
 [features]
 default = ["lang-python"]
+compact-test-support = []
 tier1a-langs = ["lang-python", "lang-typescript", "lang-javascript", "lang-rust"]
 tier1b-langs = ["lang-go", "lang-java", "lang-csharp", "lang-c", "lang-cpp", "lang-bash"]
 tier2-langs = ["lang-kotlin", "lang-swift"]

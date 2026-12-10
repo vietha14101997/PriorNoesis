@@ -1,5 +1,4 @@
 use crate::arena::StringId;
-use crate::ir::IrInvariantError;
 use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -86,6 +85,128 @@ impl FileBitSet {
             return !was_set;
         }
         false
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum DependencyStoreInvariantError {
+    #[error("reverse dependency mismatch between file {file} and target {target}")]
+    ReverseDepMismatch { file: u32, target: u32 },
+    #[error("explicit dependency self-loop at file {file}")]
+    ExplicitSelfDependency { file: u32 },
+    #[error("invalid {kind} group {index}: {reason}")]
+    InvalidGroup { kind: &'static str, index: usize, reason: &'static str },
+    #[error("invalid explicit CSR {name}: {reason}")]
+    InvalidCsr { name: &'static str, reason: &'static str },
+    #[error("invalid waiter table: {reason}")]
+    InvalidWaiters { reason: &'static str },
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum GenerationReconcileError {
+    #[error(transparent)]
+    Resource(#[from] ResourceBudgetError),
+    #[error("generation canonical path input is not strictly sorted unique at index {index}")]
+    NonCanonicalPathOrdering { index: usize },
+    #[error("generation file-count mismatch for {generation}: store={store}, reconciliation={reconciliation}")]
+    FileCountMismatch {
+        generation: &'static str,
+        store: u32,
+        reconciliation: usize,
+    },
+    #[error("generation reconciliation namespace is inconsistent: {reason}")]
+    InvalidNamespace { reason: &'static str },
+}
+
+/// Explicit canonical-path reconciliation namespace for comparing two generation-scoped
+/// numeric file-ID spaces. The shared numeric namespace is only a transient union of the
+/// two sorted canonical path sequences; it is not persistent identity.
+pub struct GenerationFileReconciliation {
+    shared_count: usize,
+    old_to_shared: BudgetedVec<u32>,
+    new_to_shared: BudgetedVec<u32>,
+}
+
+impl GenerationFileReconciliation {
+    pub fn from_sorted_canonical_paths(
+        old_paths: &[&str],
+        new_paths: &[&str],
+        governor: &ResourceGovernor,
+    ) -> Result<Self, GenerationReconcileError> {
+        for (idx, pair) in old_paths.windows(2).enumerate() {
+            if pair[0] >= pair[1] {
+                return Err(GenerationReconcileError::NonCanonicalPathOrdering { index: idx });
+            }
+        }
+        for (idx, pair) in new_paths.windows(2).enumerate() {
+            if pair[0] >= pair[1] {
+                return Err(GenerationReconcileError::NonCanonicalPathOrdering { index: idx });
+            }
+        }
+        let mut old_to_shared = governor.budgeted_vec_with_capacity(
+            old_paths.len(), CapacityClass::TransientWorking, "generation-reconcile", "old-to-shared",
+        )?;
+        let mut new_to_shared = governor.budgeted_vec_with_capacity(
+            new_paths.len(), CapacityClass::TransientWorking, "generation-reconcile", "new-to-shared",
+        )?;
+        let mut oi = 0usize;
+        let mut ni = 0usize;
+        let mut shared = 0usize;
+        while oi < old_paths.len() || ni < new_paths.len() {
+            let take_old = ni >= new_paths.len()
+                || (oi < old_paths.len() && old_paths[oi] < new_paths[ni]);
+            let take_new = oi >= old_paths.len()
+                || (ni < new_paths.len() && new_paths[ni] < old_paths[oi]);
+            if take_old {
+                old_to_shared.try_push(shared as u32)?;
+                oi += 1;
+            } else if take_new {
+                new_to_shared.try_push(shared as u32)?;
+                ni += 1;
+            } else {
+                old_to_shared.try_push(shared as u32)?;
+                new_to_shared.try_push(shared as u32)?;
+                oi += 1;
+                ni += 1;
+            }
+            shared = shared.checked_add(1).ok_or(ResourceBudgetError::CapacityExhausted {
+                kind: "generation-shared-file-count",
+                actual: u64::MAX,
+                max: u64::from(u32::MAX),
+            })?;
+        }
+        if shared > u32::MAX as usize {
+            return Err(ResourceBudgetError::CapacityExhausted {
+                kind: "generation-shared-file-count",
+                actual: shared as u64,
+                max: u64::from(u32::MAX),
+            }.into());
+        }
+        Ok(Self { shared_count: shared, old_to_shared, new_to_shared })
+    }
+
+    pub fn shared_count(&self) -> usize { self.shared_count }
+    pub fn old_len(&self) -> usize { self.old_to_shared.len() }
+    pub fn new_len(&self) -> usize { self.new_to_shared.len() }
+    pub fn old_to_shared(&self, id: CompactFileId) -> Option<u32> {
+        self.old_to_shared.get(id.0 as usize).copied()
+    }
+    pub fn new_to_shared(&self, id: CompactFileId) -> Option<u32> {
+        self.new_to_shared.get(id.0 as usize).copied()
+    }
+    pub fn shared_to_old(&self, shared: u32) -> Option<CompactFileId> {
+        self.old_to_shared.as_slice().iter().position(|v| *v == shared).map(|v| CompactFileId(v as u32))
+    }
+    pub fn shared_to_new(&self, shared: u32) -> Option<CompactFileId> {
+        self.new_to_shared.as_slice().iter().position(|v| *v == shared).map(|v| CompactFileId(v as u32))
+    }
+
+    pub fn surviving_new_file_bitset(&self, governor: &ResourceGovernor) -> Result<FileBitSet, GenerationReconcileError> {
+        let mut out = FileBitSet::new(self.shared_count, governor)?;
+        for shared in self.new_to_shared.as_slice() {
+            out.set(*shared as usize);
+        }
+        Ok(out)
     }
 }
 
@@ -511,6 +632,13 @@ impl DependencyStore {
                 });
             }
         }
+        if self.java_groups.as_slice().iter().any(|g| g.module_root == module_root && g.declared_package == declared_package) {
+            return Err(ResourceBudgetError::CapacityExhausted {
+                kind: "java-group-duplicate-key",
+                actual: 1,
+                max: 0,
+            });
+        }
         let member_base = self.java_members.len();
         let provider_offset = member_base as u32;
         if let Err(e) = self.java_members.try_extend_from_slice(providers) {
@@ -575,6 +703,13 @@ impl DependencyStore {
                     max: u64::from(self.file_count),
                 });
             }
+        }
+        if self.go_groups.as_slice().iter().any(|g| g.rel_dir == rel_dir && g.declared_package == declared_package) {
+            return Err(ResourceBudgetError::CapacityExhausted {
+                kind: "go-group-duplicate-key",
+                actual: 1,
+                max: 0,
+            });
         }
         let member_base = self.go_members.len();
         let non_test_offset = member_base as u32;
@@ -793,76 +928,194 @@ impl DependencyStore {
         &[]
     }
 
-    pub fn validate_symmetry(&self) -> Result<(), IrInvariantError> {
-        for file in 0..self.file_count {
-            let file_id = CompactFileId(file);
-            let mut logical_fwd = Vec::new();
-            self.for_each_forward_dep_bounded(file_id, usize::MAX, |dep| {
-                logical_fwd.push(dep);
-                true
-            });
-            for dep in logical_fwd {
-                let mut reverse_contains = false;
-                self.for_each_reverse_dep_bounded(dep, usize::MAX, |src| {
-                    if src == file_id {
-                        reverse_contains = true;
-                    }
-                    !reverse_contains
-                });
-                if !reverse_contains {
-                    return Err(IrInvariantError::ReverseDepMismatch {
-                        file: format!("f{file}"),
-                        target: format!("f{}", dep.0),
-                    });
-                }
+    fn validate_csr_shape(
+        &self,
+        offsets: &BudgetedVec<u32>,
+        values: &BudgetedVec<CompactFileId>,
+        name: &'static str,
+    ) -> Result<(), DependencyStoreInvariantError> {
+        if offsets.len() != self.file_count as usize + 1 {
+            return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "offset length mismatch" });
+        }
+        if offsets.as_slice().first().copied() != Some(0) {
+            return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "nonzero first offset" });
+        }
+        let mut prev = 0u32;
+        for off in offsets.as_slice() {
+            if *off < prev || *off as usize > values.len() {
+                return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "nonmonotonic or out-of-range offset" });
             }
-            let mut logical_rev = Vec::new();
-            self.for_each_reverse_dep_bounded(file_id, usize::MAX, |src| {
-                logical_rev.push(src);
-                true
-            });
-            for src in logical_rev {
-                let mut forward_contains = false;
-                self.for_each_forward_dep_bounded(src, usize::MAX, |dep| {
-                    if dep == file_id {
-                        forward_contains = true;
-                    }
-                    !forward_contains
-                });
-                if !forward_contains {
-                    return Err(IrInvariantError::ReverseDepMismatch {
-                        file: format!("f{}", src.0),
-                        target: format!("f{file}"),
-                    });
-                }
+            prev = *off;
+        }
+        if offsets.as_slice().last().copied() != Some(values.len() as u32) {
+            return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "final offset does not equal value count" });
+        }
+        for value in values.as_slice() {
+            if value.0 >= self.file_count {
+                return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "file ID out of bounds" });
             }
         }
         Ok(())
     }
 
+    /// Validate compressed dependency invariants without materializing logical group pairs.
+    /// Explicit forward/reverse CSR consistency is checked directly. Group checks validate
+    /// keys, roles, membership arrays, disjointness, offsets and back-references structurally;
+    /// they intentionally do not enumerate the Cartesian pairwise expansion of dense groups.
+    pub fn validate_symmetry(&self) -> Result<(), DependencyStoreInvariantError> {
+        self.validate_csr_shape(&self.fwd_offsets, &self.fwd_targets, "forward")?;
+        self.validate_csr_shape(&self.rev_offsets, &self.rev_sources, "reverse")?;
+        for file in 0..self.file_count {
+            let file_id = CompactFileId(file);
+            for dep in explicit_range(&self.fwd_offsets, &self.fwd_targets, file_id) {
+                if *dep == file_id {
+                    return Err(DependencyStoreInvariantError::ExplicitSelfDependency { file });
+                }
+                if !explicit_range(&self.rev_offsets, &self.rev_sources, *dep).contains(&file_id) {
+                    return Err(DependencyStoreInvariantError::ReverseDepMismatch { file, target: dep.0 });
+                }
+            }
+            for src in explicit_range(&self.rev_offsets, &self.rev_sources, file_id) {
+                if !explicit_range(&self.fwd_offsets, &self.fwd_targets, *src).contains(&file_id) {
+                    return Err(DependencyStoreInvariantError::ReverseDepMismatch { file: src.0, target: file });
+                }
+            }
+        }
+        for (idx, group) in self.java_groups.as_slice().iter().enumerate() {
+            let providers = members(&self.java_members, group.providers_offset, group.providers_len);
+            let consumers = members(&self.java_members, group.consumer_only_offset, group.consumer_only_len);
+            let end = (group.consumer_only_offset as usize).checked_add(group.consumer_only_len as usize);
+            if end.is_none_or(|e| e > self.java_members.len())
+                || (group.providers_offset as usize).checked_add(group.providers_len as usize).is_none_or(|e| e > self.java_members.len())
+                || group.providers_offset > group.consumer_only_offset
+            {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "member range out of bounds" });
+            }
+            if providers.is_empty() {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "empty provider set" });
+            }
+            if !sorted_unique_in_bounds(providers, self.file_count)
+                || !sorted_unique_in_bounds(consumers, self.file_count)
+                || !disjoint_sorted(providers, consumers)
+            {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "members not sorted unique disjoint" });
+            }
+            for prior in self.java_groups.as_slice()[..idx].iter() {
+                if prior.module_root == group.module_root && prior.declared_package == group.declared_package {
+                    return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "duplicate package/module-root key" });
+                }
+            }
+            for file in providers {
+                if self.file_to_java_group.as_slice()[file.0 as usize] != (idx as u32 + 1, JAVA_ROLE_PROVIDER) {
+                    return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "provider back-reference mismatch" });
+                }
+            }
+            for file in consumers {
+                if self.file_to_java_group.as_slice()[file.0 as usize] != (idx as u32 + 1, JAVA_ROLE_CONSUMER_ONLY) {
+                    return Err(DependencyStoreInvariantError::InvalidGroup { kind: "java", index: idx, reason: "consumer-only back-reference mismatch" });
+                }
+            }
+        }
+        for (idx, group) in self.go_groups.as_slice().iter().enumerate() {
+            let non_test = members(&self.go_members, group.non_test_offset, group.non_test_len);
+            let white = members(&self.go_members, group.white_box_offset, group.white_box_len);
+            let black = members(&self.go_members, group.black_box_offset, group.black_box_len);
+            let black_end = (group.black_box_offset as usize).checked_add(group.black_box_len as usize);
+            if black_end.is_none_or(|e| e > self.go_members.len())
+                || (group.non_test_offset as usize).checked_add(group.non_test_len as usize).is_none_or(|e| e > self.go_members.len())
+                || (group.white_box_offset as usize).checked_add(group.white_box_len as usize).is_none_or(|e| e > self.go_members.len())
+                || group.non_test_offset > group.white_box_offset
+                || group.white_box_offset > group.black_box_offset
+            {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "go", index: idx, reason: "member range out of bounds" });
+            }
+            if non_test.is_empty() && white.is_empty() && black.is_empty() {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "go", index: idx, reason: "empty group" });
+            }
+            if !sorted_unique_in_bounds(non_test, self.file_count)
+                || !sorted_unique_in_bounds(white, self.file_count)
+                || !sorted_unique_in_bounds(black, self.file_count)
+                || !disjoint_sorted(non_test, white)
+                || !disjoint_sorted(non_test, black)
+                || !disjoint_sorted(white, black)
+            {
+                return Err(DependencyStoreInvariantError::InvalidGroup { kind: "go", index: idx, reason: "members not sorted unique disjoint" });
+            }
+            for prior in self.go_groups.as_slice()[..idx].iter() {
+                if prior.rel_dir == group.rel_dir && prior.declared_package == group.declared_package {
+                    return Err(DependencyStoreInvariantError::InvalidGroup { kind: "go", index: idx, reason: "duplicate directory/package key" });
+                }
+            }
+            for (slice, role, role_name) in [
+                (non_test, GO_ROLE_NON_TEST, "non-test"),
+                (white, GO_ROLE_WHITE_BOX, "white-box"),
+                (black, GO_ROLE_BLACK_BOX, "black-box"),
+            ] {
+                for file in slice {
+                    if self.file_to_go_group.as_slice()[file.0 as usize] != (idx as u32 + 1, role) {
+                        return Err(DependencyStoreInvariantError::InvalidGroup { kind: "go", index: idx, reason: role_name });
+                    }
+                }
+            }
+        }
+        if self.waiter_offsets.len() != self.waiter_keys.len() + 1
+            || self.waiter_offsets.as_slice().first().copied() != Some(0)
+            || self.waiter_offsets.as_slice().last().copied() != Some(self.waiting_files.len() as u32)
+        {
+            return Err(DependencyStoreInvariantError::InvalidWaiters { reason: "offset shape mismatch" });
+        }
+        for idx in 0..self.waiter_keys.len() {
+            if self.waiter_offsets.as_slice()[idx] > self.waiter_offsets.as_slice()[idx + 1] {
+                return Err(DependencyStoreInvariantError::InvalidWaiters { reason: "nonmonotonic offsets" });
+            }
+            let start = self.waiter_offsets.as_slice()[idx] as usize;
+            let end = self.waiter_offsets.as_slice()[idx + 1] as usize;
+            let files = self.waiting_files.as_slice().get(start..end).ok_or(DependencyStoreInvariantError::InvalidWaiters { reason: "range out of bounds" })?;
+            if !sorted_unique_in_bounds(files, self.file_count) {
+                return Err(DependencyStoreInvariantError::InvalidWaiters { reason: "files not sorted unique in bounds" });
+            }
+        }
+        Ok(())
+    }
+
+    /// Expand transitive reverse dependencies over the union of old and new dependency
+    /// relations in an explicit canonical-path reconciliation namespace. `seeds`,
+    /// `surviving`, and the returned IDs are shared-namespace IDs, not generation-local
+    /// compact file IDs.
     pub fn expand_transitive_dependents_union(
         old: &Self,
         new: &Self,
-        seeds: &[CompactFileId],
+        reconciliation: &GenerationFileReconciliation,
+        seeds: &[u32],
         surviving: &FileBitSet,
         max_queue: usize,
-    ) -> Result<BudgetedVec<CompactFileId>, ResourceBudgetError> {
-        if old.file_count != new.file_count || surviving.len() < new.file_count as usize {
-            return Err(ResourceBudgetError::CapacityExhausted {
-                kind: "dependency-closure-file-count",
-                actual: old.file_count as u64,
-                max: new.file_count as u64,
+    ) -> Result<BudgetedVec<u32>, GenerationReconcileError> {
+        if old.file_count as usize != reconciliation.old_len() {
+            return Err(GenerationReconcileError::FileCountMismatch {
+                generation: "old",
+                store: old.file_count,
+                reconciliation: reconciliation.old_len(),
             });
         }
-        let file_count = new.file_count as usize;
-        let mut result_bits = FileBitSet::new(file_count, &new.governor)?;
+        if new.file_count as usize != reconciliation.new_len() {
+            return Err(GenerationReconcileError::FileCountMismatch {
+                generation: "new",
+                store: new.file_count,
+                reconciliation: reconciliation.new_len(),
+            });
+        }
+        if surviving.len() < reconciliation.shared_count() {
+            return Err(GenerationReconcileError::InvalidNamespace { reason: "surviving bitset smaller than shared namespace" });
+        }
+        let shared_count = reconciliation.shared_count();
+        let mut result_bits = FileBitSet::new(shared_count, &new.governor)?;
         let mut stamps = new.governor.budgeted_vec_with_capacity(
-            file_count,
+            shared_count,
             CapacityClass::TransientWorking,
             "dependency-closure",
             "visited-stamps",
         )?;
-        stamps.try_resize(file_count, 0u32)?;
+        stamps.try_resize(shared_count, 0u32)?;
         let mut queue = new.governor.budgeted_vec_with_capacity(
             seeds.len().min(max_queue),
             CapacityClass::TransientWorking,
@@ -871,87 +1124,108 @@ impl DependencyStore {
         )?;
         let mut stamp = 0u32;
         for seed in seeds {
-            if seed.0 as usize >= file_count {
-                continue;
+            if *seed as usize >= shared_count {
+                return Err(GenerationReconcileError::InvalidNamespace { reason: "seed outside shared namespace" });
             }
             stamp = stamp.wrapping_add(1);
             if stamp == 0 {
-                for v in stamps.as_mut_slice() {
-                    *v = 0;
-                }
+                for v in stamps.as_mut_slice() { *v = 0; }
                 stamp = 1;
             }
             queue.clear();
             let mut head = 0usize;
-            {
-                let enqueue = |candidate: CompactFileId, queue: &mut BudgetedVec<CompactFileId>, stamps: &mut BudgetedVec<u32>| {
-                    if candidate == *seed || !surviving.contains(candidate.0 as usize) {
-                        return Ok(());
+            let enqueue = |candidate: u32,
+                           queue: &mut BudgetedVec<u32>,
+                           stamps: &mut BudgetedVec<u32>| {
+                if candidate == *seed || !surviving.contains(candidate as usize) {
+                    return Ok(());
+                }
+                let idx = candidate as usize;
+                if stamps.as_slice()[idx] == stamp {
+                    return Ok(());
+                }
+                if queue.len() >= max_queue {
+                    return Err(ResourceBudgetError::CapacityExhausted {
+                        kind: "dependency-closure-worklist",
+                        actual: queue.len() as u64 + 1,
+                        max: max_queue as u64,
+                    });
+                }
+                stamps.as_mut_slice()[idx] = stamp;
+                queue.try_push(candidate)
+            };
+            for (store, is_old, seed_local) in [
+                (old, true, reconciliation.shared_to_old(*seed)),
+                (new, false, reconciliation.shared_to_new(*seed)),
+            ] {
+                let Some(seed_file) = seed_local else { continue };
+                let mut iteration_error = None;
+                store.for_each_reverse_dep_bounded(seed_file, usize::MAX, |candidate_local| {
+                    let mapped = if is_old {
+                        reconciliation.old_to_shared(candidate_local)
+                    } else {
+                        reconciliation.new_to_shared(candidate_local)
+                    };
+                    let Some(candidate) = mapped else {
+                        iteration_error = Some(GenerationReconcileError::InvalidNamespace { reason: "dependency ID outside generation mapping" });
+                        return false;
+                    };
+                    match enqueue(candidate, &mut queue, &mut stamps) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            iteration_error = Some(e.into());
+                            false
+                        }
                     }
-                    let idx = candidate.0 as usize;
-                    if stamps.as_slice()[idx] == stamp {
-                        return Ok(());
-                    }
-                    if queue.len() >= max_queue {
-                        return Err(ResourceBudgetError::CapacityExhausted {
-                            kind: "dependency-closure-worklist",
-                            actual: queue.len() as u64 + 1,
-                            max: max_queue as u64,
-                        });
-                    }
-                    stamps.as_mut_slice()[idx] = stamp;
-                    queue.try_push(candidate)
-                };
-                for store in [old, new] {
+                });
+                if let Some(e) = iteration_error { return Err(e); }
+            }
+            while head < queue.len() {
+                let cur_shared = queue.as_slice()[head];
+                head += 1;
+                if result_bits.set(cur_shared as usize) {}
+                for (store, is_old, local_cur) in [
+                    (old, true, reconciliation.shared_to_old(cur_shared)),
+                    (new, false, reconciliation.shared_to_new(cur_shared)),
+                ] {
+                    let Some(cur_file) = local_cur else { continue };
                     let mut iteration_error = None;
-                    store.for_each_reverse_dep_bounded(*seed, usize::MAX, |candidate| {
+                    store.for_each_reverse_dep_bounded(cur_file, usize::MAX, |candidate_local| {
+                        let mapped = if is_old {
+                            reconciliation.old_to_shared(candidate_local)
+                        } else {
+                            reconciliation.new_to_shared(candidate_local)
+                        };
+                        let Some(candidate) = mapped else {
+                            iteration_error = Some(GenerationReconcileError::InvalidNamespace { reason: "dependency ID outside generation mapping" });
+                            return false;
+                        };
                         match enqueue(candidate, &mut queue, &mut stamps) {
                             Ok(()) => true,
                             Err(e) => {
-                                iteration_error = Some(e);
+                                iteration_error = Some(e.into());
                                 false
                             }
                         }
                     });
-                    if let Some(e) = iteration_error {
-                        return Err(e);
-                    }
-                }
-                while head < queue.len() {
-                    let cur = queue.as_slice()[head];
-                    head += 1;
-                    if result_bits.set(cur.0 as usize) {}
-                    for store in [old, new] {
-                        let mut iteration_error = None;
-                        store.for_each_reverse_dep_bounded(cur, usize::MAX, |candidate| {
-                            match enqueue(candidate, &mut queue, &mut stamps) {
-                                Ok(()) => true,
-                                Err(e) => {
-                                    iteration_error = Some(e);
-                                    false
-                                }
-                            }
-                        });
-                        if let Some(e) = iteration_error {
-                            return Err(e);
-                        }
-                    }
+                    if let Some(e) = iteration_error { return Err(e); }
                 }
             }
         }
         let mut out = new.governor.budgeted_vec_with_capacity(
-            file_count.min(max_queue),
+            shared_count.min(max_queue),
             CapacityClass::TransientWorking,
             "dependency-closure",
             "dependent-result",
         )?;
-        for idx in 0..file_count {
+        for idx in 0..shared_count {
             if result_bits.contains(idx) {
-                out.try_push(CompactFileId(idx as u32))?;
+                out.try_push(idx as u32)?;
             }
         }
         Ok(out)
     }
+
 }
 
 #[cfg(test)]
@@ -1037,26 +1311,110 @@ mod tests {
         assert!(store.validate_symmetry().is_ok());
     }
 
+    fn reconcile(old_paths: &[&str], new_paths: &[&str], gov: &ResourceGovernor) -> GenerationFileReconciliation {
+        GenerationFileReconciliation::from_sorted_canonical_paths(old_paths, new_paths, gov).unwrap()
+    }
+
     #[test]
     fn transitive_dependents_union_covers_old_and_new_membership() {
         let gov = governor();
+        let paths = ["a", "b", "c", "d"];
+        let rec = reconcile(&paths, &paths, &gov);
         let mut old = DependencyStore::new(4, &gov).unwrap();
-        old.install_java_group(sid(1), sid(2), &[fid(0), fid(1)], &[fid(2)])
-            .unwrap();
+        old.install_java_group(sid(1), sid(2), &[fid(0), fid(1)], &[fid(2)]).unwrap();
         let mut new = DependencyStore::new(4, &gov).unwrap();
-        new.install_java_group(sid(1), sid(2), &[fid(0)], &[fid(2)])
-            .unwrap();
-        let mut surviving = FileBitSet::new(4, &gov).unwrap();
-        for idx in 0..4 { surviving.set(idx); }
-        let result = DependencyStore::expand_transitive_dependents_union(
-            &old,
-            &new,
-            &[fid(0)],
-            &surviving,
-            16,
-        )
-        .unwrap();
-        let got: Vec<u32> = result.as_slice().iter().map(|f| f.0).collect();
-        assert_eq!(got, vec![1, 2]);
+        new.install_java_group(sid(1), sid(2), &[fid(0)], &[fid(2)]).unwrap();
+        let surviving = rec.surviving_new_file_bitset(&gov).unwrap();
+        let result = DependencyStore::expand_transitive_dependents_union(&old, &new, &rec, &[0], &surviving, 16).unwrap();
+        assert_eq!(result.as_slice(), &[1, 2]);
     }
+
+    #[test]
+    fn generation_reconciliation_handles_same_count_replacement_and_id_shift() {
+        let gov = governor();
+        let old_paths = ["a.py", "b.py", "c.py"];
+        let new_paths = ["a.py", "c.py", "d.py"];
+        let rec = reconcile(&old_paths, &new_paths, &gov);
+        assert_eq!(rec.shared_count(), 4);
+        // Shared namespace union order: a=0, b=1, c=2, d=3. File c is old ID 2 but new ID 1.
+        let mut old = DependencyStore::new(3, &gov).unwrap();
+        let old_fwd = [(fid(2), fid(1))]; // old c depends on removed b
+        let old_rev = [(fid(1), fid(2))];
+        old.replace_explicit(&old_fwd, &old_rev, &[], &[]).unwrap();
+        let mut new = DependencyStore::new(3, &gov).unwrap();
+        let new_fwd = [(fid(2), fid(1))]; // new d depends on shifted c
+        let new_rev = [(fid(1), fid(2))];
+        new.replace_explicit(&new_fwd, &new_rev, &[], &[]).unwrap();
+        let surviving = rec.surviving_new_file_bitset(&gov).unwrap();
+        let old_seed_removed_b = DependencyStore::expand_transitive_dependents_union(&old, &new, &rec, &[1], &surviving, 16).unwrap();
+        assert_eq!(old_seed_removed_b.as_slice(), &[2, 3], "old-only dependent c and its new transitive dependent d must survive ID shift");
+        let new_seed_shifted_c = DependencyStore::expand_transitive_dependents_union(&old, &new, &rec, &[2], &surviving, 16).unwrap();
+        assert_eq!(new_seed_shifted_c.as_slice(), &[3], "new-only reverse dependent d must be reached through shifted ID");
+    }
+
+    #[test]
+    fn generation_reconciliation_covers_role_changes_and_overlap() {
+        let gov = governor();
+        let old_paths = ["src/A.java", "src/B.java", "src/C.java"];
+        let new_paths = ["src/A.java", "src/B.java", "src/C.java"];
+        let rec = reconcile(&old_paths, &new_paths, &gov);
+        let mut old = DependencyStore::new(3, &gov).unwrap();
+        old.install_java_group(sid(1), sid(2), &[fid(0), fid(1)], &[fid(2)]).unwrap();
+        let mut new = DependencyStore::new(3, &gov).unwrap();
+        // B becomes consumer-only; explicit overlap with A -> C remains deduplicated in logical queries.
+        new.install_java_group(sid(1), sid(2), &[fid(0)], &[fid(1), fid(2)]).unwrap();
+        let fwd = [(fid(0), fid(2))];
+        let rev = [(fid(2), fid(0))];
+        new.replace_explicit(&fwd, &rev, &[], &[]).unwrap();
+        let surviving = rec.surviving_new_file_bitset(&gov).unwrap();
+        let result = DependencyStore::expand_transitive_dependents_union(&old, &new, &rec, &[0], &surviving, 16).unwrap();
+        assert_eq!(result.as_slice(), &[1, 2], "old provider relation and new consumer relation must union");
+    }
+
+    #[test]
+    fn generation_reconciliation_rejects_mismatched_or_invalid_namespaces() {
+        let gov = governor();
+        assert!(GenerationFileReconciliation::from_sorted_canonical_paths(&["b", "a"], &["a"], &gov).is_err());
+        assert!(GenerationFileReconciliation::from_sorted_canonical_paths(&["a", "a"], &["a"], &gov).is_err());
+        let rec = reconcile(&["a", "b"], &["a", "b"], &gov);
+        let store2 = DependencyStore::new(2, &gov).unwrap();
+        let store1 = DependencyStore::new(1, &gov).unwrap();
+        let surviving = rec.surviving_new_file_bitset(&gov).unwrap();
+        assert!(DependencyStore::expand_transitive_dependents_union(&store1, &store2, &rec, &[0], &surviving, 16).is_err());
+        assert!(DependencyStore::expand_transitive_dependents_union(&store2, &store2, &rec, &[2], &surviving, 16).is_err());
+    }
+
+    #[test]
+    fn compression_validation_is_structural_and_large_group_queries_are_bounded() {
+        let gov = governor();
+        let n = 512u32;
+        let mut store = DependencyStore::new(n, &gov).unwrap();
+        let members: Vec<CompactFileId> = (0..n).map(fid).collect();
+        store.install_java_group(sid(1), sid(2), &members, &[]).unwrap();
+        assert!(store.validate_symmetry().is_ok(), "dense compressed group must validate structurally without pairwise expansion");
+        let mut count = 0usize;
+        let yielded = store.for_each_forward_dep_bounded(fid(0), 7, |_| { count += 1; true });
+        assert_eq!(yielded, 7);
+        assert_eq!(count, 7);
+        assert_eq!(collect_forward(&store, 0).len(), (n - 1) as usize);
+    }
+
+    #[test]
+    fn compression_validation_detects_explicit_and_group_invariant_mutations() {
+        let gov = governor();
+        let mut store = DependencyStore::new(3, &gov).unwrap();
+        store.install_java_group(sid(1), sid(2), &[fid(0), fid(1)], &[]).unwrap();
+        assert!(store.validate_symmetry().is_ok());
+        store.java_members.as_mut_slice()[0] = fid(2);
+        assert!(store.validate_symmetry().is_err());
+
+        let mut dup = DependencyStore::new(4, &gov).unwrap();
+        dup.install_java_group(sid(1), sid(2), &[fid(0)], &[]).unwrap();
+        dup.java_groups.try_push(crate::dep_store::JavaPkgGroupRec {
+            module_root: sid(1), declared_package: sid(2), providers_offset: 0, providers_len: 1,
+            consumer_only_offset: 1, consumer_only_len: 0,
+        }).unwrap();
+        assert!(dup.validate_symmetry().is_err());
+    }
+
 }

@@ -2,6 +2,7 @@ use crate::resource::{AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudget
 use std::num::NonZeroU32;
 
 pub const ARENA_PAGE_BYTES: usize = 1024 * 1024;
+pub const ARENA_MIN_PAGE_BYTES: usize = 64 * 1024;
 pub const ARENA_SPAN_LEN_BITS: u32 = 19;
 pub const ARENA_SPAN_OFFSET_BITS: u32 = 20;
 pub const ARENA_SPAN_PAGE_BITS: u32 = 24;
@@ -26,41 +27,93 @@ impl StringId {
 }
 
 struct PageAllocation {
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     _reservation: AdmissionGuard,
 }
 
 struct LargeBlobAllocation {
-    bytes: Box<[u8]>,
+    bytes: Vec<u8>,
     _reservation: AdmissionGuard,
 }
 
-fn allocate_zeroed_box(
+#[cfg(test)]
+thread_local! {
+    static TEST_ARENA_FORCE_RESERVATION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_ARENA_EXTRA_CAPACITY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_arena_force_reservation_failure(value: bool) {
+    TEST_ARENA_FORCE_RESERVATION_FAILURE.with(|v| v.set(value));
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_arena_extra_capacity(value: usize) {
+    TEST_ARENA_EXTRA_CAPACITY.with(|v| v.set(value));
+}
+
+/// Allocate a zero-filled Vec whose observable capacity is admitted exactly. Admission occurs
+/// before allocation; excess allocator capacity is reconciled before the allocation is used,
+/// and the RAII guard remains paired with the owned allocation on every return path.
+fn allocate_zeroed_vec(
     len: usize,
     phase: &'static str,
     resource: &'static str,
     governor: &mut ResourceGovernor,
-) -> Result<(Box<[u8]>, AdmissionGuard), ResourceBudgetError> {
+) -> Result<(Vec<u8>, AdmissionGuard), ResourceBudgetError> {
     let len_u64 = u64::try_from(len).map_err(|_| ResourceBudgetError::CapacityArithmeticOverflow {
         phase,
         resource,
     })?;
-    let reservation = governor.try_admit_guard(
+    let mut reservation = governor.try_admit_guard(
         CapacityClass::PersistentGraph,
         phase,
         resource,
         len_u64,
     )?;
     let mut bytes = Vec::new();
-    if bytes.try_reserve_exact(len).is_err() {
+    #[cfg(test)]
+    let forced_failure = TEST_ARENA_FORCE_RESERVATION_FAILURE.with(|v| v.get());
+    #[cfg(not(test))]
+    let forced_failure = false;
+    #[cfg(test)]
+    let artificial_extra = TEST_ARENA_EXTRA_CAPACITY.with(|v| v.get());
+    #[cfg(not(test))]
+    let artificial_extra = 0usize;
+    let reserve_len = len.checked_add(artificial_extra).ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
+    if forced_failure || bytes.try_reserve_exact(reserve_len).is_err() {
         return Err(ResourceBudgetError::AllocatorReserveFailed {
             phase,
             resource,
             requested_bytes: len_u64,
         });
     }
+    let actual_u64 = u64::try_from(bytes.capacity()).map_err(|_| ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
+    if actual_u64 > len_u64 {
+        let excess = actual_u64 - len_u64;
+        governor.try_admit_guard(CapacityClass::PersistentGraph, phase, resource, excess)
+            .map(|guard| reservation.absorb(guard))?;
+    } else if len_u64 > actual_u64 {
+        reservation.release_part(len_u64 - actual_u64);
+    }
     bytes.resize(len, 0);
-    Ok((bytes.into_boxed_slice(), reservation))
+    Ok((bytes, reservation))
+}
+
+fn inline_page_capacity(payload_len: usize) -> Result<usize, ResourceBudgetError> {
+    let minimum = ARENA_MIN_PAGE_BYTES.max(payload_len);
+    let capacity = minimum.checked_next_power_of_two().ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+        phase: "arena",
+        resource: "arena-page-capacity",
+    })?;
+    if capacity > ARENA_PAGE_BYTES {
+        return Err(capacity_exhausted(
+            "arena-inline-payload-page-capacity",
+            payload_len as u64,
+            ARENA_PAGE_BYTES as u64,
+        ));
+    }
+    Ok(capacity)
 }
 
 fn capacity_exhausted(kind: &'static str, actual: u64, max: u64) -> ResourceBudgetError {
@@ -143,7 +196,7 @@ impl PagedByteArena {
     pub fn new(governor: &ResourceGovernor) -> Result<Self, ResourceBudgetError> {
         Ok(Self {
             pages: governor.budgeted_vec(CapacityClass::PersistentGraph, "arena", "arena-pages")?,
-            cur_len: ARENA_PAGE_BYTES,
+            cur_len: 0,
             large_blobs: governor.budgeted_vec(
                 CapacityClass::PersistentGraph,
                 "arena",
@@ -241,7 +294,7 @@ impl PagedByteArena {
                     resource: "arena-large-blob-payload",
                 }
             })?;
-            let (mut allocation, reservation) = allocate_zeroed_box(
+            let (mut allocation, reservation) = allocate_zeroed_vec(
                 bytes.len(),
                 "arena",
                 "arena-large-blob-payload",
@@ -285,8 +338,10 @@ impl PagedByteArena {
             return Ok(id);
         }
 
-        let needs_new_page = self.cur_len > ARENA_PAGE_BYTES
-            || bytes.len() > ARENA_PAGE_BYTES - self.cur_len;
+        let current_page_capacity = self.pages.as_slice().last().map(|p| p.bytes.len()).unwrap_or(0);
+        let needs_new_page = current_page_capacity == 0
+            || self.cur_len > current_page_capacity
+            || bytes.len() > current_page_capacity - self.cur_len;
         let mut inserted_page = false;
         let previous_cur_len = self.cur_len;
         if needs_new_page {
@@ -298,8 +353,9 @@ impl PagedByteArena {
                     u64::from(MAX_REAL_PAGE_INDEX) + 1,
                 ));
             }
-            let (allocation, reservation) = allocate_zeroed_box(
-                ARENA_PAGE_BYTES,
+            let page_capacity = inline_page_capacity(bytes.len())?;
+            let (allocation, reservation) = allocate_zeroed_vec(
+                page_capacity,
                 "arena",
                 "arena-page-payload",
                 governor,

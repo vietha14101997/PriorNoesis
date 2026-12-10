@@ -165,7 +165,7 @@ fn relation_from_tag(tag: u8) -> Option<RelationKind> {
     })
 }
 
-fn provenance_tag(v: EdgeProvenanceKind) -> u8 {
+pub fn provenance_tag(v: EdgeProvenanceKind) -> u8 {
     use EdgeProvenanceKind::*;
     match v {
         ExplicitImportModule => 0, ExplicitFromImportSymbol => 1, RelativeImportModule => 2,
@@ -248,6 +248,18 @@ fn unresolved_reason_tag(reason: &UnresolvedRefReason) -> u8 {
     }
 }
 
+pub fn pack_edge_meta(
+    relation: RelationKind,
+    confidence: Confidence,
+    provenance: EdgeProvenanceKind,
+    has_evidence: bool,
+) -> u32 {
+    let relation = relation_tag(relation) as u32;
+    let confidence = match confidence { Confidence::Extracted => 0u32, Confidence::Inferred => 1u32 };
+    let prov = provenance_tag(provenance) as u32;
+    relation | (confidence << 8) | (prov << 10) | (u32::from(has_evidence) << 18)
+}
+
 impl CompactGraphStore {
     pub fn type_layout_report() -> String {
         format!(
@@ -303,6 +315,7 @@ impl CompactGraphStore {
         Ok((kind_vocab.len() - 1) as u16)
     }
 
+    #[cfg(feature = "compact-test-support")]
     pub fn from_legacy_graph_ir(
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
@@ -482,10 +495,7 @@ impl CompactGraphStore {
                 evidence_handle = edge_aux.len() as u32 + 1;
                 edge_aux.try_push(EdgeAuxRec { start, len: edge.provenance.evidence.len() as u32 })?;
             }
-            let relation = relation_tag(edge.relation) as u32;
-            let confidence = match edge.confidence { Confidence::Extracted => 0u32, Confidence::Inferred => 1u32 };
-            let prov = provenance_tag(edge.provenance.kind) as u32;
-            let meta = relation | (confidence << 8) | (prov << 10) | (u32::from(!edge.provenance.evidence.is_empty()) << 18);
+            let meta = pack_edge_meta(edge.relation, edge.confidence, edge.provenance.kind, !edge.provenance.evidence.is_empty());
             edges.try_push(CompactEdgeRec {
                 src,
                 dst,
@@ -549,6 +559,34 @@ impl CompactGraphStore {
         }
 
         let mut dependencies = DependencyStore::new(file_count, gov)?;
+        let fwd_pair_count: usize = ir.dependencies.forward_deps.values().map(|v| v.len()).sum();
+        let rev_pair_count: usize = ir.dependencies.reverse_deps.values().map(|v| v.len()).sum();
+        let waiter_file_count: usize = ir.dependencies.unresolved_module_waiters.values().map(|v| v.len()).sum();
+        const MAX_ADAPTER_TEMP_ITEMS: usize = 1_000_000;
+        if fwd_pair_count > MAX_ADAPTER_TEMP_ITEMS
+            || rev_pair_count > MAX_ADAPTER_TEMP_ITEMS
+            || waiter_file_count > MAX_ADAPTER_TEMP_ITEMS
+        {
+            return Err(ResourceBudgetError::CapacityExhausted {
+                kind: "compact-test-adapter-input-bound",
+                actual: fwd_pair_count.max(rev_pair_count).max(waiter_file_count) as u64,
+                max: MAX_ADAPTER_TEMP_ITEMS as u64,
+            }.into());
+        }
+        // The compatibility adapter is test support, not a production construction path. Its
+        // unavoidable ordinary Vec temporaries are explicitly input-bounded and separately
+        // pre-admitted as transient capacity rather than described as fully managed allocation.
+        let conservative_temp_bytes = (fwd_pair_count + rev_pair_count)
+            .checked_mul(std::mem::size_of::<(CompactFileId, CompactFileId)>())
+            .and_then(|v| v.checked_add(waiter_file_count.checked_mul(std::mem::size_of::<CompactFileId>())?))
+            .and_then(|v| v.checked_add(ir.dependencies.unresolved_module_waiters.len().checked_mul(std::mem::size_of::<(StringId, Vec<CompactFileId>)>())?))
+            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase: "compact-ir", resource: "adapter-temp-estimate" })? as u64;
+        let adapter_temp_reservation = gov.try_admit_guard(
+            CapacityClass::TransientWorking,
+            "compact-ir",
+            "adapter-conversion-temporaries",
+            conservative_temp_bytes,
+        )?;
         let mut fwd_pairs = Vec::new();
         let mut rev_pairs = Vec::new();
         let mut empty_fwd = Vec::new();
@@ -584,6 +622,12 @@ impl CompactGraphStore {
             waiter_rows.push((key_id, ids));
         }
         dependencies.replace_waiters(&waiter_rows)?;
+        drop(fwd_pairs);
+        drop(rev_pairs);
+        drop(empty_fwd);
+        drop(empty_rev);
+        drop(waiter_rows);
+        drop(adapter_temp_reservation);
 
         Ok(Self {
             interner,
@@ -602,6 +646,43 @@ impl CompactGraphStore {
         })
     }
 
+    /// Test-support invariant validation used by parity controls. It detects exact duplicate
+    /// compact semantic records even when lossy projection into BTreeMap/BTreeSet would collapse
+    /// them, and validates dependency-store compression invariants.
+    #[cfg(feature = "compact-test-support")]
+    pub fn validate_test_invariants(&self) -> Result<(), CompactIrError> {
+        let mut node_keys = std::collections::BTreeSet::new();
+        for idx in 0..self.nodes.len() {
+            let key = self.canonical_key_for(idx as u32).ok_or(CompactIrError::InvalidReference)?;
+            if !node_keys.insert(key) {
+                return Err(CompactIrError::InvalidReference);
+            }
+        }
+        let mut edge_keys = std::collections::BTreeSet::new();
+        for rec in self.edges.as_slice() {
+            let key = (rec.src, rec.dst, rec.meta_packed, rec.site_file_id, rec.site_line, rec.evidence_aux);
+            if !edge_keys.insert(key) {
+                return Err(CompactIrError::InvalidReference);
+            }
+        }
+        let mut unresolved_keys = std::collections::BTreeSet::new();
+        for rec in self.unresolved.as_slice() {
+            let key = (rec.file_id, rec.enclosing_symbol_idx, rec.line, rec.kind, rec.reason_tag, rec.raw_target, rec.extra_start, rec.extra_len, rec.detail);
+            if !unresolved_keys.insert(key) {
+                return Err(CompactIrError::InvalidReference);
+            }
+        }
+        let mut waiter_keys = std::collections::BTreeSet::new();
+        for key in self.dependencies.waiter_keys.as_slice() {
+            if !waiter_keys.insert(*key) {
+                return Err(CompactIrError::InvalidReference);
+            }
+        }
+        self.dependencies.validate_symmetry().map_err(|_| CompactIrError::InvalidReference)?;
+        Ok(())
+    }
+
+    #[cfg(feature = "compact-test-support")]
     pub fn to_legacy_graph_ir_for_test(&self) -> Result<GraphIr, CompactIrError> {
         let mut out = GraphIr::default();
         for f in self.files.as_slice() {

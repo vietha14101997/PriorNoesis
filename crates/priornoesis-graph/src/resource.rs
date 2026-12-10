@@ -471,14 +471,18 @@ impl AdmissionGuard {
         Ok(Self::new(Arc::clone(ledger), class, bytes))
     }
 
-    fn disarm(&mut self) { self.armed = false; }
+    pub(crate) fn disarm(&mut self) { self.armed = false; }
+    pub(crate) fn absorb(&mut self, mut other: AdmissionGuard) {
+        self.add_owned_bytes(other.bytes);
+        other.disarm();
+    }
     fn add_owned_bytes(&mut self, bytes: u64) {
         self.bytes = self
             .bytes
             .checked_add(bytes)
             .expect("reservation guard ownership arithmetic overflow");
     }
-    fn release_part(&mut self, bytes: u64) {
+    pub(crate) fn release_part(&mut self, bytes: u64) {
         BudgetedVec::<u8>::release_delta(&self.ledger, self.class, bytes);
         self.bytes = self
             .bytes
