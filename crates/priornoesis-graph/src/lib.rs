@@ -13,6 +13,7 @@
     feature = "lang-swift"
 ))]
 pub mod ast_v2;
+pub mod arena;
 #[cfg(feature = "lang-bash")]
 pub mod bash_ir;
 #[cfg(feature = "lang-bash")]
@@ -26,8 +27,10 @@ pub mod cc_preproc;
 pub mod cpp_ir;
 #[cfg(feature = "lang-cpp")]
 pub mod cpp_lang;
+pub mod compact_ir;
 pub mod csr;
 pub mod delta_view;
+pub mod dep_store;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp_ir;
 #[cfg(feature = "lang-csharp")]

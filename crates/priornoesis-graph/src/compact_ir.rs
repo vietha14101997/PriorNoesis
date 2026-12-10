@@ -1,0 +1,897 @@
+use crate::arena::{CompactInternIndex, StringId, TextBlobArena};
+use crate::dep_store::{CompactFileId, DependencyStore};
+use crate::ir::{
+    EdgeProvenanceKind, GraphIr, GoFileOwnershipMeta, IrIdentityStability, IrNode,
+    IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
+};
+use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
+use crate::{Confidence, FileCapability, RelationKind};
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum CompactIrError {
+    #[error(transparent)]
+    Resource(#[from] ResourceBudgetError),
+    #[error("node key not represented in compact store: {0}")]
+    MissingNode(String),
+    #[error("file path not represented in compact store: {0}")]
+    MissingFile(String),
+    #[error("kind vocabulary exhausted")]
+    KindVocabularyExhausted,
+    #[error("invalid compact reference")]
+    InvalidReference,
+}
+
+pub const NODE_FLAG_MODULE: u16 = 1 << 0;
+pub const NODE_FLAG_ORDINAL: u16 = 1 << 1;
+pub const NODE_FLAG_PARSE_ERROR: u16 = 1 << 2;
+pub const NODE_FLAG_NON_PREFIX_KEY: u16 = 1 << 3;
+pub const NODE_FLAG_CANONICAL_MISMATCH: u16 = 1 << 4;
+
+#[derive(Debug, Clone, Copy)]
+pub struct FileAuxRec {
+    pub content_blake3: Option<StringId>,
+    pub body_fp: Option<StringId>,
+    pub resolution_fp: Option<StringId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct FileCompactRec {
+    pub path: StringId,
+    pub module_name: StringId,
+    pub content_blake3: [u8; 32],
+    pub body_fp: [u8; 16],
+    pub resolution_fp: [u8; 16],
+    pub completeness: u8,
+    pub has_wildcard_import: u8,
+    pub analysis_tier: u8,
+    pub fingerprint_flags: u8,
+    pub parse_error_count: u32,
+    pub unresolved_references: u32,
+    pub cap_language: StringId,
+    pub parse_status: StringId,
+    pub symbol_resolution: StringId,
+    pub call_graph: StringId,
+    pub node_range: (u32, u32),
+    pub aux_index: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CompactNodeRec {
+    pub file_id: u32,
+    pub key_suffix: StringId,
+    pub name: StringId,
+    pub container: Option<StringId>,
+    pub qname_override: Option<StringId>,
+    pub module_override: Option<StringId>,
+    pub kind_id: u16,
+    pub flags: u16,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub ast_fp: Option<StringId>,
+    pub resolution_fp: StringId,
+    pub docstring: Option<StringId>,
+    pub canonical_override: Option<StringId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CompactEdgeRec {
+    pub src: u32,
+    pub dst: u32,
+    pub meta_packed: u32,
+    pub site_file_id: u32,
+    pub site_line: u32,
+    pub evidence_aux: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeAuxRec {
+    pub start: u32,
+    pub len: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CompactUnresolvedRec {
+    pub file_id: u32,
+    pub enclosing_symbol_idx: u32,
+    pub line: u32,
+    pub kind: u8,
+    pub reason_tag: u8,
+    pub raw_target: StringId,
+    pub extra_start: u32,
+    pub extra_len: u32,
+    pub detail: Option<StringId>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct GoOwnershipRec {
+    pub file_id: u32,
+    pub declared_package: StringId,
+    pub is_test_file: u8,
+    pub has_build_constraint: u8,
+}
+
+pub struct CompactGraphStore {
+    pub interner: CompactInternIndex,
+    pub blobs: TextBlobArena,
+    pub files: BudgetedVec<FileCompactRec>,
+    pub file_aux: BudgetedVec<FileAuxRec>,
+    pub nodes: BudgetedVec<CompactNodeRec>,
+    pub edges: BudgetedVec<CompactEdgeRec>,
+    pub edge_aux: BudgetedVec<EdgeAuxRec>,
+    pub edge_evidence: BudgetedVec<StringId>,
+    pub unresolved: BudgetedVec<CompactUnresolvedRec>,
+    pub unresolved_candidates: BudgetedVec<StringId>,
+    pub go_ownership: BudgetedVec<GoOwnershipRec>,
+    pub kind_vocab: BudgetedVec<StringId>,
+    pub dependencies: DependencyStore,
+}
+
+fn decode_hex_exact<const N: usize>(raw: &str) -> Option<[u8; N]> {
+    if raw.len() != N * 2 || !raw.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (idx, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[idx * 2..idx * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn relation_tag(v: RelationKind) -> u8 {
+    match v {
+        RelationKind::Calls => 0,
+        RelationKind::ImportsFrom => 1,
+        RelationKind::Inherits => 2,
+        RelationKind::References => 3,
+        RelationKind::IndirectCall => 4,
+        RelationKind::RationaleFor => 5,
+    }
+}
+
+fn relation_from_tag(tag: u8) -> Option<RelationKind> {
+    Some(match tag {
+        0 => RelationKind::Calls,
+        1 => RelationKind::ImportsFrom,
+        2 => RelationKind::Inherits,
+        3 => RelationKind::References,
+        4 => RelationKind::IndirectCall,
+        5 => RelationKind::RationaleFor,
+        _ => return None,
+    })
+}
+
+fn provenance_tag(v: EdgeProvenanceKind) -> u8 {
+    use EdgeProvenanceKind::*;
+    match v {
+        ExplicitImportModule => 0, ExplicitFromImportSymbol => 1, RelativeImportModule => 2,
+        RelativeFromImportSymbol => 3, LexicalDirectCall => 4, ImportedDirectCall => 5,
+        ModuleQualifiedCall => 6, SelfDirectMethodCall => 7, ExplicitClassBase => 8,
+        LexicalSymbolReference => 9, ImportedSymbolReference => 10, DecoratorReference => 11,
+        TypeAnnotationReference => 12, DocstringRationale => 13, ReExportChainImport => 14,
+        WildcardImportResolution => 15, ConstructorBindingMethodDispatch => 16,
+        TypeAnnotationMethodDispatch => 17, ReturnTypeMethodDispatch => 18,
+        InferredReturnCalleeMethodDispatch => 19, InheritedMethodDispatch => 20,
+        SuperMethodDispatch => 21, LocalCallableAlias => 22, OverloadImplementationDispatch => 23,
+        EsNamedImport => 24, EsDefaultImport => 25, EsNamespaceImport => 26,
+        EsSideEffectImport => 27, CommonJsStaticRequire => 28, TypeOnlyImport => 29,
+        ImplementsInterface => 30, InterfaceExtends => 31, RustModDeclaration => 32,
+        RustUseImport => 33, RustTraitImpl => 34, RustPathCall => 35,
+        TsJsReExportChain => 36, TsJsWildcardImport => 37, RustPubUseReExport => 38,
+        RustGlobUseImport => 39, RustTraitMethodDispatch => 40, RustTraitInterfaceDispatch => 41,
+        RustMacroArgumentCall => 42,
+    }
+}
+
+fn provenance_from_tag(tag: u8) -> Option<EdgeProvenanceKind> {
+    use EdgeProvenanceKind::*;
+    Some(match tag {
+        0 => ExplicitImportModule, 1 => ExplicitFromImportSymbol, 2 => RelativeImportModule,
+        3 => RelativeFromImportSymbol, 4 => LexicalDirectCall, 5 => ImportedDirectCall,
+        6 => ModuleQualifiedCall, 7 => SelfDirectMethodCall, 8 => ExplicitClassBase,
+        9 => LexicalSymbolReference, 10 => ImportedSymbolReference, 11 => DecoratorReference,
+        12 => TypeAnnotationReference, 13 => DocstringRationale, 14 => ReExportChainImport,
+        15 => WildcardImportResolution, 16 => ConstructorBindingMethodDispatch,
+        17 => TypeAnnotationMethodDispatch, 18 => ReturnTypeMethodDispatch,
+        19 => InferredReturnCalleeMethodDispatch, 20 => InheritedMethodDispatch,
+        21 => SuperMethodDispatch, 22 => LocalCallableAlias, 23 => OverloadImplementationDispatch,
+        24 => EsNamedImport, 25 => EsDefaultImport, 26 => EsNamespaceImport,
+        27 => EsSideEffectImport, 28 => CommonJsStaticRequire, 29 => TypeOnlyImport,
+        30 => ImplementsInterface, 31 => InterfaceExtends, 32 => RustModDeclaration,
+        33 => RustUseImport, 34 => RustTraitImpl, 35 => RustPathCall,
+        36 => TsJsReExportChain, 37 => TsJsWildcardImport, 38 => RustPubUseReExport,
+        39 => RustGlobUseImport, 40 => RustTraitMethodDispatch, 41 => RustTraitInterfaceDispatch,
+        42 => RustMacroArgumentCall,
+        _ => return None,
+    })
+}
+
+fn unresolved_kind_tag(v: UnresolvedRefKind) -> u8 {
+    match v {
+        UnresolvedRefKind::Import => 0,
+        UnresolvedRefKind::Call => 1,
+        UnresolvedRefKind::Inheritance => 2,
+        UnresolvedRefKind::Reference => 3,
+    }
+}
+
+fn unresolved_kind_from_tag(tag: u8) -> Option<UnresolvedRefKind> {
+    Some(match tag {
+        0 => UnresolvedRefKind::Import,
+        1 => UnresolvedRefKind::Call,
+        2 => UnresolvedRefKind::Inheritance,
+        3 => UnresolvedRefKind::Reference,
+        _ => return None,
+    })
+}
+
+fn unresolved_reason_tag(reason: &UnresolvedRefReason) -> u8 {
+    match reason {
+        UnresolvedRefReason::ExternalOrMissingModule => 0,
+        UnresolvedRefReason::SymbolNotFoundInModule => 1,
+        UnresolvedRefReason::UnboundName => 2,
+        UnresolvedRefReason::DynamicReceiver => 3,
+        UnresolvedRefReason::DynamicCallee => 4,
+        UnresolvedRefReason::AmbiguousTarget { .. } => 5,
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { .. } => 6,
+        UnresolvedRefReason::ParseErrorInSite => 7,
+        UnresolvedRefReason::WildcardSourceUnavailable => 8,
+        UnresolvedRefReason::ReExportCycle => 9,
+        UnresolvedRefReason::DynamicImportOrRequire => 10,
+        UnresolvedRefReason::UnsupportedBuildConfig { .. } => 11,
+        UnresolvedRefReason::MacroOrCfgUnsupported => 12,
+        UnresolvedRefReason::UnrepresentableSymbolName => 13,
+    }
+}
+
+impl CompactGraphStore {
+    pub fn type_layout_report() -> String {
+        format!(
+            "FileCompactRec size={} align={}; CompactNodeRec size={} align={}; CompactEdgeRec size={} align={}; CompactUnresolvedRec size={} align={}; GoOwnershipRec size={} align={}",
+            std::mem::size_of::<FileCompactRec>(), std::mem::align_of::<FileCompactRec>(),
+            std::mem::size_of::<CompactNodeRec>(), std::mem::align_of::<CompactNodeRec>(),
+            std::mem::size_of::<CompactEdgeRec>(), std::mem::align_of::<CompactEdgeRec>(),
+            std::mem::size_of::<CompactUnresolvedRec>(), std::mem::align_of::<CompactUnresolvedRec>(),
+            std::mem::size_of::<GoOwnershipRec>(), std::mem::align_of::<GoOwnershipRec>(),
+        )
+    }
+
+    fn interner_str(&self, id: StringId) -> Option<&str> {
+        self.interner.get_str(id)
+    }
+
+    fn blob_str(&self, id: StringId) -> Option<&str> {
+        self.blobs.get_str(id)
+    }
+
+    fn file_path(&self, file_id: u32) -> Option<&str> {
+        self.files
+            .get(file_id as usize)
+            .and_then(|f| self.interner_str(f.path))
+    }
+
+    fn canonical_key_for(&self, idx: u32) -> Option<String> {
+        let rec = self.nodes.get(idx as usize)?;
+        let suffix = self.interner_str(rec.key_suffix)?;
+        if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
+            return Some(suffix.to_string());
+        }
+        let path = self.file_path(rec.file_id)?;
+        Some(format!("{path}::{suffix}"))
+    }
+
+    fn kind_id(
+        kind_vocab: &mut BudgetedVec<StringId>,
+        interner: &mut CompactInternIndex,
+        kind: &str,
+        gov: &mut ResourceGovernor,
+    ) -> Result<u16, CompactIrError> {
+        for (idx, id) in kind_vocab.as_slice().iter().enumerate() {
+            if interner.get_str(*id) == Some(kind) {
+                return Ok(idx as u16);
+            }
+        }
+        if kind_vocab.len() >= u16::MAX as usize {
+            return Err(CompactIrError::KindVocabularyExhausted);
+        }
+        let id = interner.intern_str(kind, gov)?;
+        kind_vocab.try_push(id)?;
+        Ok((kind_vocab.len() - 1) as u16)
+    }
+
+    pub fn from_legacy_graph_ir(
+        ir: &GraphIr,
+        gov: &mut ResourceGovernor,
+    ) -> Result<Self, CompactIrError> {
+        let mut interner = CompactInternIndex::new(gov)?;
+        let blobs = TextBlobArena::new(gov)?;
+        let mut files = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "files")?;
+        let mut file_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "file-aux")?;
+        let file_count = u32::try_from(ir.files.len()).map_err(|_| ResourceBudgetError::CapacityExhausted {
+            kind: "compact-file-count",
+            actual: ir.files.len() as u64,
+            max: u64::from(u32::MAX),
+        })?;
+        for (path, summary) in &ir.files {
+            let path_id = interner.intern_str(path, gov)?;
+            let module_id = interner.intern_str(&summary.module_name, gov)?;
+            let cap_language = interner.intern_str(&summary.capability.language, gov)?;
+            let parse_status = interner.intern_str(&summary.capability.parse_status, gov)?;
+            let symbol_resolution = interner.intern_str(&summary.capability.symbol_resolution, gov)?;
+            let call_graph = interner.intern_str(&summary.capability.call_graph, gov)?;
+            let mut flags = 0u8;
+            let mut aux_index = u32::MAX;
+            let content = decode_hex_exact::<32>(&summary.content_blake3);
+            let body = decode_hex_exact::<16>(&summary.body_fp);
+            let resolution = decode_hex_exact::<16>(&summary.resolution_fp);
+            let mut aux = FileAuxRec { content_blake3: None, body_fp: None, resolution_fp: None };
+            if content.is_none() {
+                flags |= 1;
+                aux.content_blake3 = Some(interner.intern_str(&summary.content_blake3, gov)?);
+            }
+            if body.is_none() {
+                flags |= 2;
+                aux.body_fp = Some(interner.intern_str(&summary.body_fp, gov)?);
+            }
+            if resolution.is_none() {
+                flags |= 4;
+                aux.resolution_fp = Some(interner.intern_str(&summary.resolution_fp, gov)?);
+            }
+            if flags != 0 {
+                aux_index = file_aux.len() as u32;
+                file_aux.try_push(aux)?;
+            }
+            files.try_push(FileCompactRec {
+                path: path_id,
+                module_name: module_id,
+                content_blake3: content.unwrap_or([0; 32]),
+                body_fp: body.unwrap_or([0; 16]),
+                resolution_fp: resolution.unwrap_or([0; 16]),
+                completeness: match summary.resolution_completeness {
+                    IrResolutionCompleteness::ConservativeApproximate => 0,
+                    IrResolutionCompleteness::Complete => 1,
+                },
+                has_wildcard_import: u8::from(summary.has_wildcard_import),
+                analysis_tier: summary.capability.analysis_tier,
+                fingerprint_flags: flags,
+                parse_error_count: summary.parse_error_count,
+                unresolved_references: summary.capability.unresolved_references,
+                cap_language,
+                parse_status,
+                symbol_resolution,
+                call_graph,
+                node_range: (0, 0),
+                aux_index,
+            })?;
+        }
+
+        let mut nodes = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "nodes")?;
+        let mut kind_vocab = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "kind-vocab")?;
+        let mut blob_store = blobs;
+        for (map_key, node_arc) in &ir.nodes {
+            let node = node_arc.as_ref();
+            let file_id = ir.files.keys().position(|p| p == &node.file_path).ok_or_else(|| CompactIrError::MissingFile(node.file_path.clone()))? as u32;
+            let file_rec = files.as_slice()[file_id as usize];
+            let file_path = interner.get_str(file_rec.path).unwrap_or("");
+            let prefix = format!("{file_path}::");
+            let (suffix_raw, non_prefix) = match map_key.strip_prefix(&prefix) {
+                Some(rest) => (rest, false),
+                None => (map_key.as_str(), true),
+            };
+            let key_suffix = interner.intern_str(suffix_raw, gov)?;
+            let name = interner.intern_str(&node.name, gov)?;
+            let container = match &node.container {
+                Some(v) => Some(interner.intern_str(v, gov)?),
+                None => None,
+            };
+            let derived_qname = match &node.container {
+                Some(c) if !c.is_empty() => format!("{c}.{}", node.name),
+                _ => node.name.clone(),
+            };
+            let qname_override = if node.qualified_name == derived_qname {
+                None
+            } else {
+                Some(interner.intern_str(&node.qualified_name, gov)?)
+            };
+            let module_override = if node.module_name == summary_module_name(ir, &node.file_path).unwrap_or_default() {
+                None
+            } else {
+                Some(interner.intern_str(&node.module_name, gov)?)
+            };
+            let kind_id = Self::kind_id(&mut kind_vocab, &mut interner, &node.kind, gov)?;
+            let ast_fp = match &node.ast_v2_fp {
+                Some(v) => Some(interner.intern_str(v, gov)?),
+                None => None,
+            };
+            let resolution_fp = interner.intern_str(&node.resolution_fp, gov)?;
+            let docstring = match &node.docstring {
+                Some(v) => Some(blob_store.append(v.as_bytes(), gov)?),
+                None => None,
+            };
+            let canonical_override = if node.canonical_key != *map_key {
+                Some(interner.intern_str(&node.canonical_key, gov)?)
+            } else {
+                None
+            };
+            let mut flags = 0u16;
+            if node.identity_kind == NodeIdentityKind::Module { flags |= NODE_FLAG_MODULE; }
+            if node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly { flags |= NODE_FLAG_ORDINAL; }
+            if node.has_parse_error { flags |= NODE_FLAG_PARSE_ERROR; }
+            if non_prefix { flags |= NODE_FLAG_NON_PREFIX_KEY; }
+            if canonical_override.is_some() { flags |= NODE_FLAG_CANONICAL_MISMATCH; }
+            nodes.try_push(CompactNodeRec {
+                file_id,
+                key_suffix,
+                name,
+                container,
+                qname_override,
+                module_override,
+                kind_id,
+                flags,
+                start_line: node.start_line,
+                end_line: node.end_line,
+                ast_fp,
+                resolution_fp,
+                docstring,
+                canonical_override,
+            })?;
+        }
+        nodes.sort_unstable_by(|a, b| {
+            a.file_id.cmp(&b.file_id).then_with(|| {
+                let asuf = interner.get_str(a.key_suffix).unwrap_or("");
+                let bsuf = interner.get_str(b.key_suffix).unwrap_or("");
+                asuf.cmp(bsuf)
+            })
+        });
+        for word in 0..files.len() {
+            if let Some(f) = files.get_mut(word) {
+                f.node_range = (u32::MAX, 0);
+            }
+        }
+        for (idx, rec) in nodes.as_slice().iter().enumerate() {
+            let fid = rec.file_id as usize;
+            if let Some(f) = files.get_mut(fid) {
+                if f.node_range.0 == u32::MAX {
+                    f.node_range.0 = idx as u32;
+                }
+                f.node_range.1 = idx as u32 + 1;
+            }
+        }
+
+        let mut edge_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edge-aux")?;
+        let mut edge_evidence = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edge-evidence")?;
+        let mut edges = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edges")?;
+        for edge_arc in &ir.edges {
+            let edge = edge_arc.as_ref();
+            let src = compact_lookup_after_sort(&interner, &files, &nodes, &edge.src)
+                .ok_or_else(|| CompactIrError::MissingNode(edge.src.clone()))?;
+            let dst = compact_lookup_after_sort(&interner, &files, &nodes, &edge.dst)
+                .ok_or_else(|| CompactIrError::MissingNode(edge.dst.clone()))?;
+            let site_file_id = ir.files.keys().position(|p| p == &edge.provenance.site_file)
+                .ok_or_else(|| CompactIrError::MissingFile(edge.provenance.site_file.clone()))? as u32;
+            let mut evidence_handle = 0u32;
+            if !edge.provenance.evidence.is_empty() {
+                let start = edge_evidence.len() as u32;
+                for ev in &edge.provenance.evidence {
+                    edge_evidence.try_push(blob_store.append(ev.as_bytes(), gov)?)?;
+                }
+                evidence_handle = edge_aux.len() as u32 + 1;
+                edge_aux.try_push(EdgeAuxRec { start, len: edge.provenance.evidence.len() as u32 })?;
+            }
+            let relation = relation_tag(edge.relation) as u32;
+            let confidence = match edge.confidence { Confidence::Extracted => 0u32, Confidence::Inferred => 1u32 };
+            let prov = provenance_tag(edge.provenance.kind) as u32;
+            let meta = relation | (confidence << 8) | (prov << 10) | (u32::from(!edge.provenance.evidence.is_empty()) << 18);
+            edges.try_push(CompactEdgeRec {
+                src,
+                dst,
+                meta_packed: meta,
+                site_file_id,
+                site_line: edge.provenance.site_line,
+                evidence_aux: evidence_handle,
+            })?;
+        }
+
+        let mut unresolved = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "unresolved")?;
+        let mut unresolved_candidates = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "unresolved-candidates")?;
+        for u_arc in &ir.unresolved_references {
+            let u = u_arc.as_ref();
+            let file_id = ir.files.keys().position(|p| p == &u.file)
+                .ok_or_else(|| CompactIrError::MissingFile(u.file.clone()))? as u32;
+            let enclosing = match &u.enclosing_symbol {
+                Some(key) => compact_lookup_after_sort(&interner, &files, &nodes, key)
+                    .ok_or_else(|| CompactIrError::MissingNode(key.clone()))?,
+                None => u32::MAX,
+            };
+            let raw_target = interner.intern_str(&u.raw_target, gov)?;
+            let start = unresolved_candidates.len() as u32;
+            let mut detail = None;
+            match &u.reason {
+                UnresolvedRefReason::AmbiguousTarget { candidates }
+                | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                    for c in candidates {
+                        unresolved_candidates.try_push(blob_store.append(c.as_bytes(), gov)?)?;
+                    }
+                }
+                UnresolvedRefReason::UnsupportedBuildConfig { detail: d } => {
+                    detail = Some(blob_store.append(d.as_bytes(), gov)?);
+                }
+                _ => {}
+            }
+            let len = unresolved_candidates.len() as u32 - start;
+            unresolved.try_push(CompactUnresolvedRec {
+                file_id,
+                enclosing_symbol_idx: enclosing,
+                line: u.line,
+                kind: unresolved_kind_tag(u.kind),
+                reason_tag: unresolved_reason_tag(&u.reason),
+                raw_target,
+                extra_start: start,
+                extra_len: len,
+                detail,
+            })?;
+        }
+
+        let mut go_ownership = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "go-ownership")?;
+        for (path, meta) in &ir.go_file_ownership_meta {
+            let file_id = ir.files.keys().position(|p| p == path)
+                .ok_or_else(|| CompactIrError::MissingFile(path.clone()))? as u32;
+            go_ownership.try_push(GoOwnershipRec {
+                file_id,
+                declared_package: interner.intern_str(&meta.declared_package, gov)?,
+                is_test_file: u8::from(meta.is_test_file),
+                has_build_constraint: u8::from(meta.has_build_constraint),
+            })?;
+        }
+
+        let mut dependencies = DependencyStore::new(file_count, gov)?;
+        let mut fwd_pairs = Vec::new();
+        let mut rev_pairs = Vec::new();
+        let mut empty_fwd = Vec::new();
+        let mut empty_rev = Vec::new();
+        let mut missing_dep = None;
+        for (file, depset) in &ir.dependencies.forward_deps {
+            let Some(src) = file_index_in_ir(ir, file) else { missing_dep = Some(file.clone()); break };
+            if depset.is_empty() { empty_fwd.push(CompactFileId(src)); }
+            for dep in depset {
+                let Some(dst) = file_index_in_ir(ir, dep) else { missing_dep = Some(dep.clone()); break };
+                fwd_pairs.push((CompactFileId(src), CompactFileId(dst)));
+            }
+            if missing_dep.is_some() { break; }
+        }
+        if let Some(missing) = missing_dep { return Err(CompactIrError::MissingFile(missing)); }
+        for (target, sources) in &ir.dependencies.reverse_deps {
+            let Some(dst) = file_index_in_ir(ir, target) else { return Err(CompactIrError::MissingFile(target.clone())); };
+            if sources.is_empty() { empty_rev.push(CompactFileId(dst)); }
+            for source in sources {
+                let Some(src) = file_index_in_ir(ir, source) else { return Err(CompactIrError::MissingFile(source.clone())); };
+                rev_pairs.push((CompactFileId(dst), CompactFileId(src)));
+            }
+        }
+        dependencies.replace_explicit(&fwd_pairs, &rev_pairs, &empty_fwd, &empty_rev)?;
+        let mut waiter_rows = Vec::new();
+        for (key, fileset) in &ir.dependencies.unresolved_module_waiters {
+            let key_id = interner.intern_str(key, gov)?;
+            let mut ids = Vec::new();
+            for file in fileset {
+                let Some(id) = file_index_in_ir(ir, file) else { return Err(CompactIrError::MissingFile(file.clone())); };
+                ids.push(CompactFileId(id));
+            }
+            waiter_rows.push((key_id, ids));
+        }
+        dependencies.replace_waiters(&waiter_rows)?;
+
+        Ok(Self {
+            interner,
+            blobs: blob_store,
+            files,
+            file_aux,
+            nodes,
+            edges,
+            edge_aux,
+            edge_evidence,
+            unresolved,
+            unresolved_candidates,
+            go_ownership,
+            kind_vocab,
+            dependencies,
+        })
+    }
+
+    pub fn to_legacy_graph_ir_for_test(&self) -> Result<GraphIr, CompactIrError> {
+        let mut out = GraphIr::default();
+        for f in self.files.as_slice() {
+            let path = self.interner_str(f.path).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let module_name = self.interner_str(f.module_name).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let aux = if f.aux_index != u32::MAX { self.file_aux.get(f.aux_index as usize).copied() } else { None };
+            let fp_string = |bytes: &[u8], aux_id: Option<StringId>, exceptional: bool| -> Result<String, CompactIrError> {
+                if exceptional {
+                    let id = aux_id.ok_or(CompactIrError::InvalidReference)?;
+                    Ok(self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string())
+                } else {
+                    Ok(hex::encode(bytes))
+                }
+            };
+            let content_blake3 = fp_string(&f.content_blake3, aux.and_then(|a| a.content_blake3), f.fingerprint_flags & 1 != 0)?;
+            let body_fp = fp_string(&f.body_fp, aux.and_then(|a| a.body_fp), f.fingerprint_flags & 2 != 0)?;
+            let resolution_fp = fp_string(&f.resolution_fp, aux.and_then(|a| a.resolution_fp), f.fingerprint_flags & 4 != 0)?;
+            out.files.insert(path, crate::ir::FileIrSummary {
+                rel_path: self.interner_str(f.path).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                module_name,
+                content_blake3,
+                body_fp,
+                resolution_fp,
+                resolution_completeness: match f.completeness {
+                    0 => IrResolutionCompleteness::ConservativeApproximate,
+                    _ => IrResolutionCompleteness::Complete,
+                },
+                has_wildcard_import: f.has_wildcard_import != 0,
+                parse_error_count: f.parse_error_count,
+                capability: FileCapability {
+                    language: self.interner_str(f.cap_language).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                    analysis_tier: f.analysis_tier,
+                    parse_status: self.interner_str(f.parse_status).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                    symbol_resolution: self.interner_str(f.symbol_resolution).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                    call_graph: self.interner_str(f.call_graph).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                    unresolved_references: f.unresolved_references,
+                },
+            });
+        }
+        for (idx, rec) in self.nodes.as_slice().iter().enumerate() {
+            let map_key = self.canonical_key_for(idx as u32).ok_or(CompactIrError::InvalidReference)?;
+            let file_path = self.file_path(rec.file_id).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let file_rec = self.files.get(rec.file_id as usize).ok_or(CompactIrError::InvalidReference)?;
+            let name = self.interner_str(rec.name).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let container = match rec.container {
+                Some(id) => Some(self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string()),
+                None => None,
+            };
+            let qualified_name = match rec.qname_override {
+                Some(id) => self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                None => match &container {
+                    Some(c) if !c.is_empty() => format!("{c}.{name}"),
+                    _ => name.clone(),
+                },
+            };
+            let module_name = match rec.module_override {
+                Some(id) => self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                None => self.interner_str(file_rec.module_name).ok_or(CompactIrError::InvalidReference)?.to_string(),
+            };
+            let canonical_key = match rec.canonical_override {
+                Some(id) => self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                None => map_key.clone(),
+            };
+            let kind_id = self.kind_vocab.get(rec.kind_id as usize).copied().ok_or(CompactIrError::InvalidReference)?;
+            let docstring = match rec.docstring {
+                Some(id) => Some(self.blob_str(id).ok_or(CompactIrError::InvalidReference)?.to_string()),
+                None => None,
+            };
+            let ast_v2_fp = match rec.ast_fp {
+                Some(id) => Some(self.interner_str(id).ok_or(CompactIrError::InvalidReference)?.to_string()),
+                None => None,
+            };
+            out.nodes.insert(map_key, Arc::new(IrNode {
+                canonical_key,
+                file_path,
+                module_name,
+                container,
+                name,
+                qualified_name,
+                kind: self.interner_str(kind_id).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                start_line: rec.start_line,
+                end_line: rec.end_line,
+                identity_kind: if rec.flags & NODE_FLAG_MODULE != 0 { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol },
+                identity_stability: if rec.flags & NODE_FLAG_ORDINAL != 0 { IrIdentityStability::SnapshotOrdinalOnly } else { IrIdentityStability::DurableCanonical },
+                has_parse_error: rec.flags & NODE_FLAG_PARSE_ERROR != 0,
+                ast_v2_fp,
+                resolution_fp: self.interner_str(rec.resolution_fp).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                docstring,
+            }));
+        }
+        for rec in self.edges.as_slice() {
+            let src_key = self.canonical_key_for(rec.src).ok_or(CompactIrError::InvalidReference)?;
+            let dst_key = self.canonical_key_for(rec.dst).ok_or(CompactIrError::InvalidReference)?;
+            let site_file = self.file_path(rec.site_file_id).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let relation = relation_from_tag((rec.meta_packed & 0xff) as u8).ok_or(CompactIrError::InvalidReference)?;
+            let confidence = if (rec.meta_packed >> 8) & 1 == 0 { Confidence::Extracted } else { Confidence::Inferred };
+            let prov_kind = provenance_from_tag(((rec.meta_packed >> 10) & 0xff) as u8).ok_or(CompactIrError::InvalidReference)?;
+            let mut evidence = Vec::new();
+            if rec.evidence_aux != 0 {
+                let aux = self.edge_aux.get((rec.evidence_aux - 1) as usize).ok_or(CompactIrError::InvalidReference)?;
+                for idx in aux.start..aux.start + aux.len {
+                    let id = self.edge_evidence.get(idx as usize).copied().ok_or(CompactIrError::InvalidReference)?;
+                    evidence.push(self.blob_str(id).ok_or(CompactIrError::InvalidReference)?.to_string());
+                }
+            }
+            out.edges.insert(Arc::new(crate::ir::IrEdge {
+                src: src_key,
+                dst: dst_key,
+                relation,
+                confidence,
+                provenance: crate::ir::EdgeProvenance { kind: prov_kind, site_file, site_line: rec.site_line, evidence },
+            }));
+        }
+        for rec in self.unresolved.as_slice() {
+            let file = self.file_path(rec.file_id).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let enclosing_symbol = if rec.enclosing_symbol_idx == u32::MAX {
+                None
+            } else {
+                Some(self.canonical_key_for(rec.enclosing_symbol_idx).ok_or(CompactIrError::InvalidReference)?)
+            };
+            let kind = unresolved_kind_from_tag(rec.kind).ok_or(CompactIrError::InvalidReference)?;
+            let mut candidates = Vec::new();
+            for idx in rec.extra_start..rec.extra_start + rec.extra_len {
+                let id = self.unresolved_candidates.get(idx as usize).copied().ok_or(CompactIrError::InvalidReference)?;
+                candidates.push(self.blob_str(id).ok_or(CompactIrError::InvalidReference)?.to_string());
+            }
+            let raw_target = self.interner_str(rec.raw_target).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let reason = match rec.reason_tag {
+                0 => UnresolvedRefReason::ExternalOrMissingModule,
+                1 => UnresolvedRefReason::SymbolNotFoundInModule,
+                2 => UnresolvedRefReason::UnboundName,
+                3 => UnresolvedRefReason::DynamicReceiver,
+                4 => UnresolvedRefReason::DynamicCallee,
+                5 => UnresolvedRefReason::AmbiguousTarget { candidates },
+                6 => UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates },
+                7 => UnresolvedRefReason::ParseErrorInSite,
+                8 => UnresolvedRefReason::WildcardSourceUnavailable,
+                9 => UnresolvedRefReason::ReExportCycle,
+                10 => UnresolvedRefReason::DynamicImportOrRequire,
+                11 => UnresolvedRefReason::UnsupportedBuildConfig {
+                    detail: self.blob_str(rec.detail.ok_or(CompactIrError::InvalidReference)?).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                },
+                12 => UnresolvedRefReason::MacroOrCfgUnsupported,
+                13 => UnresolvedRefReason::UnrepresentableSymbolName,
+                _ => return Err(CompactIrError::InvalidReference),
+            };
+            out.unresolved_references.insert(Arc::new(crate::ir::UnresolvedReference {
+                file,
+                enclosing_symbol,
+                line: rec.line,
+                kind,
+                raw_target,
+                reason,
+            }));
+        }
+        for file_idx in 0..self.dependencies.file_count {
+            let fid = CompactFileId(file_idx);
+            let path = self.file_path(file_idx).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let mut deps = std::collections::BTreeSet::new();
+            self.dependencies.for_each_forward_dep_bounded(fid, usize::MAX, |dep| {
+                if let Some(p) = self.file_path(dep.0) {
+                    deps.insert(p.to_string());
+                }
+                true
+            });
+            if !deps.is_empty() || self.dependencies.has_explicit_empty_forward(fid) {
+                out.dependencies.forward_deps.insert(path.clone(), deps);
+            }
+            let mut revs = std::collections::BTreeSet::new();
+            self.dependencies.for_each_reverse_dep_bounded(fid, usize::MAX, |src| {
+                if let Some(p) = self.file_path(src.0) {
+                    revs.insert(p.to_string());
+                }
+                true
+            });
+            if !revs.is_empty() || self.dependencies.has_explicit_empty_reverse(fid) {
+                out.dependencies.reverse_deps.insert(path, revs);
+            }
+        }
+        for idx in 0..self.dependencies.waiter_keys.len() {
+            let key = self.interner_str(self.dependencies.waiter_keys.as_slice()[idx]).ok_or(CompactIrError::InvalidReference)?.to_string();
+            let files = self.dependencies.waiters_for_key(self.dependencies.waiter_keys.as_slice()[idx]);
+            let mut set = std::collections::BTreeSet::new();
+            for fid in files {
+                set.insert(self.file_path(fid.0).ok_or(CompactIrError::InvalidReference)?.to_string());
+            }
+            out.dependencies.unresolved_module_waiters.insert(key, set);
+        }
+        for rec in self.go_ownership.as_slice() {
+            let file = self.file_path(rec.file_id).ok_or(CompactIrError::InvalidReference)?.to_string();
+            out.go_file_ownership_meta.insert(file, GoFileOwnershipMeta {
+                declared_package: self.interner_str(rec.declared_package).ok_or(CompactIrError::InvalidReference)?.to_string(),
+                is_test_file: rec.is_test_file != 0,
+                has_build_constraint: rec.has_build_constraint != 0,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn summary_module_name(ir: &GraphIr, path: &str) -> Option<String> {
+    ir.files.get(path).map(|f| f.module_name.clone())
+}
+
+fn file_index_in_ir(ir: &GraphIr, path: &str) -> Option<u32> {
+    ir.files.keys().position(|p| p == path).map(|v| v as u32)
+}
+
+fn compact_lookup_after_sort(
+    interner: &CompactInternIndex,
+    files: &BudgetedVec<FileCompactRec>,
+    nodes: &BudgetedVec<CompactNodeRec>,
+    key: &str,
+) -> Option<u32> {
+    if let Some((path, suffix)) = key.split_once("::") {
+        let mut lo = 0usize;
+        let mut hi = nodes.len();
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let rec = nodes.as_slice()[mid];
+            let fpath = files.get(rec.file_id as usize)
+                .and_then(|f| interner.get_str(f.path))
+                .unwrap_or("");
+            let keysuf = interner.get_str(rec.key_suffix).unwrap_or("");
+            let cmp = fpath.cmp(path).then_with(|| keysuf.cmp(suffix));
+            if cmp == std::cmp::Ordering::Less { lo = mid + 1; } else { hi = mid; }
+        }
+        if let Some(rec) = nodes.get(lo) {
+            let fpath = files.get(rec.file_id as usize).and_then(|f| interner.get_str(f.path));
+            if fpath == Some(path) && interner.get_str(rec.key_suffix) == Some(suffix) && rec.flags & NODE_FLAG_NON_PREFIX_KEY == 0 {
+                return Some(lo as u32);
+            }
+        }
+    }
+    for (idx, rec) in nodes.as_slice().iter().enumerate() {
+        if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 && interner.get_str(rec.key_suffix) == Some(key) {
+            return Some(idx as u32);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::*;
+    use crate::resource::ResourceBudgetConfig;
+    use std::collections::BTreeSet;
+
+    fn gov() -> ResourceGovernor {
+        ResourceGovernor::new(ResourceBudgetConfig::default())
+    }
+
+    fn synthetic_graph() -> GraphIr {
+        let mut ir = GraphIr::default();
+        ir.files.insert("a.py".into(), FileIrSummary {
+            rel_path: "a.py".into(), module_name: "a".into(),
+            content_blake3: "00".repeat(32), body_fp: "11".repeat(16), resolution_fp: "22".repeat(16),
+            resolution_completeness: IrResolutionCompleteness::Complete,
+            has_wildcard_import: false, parse_error_count: 0,
+            capability: FileCapability { language: "python".into(), analysis_tier: 1, parse_status: "ok".into(), symbol_resolution: "complete".into(), call_graph: "complete".into(), unresolved_references: 1 },
+        });
+        let key = "a.py::f#function".to_string();
+        ir.nodes.insert(key.clone(), Arc::new(IrNode {
+            canonical_key: key.clone(), file_path: "a.py".into(), module_name: "a".into(),
+            container: None, name: "f".into(), qualified_name: "f".into(), kind: "function".into(),
+            start_line: 1, end_line: 2, identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: IrIdentityStability::DurableCanonical, has_parse_error: false,
+            ast_v2_fp: Some("not-hex".into()), resolution_fp: "22".repeat(16), docstring: Some("doc".into()),
+        }));
+        ir.edges.insert(Arc::new(IrEdge::new(key.clone(), key.clone(), RelationKind::Calls, EdgeProvenanceKind::LexicalDirectCall, "a.py", 1, vec!["ev".into()])));
+        ir.unresolved_references.insert(Arc::new(UnresolvedReference {
+            file: "a.py".into(), enclosing_symbol: Some(key), line: 1, kind: UnresolvedRefKind::Import,
+            raw_target: "missing".into(), reason: UnresolvedRefReason::AmbiguousTarget { candidates: vec!["x".into(), "y".into()] },
+        }));
+        let mut deps = BTreeSet::new(); deps.insert("a.py".to_string());
+        ir.dependencies.forward_deps.insert("a.py".into(), deps);
+        ir.dependencies.rebuild_from_forward();
+        ir
+    }
+
+    #[test]
+    fn synthetic_roundtrip_preserves_logical_records() {
+        let mut gov = gov();
+        let mut ir = synthetic_graph();
+        ir.edges.clear();
+        ir.dependencies.forward_deps.clear();
+        ir.dependencies.reverse_deps.clear();
+        let compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+        let roundtrip = compact.to_legacy_graph_ir_for_test().unwrap();
+        assert_eq!(roundtrip, ir);
+    }
+}

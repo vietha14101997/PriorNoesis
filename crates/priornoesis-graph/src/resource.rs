@@ -206,7 +206,7 @@ fn checked_capacity_bytes(
         .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ResourceGovernor {
     config: ResourceBudgetConfig,
     ledger: Arc<Mutex<LedgerInner>>,
@@ -404,6 +404,16 @@ impl ResourceGovernor {
         Ok(obs)
     }
 
+    pub(crate) fn try_admit_guard(
+        &mut self,
+        class: CapacityClass,
+        phase: &'static str,
+        resource: &'static str,
+        bytes: u64,
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        AdmissionGuard::try_admit(&self.ledger, &self.config, class, phase, resource, bytes)
+    }
+
     pub fn budgeted_vec<T>(
         &self,
         class: CapacityClass,
@@ -437,7 +447,7 @@ impl ResourceGovernor {
 /// requested exact capacity, the excess is reconciled immediately before use; platforms/allocators
 /// that make such over-granting visible are therefore never silently treated as proof of the
 /// requested reservation size.
-struct AdmissionGuard {
+pub(crate) struct AdmissionGuard {
     ledger: Arc<Mutex<LedgerInner>>,
     class: CapacityClass,
     bytes: u64,
@@ -448,6 +458,19 @@ impl AdmissionGuard {
     fn new(ledger: Arc<Mutex<LedgerInner>>, class: CapacityClass, bytes: u64) -> Self {
         Self { ledger, class, bytes, armed: true }
     }
+
+    pub(crate) fn try_admit(
+        ledger: &Arc<Mutex<LedgerInner>>,
+        config: &ResourceBudgetConfig,
+        class: CapacityClass,
+        phase: &'static str,
+        resource: &'static str,
+        bytes: u64,
+    ) -> Result<Self, ResourceBudgetError> {
+        BudgetedVec::<u8>::admit_delta(ledger, config, class, phase, resource, bytes)?;
+        Ok(Self::new(Arc::clone(ledger), class, bytes))
+    }
+
     fn disarm(&mut self) { self.armed = false; }
     fn add_owned_bytes(&mut self, bytes: u64) {
         self.bytes = self
@@ -612,6 +635,22 @@ impl<T> BudgetedVec<T> {
         &self.vec
     }
 
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.vec
+    }
+
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.vec.get(index)
+    }
+
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        self.vec.get_mut(index)
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.vec.iter()
+    }
+
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), ResourceBudgetError> {
         if additional == 0 {
             return Ok(());
@@ -709,6 +748,70 @@ impl<T> BudgetedVec<T> {
 
     pub fn pop(&mut self) -> Option<T> {
         self.vec.pop()
+    }
+
+    pub fn try_insert(&mut self, index: usize, value: T) -> Result<(), ResourceBudgetError> {
+        if self.vec.len() == self.vec.capacity() {
+            let next_cap = if self.vec.capacity() == 0 {
+                1
+            } else {
+                self.vec.capacity().checked_mul(2).ok_or(
+                    ResourceBudgetError::CapacityArithmeticOverflow {
+                        phase: self.phase,
+                        resource: self.resource,
+                    },
+                )?
+            };
+            let additional = next_cap - self.vec.len();
+            self.try_reserve_exact(additional)?;
+        }
+        self.vec.insert(index, value);
+        Ok(())
+    }
+
+    pub fn try_extend_from_slice(&mut self, values: &[T]) -> Result<(), ResourceBudgetError>
+    where
+        T: Clone,
+    {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let spare = self.vec.capacity().saturating_sub(self.vec.len());
+        if spare < values.len() {
+            self.try_reserve_exact(values.len() - spare)?;
+        }
+        self.vec.extend_from_slice(values);
+        Ok(())
+    }
+
+    pub fn try_resize(&mut self, new_len: usize, value: T) -> Result<(), ResourceBudgetError>
+    where
+        T: Clone,
+    {
+        if new_len > self.vec.len() {
+            let additional = new_len - self.vec.len();
+            let spare = self.vec.capacity().saturating_sub(self.vec.len());
+            if spare < additional {
+                self.try_reserve_exact(additional - spare)?;
+            }
+        }
+        self.vec.resize(new_len, value);
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.vec.truncate(len);
+    }
+
+    pub fn clear(&mut self) {
+        self.vec.clear();
+    }
+
+    pub fn sort_unstable_by<F>(&mut self, compare: F)
+    where
+        F: FnMut(&T, &T) -> std::cmp::Ordering,
+    {
+        self.vec.sort_unstable_by(compare);
     }
 }
 
