@@ -224,6 +224,9 @@ struct JavaWorkspaceModel {
     jpms_by_module_name: BTreeMap<String, JpmsRootInfo>,
     jpms_by_root_id: BTreeMap<String, String>,
     known_packages: BTreeSet<String>,
+    supertypes_memo: std::cell::RefCell<
+        BTreeMap<TypeIdentity, (Vec<TypeIdentity>, bool, BTreeSet<String>, BTreeSet<String>)>,
+    >,
 }
 
 fn fqn_for_type(pkg: Option<&str>, qname: &str) -> String {
@@ -1336,6 +1339,32 @@ fn collect_type_supertypes_bfs(
     deps: &mut BTreeSet<String>,
     waiters: &mut BTreeSet<String>,
 ) -> (Vec<TypeIdentity>, bool) {
+    if let Some((order, complete, memo_deps, memo_waiters)) =
+        model.supertypes_memo.borrow().get(start)
+    {
+        deps.extend(memo_deps.iter().cloned());
+        waiters.extend(memo_waiters.iter().cloned());
+        return (order.clone(), *complete);
+    }
+    let mut local_deps = BTreeSet::new();
+    let mut local_waiters = BTreeSet::new();
+    let (order, complete) =
+        collect_type_supertypes_bfs_uncached(model, start, &mut local_deps, &mut local_waiters);
+    deps.extend(local_deps.iter().cloned());
+    waiters.extend(local_waiters.iter().cloned());
+    model.supertypes_memo.borrow_mut().insert(
+        start.clone(),
+        (order.clone(), complete, local_deps, local_waiters),
+    );
+    (order, complete)
+}
+
+fn collect_type_supertypes_bfs_uncached(
+    model: &JavaWorkspaceModel,
+    start: &TypeIdentity,
+    deps: &mut BTreeSet<String>,
+    waiters: &mut BTreeSet<String>,
+) -> (Vec<TypeIdentity>, bool) {
     let mut order = vec![start.clone()];
     let mut visited = BTreeSet::new();
     visited.insert(start.clone());
@@ -1927,6 +1956,14 @@ fn select_unique_callable_target<'a>(
 }
 
 fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
+    // Per-file canonical-key index: preserves first-match semantics for duplicate keys.
+    let mut sym_index_by_ck: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(parsed.ext.symbols.len());
+    for (i, sym) in parsed.ext.symbols.iter().enumerate() {
+        sym_index_by_ck
+            .entry(sym.key.to_canonical_string())
+            .or_insert(i);
+    }
     let mut nodes = BTreeMap::new();
     let mut edges = BTreeSet::new();
     let mut unresolved = BTreeSet::new();
@@ -2242,11 +2279,9 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
         let Some(src_key) = tr.enclosing_symbol.clone() else {
             continue;
         };
-        let decl_sym = parsed
-            .ext
-            .symbols
-            .iter()
-            .find(|s| s.key.to_canonical_string() == src_key);
+        let decl_sym = sym_index_by_ck
+            .get(src_key.as_str())
+            .map(|&i| &parsed.ext.symbols[i]);
         let enc = decl_sym
             .and_then(|s| s.container.clone().or_else(|| Some(s.qualified_name.clone())))
             .map(|q| enclosing_qname_prefixes(&q))
@@ -2304,11 +2339,9 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
         let src_key = be.enclosing_key.clone();
         let owner_top = top_level_of_qname(&be.owner_type_qname);
         let enc_type_qnames = enclosing_qname_prefixes(&be.owner_type_qname);
-        let caller_sym = parsed
-            .ext
-            .symbols
-            .iter()
-            .find(|s| s.key.to_canonical_string() == src_key);
+        let caller_sym = sym_index_by_ck
+            .get(src_key.as_str())
+            .map(|&i| &parsed.ext.symbols[i]);
         let caller_tps =
             collect_type_params_for_enclosing(parsed, &enc_type_qnames, caller_sym);
         let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> = Vec::new();

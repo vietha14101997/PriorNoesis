@@ -670,12 +670,16 @@ impl GraphIr {
             }
         }
 
+        let mut unresolved_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for u in &self.unresolved_references {
+            *unresolved_counts.entry(u.file.as_str()).or_insert(0) += 1;
+        }
         for (rel_path, summary) in &self.files {
-            let actual_count = self
-                .unresolved_references
-                .iter()
-                .filter(|u| u.file == *rel_path)
-                .count();
+            let actual_count = unresolved_counts
+                .get(rel_path.as_str())
+                .copied()
+                .unwrap_or(0);
             if summary.capability.unresolved_references as usize != actual_count {
                 return Err(IrInvariantError::UnresolvedCountMismatch {
                     file: rel_path.clone(),
