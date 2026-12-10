@@ -1810,3 +1810,241 @@ fn s2a_direct_validation_node_order_pathological_path_parity() {
     );
     assert_direct_parity(&ir, "pathological node order");
 }
+
+// ---- S2A final correction: edge/Go ordering + UTF-8 comparator ----
+
+fn s2a_summary(rel_path: &str, module_name: &str) -> priornoesis_graph::ir::FileIrSummary {
+    priornoesis_graph::ir::FileIrSummary {
+        rel_path: rel_path.into(),
+        module_name: module_name.into(),
+        content_blake3: "00".repeat(32),
+        body_fp: "11".repeat(16),
+        resolution_fp: "22".repeat(16),
+        resolution_completeness: priornoesis_graph::ir::IrResolutionCompleteness::Complete,
+        has_wildcard_import: false,
+        parse_error_count: 0,
+        capability: priornoesis_graph::FileCapability {
+            language: "python".into(),
+            analysis_tier: 1,
+            parse_status: "ok".into(),
+            symbol_resolution: "complete".into(),
+            call_graph: "complete".into(),
+            unresolved_references: 0,
+        },
+    }
+}
+
+fn s2a_node(
+    canonical_key: &str,
+    file_path: &str,
+    module_name: &str,
+    name: &str,
+) -> priornoesis_graph::ir::IrNode {
+    priornoesis_graph::ir::IrNode {
+        canonical_key: canonical_key.into(),
+        file_path: file_path.into(),
+        module_name: module_name.into(),
+        container: None,
+        name: name.into(),
+        qualified_name: name.into(),
+        kind: "function".into(),
+        start_line: 2,
+        end_line: 1,
+        identity_kind: priornoesis_graph::ir::NodeIdentityKind::Symbol,
+        identity_stability: priornoesis_graph::ir::IrIdentityStability::DurableCanonical,
+        has_parse_error: false,
+        ast_v2_fp: None,
+        resolution_fp: "22".repeat(16),
+        docstring: None,
+    }
+}
+
+fn assert_direct_matches_legacy(
+    compact: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    legacy: &priornoesis_graph::ir::IrInvariantError,
+    label: &str,
+) {
+    let transient_before = gov.ledger_snapshot().transient_working_bytes;
+    let direct = compact.validate_invariants_direct(gov);
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes,
+        transient_before,
+        "{label}: validation scratch leaked"
+    );
+    match direct {
+        Err(CompactValidationError::Legacy(actual)) => {
+            assert_eq!(&actual, legacy, "{label}: direct/legacy error mismatch")
+        }
+        other => panic!("{label}: expected legacy {legacy:?}, got {other:?}"),
+    }
+}
+
+#[test]
+fn s2a_direct_validation_utf8_segment_ordering_parity() {
+    // Suffix-segment reproducer: comparing suffix "xézz" against "xy" must not
+    // slice str at a non-boundary byte index. Legacy byte order puts
+    // "a.py::xy" ('y' = 0x79) before "a.py::xézz" (0xC3).
+    let mut ir = GraphIr::default();
+    ir.files.insert("a.py".into(), s2a_summary("a.py", "a"));
+    ir.nodes.insert(
+        "a.py::xy".into(),
+        std::sync::Arc::new(s2a_node("a.py::xy", "a.py", "a", "xy")),
+    );
+    ir.nodes.insert(
+        "a.py::xézz".into(),
+        std::sync::Arc::new(s2a_node("a.py::xézz", "a.py", "a", "xézz")),
+    );
+    let legacy = ir.validate_invariants().expect_err("legacy must reject");
+    assert!(
+        matches!(&legacy, priornoesis_graph::ir::IrInvariantError::InvalidLineRange { canonical_key, .. } if canonical_key == "a.py::xy"),
+        "legacy first error must be the xy node, got {legacy:?}"
+    );
+    assert_direct_parity(&ir, "utf8 suffix segment");
+
+    // Multibyte path segments (Vietnamese): "Việt.py" sorts before "a.py"
+    // by byte order ('V' = 0x56 < 'a' = 0x61); parity must hold exactly.
+    let mut ir = GraphIr::default();
+    ir.files.insert("Việt.py".into(), s2a_summary("Việt.py", "viet"));
+    ir.files.insert("a.py".into(), s2a_summary("a.py", "a"));
+    ir.nodes.insert(
+        "Việt.py::z#function".into(),
+        std::sync::Arc::new(s2a_node("Việt.py::z#function", "Việt.py", "viet", "z")),
+    );
+    ir.nodes.insert(
+        "a.py::a#function".into(),
+        std::sync::Arc::new(s2a_node("a.py::a#function", "a.py", "a", "a")),
+    );
+    let legacy = ir.validate_invariants().expect_err("legacy must reject");
+    assert!(
+        matches!(&legacy, priornoesis_graph::ir::IrInvariantError::InvalidLineRange { canonical_key, .. } if canonical_key == "Việt.py::z#function"),
+        "legacy first error must be the Việt node, got {legacy:?}"
+    );
+    assert_direct_parity(&ir, "utf8 vietnamese path");
+}
+
+#[test]
+fn s2a_direct_validation_edge_permutation_parity() {
+    // All edges confidence-faulted: legacy first error is the BTreeSet-first
+    // edge. Direct must return it under canonical, reversed, and rotated
+    // stored orders. A second subcase shares endpoints and differs only by
+    // site_line (legacy ordering reaches site_line after provenance kind and
+    // site_file), plus a competing node fault in a later phase.
+    for with_endpoint_twin in [false, true] {
+        let mut ir = python_fixture();
+        if with_endpoint_twin {
+            let twin = (**ir.edges.first().unwrap()).clone();
+            let mut twin = twin;
+            twin.provenance.site_line += 10;
+            ir.edges.insert(std::sync::Arc::new(twin));
+            let key = first_node_key(&ir);
+            mutate_node(&mut ir, &key, |n| n.start_line = n.end_line + 1);
+        }
+        assert!(ir.edges.len() >= 2);
+        mutated_edge_set(&mut ir, |edges| {
+            for e in edges.iter_mut() {
+                e.confidence =
+                    match e.confidence {
+                        priornoesis_graph::Confidence::Extracted => {
+                            priornoesis_graph::Confidence::Inferred
+                        }
+                        priornoesis_graph::Confidence::Inferred => {
+                            priornoesis_graph::Confidence::Extracted
+                        }
+                    };
+            }
+        });
+        let legacy = ir.validate_invariants().expect_err("legacy must reject");
+        let label = if with_endpoint_twin { "endpoint twin" } else { "all edges" };
+        assert_direct_parity(&ir, label);
+
+        for perm in ["reverse", "rotate"] {
+            let mut gov = governor();
+            let mut compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+            match perm {
+                "reverse" => compact.edges.as_mut_slice().reverse(),
+                _ => compact.edges.as_mut_slice().rotate_left(1),
+            }
+            assert_direct_matches_legacy(&compact, &mut gov, &legacy, label);
+        }
+    }
+}
+
+#[test]
+fn s2a_direct_validation_go_permutation_parity() {
+    let mut ir = python_fixture();
+    for path in ["pkg/a.py", "pkg/b.py"] {
+        ir.go_file_ownership_meta.insert(
+            path.into(),
+            priornoesis_graph::ir::GoFileOwnershipMeta {
+                declared_package: "p".into(),
+                is_test_file: false,
+                has_build_constraint: false,
+            },
+        );
+    }
+    let legacy = ir.validate_invariants().expect_err("legacy must reject");
+    assert_direct_parity(&ir, "go canonical");
+    for perm in ["reverse", "rotate"] {
+        let mut gov = governor();
+        let mut compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+        assert_eq!(compact.go_ownership.len(), 2);
+        match perm {
+            "reverse" => compact.go_ownership.as_mut_slice().reverse(),
+            _ => compact.go_ownership.as_mut_slice().rotate_left(1),
+        }
+        assert_direct_matches_legacy(&compact, &mut gov, &legacy, "go permuted");
+    }
+}
+
+#[test]
+fn s2a_direct_validation_valid_permuted_records_ok() {
+    // Combined workspace: Python sources give edges + unresolved records; the
+    // Go file carries a valid ownership record (added explicitly, as the
+    // Go builder only populates metadata for receiver-bearing files).
+    let sources = BTreeMap::from([
+        (
+            "pkg/a.py".to_string(),
+            b"import pkg.b\nimport definitely_missing_module_xyz\ndef caller():\n    return pkg.b.callee()\n".to_vec(),
+        ),
+        ("pkg/b.py".to_string(), b"def callee():\n    return 1\n".to_vec()),
+        (
+            "go/main.go".to_string(),
+            b"package main\nfunc GoFn() int { return 1 }\n".to_vec(),
+        ),
+    ]);
+    let mut ir = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &BTreeMap::new())
+        .unwrap()
+        .into_graph();
+    ir.go_file_ownership_meta.insert(
+        "go/main.go".into(),
+        priornoesis_graph::ir::GoFileOwnershipMeta {
+            declared_package: "main".into(),
+            is_test_file: false,
+            has_build_constraint: false,
+        },
+    );
+    assert!(ir.validate_invariants().is_ok());
+    let mut gov = governor();
+    let mut compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    assert!(
+        !compact.edges.is_empty(),
+        "mixed fixture conversion must produce edges, got {}",
+        compact.edges.len()
+    );
+    assert!(
+        !compact.go_ownership.is_empty(),
+        "mixed fixture conversion must produce go ownership, got {}",
+        compact.go_ownership.len()
+    );
+    compact.edges.as_mut_slice().reverse();
+    compact.go_ownership.as_mut_slice().reverse();
+    compact.unresolved.as_mut_slice().reverse();
+    let transient_before = gov.ledger_snapshot().transient_working_bytes;
+    compact.validate_invariants_direct(&mut gov).unwrap();
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes,
+        transient_before,
+        "valid permuted validation leaked scratch"
+    );
+}

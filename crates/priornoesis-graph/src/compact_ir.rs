@@ -421,8 +421,13 @@ impl CompactGraphStore {
                 (true, false) => return Some(std::cmp::Ordering::Greater),
                 (true, true) => {}
             }
-            let a_seg = &a_segs[ai][apos..];
-            let b_seg = &b_segs[bi][bpos..];
+            // Byte-slice comparison: a byte length is not necessarily a UTF-8
+            // char boundary in either segment, so slicing `&str` here can panic
+            // on multibyte paths. Rust `str` ordering is byte lexicographic, so
+            // comparing the underlying bytes preserves exact legacy ordering
+            // without any boundary assumption or normalization.
+            let a_seg = a_segs[ai][apos..].as_bytes();
+            let b_seg = b_segs[bi][bpos..].as_bytes();
             let n = a_seg.len().min(b_seg.len());
             match a_seg[..n].cmp(&b_seg[..n]) {
                 std::cmp::Ordering::Equal => {
@@ -442,14 +447,12 @@ impl CompactGraphStore {
     ///
     /// Semantics mirror `GraphIr::validate_invariants` phase-for-phase, in the same
     /// order, returning the same `IrInvariantError` values for every invalid state
-    /// representable in a completed store. Traversal follows stored record order,
-    /// which is the compact canonical order: files in sorted path order, edges in
-    /// legacy sorted edge order when built by `from_legacy_graph_ir`. Future direct
-    /// builders must maintain those orders (S3 integration boundary). The node
-    /// phase is the one exception: it traverses in legacy map-key string order
-    /// (via one admitted index vector sorted by streaming segment comparison),
-    /// because stored (file, suffix) tuple order can differ from concatenated
-    /// map-key order for unusual paths.
+    /// representable in a completed store. Traversal is order-independent:
+    /// files are validated strictly sorted by path; the node phase traverses in
+    /// legacy map-key string order, the edge phases in legacy logical edge
+    /// order, and the Go phase in path order — each via one admitted index
+    /// vector sorted by a streaming comparator, never by physical stored order
+    /// and never by numeric node-id order.
     ///
     /// Resource ownership: scratch is limited to one governor-admitted
     /// `BudgetedVec<u32>` at a time (per-file unresolved counters, then one
@@ -475,7 +478,25 @@ impl CompactGraphStore {
         gov: &mut ResourceGovernor,
     ) -> Result<(), CompactValidationError> {
         // Phase 1 (legacy): edge endpoints, confidence/provenance, ordinal targets.
+        // Traversal is in legacy logical edge order via one admitted index
+        // vector sorted by the full legacy comparator, so first-error identity
+        // is independent of physical stored edge order. Decodability is proven
+        // for every record first (see `validation_precheck_edge_decodable`).
         for rec in self.edges.as_slice() {
+            self.validation_precheck_edge_decodable(rec)?;
+        }
+        {
+            let mut edge_order = Self::validation_index_vec(
+                gov,
+                self.edges.len(),
+                "validation-edge-order",
+            )?;
+            edge_order.sort_unstable_by(|&a, &b| {
+                self.cmp_validation_edges(a, b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for &edge_idx in edge_order.as_slice() {
+                let rec = &self.edges.as_slice()[edge_idx as usize];
             if rec.src as usize >= self.nodes.len() || rec.dst as usize >= self.nodes.len() {
                 return Err(CompactValidationError::InvalidReference);
             }
@@ -514,6 +535,8 @@ impl CompactGraphStore {
                 }
             }
         }
+
+        } // edge_order scratch dropped here, before dependency-phase scratch
 
         // Dependency representation must be well-formed before any logical
         // dependency traversal is meaningful. This is a compact-specific
@@ -633,6 +656,16 @@ impl CompactGraphStore {
         // (no key strings materialised). Equal adjacent map keys are duplicate
         // logical nodes, which a legacy map cannot represent: structural fault.
         {
+            // Decodability precheck: every map-key segment must resolve before
+            // sorting, so the comparator is a valid total order on accepted
+            // records (undecodable records are compact-only structural faults).
+            for (idx, rec) in self.nodes.as_slice().iter().enumerate() {
+                if rec.file_id as usize >= self.files.len()
+                    || self.validation_map_key_segments(idx as u32).is_none()
+                {
+                    return Err(CompactValidationError::InvalidReference);
+                }
+            }
             let mut node_order = Self::validation_index_vec(
                 gov,
                 self.nodes.len(),
@@ -731,11 +764,24 @@ impl CompactGraphStore {
 
         } // node_order scratch dropped here, before any later-phase scratch
 
-        // Phase 6 (legacy): edge site-file identity. In-bounds ids always name a
-        // file; out-of-bounds ids have no legacy string form and are structural.
-        for rec in self.edges.as_slice() {
-            if rec.site_file_id as usize >= self.files.len() {
-                return Err(CompactValidationError::InvalidReference);
+        // Phase 6 (legacy): edge site-file identity, in the same legacy logical
+        // edge order as phase 1 (re-sorted with a fresh admitted index vector;
+        // decodability was proven at phase 1 entry).
+        {
+            let mut edge_order = Self::validation_index_vec(
+                gov,
+                self.edges.len(),
+                "validation-edge-order",
+            )?;
+            edge_order.sort_unstable_by(|&a, &b| {
+                self.cmp_validation_edges(a, b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for &edge_idx in edge_order.as_slice() {
+                let rec = &self.edges.as_slice()[edge_idx as usize];
+                if rec.site_file_id as usize >= self.files.len() {
+                    return Err(CompactValidationError::InvalidReference);
+                }
             }
         }
         // Phase 7 (legacy): unresolved-reference file identity.
@@ -761,8 +807,23 @@ impl CompactGraphStore {
             }
         }
 
-        // Phase 9 (legacy): Go ownership metadata identity and language.
-        for rec in self.go_ownership.as_slice() {
+        // Phase 9 (legacy): Go ownership metadata identity and language, in
+        // legacy BTreeMap path order. Files were validated strictly sorted by
+        // path at the dependency phase, so file_id order is path order and
+        // sorting admitted indexes by file_id reproduces it regardless of
+        // physical stored ownership record order.
+        {
+            let mut go_order = Self::validation_index_vec(
+                gov,
+                self.go_ownership.len(),
+                "validation-go-order",
+            )?;
+            let go_recs = self.go_ownership.as_slice();
+            go_order.sort_unstable_by(|&a, &b| {
+                go_recs[a as usize].file_id.cmp(&go_recs[b as usize].file_id)
+            });
+            for &go_idx in go_order.as_slice() {
+                let rec = &self.go_ownership.as_slice()[go_idx as usize];
             let file_rec = self
                 .files
                 .get(rec.file_id as usize)
@@ -778,6 +839,8 @@ impl CompactGraphStore {
                 .into());
             }
         }
+
+        } // go_order scratch dropped here
 
         // Trailing compact-specific integrity: duplicate physical records that a
         // legacy BTreeMap/BTreeSet projection would silently collapse. Checked
@@ -801,7 +864,12 @@ impl CompactGraphStore {
         )?;
         idx.try_resize(len, 0u32)?;
         for (pos, slot) in idx.as_mut_slice().iter_mut().enumerate() {
-            *slot = pos as u32;
+            *slot = u32::try_from(pos).map_err(|_| {
+                CompactValidationError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                    phase: "compact-ir",
+                    resource,
+                })
+            })?;
         }
         Ok(idx)
     }
@@ -886,6 +954,114 @@ impl CompactGraphStore {
             return Err(CompactValidationError::InvalidReference);
         }
         Ok(())
+    }
+
+    fn validation_evidence_ids(&self, rec: &CompactEdgeRec) -> Option<&[StringId]> {
+        if rec.evidence_aux == 0 {
+            return Some(&[]);
+        }
+        let aux = self.edge_aux.get((rec.evidence_aux - 1) as usize)?;
+        let start = aux.start as usize;
+        let end = start.checked_add(aux.len as usize)?;
+        self.edge_evidence.as_slice().get(start..end)
+    }
+
+    /// Decodability precheck for edge sorting: every component of the legacy
+    /// edge comparator must resolve for every record before an index sort, so
+    /// the comparator is a valid total order on accepted records and never
+    /// has to classify an undecodable comparison. Records failing this are
+    /// compact-only malformed states (no legacy string form exists for them);
+    /// checking them at the edge phase entry is the documented structural
+    /// precedence for such states.
+    fn validation_precheck_edge_decodable(
+        &self,
+        rec: &CompactEdgeRec,
+    ) -> Result<(), CompactValidationError> {
+        if rec.src as usize >= self.nodes.len()
+            || rec.dst as usize >= self.nodes.len()
+            || rec.site_file_id as usize >= self.files.len()
+        {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        self.validation_map_key_segments(rec.src)
+            .ok_or(CompactValidationError::InvalidReference)?;
+        self.validation_map_key_segments(rec.dst)
+            .ok_or(CompactValidationError::InvalidReference)?;
+        self.file_path(rec.site_file_id)
+            .ok_or(CompactValidationError::InvalidReference)?;
+        if relation_from_tag((rec.meta_packed & 0xff) as u8).is_none()
+            || provenance_from_tag(((rec.meta_packed >> 10) & 0xff) as u8).is_none()
+        {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        let evidence = self
+            .validation_evidence_ids(rec)
+            .ok_or(CompactValidationError::InvalidReference)?;
+        for id in evidence {
+            self.blob_str(*id)
+                .ok_or(CompactValidationError::InvalidReference)?;
+        }
+        Ok(())
+    }
+
+    /// Legacy `IrEdge` ordering (derived `Ord` over `IrEdge` then
+    /// `EdgeProvenance`): src, dst, relation variant, confidence variant,
+    /// provenance kind variant, site_file, site_line, evidence strings.
+    /// Enum components compare by decoded variant discriminant — the actual
+    /// legacy enum ordering — never by packed tag or auxiliary id values.
+    /// Returns `None` only for records the decodability precheck rejects.
+    fn cmp_validation_edges(&self, a: u32, b: u32) -> Option<std::cmp::Ordering> {
+        let ea = &self.edges.as_slice()[a as usize];
+        let eb = &self.edges.as_slice()[b as usize];
+        for (x, y) in [(ea.src, eb.src), (ea.dst, eb.dst)] {
+            match self.cmp_validation_map_keys(x, y)? {
+                std::cmp::Ordering::Equal => {}
+                other => return Some(other),
+            }
+        }
+        let relation_a = relation_from_tag((ea.meta_packed & 0xff) as u8)? as usize;
+        let relation_b = relation_from_tag((eb.meta_packed & 0xff) as u8)? as usize;
+        match relation_a.cmp(&relation_b) {
+            std::cmp::Ordering::Equal => {}
+            other => return Some(other),
+        }
+        let confidence_a = if (ea.meta_packed >> 8) & 1 == 0 {
+            Confidence::Extracted as usize
+        } else {
+            Confidence::Inferred as usize
+        };
+        let confidence_b = if (eb.meta_packed >> 8) & 1 == 0 {
+            Confidence::Extracted as usize
+        } else {
+            Confidence::Inferred as usize
+        };
+        match confidence_a.cmp(&confidence_b) {
+            std::cmp::Ordering::Equal => {}
+            other => return Some(other),
+        }
+        let kind_a = provenance_from_tag(((ea.meta_packed >> 10) & 0xff) as u8)? as usize;
+        let kind_b = provenance_from_tag(((eb.meta_packed >> 10) & 0xff) as u8)? as usize;
+        match kind_a.cmp(&kind_b) {
+            std::cmp::Ordering::Equal => {}
+            other => return Some(other),
+        }
+        match self.file_path(ea.site_file_id)?.cmp(self.file_path(eb.site_file_id)?) {
+            std::cmp::Ordering::Equal => {}
+            other => return Some(other),
+        }
+        match ea.site_line.cmp(&eb.site_line) {
+            std::cmp::Ordering::Equal => {}
+            other => return Some(other),
+        }
+        let evidence_a = self.validation_evidence_ids(ea)?;
+        let evidence_b = self.validation_evidence_ids(eb)?;
+        for (x, y) in evidence_a.iter().zip(evidence_b.iter()) {
+            match self.blob_str(*x)?.cmp(self.blob_str(*y)?) {
+                std::cmp::Ordering::Equal => {}
+                other => return Some(other),
+            }
+        }
+        Some(evidence_a.len().cmp(&evidence_b.len()))
     }
 
     fn kind_id(
