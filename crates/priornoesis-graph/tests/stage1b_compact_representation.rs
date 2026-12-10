@@ -2909,3 +2909,133 @@ fn s2b_compact_hysteresis_scenarios_match_legacy() {
         "go structural fingerprint change",
     );
 }
+
+#[test]
+fn s2b_compact_handoff_releases_computational_structures() {
+    let ir = python_fixture();
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let pairs_before = proj.struct_pairs_iter().count();
+    assert!(pairs_before > 0);
+    let transient_with_proj = gov.ledger_snapshot().transient_working_bytes;
+    assert!(transient_with_proj > 0);
+    let handoff = proj.into_handoff(&store);
+    let transient_after = gov.ledger_snapshot().transient_working_bytes;
+    assert!(
+        transient_after < transient_with_proj,
+        "handoff must release the graph-construction guard reservation (before={transient_with_proj}, after={transient_after})"
+    );
+    assert_eq!(handoff.struct_pairs().len(), pairs_before);
+    assert!(handoff
+        .struct_pairs_iter()
+        .all(|(u, v)| u < handoff.node_count() as usize && v < handoff.node_count() as usize));
+    handoff.verify_generation(&store).unwrap();
+    drop(handoff);
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes,
+        0,
+        "handoff drop must release retained managed reservations"
+    );
+}
+
+#[test]
+fn s2b_compact_long_identity_resource_bound() {
+    // One node carries a 6000-char container, so its derived qualified name
+    // and label are ~6 KiB each. Admission must account for actual string
+    // lengths, not record counts alone: a budget sized by the record-count
+    // formula must reject, and a budget including the variable bound must pass.
+    let long_container = "C".repeat(6000);
+    let mut ir = GraphIr::default();
+    ir.files.insert("a.py".into(), s2a_summary("a.py", "a"));
+    let mut module = s2a_node("a.py::<module>#module", "a.py", "a", "<module>");
+    module.identity_kind = priornoesis_graph::ir::NodeIdentityKind::Module;
+    module.kind = "module".into();
+    module.start_line = 1;
+    module.end_line = 1;
+    ir.nodes.insert(module.canonical_key.clone(), std::sync::Arc::new(module));
+    let mut func = s2a_node("a.py::f#function", "a.py", "a", "f");
+    func.container = Some(long_container.clone());
+    func.qualified_name = format!("{long_container}.f");
+    func.start_line = 1;
+    func.end_line = 1;
+    ir.nodes.insert(func.canonical_key.clone(), std::sync::Arc::new(func));
+
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let n = store.nodes.len() as u64;
+    let e = store.edges.len() as u64;
+    // Recompute the variable-length bound with the implementation formula.
+    let mut var_bytes: u64 = 0;
+    for rec in store.nodes.as_slice() {
+        let name = store.interner.get_str(rec.name).unwrap();
+        let (clen, has_c) = match rec.container {
+            Some(id) => (store.interner.get_str(id).unwrap().len(), true),
+            None => (0, false),
+        };
+        let qlen = match rec.qname_override {
+            Some(id) => store.interner.get_str(id).unwrap().len(),
+            None => {
+                if has_c {
+                    clen + 1 + name.len()
+                } else {
+                    name.len()
+                }
+            }
+        };
+        let path = store
+            .interner
+            .get_str(store.files.as_slice()[rec.file_id as usize].path)
+            .unwrap();
+        let suffix = store.interner.get_str(rec.key_suffix).unwrap();
+        let canon_len = match rec.canonical_override {
+            Some(id) => store.interner.get_str(id).unwrap().len(),
+            None => {
+                if rec.flags & priornoesis_graph::compact_ir::NODE_FLAG_NON_PREFIX_KEY != 0 {
+                    suffix.len()
+                } else {
+                    path.len() + 2 + suffix.len()
+                }
+            }
+        };
+        let label_len = if rec.flags & priornoesis_graph::compact_ir::NODE_FLAG_MODULE != 0 {
+            path.len()
+        } else if has_c {
+            clen + 1 + name.len()
+        } else {
+            name.len()
+        };
+        var_bytes += (qlen as u64 + 72) + (canon_len as u64 + 24) + (label_len as u64 + 24);
+    }
+    assert!(var_bytes > 4096, "fixture must carry a large variable bound, got {var_bytes}");
+    let old_est = 512 * (n + e) + 512 * n + 1024;
+    let managed_vecs = 8 * n + 48;
+
+    let mut tight = ResourceGovernor::new(ResourceBudgetConfig {
+        max_managed_allocation_bytes: old_est + managed_vecs + 512,
+        ..ResourceBudgetConfig::default()
+    });
+    let rejected = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut tight,
+        &priornoesis_graph::LeidenConfig::default(),
+    );
+    assert!(
+        matches!(rejected, Err(priornoesis_graph::CompactLeidenError::Resource(_))),
+        "record-count-only budget must reject long identities, got {rejected:?}"
+    );
+    assert_eq!(tight.ledger_snapshot().managed_total_bytes, 0);
+
+    let mut enough = ResourceGovernor::new(ResourceBudgetConfig {
+        max_managed_allocation_bytes: old_est + var_bytes + managed_vecs + 16_384,
+        ..ResourceBudgetConfig::default()
+    });
+    let accepted = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut enough,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(accepted.community_count(), 1);
+}

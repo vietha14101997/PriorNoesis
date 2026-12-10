@@ -1,6 +1,6 @@
 use crate::compact_ir::{
     CompactGraphStore, CompactNodeRec, CompactValidationError, NODE_FLAG_MODULE,
-    NODE_FLAG_ORDINAL, NODE_FLAG_PARSE_ERROR,
+    NODE_FLAG_NON_PREFIX_KEY, NODE_FLAG_ORDINAL, NODE_FLAG_PARSE_ERROR,
 };
 use crate::csr::truncate_utf8_max_bytes;
 use crate::dep_store::CanonicalPathBinding;
@@ -1847,6 +1847,100 @@ impl CompactLeidenProjection {
     }
 }
 
+/// Resource-safe S2C handoff: the minimal retained records for CSR
+/// consumption after community computation — canonical remap, structural
+/// pairs, structural fingerprint, counts, and generation bindings. The
+/// computational graph, semantic pairs/vectors, and graph-construction
+/// guard are released by `CompactLeidenProjection::into_handoff`; packed
+/// pair/remap allocations remain governor-accounted in their BudgetedVecs.
+#[derive(Debug)]
+pub struct CompactLeidenHandoff {
+    generation_digest: [u8; 32],
+    generation_binding: Option<CanonicalPathBinding>,
+    canonical_order: BudgetedVec<u32>,
+    struct_pairs: BudgetedVec<u64>,
+    struct_edges_blake3: [u8; 32],
+    node_count: u32,
+    file_count: u32,
+}
+
+impl CompactLeidenHandoff {
+    pub fn generation_digest(&self) -> [u8; 32] {
+        self.generation_digest
+    }
+
+    pub fn generation_binding(&self) -> Option<CanonicalPathBinding> {
+        self.generation_binding
+    }
+
+    pub fn canonical_order(&self) -> &[u32] {
+        self.canonical_order.as_slice()
+    }
+
+    pub fn struct_pairs(&self) -> &[u64] {
+        self.struct_pairs.as_slice()
+    }
+
+    pub fn struct_edges_blake3(&self) -> [u8; 32] {
+        self.struct_edges_blake3
+    }
+
+    pub fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    pub fn file_count(&self) -> u32 {
+        self.file_count
+    }
+
+    pub fn struct_pairs_iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.struct_pairs
+            .as_slice()
+            .iter()
+            .map(|&p| ((p >> 32) as usize, (p & 0xffff_ffff) as usize))
+    }
+
+    pub fn verify_generation(
+        &self,
+        store: &CompactGraphStore,
+    ) -> Result<(), CompactLeidenError> {
+        if compact_generation_digest(store)? != self.generation_digest
+            || self.canonical_order.len() != store.nodes.len()
+        {
+            return Err(CompactLeidenError::GenerationMismatch);
+        }
+        Ok(())
+    }
+}
+
+impl CompactLeidenProjection {
+    /// Consume this projection into the minimal S2C handoff, releasing the
+    /// computational graph, semantic pairs/vectors, and the
+    /// graph-construction guard reservation. Retained BudgetedVec
+    /// allocations keep their exact ledger accounting.
+    pub fn into_handoff(self, store: &CompactGraphStore) -> CompactLeidenHandoff {
+        let node_count = self.canonical_order.len() as u32;
+        let file_count = store.files.len() as u32;
+        let CompactLeidenProjection {
+            generation_digest,
+            generation_binding,
+            canonical_order,
+            struct_pairs,
+            struct_edges_blake3,
+            ..
+        } = self;
+        CompactLeidenHandoff {
+            generation_digest,
+            generation_binding,
+            canonical_order,
+            struct_pairs,
+            struct_edges_blake3,
+            node_count,
+            file_count,
+        }
+    }
+}
+
 fn compact_index_vec(
     gov: &mut ResourceGovernor,
     len: usize,
@@ -2194,7 +2288,8 @@ pub fn project_compact_graph(
     //     rounded up to 512 for allocator overhead/fragmentation;
     //   per node ≈ grouping/qname maps 96 + flat offsets 8 + self loops 16 +
     //     core level vectors (deg/sigma/members/stamps) ≤256, rounded to 512;
-    //   +1024 fixed metadata/slack.
+    //   + actual variable-length string bounds (qname/cache-key/label sums
+    //     below) + 56/file + 1024 fixed metadata/slack.
     // Managed BudgetedVec allocations (canonical/inverse/packed/result) are
     // admitted separately at creation and are not double-counted here. The
     // guard is held by the projection for its full lifetime.
@@ -2216,9 +2311,91 @@ pub fn project_compact_graph(
             resource: "graph-construction-estimate",
         })
     })?;
+    // Variable-length owned-string bound from actual relevant string lengths
+    // (all decodability already proven by the generation digest above):
+    // per node, live-at-once supersets of the transient qname map entries
+    // (qname_len + 72), materialized canonical cache keys (canonical_len + 24),
+    // and community-name labels (label_len + 24). Summing over all nodes is a
+    // conservative superset of every per-file/per-community live set.
+    let mut var_bytes: u64 = 0;
+    for rec in store.nodes.as_slice() {
+        let name = store
+            .interner_str(rec.name)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        let (container_len, has_container) = match rec.container {
+            Some(cid) => (
+                store
+                    .interner_str(cid)
+                    .ok_or(CompactLeidenError::InvalidReference)?
+                    .len(),
+                true,
+            ),
+            None => (0, false),
+        };
+        let qname_len = match rec.qname_override {
+            Some(id) => store
+                .interner_str(id)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .len(),
+            None => {
+                if has_container {
+                    container_len + 1 + name.len()
+                } else {
+                    name.len()
+                }
+            }
+        };
+        let path = store
+            .file_path(rec.file_id)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        let suffix = store
+            .interner_str(rec.key_suffix)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        let canonical_len = match rec.canonical_override {
+            Some(id) => store
+                .interner_str(id)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .len(),
+            None => {
+                if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
+                    suffix.len()
+                } else {
+                    path.len() + 2 + suffix.len()
+                }
+            }
+        };
+        let label_len = if rec.flags & NODE_FLAG_MODULE != 0 {
+            path.len()
+        } else if has_container {
+            container_len + 1 + name.len()
+        } else {
+            name.len()
+        };
+        var_bytes = var_bytes
+            .checked_add(qname_len as u64 + 72)
+            .and_then(|v| v.checked_add(canonical_len as u64 + 24))
+            .and_then(|v| v.checked_add(label_len as u64 + 24))
+            .ok_or(CompactLeidenError::Resource(
+                ResourceBudgetError::CapacityArithmeticOverflow {
+                    phase: "compact-leiden",
+                    resource: "graph-construction-estimate",
+                },
+            ))?;
+    }
+    let file_bytes = u64::try_from(store.files.len())
+        .ok()
+        .and_then(|f| f.checked_mul(56))
+        .ok_or(CompactLeidenError::Resource(
+            ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "graph-construction-estimate",
+            },
+        ))?;
     let estimate = est_pairs
         .checked_mul(512)
         .and_then(|v| v.checked_add(est_nodes.checked_mul(512)?))
+        .and_then(|v| v.checked_add(var_bytes))
+        .and_then(|v| v.checked_add(file_bytes))
         .and_then(|v| v.checked_add(1024))
         .ok_or(CompactLeidenError::Resource(
             ResourceBudgetError::CapacityArithmeticOverflow {

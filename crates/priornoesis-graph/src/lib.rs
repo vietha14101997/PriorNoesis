@@ -154,7 +154,8 @@ pub use leiden::{
     project_compact_graph,
     CommunityAssignment, CommunityCacheState, CommunityDecision, CommunityPolicy,
     CompactCommunityAssignment, CompactCommunityDecision, CompactLeidenError,
-    CompactLeidenProjection, FlatAdj, LeidenConfig, LeidenError, LeidenGraph, W_SEM, W_STRUCT,
+    CompactLeidenHandoff, CompactLeidenProjection, FlatAdj, LeidenConfig, LeidenError,
+    LeidenGraph, W_SEM, W_STRUCT,
 };
 pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
 #[cfg(any(

@@ -4,9 +4,17 @@
     feature = "lang-java",
     feature = "compact-test-support"
 ))]
-//! S2B comparative measurement: legacy vs compact-native Leiden on identical
-//! logical workloads, one workload mode per process invocation.
-//! Usage: bench_s2b_direct <legacy|compact>
+//! S2B comparative measurement, one workload and one mode per process.
+//! Usage: bench_s2b_direct <legacy|compact> <small|mixed|scaled|go_receiver|dense_group>
+//!
+//! Phases are timed and printed separately: fixture construction, test-only
+//! conversion (compact mode), consumer execution, equivalence digest,
+//! handoff retention, and cleanup. Compact mode drops the legacy GraphIr
+//! before consumer execution, so whole-process RSS from the wrapper
+//! (`/usr/bin/time -l`) is reported only as a whole-process observation,
+//! never as consumer memory. Both modes use the current FlatAdj algorithmic
+//! core; the accepted predecessor (Vec<Vec> adjacency) is not rebuilt or
+//! compared here, and no FlatAdj-attributable improvement is claimed.
 
 use priornoesis_graph::compact_ir::CompactGraphStore;
 use priornoesis_graph::ir::{
@@ -20,6 +28,10 @@ use std::time::Instant;
 
 fn gov() -> ResourceGovernor {
     ResourceGovernor::new(ResourceBudgetConfig::default())
+}
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
 }
 
 fn python_ir() -> GraphIr {
@@ -186,61 +198,159 @@ fn dense_ir() -> GraphIr {
         .into_graph()
 }
 
+fn workload(name: &str) -> GraphIr {
+    match name {
+        "small" => python_ir(),
+        "mixed" => mixed_ir(),
+        "scaled" => scaled_ir(),
+        "go_receiver" => go_ir(),
+        "dense_group" => dense_ir(),
+        other => panic!("unknown workload {other}"),
+    }
+}
+
+fn digest_put(h: &mut blake3::Hasher, s: &str) {
+    h.update(&(s.len() as u64).to_le_bytes());
+    h.update(s.as_bytes());
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap_or_else(|| "legacy".into());
+    let name = std::env::args().nth(2).unwrap_or_else(|| "small".into());
     assert!(mode == "legacy" || mode == "compact", "mode must be legacy|compact");
     let cfg = priornoesis_graph::LeidenConfig::default();
-    let workloads: Vec<(&str, GraphIr)> = vec![
-        ("small", python_ir()),
-        ("mixed", mixed_ir()),
-        ("scaled", scaled_ir()),
-        ("go_receiver", go_ir()),
-        ("dense_group", dense_ir()),
-    ];
-    for (name, ir) in &workloads {
-        let nodes = ir.nodes.len();
-        let edges = ir.edges.len();
-        if mode == "legacy" {
-            let t = Instant::now();
-            let out = priornoesis_graph::leiden::detect_communities(ir, &cfg).unwrap();
-            let wall = t.elapsed();
-            println!(
-                "WORKLOAD {name} mode=legacy nodes={nodes} edges={edges} communities={} wall_ms={} managed=unavailable peak_transient=unavailable",
-                out.community_count,
-                wall.as_secs_f64() * 1000.0
-            );
-        } else {
-            let mut gov_cnv = gov();
-            let t = Instant::now();
-            let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov_cnv).unwrap();
-            let conv_wall = t.elapsed();
-            let snap = gov_cnv.ledger_snapshot();
-            println!(
-                "CONVERSION {name} mode=compact nodes={nodes} edges={edges} wall_ms={} managed={} persistent={} peak_managed={}",
-                conv_wall.as_secs_f64() * 1000.0,
-                snap.managed_total_bytes,
-                snap.persistent_graph_bytes,
-                snap.peak_managed_total_bytes
-            );
-            let mut gov = gov();
-            let t = Instant::now();
-            let out = priornoesis_graph::detect_communities_compact(&store, &mut gov, &cfg).unwrap();
-            let wall = t.elapsed();
-            let snap = gov.ledger_snapshot();
-            println!(
-                "WORKLOAD {name} mode=compact nodes={nodes} edges={edges} communities={} wall_ms={} managed={} peak_transient={} transient_after={}",
-                out.community_count(),
-                wall.as_secs_f64() * 1000.0,
-                snap.managed_total_bytes,
-                snap.peak_transient_working_bytes,
-                snap.transient_working_bytes
-            );
-            drop(out);
-            let snap_after = gov.ledger_snapshot();
-            println!(
-                "CLEANUP {name} mode=compact transient_after_drop={}",
-                snap_after.transient_working_bytes
-            );
+
+    let t_fix = Instant::now();
+    let ir = workload(&name);
+    let nodes = ir.nodes.len();
+    let edges = ir.edges.len();
+    println!(
+        "PHASE fixture workload={name} mode={mode} wall_ms={}",
+        ms(t_fix)
+    );
+
+    if mode == "legacy" {
+        let t = Instant::now();
+        let out = priornoesis_graph::leiden::detect_communities(&ir, &cfg).unwrap();
+        let wall = ms(t);
+        // Exact equivalence digest over canonical mapping + file assignments.
+        let mut h = blake3::Hasher::new();
+        for (key, cid) in out
+            .canonical_node_keys
+            .iter()
+            .zip(out.node_communities_vec.iter())
+        {
+            digest_put(&mut h, key);
+            h.update(&cid.to_le_bytes());
         }
+        for (path, cid) in &out.file_communities {
+            digest_put(&mut h, path);
+            h.update(&cid.to_le_bytes());
+        }
+        println!(
+            "WORKLOAD {name} mode=legacy nodes={nodes} edges={edges} communities={} wall_ms={wall} digest={}",
+            out.community_count,
+            hex::encode(h.finalize().as_bytes())
+        );
+        return;
     }
+
+    // Compact: conversion is test-only overhead, timed and reported apart.
+    let mut gov_cnv = gov();
+    let t = Instant::now();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let conv_wall = ms(t);
+    let snap = gov_cnv.ledger_snapshot();
+    println!(
+        "CONVERSION {name} mode=compact nodes={nodes} edges={edges} wall_ms={conv_wall} managed={} persistent={} peak_managed={}",
+        snap.managed_total_bytes, snap.persistent_graph_bytes, snap.peak_managed_total_bytes
+    );
+    drop(ir);
+    println!("PHASE drop_legacy_ir workload={name} mode=compact done=true");
+
+    let mut gov = gov();
+    let t = Instant::now();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let proj_wall = ms(t);
+    let struct_pairs = proj.struct_pairs_iter().count();
+    let semantic_pairs = proj.semantic_pairs_iter().count();
+    let t = Instant::now();
+    let out =
+        priornoesis_graph::detect_communities_compact_with_projection(&store, &mut gov, &cfg, &proj)
+            .unwrap();
+    let wall = ms(t);
+    let snap = gov.ledger_snapshot();
+    println!(
+        "WORKLOAD {name} mode=compact nodes={nodes} edges={edges} struct_pairs={struct_pairs} semantic_pairs={semantic_pairs} communities={} projection_wall_ms={proj_wall} consumer_wall_ms={wall} managed={} peak_transient={} transient_after={}",
+        out.community_count(),
+        snap.managed_total_bytes,
+        snap.peak_transient_working_bytes,
+        snap.transient_working_bytes
+    );
+
+    // Equivalence digest (outside consumer timing).
+    let mut h = blake3::Hasher::new();
+    for &sidx in proj.canonical_order() {
+        let rec = &store.nodes.as_slice()[sidx as usize];
+        let key = match rec.canonical_override {
+            Some(id) => store.interner.get_str(id).unwrap().to_string(),
+            None => {
+                let suffix = store.interner.get_str(rec.key_suffix).unwrap();
+                if rec.flags & priornoesis_graph::compact_ir::NODE_FLAG_NON_PREFIX_KEY != 0 {
+                    suffix.to_string()
+                } else {
+                    let path = store
+                        .interner
+                        .get_str(store.files.as_slice()[rec.file_id as usize].path)
+                        .unwrap();
+                    format!("{path}::{suffix}")
+                }
+            }
+        };
+        digest_put(&mut h, &key);
+        h.update(&out.node_communities()[sidx as usize].to_le_bytes());
+    }
+    let mut file_ids: Vec<u32> = (0..store.files.len() as u32).collect();
+    file_ids.sort_by(|&a, &b| {
+        store
+            .interner
+            .get_str(store.files.as_slice()[a as usize].path)
+            .unwrap()
+            .cmp(store.interner.get_str(store.files.as_slice()[b as usize].path).unwrap())
+    });
+    for fid in file_ids {
+        digest_put(
+            &mut h,
+            store
+                .interner
+                .get_str(store.files.as_slice()[fid as usize].path)
+                .unwrap(),
+        );
+        h.update(&out.file_communities()[fid as usize].to_le_bytes());
+    }
+    println!(
+        "EQUIV workload={name} mode=compact digest={}",
+        hex::encode(h.finalize().as_bytes())
+    );
+
+    // Handoff retention phase: release computational structures, keep pairs.
+    let t = Instant::now();
+    let handoff = proj.into_handoff(&store);
+    let handoff_wall = ms(t);
+    handoff.verify_generation(&store).unwrap();
+    let snap = gov.ledger_snapshot();
+    println!(
+        "HANDOFF workload={name} mode=compact struct_pairs={} wall_ms={handoff_wall} managed={} transient_after_handoff={}",
+        handoff.struct_pairs().len(),
+        snap.managed_total_bytes,
+        snap.transient_working_bytes
+    );
+    drop(out);
+    drop(handoff);
+    drop(store);
+    let snap = gov.ledger_snapshot();
+    println!(
+        "CLEANUP workload={name} mode=compact transient_after_drop={}",
+        snap.transient_working_bytes
+    );
 }
