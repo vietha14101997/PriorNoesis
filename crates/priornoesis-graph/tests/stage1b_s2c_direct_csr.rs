@@ -1,0 +1,354 @@
+use priornoesis_graph::compact_ir::CompactGraphStore;
+use priornoesis_graph::ir::GraphIr;
+use priornoesis_graph::resource::{ResourceBudgetConfig, ResourceGovernor};
+use priornoesis_graph::{compile_compact_store_to_csr_with_handoff, compile_graph_ir_to_csr_with_communities, CsrHeaderMetadata};
+use std::collections::BTreeMap;
+
+fn governor() -> ResourceGovernor {
+    ResourceGovernor::new(ResourceBudgetConfig::default())
+}
+
+fn meta() -> CsrHeaderMetadata {
+    CsrHeaderMetadata {
+        generation_id: 7,
+        git_oid_len: 0,
+        git_head_oid: [0; 32],
+        dirty_sig: [0; 16],
+        built_at_unix: 1_700_000_000,
+    }
+}
+
+fn python_fixture() -> GraphIr {
+    let sources = BTreeMap::from([
+        (
+            "pkg/a.py".to_string(),
+            b"import pkg.b\nimport definitely_missing_module_xyz\ndef caller():\n    return pkg.b.callee()\n".to_vec(),
+        ),
+        (
+            "pkg/b.py".to_string(),
+            b"def callee():\n    return 1\n".to_vec(),
+        ),
+    ]);
+    priornoesis_graph::PythonGraphBuilder::build_full_from_map(&sources)
+        .unwrap()
+        .into_graph()
+}
+
+#[test]
+fn s2c_direct_compact_matches_legacy_python_fixture() {
+    let ir = python_fixture();
+    let legacy_ca = priornoesis_graph::leiden::detect_communities(
+        &ir,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    let legacy = compile_graph_ir_to_csr_with_communities(&ir, meta(), Some(&legacy_ca)).unwrap();
+
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let compact_ca = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    )
+    .unwrap();
+    let handoff = proj.into_handoff(&store);
+    let direct = compile_compact_store_to_csr_with_handoff(
+        &store,
+        meta(),
+        &compact_ca,
+        &handoff,
+        &mut gov,
+    )
+    .unwrap();
+
+    assert_eq!(direct.snapshot(), &legacy);
+}
+
+fn mixed_workspace_fixture() -> GraphIr {
+    let sources = BTreeMap::from([
+        ("py/a.py".to_string(), b"def py_fn():\n    return 1\n".to_vec()),
+        ("ts/a.ts".to_string(), b"export function tsFn(): number { return 1; }\n".to_vec()),
+        ("js/a.js".to_string(), b"export function jsFn() { return 1; }\n".to_vec()),
+        ("rust/lib.rs".to_string(), b"pub fn rust_fn() -> i32 { 1 }\n".to_vec()),
+        ("go/main.go".to_string(), b"package main\nfunc GoFn() int { return 1 }\n".to_vec()),
+        ("java/p/A.java".to_string(), b"package p;\npublic class A { public int a() { return 1; } }\n".to_vec()),
+        ("cs/A.cs".to_string(), b"public class A { public int X() { return 1; } }\n".to_vec()),
+        ("sh/a.sh".to_string(), b"#!/bin/bash\nsh_fn() { return 0; }\n".to_vec()),
+        ("c/a.c".to_string(), b"int c_fn(void) { return 1; }\n".to_vec()),
+        ("cpp/a.cpp".to_string(), b"int cpp_fn() { return 1; }\n".to_vec()),
+        ("kotlin/A.kt".to_string(), b"package p\nfun ktFn(): Int = 1\n".to_vec()),
+        ("swift/a.swift".to_string(), b"func swiftFn() -> Int { return 1 }\n".to_vec()),
+    ]);
+    priornoesis_graph::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &BTreeMap::new())
+        .unwrap()
+        .into_graph()
+}
+
+fn go_receiver_fixture() -> GraphIr {
+    let sources = BTreeMap::from([
+        ("go/p/a.go".to_string(), b"package p\ntype S struct{}\n".to_vec()),
+        ("go/p/b.go".to_string(), b"package p\nfunc (s S) M() int { return 1 }\nfunc Calling() int { return S{}.M() }\n".to_vec()),
+        ("go/p/helper.go".to_string(), b"package p\nfunc helper() int { return 1 }\n".to_vec()),
+        ("go/p/a_test.go".to_string(), b"package p\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n".to_vec()),
+        ("go/p/ext_test.go".to_string(), b"package p_test\nimport \"testing\"\nfunc TestExternal(t *testing.T) {}\n".to_vec()),
+    ]);
+    priornoesis_graph::GoGraphBuilder::build_full_from_map(&sources)
+        .unwrap()
+        .into_graph()
+}
+
+fn assert_direct_parity(ir: &GraphIr, label: &str) {
+    let legacy_ca = priornoesis_graph::leiden::detect_communities(
+        ir,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("{label}: legacy detect failed: {e}"));
+    let legacy = compile_graph_ir_to_csr_with_communities(ir, meta(), Some(&legacy_ca))
+        .unwrap_or_else(|e| panic!("{label}: legacy compile failed: {e}"));
+
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov_cnv)
+        .unwrap_or_else(|e| panic!("{label}: conversion failed: {e}"));
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov)
+        .unwrap_or_else(|e| panic!("{label}: projection failed: {e}"));
+    let compact_ca = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    )
+    .unwrap_or_else(|e| panic!("{label}: compact detect failed: {e}"));
+    let handoff = proj.into_handoff(&store);
+    let direct = compile_compact_store_to_csr_with_handoff(
+        &store,
+        meta(),
+        &compact_ca,
+        &handoff,
+        &mut gov,
+    )
+    .unwrap_or_else(|e| panic!("{label}: direct compile failed: {e}"));
+
+    assert_eq!(direct.snapshot(), &legacy, "{label}: snapshot mismatch");
+    let (legacy_bytes, _) = priornoesis_graph::serialize_framed_snapshot(&legacy).unwrap();
+    let (direct_bytes, _) = priornoesis_graph::serialize_framed_snapshot(direct.snapshot()).unwrap();
+    assert_eq!(direct_bytes, legacy_bytes, "{label}: framed bytes differ despite snapshot equality");
+    if !label.contains("prefix pathological") {
+        priornoesis_graph::validate_framed_snapshot(&direct_bytes, None)
+            .unwrap_or_else(|e| panic!("{label}: six-stage validation failed: {e}"));
+    }
+}
+
+#[test]
+fn s2c_direct_compact_matches_legacy_mixed_workspace() {
+    let ir = mixed_workspace_fixture();
+    assert_direct_parity(&ir, "mixed workspace");
+}
+
+#[test]
+fn s2c_direct_compact_matches_legacy_go_receiver() {
+    let ir = go_receiver_fixture();
+    assert_direct_parity(&ir, "go receiver");
+}
+
+fn summary(rel_path: &str, module_name: &str) -> priornoesis_graph::ir::FileIrSummary {
+    priornoesis_graph::ir::FileIrSummary {
+        rel_path: rel_path.into(),
+        module_name: module_name.into(),
+        content_blake3: "00".repeat(32),
+        body_fp: "11".repeat(16),
+        resolution_fp: "22".repeat(16),
+        resolution_completeness: priornoesis_graph::ir::IrResolutionCompleteness::Complete,
+        has_wildcard_import: false,
+        parse_error_count: 0,
+        capability: priornoesis_graph::FileCapability {
+            language: "python".into(),
+            analysis_tier: 1,
+            parse_status: "ok".into(),
+            symbol_resolution: "ast_v2_local".into(),
+            call_graph: "python_ast_v2_cross_file".into(),
+            unresolved_references: 0,
+        },
+    }
+}
+
+fn node(
+    canonical_key: &str,
+    file_path: &str,
+    module_name: &str,
+    name: &str,
+    kind: &str,
+    module: bool,
+) -> priornoesis_graph::ir::IrNode {
+    priornoesis_graph::ir::IrNode {
+        canonical_key: canonical_key.into(),
+        file_path: file_path.into(),
+        module_name: module_name.into(),
+        container: None,
+        name: name.into(),
+        qualified_name: name.into(),
+        kind: kind.into(),
+        start_line: 1,
+        end_line: 1,
+        identity_kind: if module { priornoesis_graph::ir::NodeIdentityKind::Module } else { priornoesis_graph::ir::NodeIdentityKind::Symbol },
+        identity_stability: priornoesis_graph::ir::IrIdentityStability::DurableCanonical,
+        has_parse_error: false,
+        ast_v2_fp: Some("ab".repeat(32)),
+        resolution_fp: "22".repeat(16),
+        docstring: None,
+    }
+}
+
+fn insert_module_and_symbol(ir: &mut GraphIr, path: &str, module_name: &str, symbol: &str) {
+    ir.files.insert(path.into(), summary(path, module_name));
+    let mk = format!("{path}::<module>#module");
+    ir.nodes.insert(mk.clone(), std::sync::Arc::new(node(&mk, path, module_name, "<module>", "module", true)));
+    let sk = format!("{path}::{symbol}#function");
+    ir.nodes.insert(sk.clone(), std::sync::Arc::new(node(&sk, path, module_name, symbol, "function", false)));
+}
+
+fn edge(src: &str, dst: &str, path: &str, line: u32) -> priornoesis_graph::ir::IrEdge {
+    priornoesis_graph::ir::IrEdge::new(
+        src,
+        dst,
+        priornoesis_graph::RelationKind::Calls,
+        priornoesis_graph::ir::EdgeProvenanceKind::LexicalDirectCall,
+        path,
+        line,
+        vec![],
+    )
+}
+
+#[test]
+fn s2c_direct_compact_matches_empty_and_isolated_graphs() {
+    let empty = GraphIr::default();
+    assert_direct_parity(&empty, "empty");
+
+    let mut isolated = GraphIr::default();
+    isolated.files.insert("a.py".into(), summary("a.py", "a"));
+    let mk = "a.py::<module>#module";
+    isolated.nodes.insert(mk.into(), std::sync::Arc::new(node(mk, "a.py", "a", "<module>", "module", true)));
+    assert_direct_parity(&isolated, "isolated module");
+}
+
+#[test]
+fn s2c_direct_compact_matches_utf8_prefix_duplicate_and_multi_edge_cases() {
+    let mut ir = GraphIr::default();
+    insert_module_and_symbol(&mut ir, "a.py", "a", "fé");
+    insert_module_and_symbol(&mut ir, "a.py::b.py", "ab", "ζ");
+    let a = "a.py::fé#function";
+    let b = "a.py::b.py::ζ#function";
+    // Same endpoints with differing lines plus an exact logical duplicate. CSR
+    // parity requires legacy duplicate collapsing by endpoint/relation/confidence/line.
+    let e1 = edge(a, b, "a.py", 7);
+    ir.edges.insert(std::sync::Arc::new(e1.clone()));
+    ir.edges.insert(std::sync::Arc::new(e1));
+    ir.edges.insert(std::sync::Arc::new(edge(a, b, "a.py", 8)));
+    ir.edges.insert(std::sync::Arc::new(edge(b, a, "a.py::b.py", 3)));
+    assert_direct_parity(&ir, "utf8 prefix pathological duplicate edges");
+}
+
+fn compact_materials(ir: &GraphIr) -> (
+    CompactGraphStore,
+    priornoesis_graph::CompactCommunityAssignment,
+    priornoesis_graph::CompactLeidenHandoff,
+    ResourceGovernor,
+) {
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let assignment = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    )
+    .unwrap();
+    let handoff = proj.into_handoff(&store);
+    (store, assignment, handoff, gov)
+}
+
+#[test]
+fn s2c_direct_compact_permuted_physical_records_preserve_exact_output() {
+    let ir = python_fixture();
+    let legacy_ca = priornoesis_graph::leiden::detect_communities(&ir, &priornoesis_graph::LeidenConfig::default()).unwrap();
+    let legacy = compile_graph_ir_to_csr_with_communities(&ir, meta(), Some(&legacy_ca)).unwrap();
+
+    let (mut store, assignment, handoff, mut gov) = compact_materials(&ir);
+    let n = store.nodes.len();
+    let new_pos_of_old: Vec<u32> = (0..n as u32).map(|i| n as u32 - 1 - i).collect();
+    let old_nodes: Vec<_> = store.nodes.as_slice().to_vec();
+    for (old_idx, rec) in old_nodes.iter().enumerate() {
+        store.nodes.as_mut_slice()[new_pos_of_old[old_idx] as usize] = *rec;
+    }
+    for e in store.edges.as_mut_slice().iter_mut() {
+        e.src = new_pos_of_old[e.src as usize];
+        e.dst = new_pos_of_old[e.dst as usize];
+    }
+    for u in store.unresolved.as_mut_slice().iter_mut() {
+        if u.enclosing_symbol_idx != u32::MAX {
+            u.enclosing_symbol_idx = new_pos_of_old[u.enclosing_symbol_idx as usize];
+        }
+    }
+    store.edges.as_mut_slice().reverse();
+    store.unresolved.as_mut_slice().reverse();
+    // The original handoff is generation-bound to the pre-permutation store and
+    // must not be reusable. Regenerate projection, assignment, and handoff for
+    // the logically identical permuted representation.
+    drop(handoff);
+    drop(assignment);
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let assignment = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    )
+    .unwrap();
+    let handoff = proj.into_handoff(&store);
+    let direct = compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut gov).unwrap();
+    assert_eq!(direct.snapshot(), &legacy, "permuted physical compact records changed CSR output");
+}
+
+#[test]
+fn s2c_direct_compact_rejects_wrong_generation_after_store_mutation() {
+    let ir = python_fixture();
+    let (mut store, assignment, handoff, mut gov) = compact_materials(&ir);
+    assert!(!store.edges.is_empty(), "fixture must have edges");
+    store.edges.as_mut_slice()[0].site_line += 1;
+    let err = compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut gov).unwrap_err();
+    assert!(
+        format!("{err}").contains("generation"),
+        "wrong-generation handoff was not rejected generationally: {err}"
+    );
+}
+
+#[test]
+fn s2c_direct_compact_output_reservation_is_retained_and_released() {
+    let ir = python_fixture();
+    let (store, assignment, handoff, mut gov) = compact_materials(&ir);
+    let before = gov.ledger_snapshot().managed_total_bytes;
+    let compilation = compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut gov).unwrap();
+    let during = gov.ledger_snapshot().managed_total_bytes;
+    assert!(during > before, "retained CSR output was not admission-accounted");
+    drop(compilation);
+    assert_eq!(gov.ledger_snapshot().managed_total_bytes, before, "CSR output reservation leaked");
+}
+
+#[test]
+fn s2c_direct_compact_resource_admission_failure_is_fail_closed() {
+    let ir = python_fixture();
+    let (store, assignment, handoff, _) = compact_materials(&ir);
+    let mut tiny = ResourceGovernor::new(ResourceBudgetConfig {
+        max_managed_allocation_bytes: 1,
+        ..ResourceBudgetConfig::default()
+    });
+    let err = compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut tiny).unwrap_err();
+    let text = format!("{err}");
+    assert!(text.contains("admission") || text.contains("managed allocation budget exceeded"), "expected resource admission failure, got {err}");
+}

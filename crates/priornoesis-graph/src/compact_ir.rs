@@ -1719,22 +1719,34 @@ fn compact_lookup_after_sort(
     nodes: &BudgetedVec<CompactNodeRec>,
     key: &str,
 ) -> Option<u32> {
-    if let Some((path, suffix)) = key.split_once("::") {
+    // File paths may themselves contain `::`. Choose the longest represented
+    // file-path prefix rather than splitting at the first separator; then use
+    // the physical node ordering `(file_id, key_suffix)` for the bounded
+    // binary search. This preserves tuple ordering for prefix-pathological
+    // namespaces where byte-splitting the concatenated key is ambiguous.
+    let mut candidates: Vec<(u32, &str, &str)> = Vec::new();
+    for (file_idx, f) in files.as_slice().iter().enumerate() {
+        let path = interner.get_str(f.path)?;
+        if let Some(suffix) = key.strip_prefix(path).and_then(|rest| rest.strip_prefix("::")) {
+            candidates.push((file_idx as u32, path, suffix));
+        }
+    }
+    candidates.sort_by_key(|(_, path, _)| std::cmp::Reverse(path.len()));
+    for (file_id, _, suffix) in candidates {
         let mut lo = 0usize;
         let mut hi = nodes.len();
         while lo < hi {
             let mid = (lo + hi) / 2;
             let rec = nodes.as_slice()[mid];
-            let fpath = files.get(rec.file_id as usize)
-                .and_then(|f| interner.get_str(f.path))
-                .unwrap_or("");
             let keysuf = interner.get_str(rec.key_suffix).unwrap_or("");
-            let cmp = fpath.cmp(path).then_with(|| keysuf.cmp(suffix));
+            let cmp = rec.file_id.cmp(&file_id).then_with(|| keysuf.cmp(suffix));
             if cmp == std::cmp::Ordering::Less { lo = mid + 1; } else { hi = mid; }
         }
         if let Some(rec) = nodes.get(lo) {
-            let fpath = files.get(rec.file_id as usize).and_then(|f| interner.get_str(f.path));
-            if fpath == Some(path) && interner.get_str(rec.key_suffix) == Some(suffix) && rec.flags & NODE_FLAG_NON_PREFIX_KEY == 0 {
+            if rec.file_id == file_id
+                && interner.get_str(rec.key_suffix) == Some(suffix)
+                && rec.flags & NODE_FLAG_NON_PREFIX_KEY == 0
+            {
                 return Some(lo as u32);
             }
         }

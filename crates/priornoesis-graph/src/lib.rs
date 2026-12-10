@@ -104,6 +104,7 @@ pub mod workspace_ir;
 
 pub use csr::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,
+    compact_csr::compile_compact_store_to_csr_with_handoff,
     serialize_framed_snapshot, tokenize_index_terms, truncate_utf8_max_bytes,
     validate_framed_snapshot, CompactEdge, CompactFileCapability, CsrBuildError, CsrGraphSnapshot,
     CsrHeaderMetadata, FileKind, FileRecord, IndexHeader, ManifestExpectation, NodeRecord,

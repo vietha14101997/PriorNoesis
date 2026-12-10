@@ -1,3 +1,5 @@
+pub mod compact_csr;
+
 use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
 use crate::{
     allocate_two_way_partition_hits, docstring_hit_estimated_bytes,
@@ -463,6 +465,8 @@ pub enum CsrBuildError {
     MissingNodeKey(String),
     #[error("invalid community assignment: {0}")]
     InvalidCommunityAssignment(String),
+    #[error("invalid direct compact CSR input: {0}")]
+    InvalidCompactInput(String),
     #[error("certified IDF rounding undecided for n={n}, df={df}")]
     IdfRoundingUndecided { n: u32, df: u32 },
     #[error("rkyv serialization failed: {0}")]
