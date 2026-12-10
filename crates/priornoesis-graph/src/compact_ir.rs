@@ -1,8 +1,8 @@
 use crate::arena::{CompactInternIndex, StringId, TextBlobArena};
 use crate::dep_store::{CompactFileId, DependencyStore};
 use crate::ir::{
-    EdgeProvenanceKind, GraphIr, GoFileOwnershipMeta, IrIdentityStability, IrNode,
-    IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
+    EdgeProvenanceKind, GraphIr, GoFileOwnershipMeta, IrIdentityStability, IrInvariantError,
+    IrNode, IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
 };
 use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
 use crate::{Confidence, FileCapability, RelationKind};
@@ -19,6 +19,24 @@ pub enum CompactIrError {
     MissingFile(String),
     #[error("kind vocabulary exhausted")]
     KindVocabularyExhausted,
+    #[error("invalid compact reference")]
+    InvalidReference,
+}
+
+/// Error type of the direct compact validator (`validate_invariants_direct`).
+/// `Legacy` carries the accepted `GraphIr` validator's exact error (identity and
+/// fields) for every invalid state representable in a completed compact store.
+/// `InvalidReference` is reserved for compact-specific structural faults that have
+/// no legacy counterpart (out-of-bounds numeric references, undecodable packed
+/// tags, malformed dependency representation, duplicate physical records); such
+/// states are rejected during `from_legacy_graph_ir` conversion or are only
+/// reachable by mutating a completed store, never by converting a legacy graph.
+#[derive(Debug, Error)]
+pub enum CompactValidationError {
+    #[error(transparent)]
+    Legacy(#[from] IrInvariantError),
+    #[error(transparent)]
+    Resource(#[from] ResourceBudgetError),
     #[error("invalid compact reference")]
     InvalidReference,
 }
@@ -358,6 +376,516 @@ impl CompactGraphStore {
         }
         let path = self.file_path(rec.file_id)?;
         Some(format!("{path}::{suffix}"))
+    }
+
+    fn validation_file_path(&self, file_id: u32) -> Result<String, CompactValidationError> {
+        self.file_path(file_id)
+            .map(str::to_string)
+            .ok_or(CompactValidationError::InvalidReference)
+    }
+
+    fn validation_map_key(&self, idx: u32) -> Result<String, CompactValidationError> {
+        self.canonical_key_for(idx)
+            .ok_or(CompactValidationError::InvalidReference)
+    }
+
+    fn validation_map_key_segments(&self, idx: u32) -> Option<([&str; 3], usize)> {
+        let rec = self.nodes.get(idx as usize)?;
+        let suffix = self.interner_str(rec.key_suffix)?;
+        if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
+            return Some(([suffix, "", ""], 1));
+        }
+        let path = self.file_path(rec.file_id)?;
+        Some(([path, "::", suffix], 3))
+    }
+
+    /// Lexicographic comparison of two logical map keys by streaming over their
+    /// segments, without materialising either key string.
+    fn cmp_validation_map_keys(&self, a: u32, b: u32) -> Option<std::cmp::Ordering> {
+        let (a_segs, a_len) = self.validation_map_key_segments(a)?;
+        let (b_segs, b_len) = self.validation_map_key_segments(b)?;
+        let (mut ai, mut apos) = (0usize, 0usize);
+        let (mut bi, mut bpos) = (0usize, 0usize);
+        loop {
+            while ai < a_len && apos >= a_segs[ai].len() {
+                ai += 1;
+                apos = 0;
+            }
+            while bi < b_len && bpos >= b_segs[bi].len() {
+                bi += 1;
+                bpos = 0;
+            }
+            match (ai < a_len, bi < b_len) {
+                (false, false) => return Some(std::cmp::Ordering::Equal),
+                (false, true) => return Some(std::cmp::Ordering::Less),
+                (true, false) => return Some(std::cmp::Ordering::Greater),
+                (true, true) => {}
+            }
+            let a_seg = &a_segs[ai][apos..];
+            let b_seg = &b_segs[bi][bpos..];
+            let n = a_seg.len().min(b_seg.len());
+            match a_seg[..n].cmp(&b_seg[..n]) {
+                std::cmp::Ordering::Equal => {
+                    apos += n;
+                    bpos += n;
+                }
+                other => return Some(other),
+            }
+        }
+    }
+
+    /// Direct invariant validation over this compact store, without reconstructing a
+    /// legacy `GraphIr`. This is the S2A consumer entrypoint; no production caller
+    /// supplies a `CompactGraphStore` yet (that integration is S3, when language
+    /// builders emit compact records directly), so the ordinary production path is
+    /// unchanged.
+    ///
+    /// Semantics mirror `GraphIr::validate_invariants` phase-for-phase, in the same
+    /// order, returning the same `IrInvariantError` values for every invalid state
+    /// representable in a completed store. Traversal follows stored record order,
+    /// which is the compact canonical order: files in sorted path order, edges in
+    /// legacy sorted edge order when built by `from_legacy_graph_ir`. Future direct
+    /// builders must maintain those orders (S3 integration boundary). The node
+    /// phase is the one exception: it traverses in legacy map-key string order
+    /// (via one admitted index vector sorted by streaming segment comparison),
+    /// because stored (file, suffix) tuple order can differ from concatenated
+    /// map-key order for unusual paths.
+    ///
+    /// Resource ownership: scratch is limited to one governor-admitted
+    /// `BudgetedVec<u32>` at a time (per-file unresolved counters, then one
+    /// duplicate-check index vector per record family), each dropped/released
+    /// before the next phase. No dense dependency group is expanded: group
+    /// relations are symmetric by their role definitions once
+    /// `DependencyStore::validate_structure` passes, and explicit pairs are
+    /// checked against logical union membership by binary search.
+    ///
+    /// A file belonging to both a Java and a Go dependency group is a structural
+    /// fault here: production group installation is language-partitioned, and
+    /// the bounded union iterators' two group slices cannot represent both
+    /// memberships at once without losing pairs.
+    ///
+    /// States that conversion rejects earlier (`MissingFile`/`MissingNode` for
+    /// dangling file/node references) and compact-only structural faults
+    /// (out-of-bounds numeric ids, undecodable packed tags, malformed dependency
+    /// representation, duplicate physical records) return
+    /// `CompactValidationError::InvalidReference` instead of fabricating a legacy
+    /// error whose string fields cannot be represented.
+    pub fn validate_invariants_direct(
+        &self,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactValidationError> {
+        // Phase 1 (legacy): edge endpoints, confidence/provenance, ordinal targets.
+        for rec in self.edges.as_slice() {
+            if rec.src as usize >= self.nodes.len() || rec.dst as usize >= self.nodes.len() {
+                return Err(CompactValidationError::InvalidReference);
+            }
+            let relation_tag = (rec.meta_packed & 0xff) as u8;
+            if relation_from_tag(relation_tag).is_none() {
+                return Err(CompactValidationError::InvalidReference);
+            }
+            let provenance_tag = ((rec.meta_packed >> 10) & 0xff) as u8;
+            let Some(kind) = provenance_from_tag(provenance_tag) else {
+                return Err(CompactValidationError::InvalidReference);
+            };
+            let confidence = if (rec.meta_packed >> 8) & 1 == 0 {
+                Confidence::Extracted
+            } else {
+                Confidence::Inferred
+            };
+            let expected = kind.expected_confidence();
+            if confidence != expected {
+                return Err(IrInvariantError::ConfidenceProvenanceMismatch {
+                    src: self.validation_map_key(rec.src)?,
+                    dst: self.validation_map_key(rec.dst)?,
+                    actual: confidence,
+                    expected,
+                    provenance: kind,
+                }
+                .into());
+            }
+            if confidence == Confidence::Extracted {
+                let dst_rec = self.nodes.as_slice()[rec.dst as usize];
+                if dst_rec.flags & NODE_FLAG_ORDINAL != 0 {
+                    return Err(IrInvariantError::ExtractedEdgeToOrdinalTarget {
+                        src: self.validation_map_key(rec.src)?,
+                        dst: self.validation_map_key(rec.dst)?,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        // Dependency representation must be well-formed before any logical
+        // dependency traversal is meaningful. This is a compact-specific
+        // structural precondition at the dependency phase; conversion-built
+        // stores always satisfy it, so legacy parity is unaffected.
+        if self.dependencies.file_count as usize != self.files.len() {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        for pair in self.files.as_slice().windows(2) {
+            let prev = self
+                .interner_str(pair[0].path)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            let cur = self
+                .interner_str(pair[1].path)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            if prev >= cur {
+                return Err(CompactValidationError::InvalidReference);
+            }
+        }
+        if self.files.as_slice().last().is_some_and(|f| self.interner_str(f.path).is_none()) {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        self.dependencies
+            .validate_structure()
+            .map_err(|_| CompactValidationError::InvalidReference)?;
+        for fid in 0..self.dependencies.file_count as usize {
+            let in_java = self
+                .dependencies
+                .file_to_java_group
+                .get(fid)
+                .is_some_and(|(group, _)| *group != 0);
+            let in_go = self
+                .dependencies
+                .file_to_go_group
+                .get(fid)
+                .is_some_and(|(group, _)| *group != 0);
+            if in_java && in_go {
+                return Err(CompactValidationError::InvalidReference);
+            }
+        }
+
+        // Phase 2 (legacy): forward dependencies, in file order, explicit targets
+        // in CSR order. Group-originated pairs are symmetric by construction once
+        // structure validates (see `DependencyStore::validate_structure` and the
+        // role definitions in `for_each_forward_dep_bounded`), so only explicit
+        // pairs can introduce asymmetry against the logical union relation.
+        for fid in 0..self.dependencies.file_count {
+            let file = crate::dep_store::CompactFileId(fid);
+            for dep in self.dependencies.explicit_forward_deps(file) {
+                if dep.0 == fid {
+                    let path = self.validation_file_path(fid)?;
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: path.clone(),
+                        target: path,
+                    }
+                    .into());
+                }
+                if !self.dependencies.logical_reverse_contains(*dep, file) {
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: self.validation_file_path(fid)?,
+                        target: self.validation_file_path(dep.0)?,
+                    }
+                    .into());
+                }
+            }
+        }
+        // Phase 3 (legacy): reverse dependencies, explicit sources in CSR order.
+        for target in 0..self.dependencies.file_count {
+            let target_id = crate::dep_store::CompactFileId(target);
+            for src in self.dependencies.explicit_reverse_deps(target_id) {
+                if !self.dependencies.logical_forward_contains(*src, target_id) {
+                    return Err(IrInvariantError::ReverseDepMismatch {
+                        file: self.validation_file_path(src.0)?,
+                        target: self.validation_file_path(target)?,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        // Phase 4 (legacy): per-file unresolved-reference counts, file order.
+        // Out-of-bounds file ids count toward no file (legacy counts them under
+        // their missing path key, which is never compared); they are rejected
+        // structurally in phase 7 below.
+        {
+            let mut counts = gov.budgeted_vec_with_capacity(
+                self.files.len(),
+                CapacityClass::TransientWorking,
+                "compact-ir",
+                "validation-unresolved-counts",
+            )?;
+            counts.try_resize(self.files.len(), 0u32)?;
+            for rec in self.unresolved.as_slice() {
+                if let Some(slot) = counts.as_mut_slice().get_mut(rec.file_id as usize) {
+                    *slot = slot
+                        .checked_add(1)
+                        .ok_or(CompactValidationError::InvalidReference)?;
+                }
+            }
+            for (fid, file_rec) in self.files.as_slice().iter().enumerate() {
+                let actual = counts.as_slice()[fid] as usize;
+                if file_rec.unresolved_references as usize != actual {
+                    return Err(IrInvariantError::UnresolvedCountMismatch {
+                        file: self.validation_file_path(fid as u32)?,
+                        capability_count: file_rec.unresolved_references,
+                        actual_count: actual,
+                    }
+                    .into());
+                }
+            }
+        }
+
+        // Phase 5 (legacy): per-node key/file/line/prefix checks, in legacy
+        // map-key string order. Stored (file, suffix) tuple order can differ
+        // from concatenated map-key order for unusual paths, so traversal uses
+        // one admitted index vector sorted by streaming segment comparison
+        // (no key strings materialised). Equal adjacent map keys are duplicate
+        // logical nodes, which a legacy map cannot represent: structural fault.
+        {
+            let mut node_order = Self::validation_index_vec(
+                gov,
+                self.nodes.len(),
+                "validation-node-order",
+            )?;
+            node_order.sort_unstable_by(|&a, &b| {
+                self.cmp_validation_map_keys(a, b)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for pair in node_order.as_slice().windows(2) {
+                if pair[0] != pair[1]
+                    && self.cmp_validation_map_keys(pair[0], pair[1])
+                        == Some(std::cmp::Ordering::Equal)
+                {
+                    return Err(CompactValidationError::InvalidReference);
+                }
+            }
+            for &idx in node_order.as_slice() {
+                let rec = &self.nodes.as_slice()[idx as usize];
+                let idx = idx as usize;
+            let file_rec = self
+                .files
+                .get(rec.file_id as usize)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            let path = self
+                .interner_str(file_rec.path)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            let suffix = self
+                .interner_str(rec.key_suffix)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            let non_prefix = rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0;
+            // Legacy per-node order: key mismatch, file identity (bounds here:
+            // structural), line range, canonical prefix. The node's logical
+            // canonical key is its override when present, else its map key.
+            let canonical_override = match rec.canonical_override {
+                Some(id) => Some(
+                    self.interner_str(id)
+                        .ok_or(CompactValidationError::InvalidReference)?,
+                ),
+                None => None,
+            };
+            if let Some(ov) = canonical_override {
+                let equals_map = if non_prefix {
+                    ov == suffix
+                } else {
+                    ov.strip_prefix(path)
+                        .is_some_and(|rest| rest.strip_prefix("::") == Some(suffix))
+                };
+                if !equals_map {
+                    return Err(IrInvariantError::NodeKeyMismatch {
+                        map_key: self.validation_map_key(idx as u32)?,
+                        node_key: ov.to_string(),
+                    }
+                    .into());
+                }
+            }
+            if rec.start_line > rec.end_line {
+                let canonical_key = match canonical_override {
+                    Some(ov) => ov.to_string(),
+                    None => self.validation_map_key(idx as u32)?,
+                };
+                return Err(IrInvariantError::InvalidLineRange {
+                    canonical_key,
+                    start_line: rec.start_line,
+                    end_line: rec.end_line,
+                }
+                .into());
+            }
+            let canonical_ref: &str = match canonical_override {
+                Some(ov) => ov,
+                None => suffix,
+            };
+            let has_prefix = if canonical_override.is_some() {
+                canonical_ref
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with("::"))
+            } else if non_prefix {
+                canonical_ref
+                    .strip_prefix(path)
+                    .is_some_and(|rest| rest.starts_with("::"))
+            } else {
+                true
+            };
+            if !has_prefix {
+                let canonical_key = match canonical_override {
+                    Some(ov) => ov.to_string(),
+                    None => self.validation_map_key(idx as u32)?,
+                };
+                return Err(IrInvariantError::NodeKeyFilePrefixMismatch {
+                    canonical_key,
+                    file_path: path.to_string(),
+                }
+                .into());
+            }
+        }
+
+        } // node_order scratch dropped here, before any later-phase scratch
+
+        // Phase 6 (legacy): edge site-file identity. In-bounds ids always name a
+        // file; out-of-bounds ids have no legacy string form and are structural.
+        for rec in self.edges.as_slice() {
+            if rec.site_file_id as usize >= self.files.len() {
+                return Err(CompactValidationError::InvalidReference);
+            }
+        }
+        // Phase 7 (legacy): unresolved-reference file identity.
+        for rec in self.unresolved.as_slice() {
+            if rec.file_id as usize >= self.files.len() {
+                return Err(CompactValidationError::InvalidReference);
+            }
+        }
+        // Phase 8 (legacy): dependency and waiter file identity. Structure
+        // validation has already bounded every id by the (equal) file count;
+        // re-checking here keeps this phase's precedence explicit and local.
+        for fid in 0..self.dependencies.file_count {
+            let file = crate::dep_store::CompactFileId(fid);
+            for dep in self.dependencies.explicit_forward_deps(file) {
+                if dep.0 as usize >= self.files.len() {
+                    return Err(CompactValidationError::InvalidReference);
+                }
+            }
+        }
+        for file in self.dependencies.waiting_files.as_slice() {
+            if file.0 as usize >= self.files.len() {
+                return Err(CompactValidationError::InvalidReference);
+            }
+        }
+
+        // Phase 9 (legacy): Go ownership metadata identity and language.
+        for rec in self.go_ownership.as_slice() {
+            let file_rec = self
+                .files
+                .get(rec.file_id as usize)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            let language = self
+                .interner_str(file_rec.cap_language)
+                .ok_or(CompactValidationError::InvalidReference)?;
+            if language != "go" {
+                return Err(IrInvariantError::OwnershipMetaLanguageMismatch {
+                    file: self.validation_file_path(rec.file_id)?,
+                    language: language.to_string(),
+                }
+                .into());
+            }
+        }
+
+        // Trailing compact-specific integrity: duplicate physical records that a
+        // legacy BTreeMap/BTreeSet projection would silently collapse. Checked
+        // last so every legacy-category fault keeps its established precedence.
+        self.validation_no_duplicate_edges(gov)?;
+        self.validation_no_duplicate_unresolved(gov)?;
+        self.validation_no_duplicate_waiter_keys(gov)?;
+        Ok(())
+    }
+
+    fn validation_index_vec(
+        gov: &mut ResourceGovernor,
+        len: usize,
+        resource: &'static str,
+    ) -> Result<BudgetedVec<u32>, CompactValidationError> {
+        let mut idx = gov.budgeted_vec_with_capacity(
+            len,
+            CapacityClass::TransientWorking,
+            "compact-ir",
+            resource,
+        )?;
+        idx.try_resize(len, 0u32)?;
+        for (pos, slot) in idx.as_mut_slice().iter_mut().enumerate() {
+            *slot = pos as u32;
+        }
+        Ok(idx)
+    }
+
+    fn validation_no_duplicate_edges(
+        &self,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactValidationError> {
+        fn key(rec: &CompactEdgeRec) -> (u32, u32, u32, u32, u32, u32) {
+            (
+                rec.src,
+                rec.dst,
+                rec.meta_packed,
+                rec.site_file_id,
+                rec.site_line,
+                rec.evidence_aux,
+            )
+        }
+        let mut idx = Self::validation_index_vec(gov, self.edges.len(), "validation-edge-duplicates")?;
+        let edges = self.edges.as_slice();
+        idx.sort_unstable_by(|&a, &b| key(&edges[a as usize]).cmp(&key(&edges[b as usize])));
+        if idx
+            .as_slice()
+            .windows(2)
+            .any(|w| key(&edges[w[0] as usize]) == key(&edges[w[1] as usize]))
+        {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        Ok(())
+    }
+
+    fn validation_no_duplicate_unresolved(
+        &self,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactValidationError> {
+        fn key(rec: &CompactUnresolvedRec) -> (u32, u32, u32, u8, u8, StringId, u32, u32, Option<StringId>) {
+            (
+                rec.file_id,
+                rec.enclosing_symbol_idx,
+                rec.line,
+                rec.kind,
+                rec.reason_tag,
+                rec.raw_target,
+                rec.extra_start,
+                rec.extra_len,
+                rec.detail,
+            )
+        }
+        let mut idx = Self::validation_index_vec(
+            gov,
+            self.unresolved.len(),
+            "validation-unresolved-duplicates",
+        )?;
+        let recs = self.unresolved.as_slice();
+        idx.sort_unstable_by(|&a, &b| key(&recs[a as usize]).cmp(&key(&recs[b as usize])));
+        if idx
+            .as_slice()
+            .windows(2)
+            .any(|w| key(&recs[w[0] as usize]) == key(&recs[w[1] as usize]))
+        {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        Ok(())
+    }
+
+    fn validation_no_duplicate_waiter_keys(
+        &self,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactValidationError> {
+        let keys = self.dependencies.waiter_keys.as_slice();
+        let mut idx = Self::validation_index_vec(
+            gov,
+            keys.len(),
+            "validation-waiter-key-duplicates",
+        )?;
+        idx.sort_unstable_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+        if idx
+            .as_slice()
+            .windows(2)
+            .any(|w| keys[w[0] as usize] == keys[w[1] as usize])
+        {
+            return Err(CompactValidationError::InvalidReference);
+        }
+        Ok(())
     }
 
     fn kind_id(

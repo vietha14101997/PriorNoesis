@@ -1,4 +1,6 @@
-use priornoesis_graph::compact_ir::{CompactGraphStore, NODE_FLAG_NON_PREFIX_KEY};
+use priornoesis_graph::compact_ir::{
+    CompactGraphStore, CompactIrError, CompactValidationError, NODE_FLAG_NON_PREFIX_KEY,
+};
 use priornoesis_graph::ir::GraphIr;
 use priornoesis_graph::resource::{ResourceBudgetConfig, ResourceGovernor};
 use priornoesis_graph::WorkspaceGraphBuilder;
@@ -1235,4 +1237,576 @@ fn s1b_exceptional_encoding_roundtrip_preserves_noncanonical_values() {
     node.qualified_name = "not derivable <> qualified".into();
     node.module_name = "exceptional module".into();
     assert_exact_roundtrip(&ir, "exceptional noncanonical values");
+}
+
+// ---- S2A direct compact validation parity ----
+
+fn direct_validate_fresh(
+    compact: &CompactGraphStore,
+) -> Result<(), CompactValidationError> {
+    let mut gov = governor();
+    compact.validate_invariants_direct(&mut gov)
+}
+
+fn assert_direct_parity(ir: &GraphIr, label: &str) {
+    let legacy = ir.validate_invariants().err();
+    let mut gov = governor();
+    let compact = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov)
+        .unwrap_or_else(|e| panic!("{label}: conversion must accept representable state: {e}"));
+    let transient_before = gov.ledger_snapshot().transient_working_bytes;
+    let direct = compact.validate_invariants_direct(&mut gov);
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes,
+        transient_before,
+        "{label}: validation scratch reservation leaked"
+    );
+    match (legacy, direct) {
+        (None, Ok(())) => {}
+        (Some(expected), Err(CompactValidationError::Legacy(actual))) => {
+            assert_eq!(expected, actual, "{label}: direct/legacy error mismatch");
+        }
+        (legacy, direct) => panic!("{label}: parity mismatch legacy={legacy:?} direct={direct:?}"),
+    }
+}
+
+fn mutated_edge_set(
+    ir: &mut GraphIr,
+    mutate: impl Fn(&mut Vec<priornoesis_graph::ir::IrEdge>),
+) {
+    let mut edges: Vec<priornoesis_graph::ir::IrEdge> =
+        ir.edges.iter().map(|e| (**e).clone()).collect();
+    mutate(&mut edges);
+    ir.edges = edges.into_iter().map(std::sync::Arc::new).collect();
+}
+
+fn mutate_node(ir: &mut GraphIr, key: &str, f: impl FnOnce(&mut priornoesis_graph::ir::IrNode)) {
+    let node = std::sync::Arc::make_mut(ir.nodes.get_mut(key).expect("node key"));
+    f(node);
+}
+
+fn first_node_key(ir: &GraphIr) -> String {
+    ir.nodes.keys().next().unwrap().clone()
+}
+
+#[test]
+fn s2a_direct_validation_matches_legacy_on_valid_production_fixtures() {
+    assert_direct_parity(&python_fixture(), "python production fixture");
+    assert_direct_parity(&mixed_workspace_fixture(), "mixed production fixture");
+}
+
+#[test]
+fn s2a_direct_validation_single_fault_parity() {
+    // Confidence/provenance mismatch (first edge in legacy sorted order).
+    let mut ir = python_fixture();
+    mutated_edge_set(&mut ir, |edges| {
+        edges[0].confidence = match edges[0].confidence {
+            priornoesis_graph::Confidence::Extracted => priornoesis_graph::Confidence::Inferred,
+            priornoesis_graph::Confidence::Inferred => priornoesis_graph::Confidence::Extracted,
+        };
+    });
+    assert_direct_parity(&ir, "confidence mismatch");
+
+    // Extracted edge to a SnapshotOrdinalOnly target.
+    let mut ir = python_fixture();
+    let dst = ir
+        .edges
+        .iter()
+        .find(|e| e.confidence == priornoesis_graph::Confidence::Extracted)
+        .expect("extracted edge")
+        .dst
+        .clone();
+    mutate_node(&mut ir, &dst, |n| {
+        n.identity_stability = priornoesis_graph::ir::IrIdentityStability::SnapshotOrdinalOnly;
+    });
+    assert_direct_parity(&ir, "extracted to ordinal");
+
+    // Node canonical-key mismatch (map key vs node.canonical_key).
+    let mut ir = python_fixture();
+    let key = first_node_key(&ir);
+    mutate_node(&mut ir, &key, |n| n.canonical_key = "bogus::key".into());
+    assert_direct_parity(&ir, "node key mismatch");
+
+    // Invalid source line range.
+    let mut ir = python_fixture();
+    let key = first_node_key(&ir);
+    mutate_node(&mut ir, &key, |n| n.start_line = n.end_line + 1);
+    assert_direct_parity(&ir, "invalid line range");
+
+    // Canonical prefix mismatch: node filed under the other existing file.
+    let mut ir = python_fixture();
+    let key = ir
+        .nodes
+        .keys()
+        .find(|k| k.starts_with("pkg/b.py::"))
+        .expect("b.py node")
+        .clone();
+    mutate_node(&mut ir, &key, |n| n.file_path = "pkg/a.py".into());
+    assert_direct_parity(&ir, "node prefix mismatch");
+
+    // Per-file unresolved-reference count mismatch.
+    let mut ir = python_fixture();
+    let first_path = ir.files.keys().next().unwrap().clone();
+    ir.files.get_mut(&first_path).unwrap().capability.unresolved_references += 1;
+    assert_direct_parity(&ir, "unresolved count mismatch");
+
+    // Forward-only dependency (no reverse counterpart).
+    let mut ir = python_fixture();
+    ir.dependencies
+        .forward_deps
+        .entry("pkg/b.py".into())
+        .or_default()
+        .insert("pkg/a.py".into());
+    assert_direct_parity(&ir, "forward-only dependency");
+
+    // Reverse-only dependency (no forward counterpart).
+    let mut ir = python_fixture();
+    ir.dependencies
+        .reverse_deps
+        .entry("pkg/a.py".into())
+        .or_default()
+        .insert("pkg/b.py".into());
+    assert_direct_parity(&ir, "reverse-only dependency");
+
+    // Explicit forward self-dependency.
+    let mut ir = python_fixture();
+    ir.dependencies
+        .forward_deps
+        .entry("pkg/b.py".into())
+        .or_default()
+        .insert("pkg/b.py".into());
+    assert_direct_parity(&ir, "forward self dependency");
+
+    // Go ownership metadata on a non-Go file.
+    let mut ir = python_fixture();
+    ir.go_file_ownership_meta.insert(
+        "pkg/a.py".into(),
+        priornoesis_graph::ir::GoFileOwnershipMeta {
+            declared_package: "p".into(),
+            is_test_file: false,
+            has_build_constraint: false,
+        },
+    );
+    assert_direct_parity(&ir, "go metadata language mismatch");
+}
+
+#[test]
+fn s2a_direct_validation_multi_fault_precedence_parity() {
+    // Edge confidence (phase 1) beats node line range and unresolved count.
+    let mut ir = python_fixture();
+    mutated_edge_set(&mut ir, |edges| {
+        edges[0].confidence = match edges[0].confidence {
+            priornoesis_graph::Confidence::Extracted => priornoesis_graph::Confidence::Inferred,
+            priornoesis_graph::Confidence::Inferred => priornoesis_graph::Confidence::Extracted,
+        };
+    });
+    let key = first_node_key(&ir);
+    mutate_node(&mut ir, &key, |n| n.start_line = n.end_line + 1);
+    let first_path = ir.files.keys().next().unwrap().clone();
+    ir.files.get_mut(&first_path).unwrap().capability.unresolved_references += 1;
+    assert_direct_parity(&ir, "edge fault beats node and count faults");
+    assert!(matches!(
+        ir.validate_invariants(),
+        Err(priornoesis_graph::ir::IrInvariantError::ConfidenceProvenanceMismatch { .. })
+    ));
+
+    // Forward-dependency mismatch (phase 2) beats unresolved count (phase 4).
+    let mut ir = python_fixture();
+    ir.dependencies
+        .forward_deps
+        .entry("pkg/b.py".into())
+        .or_default()
+        .insert("pkg/a.py".into());
+    let first_path = ir.files.keys().next().unwrap().clone();
+    ir.files.get_mut(&first_path).unwrap().capability.unresolved_references += 1;
+    assert_direct_parity(&ir, "forward dep fault beats count fault");
+
+    // Reverse-dependency mismatch (phase 3) beats unresolved count (phase 4).
+    let mut ir = python_fixture();
+    ir.dependencies
+        .reverse_deps
+        .entry("pkg/a.py".into())
+        .or_default()
+        .insert("pkg/b.py".into());
+    let first_path = ir.files.keys().next().unwrap().clone();
+    ir.files.get_mut(&first_path).unwrap().capability.unresolved_references += 1;
+    assert_direct_parity(&ir, "reverse dep fault beats count fault");
+
+    // Node line range (phase 5) beats Go language mismatch (phase 9).
+    let mut ir = python_fixture();
+    let key = first_node_key(&ir);
+    mutate_node(&mut ir, &key, |n| n.start_line = n.end_line + 1);
+    ir.go_file_ownership_meta.insert(
+        "pkg/a.py".into(),
+        priornoesis_graph::ir::GoFileOwnershipMeta {
+            declared_package: "p".into(),
+            is_test_file: false,
+            has_build_constraint: false,
+        },
+    );
+    assert_direct_parity(&ir, "node fault beats go fault");
+
+    // Two edge faults: ordinal-target on the first sorted edge beats a
+    // confidence mismatch on the last sorted edge.
+    let mut ir = python_fixture();
+    let first_dst = ir.edges.first().unwrap().dst.clone();
+    mutate_node(&mut ir, &first_dst.clone(), |n| {
+        n.identity_stability = priornoesis_graph::ir::IrIdentityStability::SnapshotOrdinalOnly;
+    });
+    // Give that edge Extracted confidence with matching provenance if needed by
+    // leaving the fixture edge untouched (python calls are extracted); flip the
+    // last edge's confidence in sorted order.
+    let last_index = ir.edges.len() - 1;
+    mutated_edge_set(&mut ir, |edges| {
+        let e = &mut edges[last_index];
+        e.confidence = match e.confidence {
+            priornoesis_graph::Confidence::Extracted => priornoesis_graph::Confidence::Inferred,
+            priornoesis_graph::Confidence::Inferred => priornoesis_graph::Confidence::Extracted,
+        };
+    });
+    assert_direct_parity(&ir, "earlier edge fault beats later edge fault");
+}
+
+fn assert_construction_rejected(
+    ir: &GraphIr,
+    label: &str,
+    legacy_check: impl Fn(&priornoesis_graph::ir::IrInvariantError) -> bool,
+    compact_check: impl Fn(&CompactIrError) -> bool,
+) {
+    let legacy = ir.validate_invariants().expect_err(label);
+    assert!(legacy_check(&legacy), "{label}: unexpected legacy error {legacy:?}");
+    let mut gov = governor();
+    let err = match CompactGraphStore::from_legacy_graph_ir(ir, &mut gov) {
+        Ok(_) => panic!("{label}: conversion unexpectedly accepted invalid state"),
+        Err(e) => e,
+    };
+    assert!(compact_check(&err), "{label}: unexpected compact error {err:?}");
+}
+
+#[test]
+fn s2a_construction_rejected_states_are_distinguished_from_direct_validation() {
+    use priornoesis_graph::ir::IrInvariantError as E;
+    // Dangling edge target: legacy DanglingEdgeTarget, conversion MissingNode.
+    let mut ir = python_fixture();
+    let src = ir.edges.first().unwrap().src.clone();
+    mutated_edge_set(&mut ir, |edges| {
+        edges.push(priornoesis_graph::ir::IrEdge::new(
+            src.clone(),
+            "pkg/a.py::missing#function",
+            priornoesis_graph::RelationKind::Calls,
+            priornoesis_graph::ir::EdgeProvenanceKind::LexicalDirectCall,
+            "pkg/a.py",
+            1,
+            vec![],
+        ));
+    });
+    assert_construction_rejected(
+        &ir,
+        "dangling edge target",
+        |e| matches!(e, E::DanglingEdgeTarget { .. }),
+        |e| matches!(e, CompactIrError::MissingNode(m) if m == "pkg/a.py::missing#function"),
+    );
+
+    // Dangling edge source.
+    let mut ir = python_fixture();
+    let dst = ir.edges.first().unwrap().dst.clone();
+    mutated_edge_set(&mut ir, |edges| {
+        edges.push(priornoesis_graph::ir::IrEdge::new(
+            "pkg/a.py::missing#function",
+            dst.clone(),
+            priornoesis_graph::RelationKind::Calls,
+            priornoesis_graph::ir::EdgeProvenanceKind::LexicalDirectCall,
+            "pkg/a.py",
+            1,
+            vec![],
+        ));
+    });
+    assert_construction_rejected(
+        &ir,
+        "dangling edge source",
+        |e| matches!(e, E::DanglingEdgeSource { .. }),
+        |e| matches!(e, CompactIrError::MissingNode(m) if m == "pkg/a.py::missing#function"),
+    );
+
+    // Edge site file missing.
+    let mut ir = python_fixture();
+    mutated_edge_set(&mut ir, |edges| edges[0].provenance.site_file = "missing.rs".into());
+    assert_construction_rejected(
+        &ir,
+        "edge site missing",
+        |e| matches!(e, E::EdgeSiteFileMissing { .. }),
+        |e| matches!(e, CompactIrError::MissingFile(m) if m == "missing.rs"),
+    );
+
+    // Unresolved reference in a missing file.
+    let mut ir = python_fixture();
+    ir.unresolved_references.insert(std::sync::Arc::new(
+        priornoesis_graph::ir::UnresolvedReference {
+            file: "missing.rs".into(),
+            enclosing_symbol: None,
+            line: 1,
+            kind: priornoesis_graph::ir::UnresolvedRefKind::Import,
+            raw_target: "missing".into(),
+            reason: priornoesis_graph::ir::UnresolvedRefReason::UnboundName,
+        },
+    ));
+    assert_construction_rejected(
+        &ir,
+        "unresolved file missing",
+        |e| matches!(e, E::UnresolvedFileMissing { .. }),
+        |e| matches!(e, CompactIrError::MissingFile(m) if m == "missing.rs"),
+    );
+
+    // Node in a missing file.
+    let mut ir = python_fixture();
+    let key = first_node_key(&ir);
+    mutate_node(&mut ir, &key, |n| n.file_path = "missing.rs".into());
+    assert_construction_rejected(
+        &ir,
+        "node file missing",
+        |e| matches!(e, E::NodeFileMissing { .. }),
+        |e| matches!(e, CompactIrError::MissingFile(m) if m == "missing.rs"),
+    );
+
+    // Dependency on a missing file: legacy reports ReverseDepMismatch first
+    // (forward phase precedes file-identity phase); conversion rejects it.
+    let mut ir = python_fixture();
+    ir.dependencies
+        .forward_deps
+        .entry("pkg/a.py".into())
+        .or_default()
+        .insert("missing.rs".into());
+    assert_construction_rejected(
+        &ir,
+        "dependency target missing",
+        |e| matches!(e, E::ReverseDepMismatch { file, target } if file == "pkg/a.py" && target == "missing.rs"),
+        |e| matches!(e, CompactIrError::MissingFile(m) if m == "missing.rs"),
+    );
+
+    // Waiter file missing.
+    let mut ir = python_fixture();
+    ir.dependencies
+        .unresolved_module_waiters
+        .entry("missing_module".into())
+        .or_default()
+        .insert("missing.rs".into());
+    assert_construction_rejected(
+        &ir,
+        "waiter file missing",
+        |e| matches!(e, E::WaiterFileMissing { .. }),
+        |e| matches!(e, CompactIrError::MissingFile(m) if m == "missing.rs"),
+    );
+}
+
+#[test]
+fn s2a_direct_validation_compact_only_structural_faults() {
+    let ir = python_fixture();
+    let base = |label: &str| {
+        let mut gov = governor();
+        CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov)
+            .unwrap_or_else(|e| panic!("{label}: base conversion failed: {e}"))
+    };
+
+    // Out-of-bounds edge endpoint id (no legacy string form).
+    let mut c = base("oob endpoint");
+    let n = c.nodes.len() as u32;
+    c.edges.as_mut_slice()[0].src = n;
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+
+    // Undecodable provenance tag in packed meta.
+    let mut c = base("bad provenance tag");
+    let rec = &mut c.edges.as_mut_slice()[0];
+    rec.meta_packed = (rec.meta_packed & !(0xff << 10)) | (43 << 10);
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+
+    // Duplicate physical edge record (projection into a set would collapse it).
+    let mut c = base("duplicate edge");
+    let rec = c.edges.as_slice()[0];
+    c.edges.try_push(rec).unwrap();
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+
+    // Duplicate physical node record.
+    let mut c = base("duplicate node");
+    let rec = c.nodes.as_slice()[0];
+    c.nodes.try_push(rec).unwrap();
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+
+    // Malformed dependency CSR offsets (nonzero first offset).
+    let mut c = base("bad dep offsets");
+    c.dependencies.fwd_offsets.as_mut_slice()[0] = 1;
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+
+    // Duplicate waiter key.
+    let mut c = base("duplicate waiter key");
+    let key = c.dependencies.waiter_keys.as_slice()[0];
+    let file = c.dependencies.waiting_files.as_slice()[0];
+    let rows = vec![(key, vec![file]), (key, vec![file])];
+    c.dependencies.replace_waiters(&rows).unwrap();
+    assert!(matches!(direct_validate_fresh(&c), Err(CompactValidationError::InvalidReference)));
+}
+
+#[test]
+fn s2a_direct_validation_resource_admission_releases_scratch_on_rejection() {
+    let ir = python_fixture();
+    let mut gov = governor();
+    let compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+
+    let mut tight = ResourceGovernor::new(ResourceBudgetConfig {
+        max_managed_allocation_bytes: 16,
+        ..ResourceBudgetConfig::default()
+    });
+    let result = compact.validate_invariants_direct(&mut tight);
+    assert!(
+        matches!(result, Err(CompactValidationError::Resource(_))),
+        "tight governor must reject validation scratch, got {result:?}"
+    );
+    assert_eq!(
+        tight.ledger_snapshot().managed_total_bytes,
+        0,
+        "rejected validation leaked managed reservations"
+    );
+
+    // Successful validation returns its scratch reservations afterwards.
+    let before = gov.ledger_snapshot();
+    compact.validate_invariants_direct(&mut gov).unwrap();
+    let after = gov.ledger_snapshot();
+    assert_eq!(after.transient_working_bytes, before.transient_working_bytes);
+    assert_eq!(after.managed_total_bytes, before.managed_total_bytes);
+}
+
+#[test]
+fn s2a_direct_validation_group_symmetry_without_expansion() {
+    let sources = BTreeMap::from([
+        ("src/p/A.java".to_string(), b"package p;\npublic class A {}\n".to_vec()),
+        ("src/p/B.java".to_string(), b"package p;\npublic class B {}\n".to_vec()),
+        ("src/p/Empty.java".to_string(), b"package p;\n// no declared type: package marker\n".to_vec()),
+    ]);
+    let ir = priornoesis_graph::JavaGraphBuilder::build_full_from_map(&sources).unwrap().into_graph();
+    let mut gov = governor();
+    let mut compact = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    let fid = |path: &str| {
+        priornoesis_graph::dep_store::CompactFileId(
+            ir.files.keys().position(|p| p == path).expect(path) as u32,
+        )
+    };
+    let (a, empty) = (fid("src/p/A.java"), fid("src/p/Empty.java"));
+    let root = compact.interner.intern_str("src", &mut gov).unwrap();
+    let pkg = compact.interner.intern_str("p", &mut gov).unwrap();
+    compact.dependencies.replace_explicit(&[], &[], &[], &[]).unwrap();
+    let b = fid("src/p/B.java");
+    compact
+        .dependencies
+        .install_java_group(root, pkg, &[a, b], &[empty])
+        .unwrap();
+    // Group-only logical dependencies are symmetric by role construction:
+    // the direct validator must accept without expanding the group.
+    assert!(
+        matches!(direct_validate_fresh(&compact), Ok(())),
+        "group-only store must validate directly"
+    );
+
+    // An explicit forward pair against the group relation is checked against
+    // logical union membership: A -> Empty has no logical reverse, so it is the
+    // legacy ReverseDepMismatch for exactly that pair.
+    compact
+        .dependencies
+        .replace_explicit(&[(a, empty)], &[], &[], &[])
+        .unwrap();
+    match direct_validate_fresh(&compact) {
+        Err(CompactValidationError::Legacy(
+            priornoesis_graph::ir::IrInvariantError::ReverseDepMismatch { file, target },
+        )) => {
+            assert_eq!(file, "src/p/A.java");
+            assert_eq!(target, "src/p/Empty.java");
+        }
+        other => panic!("expected legacy reverse-dep mismatch, got {other:?}"),
+    }
+
+    // The symmetric explicit pair is satisfied by group reverse membership.
+    compact
+        .dependencies
+        .replace_explicit(&[(empty, a)], &[(a, empty)], &[], &[])
+        .unwrap();
+    assert!(
+        matches!(direct_validate_fresh(&compact), Ok(())),
+        "explicit pair satisfied by group membership must validate"
+    );
+
+    // A file in both a Java and a Go group is outside the language-partitioned
+    // membership contract: the bounded union slices cannot represent both.
+    let go_dir = compact.interner.intern_str("src/p", &mut gov).unwrap();
+    let go_pkg = compact.interner.intern_str("p", &mut gov).unwrap();
+    compact
+        .dependencies
+        .install_go_group(go_dir, go_pkg, &[a], &[], &[])
+        .unwrap();
+    assert!(
+        matches!(direct_validate_fresh(&compact), Err(CompactValidationError::InvalidReference)),
+        "cross-group-system membership must be rejected structurally"
+    );
+}
+
+#[test]
+fn s2a_direct_validation_node_order_pathological_path_parity() {
+    // Files "a" and "a::b": stored tuple order (file, suffix) places the
+    // "a::z#function" node first, but legacy map-key string order places
+    // "a::b::a#function" first. Both nodes carry the same line-range fault;
+    // first-error identity must follow the legacy map-key order.
+    let summary = |rel_path: &str, module_name: &str| priornoesis_graph::ir::FileIrSummary {
+        rel_path: rel_path.into(),
+        module_name: module_name.into(),
+        content_blake3: "00".repeat(32),
+        body_fp: "11".repeat(16),
+        resolution_fp: "22".repeat(16),
+        resolution_completeness: priornoesis_graph::ir::IrResolutionCompleteness::Complete,
+        has_wildcard_import: false,
+        parse_error_count: 0,
+        capability: priornoesis_graph::FileCapability {
+            language: "python".into(),
+            analysis_tier: 1,
+            parse_status: "ok".into(),
+            symbol_resolution: "complete".into(),
+            call_graph: "complete".into(),
+            unresolved_references: 0,
+        },
+    };
+    let node = |canonical_key: &str,
+                file_path: &str,
+                module_name: &str,
+                name: &str|
+     -> priornoesis_graph::ir::IrNode {
+        priornoesis_graph::ir::IrNode {
+            canonical_key: canonical_key.into(),
+            file_path: file_path.into(),
+            module_name: module_name.into(),
+            container: None,
+            name: name.into(),
+            qualified_name: name.into(),
+            kind: "function".into(),
+            start_line: 2,
+            end_line: 1,
+            identity_kind: priornoesis_graph::ir::NodeIdentityKind::Symbol,
+            identity_stability: priornoesis_graph::ir::IrIdentityStability::DurableCanonical,
+            has_parse_error: false,
+            ast_v2_fp: None,
+            resolution_fp: "22".repeat(16),
+            docstring: None,
+        }
+    };
+    let mut ir = GraphIr::default();
+    ir.files.insert("a".into(), summary("a", "a"));
+    ir.files.insert("a::b".into(), summary("a::b", "ab"));
+    ir.nodes.insert(
+        "a::z#function".into(),
+        std::sync::Arc::new(node("a::z#function", "a", "a", "z")),
+    );
+    ir.nodes.insert(
+        "a::b::a#function".into(),
+        std::sync::Arc::new(node("a::b::a#function", "a::b", "ab", "a")),
+    );
+    let legacy = ir.validate_invariants().expect_err("legacy must reject");
+    assert!(
+        matches!(&legacy, priornoesis_graph::ir::IrInvariantError::InvalidLineRange { canonical_key, .. } if canonical_key == "a::b::a#function"),
+        "legacy first error must be the a::b node, got {legacy:?}"
+    );
+    assert_direct_parity(&ir, "pathological node order");
 }

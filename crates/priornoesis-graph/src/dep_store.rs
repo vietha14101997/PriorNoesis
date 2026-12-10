@@ -1088,6 +1088,17 @@ impl DependencyStore {
                 return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "file ID out of bounds" });
             }
         }
+        // CSR rows are the canonical sorted-unique relation slices built by `build_csr`;
+        // logical consumers binary-search them, so unsorted or duplicated rows are
+        // representation faults regardless of symmetry.
+        for row in 0..self.file_count as usize {
+            let start = offsets.as_slice()[row] as usize;
+            let end = offsets.as_slice()[row + 1] as usize;
+            let slice = &values.as_slice()[start..end];
+            if slice.windows(2).any(|w| w[0] >= w[1]) {
+                return Err(DependencyStoreInvariantError::InvalidCsr { name, reason: "row values not strictly increasing" });
+            }
+        }
         Ok(())
     }
 
@@ -1096,8 +1107,26 @@ impl DependencyStore {
     /// keys, roles, membership arrays, disjointness, offsets and back-references structurally;
     /// they intentionally do not enumerate the Cartesian pairwise expansion of dense groups.
     pub fn validate_symmetry(&self) -> Result<(), DependencyStoreInvariantError> {
+        self.validate_csr_shapes()?;
+        self.validate_explicit_symmetry()?;
+        self.validate_groups_and_waiters()
+    }
+
+    /// Validate only representation structure (CSR shape, group membership/back-references,
+    /// waiter tables), without explicit-pair symmetry. Logical union symmetry is the
+    /// caller's responsibility; direct consumers use this first because CSR/group traversal
+    /// is undefined when the representation itself is malformed.
+    pub fn validate_structure(&self) -> Result<(), DependencyStoreInvariantError> {
+        self.validate_csr_shapes()?;
+        self.validate_groups_and_waiters()
+    }
+
+    fn validate_csr_shapes(&self) -> Result<(), DependencyStoreInvariantError> {
         self.validate_csr_shape(&self.fwd_offsets, &self.fwd_targets, "forward")?;
-        self.validate_csr_shape(&self.rev_offsets, &self.rev_sources, "reverse")?;
+        self.validate_csr_shape(&self.rev_offsets, &self.rev_sources, "reverse")
+    }
+
+    fn validate_explicit_symmetry(&self) -> Result<(), DependencyStoreInvariantError> {
         for file in 0..self.file_count {
             let file_id = CompactFileId(file);
             for dep in explicit_range(&self.fwd_offsets, &self.fwd_targets, file_id) {
@@ -1114,6 +1143,10 @@ impl DependencyStore {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn validate_groups_and_waiters(&self) -> Result<(), DependencyStoreInvariantError> {
         for (idx, group) in self.java_groups.as_slice().iter().enumerate() {
             let providers = members(&self.java_members, group.providers_offset, group.providers_len);
             let consumers = members(&self.java_members, group.consumer_only_offset, group.consumer_only_len);
@@ -1209,6 +1242,103 @@ impl DependencyStore {
             }
         }
         Ok(())
+    }
+
+    /// Explicit forward CSR row for `file` (empty when `file` is out of bounds).
+    /// Rows are sorted-unique only after `validate_structure` passes.
+    pub fn explicit_forward_deps(&self, file: CompactFileId) -> &[CompactFileId] {
+        explicit_range(&self.fwd_offsets, &self.fwd_targets, file)
+    }
+
+    /// Explicit reverse CSR row for `file` (empty when `file` is out of bounds).
+    /// Rows are sorted-unique only after `validate_structure` passes.
+    pub fn explicit_reverse_deps(&self, file: CompactFileId) -> &[CompactFileId] {
+        explicit_range(&self.rev_offsets, &self.rev_sources, file)
+    }
+
+    fn forward_group_slices(&self, file: CompactFileId) -> (&[CompactFileId], &[CompactFileId]) {
+        let (mut group_a, mut group_b): (&[CompactFileId], &[CompactFileId]) = (&[], &[]);
+        let (java_group, java_role) = self.java_group_for(file);
+        if let Some(group) = java_group {
+            if java_role == JAVA_ROLE_PROVIDER || java_role == JAVA_ROLE_CONSUMER_ONLY {
+                group_a = members(&self.java_members, group.providers_offset, group.providers_len);
+            }
+        }
+        let (go_group, go_role) = self.go_group_for(file);
+        if let Some(group) = go_group {
+            match go_role {
+                GO_ROLE_NON_TEST => {
+                    group_b = members(&self.go_members, group.non_test_offset, group.non_test_len);
+                }
+                GO_ROLE_WHITE_BOX => {
+                    group_a = members(&self.go_members, group.non_test_offset, group.non_test_len);
+                    group_b = members(&self.go_members, group.white_box_offset, group.white_box_len);
+                }
+                GO_ROLE_BLACK_BOX => {
+                    group_b = members(&self.go_members, group.black_box_offset, group.black_box_len);
+                }
+                _ => {}
+            }
+        }
+        (group_a, group_b)
+    }
+
+    fn reverse_group_slices(&self, file: CompactFileId) -> (&[CompactFileId], &[CompactFileId]) {
+        let (mut group_a, mut group_b): (&[CompactFileId], &[CompactFileId]) = (&[], &[]);
+        let (java_group, java_role) = self.java_group_for(file);
+        if let Some(group) = java_group {
+            if java_role == JAVA_ROLE_PROVIDER {
+                group_a = members(&self.java_members, group.providers_offset, group.providers_len);
+                group_b = members(&self.java_members, group.consumer_only_offset, group.consumer_only_len);
+            }
+        }
+        let (go_group, go_role) = self.go_group_for(file);
+        if let Some(group) = go_group {
+            match go_role {
+                GO_ROLE_NON_TEST => {
+                    group_a = members(&self.go_members, group.non_test_offset, group.non_test_len);
+                    group_b = members(&self.go_members, group.white_box_offset, group.white_box_len);
+                }
+                GO_ROLE_WHITE_BOX => {
+                    group_b = members(&self.go_members, group.white_box_offset, group.white_box_len);
+                }
+                GO_ROLE_BLACK_BOX => {
+                    group_b = members(&self.go_members, group.black_box_offset, group.black_box_len);
+                }
+                _ => {}
+            }
+        }
+        (group_a, group_b)
+    }
+
+    /// Logical forward membership in the union relation yielded by
+    /// `for_each_forward_dep_bounded`, without enumerating it. A self target is
+    /// present only via an explicit self pair, matching the union iterator's
+    /// self-exclusion for group sources. Requires `validate_structure` to have
+    /// passed so group/explicit rows are sorted.
+    pub fn logical_forward_contains(&self, file: CompactFileId, target: CompactFileId) -> bool {
+        if self.explicit_forward_deps(file).binary_search(&target).is_ok() {
+            return true;
+        }
+        if target == file {
+            return false;
+        }
+        let (group_a, group_b) = self.forward_group_slices(file);
+        group_a.binary_search(&target).is_ok() || group_b.binary_search(&target).is_ok()
+    }
+
+    /// Logical reverse membership in the union relation yielded by
+    /// `for_each_reverse_dep_bounded`, without enumerating it. See
+    /// `logical_forward_contains` for the self-target rule.
+    pub fn logical_reverse_contains(&self, file: CompactFileId, target: CompactFileId) -> bool {
+        if self.explicit_reverse_deps(file).binary_search(&target).is_ok() {
+            return true;
+        }
+        if target == file {
+            return false;
+        }
+        let (group_a, group_b) = self.reverse_group_slices(file);
+        group_a.binary_search(&target).is_ok() || group_b.binary_search(&target).is_ok()
     }
 
     /// Expand transitive reverse dependencies over the union of old and new dependency
