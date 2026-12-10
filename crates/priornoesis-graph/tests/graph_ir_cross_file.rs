@@ -352,7 +352,7 @@ fn p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed() {
             site_line: 1,
             evidence: vec![],
         },
-    });
+    }.into());
     assert!(matches!(
         bad_conf.validate_invariants(),
         Err(IrInvariantError::ConfidenceProvenanceMismatch { .. })
@@ -367,7 +367,7 @@ fn p2a3_epistemic_honesty_invariants_and_dynamic_fail_closed() {
         "ep.py",
         1,
         vec![],
-    ));
+    ).into());
     assert!(matches!(
         bad_dangling.validate_invariants(),
         Err(IrInvariantError::DanglingEdgeTarget { .. })

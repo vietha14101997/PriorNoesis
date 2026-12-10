@@ -878,10 +878,13 @@ pub fn export_fingerprint_and_anchor_verification(
         let after_file_sum = b_after.graph().files.get(&c.rel_path);
 
         fn find_node<'a>(ir: &'a GraphIr, rel_path: &str, hint: &str) -> Option<&'a priornoesis_graph::IrNode> {
-            ir.nodes.values().find(|n| {
-                n.file_path == rel_path
-                    && (n.canonical_key == hint || n.qualified_name == hint || n.name == hint)
-            })
+            ir.nodes
+                .values()
+                .find(|n| {
+                    n.file_path == rel_path
+                        && (n.canonical_key == hint || n.qualified_name == hint || n.name == hint)
+                })
+                .map(AsRef::as_ref)
         }
         let node_before = find_node(b_before.graph(), &c.rel_path, &c.symbol_hint);
         let node_after = find_node(b_after.graph(), &c.rel_path, &c.symbol_hint);

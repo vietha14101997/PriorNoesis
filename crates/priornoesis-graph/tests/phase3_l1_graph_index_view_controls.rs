@@ -299,13 +299,13 @@ fn fx_l1_main_ir(reversed: bool) -> GraphIr {
         ir.files.insert(f.rel_path.clone(), f);
     }
     for n in nodes {
-        ir.nodes.insert(n.canonical_key.clone(), n);
+        ir.nodes.insert(n.canonical_key.clone(), n.into());
     }
     for u in unres {
-        ir.unresolved_references.insert(u);
+        ir.unresolved_references.insert(u.into());
     }
     for e in edges {
-        ir.edges.insert(e);
+        ir.edges.insert(e.into());
     }
     ir.dependencies
         .forward_deps
@@ -349,7 +349,7 @@ fn fx_l1_comm_ir_and_ca() -> (GraphIr, CommunityAssignment, CsrHeaderMetadata, S
                 NodeIdentityKind::Module,
                 false,
                 None,
-            ),
+            ).into(),
         );
         let sk = format!("{rel}::{sym}#function");
         ir.nodes.insert(
@@ -366,7 +366,7 @@ fn fx_l1_comm_ir_and_ca() -> (GraphIr, CommunityAssignment, CsrHeaderMetadata, S
                 NodeIdentityKind::Symbol,
                 false,
                 Some("ast-v2:python:1:1:102030405060708090a0b0c0d0e0f000"),
-            ),
+            ).into(),
         );
     }
 

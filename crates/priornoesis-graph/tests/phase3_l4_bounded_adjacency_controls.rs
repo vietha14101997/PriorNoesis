@@ -64,7 +64,7 @@ fn add_file(ir: &mut GraphIr, rel_path: &str, module_name: &str, unresolved: u32
             ast_v2_fp: None,
             resolution_fp: "r".to_string(),
             docstring: None,
-        },
+        }.into(),
     );
     for idx in 0..unresolved {
         ir.unresolved_references.insert(UnresolvedReference {
@@ -74,7 +74,7 @@ fn add_file(ir: &mut GraphIr, rel_path: &str, module_name: &str, unresolved: u32
             kind: UnresolvedRefKind::Call,
             raw_target: format!("dyn_call_{idx}"),
             reason: UnresolvedRefReason::DynamicCallee,
-        });
+        }.into());
     }
 }
 
@@ -105,7 +105,7 @@ fn add_fn_node(
             ast_v2_fp: None,
             resolution_fp: "r".to_string(),
             docstring: None,
-        },
+        }.into(),
     );
     ck
 }
@@ -133,7 +133,7 @@ fn add_edge(
         site_file,
         source_line,
         Vec::new(),
-    ));
+    ).into());
 }
 
 fn csr_meta(generation_id: u64) -> CsrHeaderMetadata {

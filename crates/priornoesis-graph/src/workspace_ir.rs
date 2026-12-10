@@ -4235,7 +4235,7 @@ mod tests {
                 ast_v2_fp: None,
                 resolution_fp: "extra".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         bad_next.edges.insert(IrEdge::new(
             "py/a.py::p#function",
@@ -4245,7 +4245,7 @@ mod tests {
             "py/a.py",
             5,
             vec!["extra_fn()".to_string()],
-        ));
+        ).into());
         bad_next.dependencies.forward_deps.remove("py/a.py");
         bad_next
             .unresolved_references
@@ -4256,7 +4256,7 @@ mod tests {
                 kind: crate::ir::UnresolvedRefKind::Call,
                 raw_target: "ghost_call".to_string(),
                 reason: crate::ir::UnresolvedRefReason::ExternalOrMissingModule,
-            });
+            }.into());
         if let Some(waiters) = bad_next
             .dependencies
             .unresolved_module_waiters
@@ -4277,7 +4277,7 @@ mod tests {
             "py/b.py",
             1,
             vec!["q()".to_string()],
-        ));
+        ).into());
         let mut rep = IncrementalUpdateReport::default();
         rep.reparsed_files.insert("py/a.py".to_string());
         rep.reresolved_files.insert("py/a.py".to_string());
@@ -4529,7 +4529,7 @@ mod tests {
                 ast_v2_fp: None,
                 resolution_fp: "other_trait".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         next_swap.edges.remove(&trait_edge_v1);
         next_swap.edges.insert(IrEdge::new(
@@ -4540,7 +4540,7 @@ mod tests {
             "rs/src/b.rs",
             3,
             vec!["OtherTrait".to_string()],
-        ));
+        ).into());
         let mut ws_swap = ws_with_b_graph.clone();
         let mut out_swap = FastDeltaOutcome::Committed;
         let mut full_out_swap = FullMergeOutcome::NotExecuted;

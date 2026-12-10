@@ -210,9 +210,9 @@ fn build_graph_ir(
         files: files.into_iter().map(|f| (f.rel_path.clone(), f)).collect(),
         nodes: nodes
             .into_iter()
-            .map(|n| (n.canonical_key.clone(), n))
+            .map(|n| (n.canonical_key.clone(), std::sync::Arc::new(n)))
             .collect(),
-        edges: edges.into_iter().collect(),
+        edges: edges.into_iter().map(std::sync::Arc::new).collect(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),
         go_file_ownership_meta: BTreeMap::new(),
@@ -354,7 +354,7 @@ impl MinimalExternalView {
             .enumerate()
             .map(|(i, p)| (p.clone(), FileId(i as u32)))
             .collect();
-        let mut ir_nodes: Vec<IrNode> = ir.nodes.values().cloned().collect();
+        let mut ir_nodes: Vec<IrNode> = ir.nodes.values().map(|n| (**n).clone()).collect();
         ir_nodes.sort_by(|a, b| {
             a.file_path
                 .cmp(&b.file_path)
@@ -2118,7 +2118,7 @@ fn l2_succ_adj02_dual_payload_binding_and_delta_non_aliasing() {
             NodeIdentityKind::Symbol,
             false,
             None,
-        ),
+        ).into(),
     );
 
     let mut delta_ir_b = fx_l2_py_dirty_synthetic_ir();
@@ -2136,7 +2136,7 @@ fn l2_succ_adj02_dual_payload_binding_and_delta_non_aliasing() {
             NodeIdentityKind::Symbol,
             false,
             None,
-        ),
+        ).into(),
     );
 
     let owned_delta_a = build_synthetic_owned_delta(&delta_ir_a);
@@ -2542,7 +2542,10 @@ fn l2_final_rc01_bounded_file_id_and_representative_symbol_navigation() {
 
     let base_ir = GraphIr {
         files: base_files,
-        nodes: base_nodes,
+        nodes: base_nodes
+            .into_iter()
+            .map(|(k, n)| (k, std::sync::Arc::new(n)))
+            .collect(),
         edges: BTreeSet::new(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),
@@ -2620,7 +2623,10 @@ fn l2_final_rc01_bounded_file_id_and_representative_symbol_navigation() {
     delta_nodes.insert(d_fn.canonical_key.clone(), d_fn);
     let delta_ir = GraphIr {
         files: delta_files,
-        nodes: delta_nodes,
+        nodes: delta_nodes
+            .into_iter()
+            .map(|(k, n)| (k, std::sync::Arc::new(n)))
+            .collect(),
         edges: BTreeSet::new(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),
@@ -2718,7 +2724,10 @@ fn make_doc_ir_with_files(spec: &[(&str, &str, Option<&str>)]) -> GraphIr {
     }
     GraphIr {
         files,
-        nodes,
+        nodes: nodes
+            .into_iter()
+            .map(|(k, n)| (k, std::sync::Arc::new(n)))
+            .collect(),
         edges: BTreeSet::new(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),
@@ -4013,7 +4022,7 @@ fn l3_succ_cand02_docstring_pending_buffer_simultaneous_accounting_controls() {
             None,
         );
         fn_b.docstring = Some("Uses mirendol in b.".to_string());
-        ir.nodes.insert("src/alpha.py::fn_b#function".to_string(), fn_b);
+        ir.nodes.insert("src/alpha.py::fn_b#function".to_string(), fn_b.into());
         ir
     };
     let mat_e = materialize_base(&ir_multi, hdr, None, "", "cand02-e");

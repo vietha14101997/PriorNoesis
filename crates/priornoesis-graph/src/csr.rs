@@ -4666,7 +4666,7 @@ mod tests {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         let meta = CsrHeaderMetadata {
             generation_id: 1,
@@ -4737,7 +4737,7 @@ mod tests {
                     ast_v2_fp: None,
                     resolution_fp: "r".to_string(),
                     docstring: None,
-                },
+                }.into(),
             );
         }
         let meta = CsrHeaderMetadata {
@@ -4923,7 +4923,7 @@ mod tests {
                     ast_v2_fp: None,
                     resolution_fp: "r".to_string(),
                     docstring: None,
-                },
+                }.into(),
             );
             for (idx, &(name, container)) in syms.iter().enumerate() {
                 let ck = format!("{rel_path}::{name}#function#{idx}");
@@ -4945,7 +4945,7 @@ mod tests {
                         ast_v2_fp: None,
                         resolution_fp: "r".to_string(),
                         docstring: None,
-                    },
+                    }.into(),
                 );
             }
         }

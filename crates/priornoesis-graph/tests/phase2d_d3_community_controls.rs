@@ -534,7 +534,7 @@ mod p02 {
             ("d.x::h1#function", "d.x", false, "h1"),
             ("d.x::h2#function", "d.x", false, "h2"),
         ] {
-            ir.nodes.insert(ck.to_string(), syn_node(ck, f, module, name));
+            ir.nodes.insert(ck.to_string(), syn_node(ck, f, module, name).into());
         }
         for e in [
             syn_edge("a.x::f#function", "a.x::g#function", RelationKind::Calls, EdgeProvenanceKind::LexicalDirectCall),
@@ -544,7 +544,7 @@ mod p02 {
             syn_edge("a.x::f#function", "a.x::f#function", RelationKind::Calls, EdgeProvenanceKind::LexicalDirectCall),
             syn_edge("a.x::<module>", "b.x::<module>", RelationKind::ImportsFrom, EdgeProvenanceKind::ExplicitImportModule),
         ] {
-            ir.edges.insert(e);
+            ir.edges.insert(e.into());
         }
         ir
     }
@@ -564,7 +564,7 @@ mod p02 {
         assert!(g.self_loops.iter().all(|&s| s == 0));
 
         let mut bad = ir.clone();
-        bad.edges.insert(syn_edge("a.x::f#function", "zz::missing", RelationKind::Calls, EdgeProvenanceKind::LexicalDirectCall));
+        bad.edges.insert(syn_edge("a.x::f#function", "zz::missing", RelationKind::Calls, EdgeProvenanceKind::LexicalDirectCall).into());
         assert!(project_graph_ir(&bad).is_err(), "dangling semantic endpoint must fail closed");
     }
 

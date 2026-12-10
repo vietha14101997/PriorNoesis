@@ -697,7 +697,7 @@ mod tests {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         let meta = CsrHeaderMetadata {
             generation_id: 1,

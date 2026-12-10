@@ -4290,9 +4290,9 @@ mod checkpoint_d_w3_tests {
             .clone();
         assert_eq!(target_edge.provenance.site_line, 5);
         assert!(stale_ir.edges.remove(&target_edge));
-        let mut stale_edge = target_edge;
+        let mut stale_edge = (*target_edge).clone();
         stale_edge.provenance.site_line = 3;
-        assert!(stale_ir.edges.insert(stale_edge));
+        assert!(stale_ir.edges.insert(std::sync::Arc::new(stale_edge)));
         stale_ir.validate_invariants().unwrap();
 
         let meta_v4 = CsrHeaderMetadata {

@@ -491,7 +491,7 @@ fn p2a4_t13_expanded_graph_ir_validator() {
     // 1. node.canonical_key != map_key
     let mut ir1 = base_ir.clone();
     let first_key = ir1.nodes.keys().next().unwrap().clone();
-    ir1.nodes.get_mut(&first_key).unwrap().canonical_key = "a.py::wrong#function".to_string();
+    std::sync::Arc::make_mut(ir1.nodes.get_mut(&first_key).unwrap()).canonical_key = "a.py::wrong#function".to_string();
     assert!(matches!(
         ir1.validate_invariants(),
         Err(IrInvariantError::NodeKeyMismatch { .. })
@@ -499,7 +499,7 @@ fn p2a4_t13_expanded_graph_ir_validator() {
 
     // 2. node.start_line > node.end_line
     let mut ir2 = base_ir.clone();
-    ir2.nodes.get_mut(&first_key).unwrap().start_line = 99;
+    std::sync::Arc::make_mut(ir2.nodes.get_mut(&first_key).unwrap()).start_line = 99;
     assert!(matches!(
         ir2.validate_invariants(),
         Err(IrInvariantError::InvalidLineRange { .. })
@@ -515,7 +515,7 @@ fn p2a4_t13_expanded_graph_ir_validator() {
         "missing.py",
         1,
         vec![],
-    ));
+    ).into());
     assert!(matches!(
         ir3.validate_invariants(),
         Err(IrInvariantError::EdgeSiteFileMissing { .. })
@@ -530,7 +530,7 @@ fn p2a4_t13_expanded_graph_ir_validator() {
         kind: UnresolvedRefKind::Import,
         raw_target: "x".to_string(),
         reason: UnresolvedRefReason::ExternalOrMissingModule,
-    });
+    }.into());
     assert!(matches!(
         ir4.validate_invariants(),
         Err(IrInvariantError::UnresolvedFileMissing { .. })

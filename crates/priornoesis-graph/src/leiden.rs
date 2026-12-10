@@ -2119,7 +2119,7 @@ mod tests {
                         ast_v2_fp: None,
                         resolution_fp: "r".to_string(),
                         docstring: None,
-                    },
+                    }.into(),
                 );
             }
             let (keys, _, _) = project_graph_ir(&syn_ir).unwrap();
@@ -2259,7 +2259,7 @@ mod tests {
                     "<module>",
                     "module",
                     NodeIdentityKind::Module,
-                ),
+                ).into(),
             );
         }
         ir_col.nodes.insert(
@@ -2273,7 +2273,7 @@ mod tests {
                 "Foo",
                 "struct",
                 NodeIdentityKind::Symbol,
-            ),
+            ).into(),
         );
         ir_col.nodes.insert(
             "p/b.go::Foo#function".to_string(),
@@ -2286,7 +2286,7 @@ mod tests {
                 "Foo",
                 "function",
                 NodeIdentityKind::Symbol,
-            ),
+            ).into(),
         );
         ir_col.nodes.insert(
             "p/m.go::Foo.Run#method".to_string(),
@@ -2299,7 +2299,7 @@ mod tests {
                 "Foo.Run",
                 "method",
                 NodeIdentityKind::Symbol,
-            ),
+            ).into(),
         );
         ir_col.validate_invariants().unwrap();
         let (keys_col, g_col, _) = project_graph_ir(&ir_col).unwrap();
@@ -2338,7 +2338,7 @@ mod tests {
                 site_line: 1,
                 evidence: Vec::new(),
             },
-        });
+        }.into());
         let mut ir_bc = ir_clean.clone();
         ir_bc
             .go_file_ownership_meta
@@ -2455,7 +2455,7 @@ mod tests {
                     site_line: 1,
                     evidence: Vec::new(),
                 },
-            });
+            }.into());
             ir.validate_invariants().unwrap();
             ir
         };

@@ -537,7 +537,7 @@ fn c04_empty_and_degenerate() {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         let sym_ck = format!("{rel}::{sym}#function");
         short_ir.nodes.insert(
@@ -558,7 +558,7 @@ fn c04_empty_and_degenerate() {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
     }
     let short_snap = compile_graph_ir_to_csr(&short_ir, sample_meta(2)).unwrap();
@@ -617,7 +617,7 @@ fn c04_empty_and_degenerate() {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
     }
     let mixed_snap = compile_graph_ir_to_csr(&mixed_ir, sample_meta(3)).unwrap();

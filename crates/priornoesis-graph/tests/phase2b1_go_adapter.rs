@@ -2417,7 +2417,7 @@ fn ckpt2b1a_structured_unresolved_multiplicity_and_mode_schemas() {
         reason: UnresolvedRefReason::AmbiguousTarget {
             candidates: vec!["a::X".to_string(), "b::X".to_string()],
         },
-    });
+    }.into());
     ir.unresolved_references.insert(priornoesis_graph::UnresolvedReference {
         file: "pkg/a.go".to_string(),
         enclosing_symbol: Some("pkg/a.go::F#function".to_string()),
@@ -2427,7 +2427,7 @@ fn ckpt2b1a_structured_unresolved_multiplicity_and_mode_schemas() {
         reason: UnresolvedRefReason::AmbiguousTarget {
             candidates: vec!["c::X".to_string(), "d::X".to_string()],
         },
-    });
+    }.into());
     assert_eq!(ir.unresolved_references.len(), 2);
     let sidecar = go_eval_harness::build_semantic_sidecar(&ir);
     let unres = sidecar["unresolved"].as_array().unwrap();

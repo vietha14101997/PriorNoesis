@@ -1379,7 +1379,7 @@ mod sw_enabled {
             let mut m = BTreeMap::new();
             m.insert("S.swift".to_string(), rc.src.to_vec());
             let sb = SwiftGraphBuilder::build_from_sources(&m);
-            let call_edges: Vec<&IrEdge> = sb.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls).collect();
+            let call_edges: Vec<&IrEdge> = sb.graph().edges.iter().filter(|e| e.relation == RelationKind::Calls).map(AsRef::as_ref).collect();
             if call_edges.len() != rc.exp_calls.len() {
                 failures.push(format!("{}: calls len {} != {}: {:?}", rc.id, call_edges.len(), rc.exp_calls.len(), call_edges));
             }

@@ -806,7 +806,7 @@ fn d2_compat_08_publish_apply_failure_disk_reset_and_csr_module_presence() {
                 ast_v2_fp: Some("abc".to_string()),
                 resolution_fp: "rfp".to_string(),
                 docstring: None,
-            },
+            }.into(),
         );
         let meta = CsrHeaderMetadata {
             generation_id: 1,
