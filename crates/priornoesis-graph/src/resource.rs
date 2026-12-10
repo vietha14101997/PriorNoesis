@@ -8,6 +8,11 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_REPORTED_EXTRA_CAPACITY_ELEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub const DEFAULT_MAX_WORKING_BUFFER_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_TARGET_PROCESS_FOOTPRINT_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_HARD_PROCESS_FOOTPRINT_BYTES: u64 = 1024 * 1024 * 1024;
@@ -419,6 +424,7 @@ impl ResourceGovernor {
 /// requested reservation size.
 pub struct BudgetedVec<T> {
     vec: Vec<T>,
+    accounted_heap_bytes: u64,
     ledger: Arc<Mutex<LedgerInner>>,
     config: ResourceBudgetConfig,
     class: CapacityClass,
@@ -448,6 +454,7 @@ impl<T> BudgetedVec<T> {
     ) -> Self {
         Self {
             vec: Vec::new(),
+            accounted_heap_bytes: 0,
             ledger,
             config,
             class,
@@ -468,6 +475,20 @@ impl<T> BudgetedVec<T> {
             std::mem::size_of::<T>(),
             0,
         )
+    }
+
+    fn observed_heap_bytes_for_vec(&self, vec: &Vec<T>) -> Result<u64, ResourceBudgetError> {
+        #[cfg(test)]
+        let capacity = vec
+            .capacity()
+            .checked_add(TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|v| v.get()))
+            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: self.phase,
+                resource: self.resource,
+            })?;
+        #[cfg(not(test))]
+        let capacity = vec.capacity();
+        self.heap_bytes_for_capacity(capacity)
     }
 
     fn admit_delta(
@@ -538,7 +559,6 @@ impl<T> BudgetedVec<T> {
         if additional == 0 {
             return Ok(());
         }
-        let old_cap_bytes = self.heap_bytes_for_capacity(self.vec.capacity())?;
         let required_cap = self.vec.len().checked_add(additional).ok_or(
             ResourceBudgetError::CapacityArithmeticOverflow {
                 phase: self.phase,
@@ -548,29 +568,32 @@ impl<T> BudgetedVec<T> {
         if required_cap <= self.vec.capacity() {
             return Ok(());
         }
-        let requested_cap = required_cap;
-        let requested_cap_bytes = self.heap_bytes_for_capacity(requested_cap)?;
-        // During reallocation old and new allocations coexist, so pre-admit the full
-        // requested new allocation rather than only its delta over the old allocation.
-        let preadmit = requested_cap_bytes;
+        let requested_cap_bytes = self.heap_bytes_for_capacity(required_cap)?;
+        let old_accounted_bytes = self.accounted_heap_bytes;
+
+        // Transactional replacement: build and validate the candidate allocation before moving
+        // any elements. The requested allocation is pre-admitted while the old allocation remains
+        // live. If the allocator reports more exact capacity than requested, the excess is admitted
+        // before the candidate is used; if that reconciliation is rejected the candidate is dropped
+        // and the original vector/accounting are untouched.
         Self::admit_delta(
             &self.ledger,
             &self.config,
             self.class,
             self.phase,
             self.resource,
-            preadmit,
+            requested_cap_bytes,
         )?;
-        if self.vec.try_reserve_exact(additional).is_err() {
-            Self::release_delta(&self.ledger, self.class, preadmit);
+        let mut replacement: Vec<T> = Vec::new();
+        if replacement.try_reserve_exact(required_cap).is_err() {
+            Self::release_delta(&self.ledger, self.class, requested_cap_bytes);
             return Err(ResourceBudgetError::AllocatorReserveFailed {
                 phase: self.phase,
                 resource: self.resource,
-                requested_bytes: preadmit,
+                requested_bytes: requested_cap_bytes,
             });
         }
-        let actual_new_bytes = self.heap_bytes_for_capacity(self.vec.capacity())?;
-        let mut reconcile_err = None;
+        let actual_new_bytes = self.observed_heap_bytes_for_vec(&replacement)?;
         if actual_new_bytes > requested_cap_bytes {
             let excess = actual_new_bytes - requested_cap_bytes;
             if let Err(e) = Self::admit_delta(
@@ -581,7 +604,9 @@ impl<T> BudgetedVec<T> {
                 self.resource,
                 excess,
             ) {
-                reconcile_err = Some(e);
+                drop(replacement);
+                Self::release_delta(&self.ledger, self.class, requested_cap_bytes);
+                return Err(e);
             }
         } else if requested_cap_bytes > actual_new_bytes {
             Self::release_delta(
@@ -590,12 +615,14 @@ impl<T> BudgetedVec<T> {
                 requested_cap_bytes - actual_new_bytes,
             );
         }
-        // The old allocation was live concurrently with the new allocation during reserve/copy;
-        // release exactly the old capacity after the reserve completes.
-        Self::release_delta(&self.ledger, self.class, old_cap_bytes);
-        if let Some(e) = reconcile_err {
-            return Err(e);
-        }
+
+        // At this point the ledger owns exactly actual_new_bytes for replacement. Moving into
+        // replacement cannot allocate because its capacity is at least required_cap.
+        replacement.extend(self.vec.drain(..));
+        let old = std::mem::replace(&mut self.vec, replacement);
+        drop(old);
+        Self::release_delta(&self.ledger, self.class, old_accounted_bytes);
+        self.accounted_heap_bytes = actual_new_bytes;
         Ok(())
     }
 
@@ -625,9 +652,7 @@ impl<T> BudgetedVec<T> {
 
 impl<T> Drop for BudgetedVec<T> {
     fn drop(&mut self) {
-        if let Ok(bytes) = self.heap_bytes_for_capacity(self.vec.capacity()) {
-            Self::release_delta(&self.ledger, self.class, bytes);
-        }
+        Self::release_delta(&self.ledger, self.class, self.accounted_heap_bytes);
         Self::release_delta(&self.ledger, self.class, Self::metadata_bytes());
     }
 }
@@ -653,35 +678,112 @@ pub enum ProcessMeasurementError {
 pub fn sample_process_memory(
     pid: u32,
 ) -> Result<ProcessMemoryObservation, ProcessMeasurementError> {
-    use std::mem::MaybeUninit;
+    // Native-compatible layout verified against the macOS SDK sys/resource.h definition of
+    // struct rusage_info_v4: 16 uuid bytes followed by 35 u64 fields (288 bytes, align 8).
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RusageInfoV4 {
+        ri_uuid: [u8; 16],
+        ri_user_time: u64,
+        ri_system_time: u64,
+        ri_pkg_idle_wkups: u64,
+        ri_interrupt_wkups: u64,
+        ri_pageins: u64,
+        ri_wired_size: u64,
+        ri_resident_size: u64,
+        ri_phys_footprint: u64,
+        ri_proc_start_abstime: u64,
+        ri_proc_exit_abstime: u64,
+        ri_child_user_time: u64,
+        ri_child_system_time: u64,
+        ri_child_pkg_idle_wkups: u64,
+        ri_child_interrupt_wkups: u64,
+        ri_child_pageins: u64,
+        ri_child_elapsed_abstime: u64,
+        ri_diskio_bytesread: u64,
+        ri_diskio_byteswritten: u64,
+        ri_cpu_time_qos_default: u64,
+        ri_cpu_time_qos_maintenance: u64,
+        ri_cpu_time_qos_background: u64,
+        ri_cpu_time_qos_utility: u64,
+        ri_cpu_time_qos_legacy: u64,
+        ri_cpu_time_qos_user_initiated: u64,
+        ri_cpu_time_qos_user_interactive: u64,
+        ri_billed_system_time: u64,
+        ri_serviced_system_time: u64,
+        ri_logical_writes: u64,
+        ri_lifetime_max_phys_footprint: u64,
+        ri_instructions: u64,
+        ri_cycles: u64,
+        ri_billed_energy: u64,
+        ri_serviced_energy: u64,
+        ri_interval_max_phys_footprint: u64,
+        ri_runnable_time: u64,
+    }
+    const _: [(); 296] = [(); std::mem::size_of::<RusageInfoV4>()];
+    const _: [(); 8] = [(); std::mem::align_of::<RusageInfoV4>()];
     extern "C" {
-        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u8) -> i32;
+        fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut core::ffi::c_void) -> i32;
     }
-    // Validated against macOS SDK sys/resource.h: RUSAGE_INFO_V4=4 and rusage_info_v4 has
-    // ri_uuid at 0..16 followed by u64 fields. Thus resident is offset 64, physical footprint 72,
-    // diskio_bytesread 136, and diskio_byteswritten 144. The 4096-byte buffer exceeds v4 size.
     const RUSAGE_INFO_V4: i32 = 4;
-    unsafe {
-        let mut buf = MaybeUninit::<[u8; 4096]>::uninit();
-        let ptr = buf.as_mut_ptr().cast::<u8>();
-        let rc = proc_pid_rusage(pid as i32, RUSAGE_INFO_V4, ptr);
-        if rc != 0 {
-            return Err(ProcessMeasurementError::SysCallFailed {
-                pid: pid as i32,
-                errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(-1),
-            });
-        }
-        let bytes = &*ptr.cast::<[u8; 4096]>();
-        let rd =
-            |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().expect("u64 slice"));
-        Ok(ProcessMemoryObservation {
+    let mut info = RusageInfoV4 {
+        ri_uuid: [0; 16],
+        ri_user_time: 0,
+        ri_system_time: 0,
+        ri_pkg_idle_wkups: 0,
+        ri_interrupt_wkups: 0,
+        ri_pageins: 0,
+        ri_wired_size: 0,
+        ri_resident_size: 0,
+        ri_phys_footprint: 0,
+        ri_proc_start_abstime: 0,
+        ri_proc_exit_abstime: 0,
+        ri_child_user_time: 0,
+        ri_child_system_time: 0,
+        ri_child_pkg_idle_wkups: 0,
+        ri_child_interrupt_wkups: 0,
+        ri_child_pageins: 0,
+        ri_child_elapsed_abstime: 0,
+        ri_diskio_bytesread: 0,
+        ri_diskio_byteswritten: 0,
+        ri_cpu_time_qos_default: 0,
+        ri_cpu_time_qos_maintenance: 0,
+        ri_cpu_time_qos_background: 0,
+        ri_cpu_time_qos_utility: 0,
+        ri_cpu_time_qos_legacy: 0,
+        ri_cpu_time_qos_user_initiated: 0,
+        ri_cpu_time_qos_user_interactive: 0,
+        ri_billed_system_time: 0,
+        ri_serviced_system_time: 0,
+        ri_logical_writes: 0,
+        ri_lifetime_max_phys_footprint: 0,
+        ri_instructions: 0,
+        ri_cycles: 0,
+        ri_billed_energy: 0,
+        ri_serviced_energy: 0,
+        ri_interval_max_phys_footprint: 0,
+        ri_runnable_time: 0,
+    };
+    let rc = unsafe {
+        proc_pid_rusage(
+            pid as i32,
+            RUSAGE_INFO_V4,
+            (&mut info as *mut RusageInfoV4).cast::<core::ffi::c_void>(),
+        )
+    };
+    if rc != 0 {
+        return Err(ProcessMeasurementError::SysCallFailed {
             pid: pid as i32,
-            resident_bytes: rd(64),
-            physical_footprint_bytes: rd(72),
-            diskio_bytes_read: rd(136),
-            diskio_bytes_written: rd(144),
-        })
+            errno: std::io::Error::last_os_error().raw_os_error().unwrap_or(-1),
+        });
     }
+    Ok(ProcessMemoryObservation {
+        pid: pid as i32,
+        resident_bytes: info.ri_resident_size,
+        physical_footprint_bytes: info.ri_phys_footprint,
+        diskio_bytes_read: info.ri_diskio_bytesread,
+        diskio_bytes_written: info.ri_diskio_byteswritten,
+    })
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -752,7 +854,14 @@ pub fn run_child_with_experimental_watchdog(
                 }
             }
             Err(ProcessMeasurementError::UnsupportedPlatform) => {
+                // Fail closed for watchdog-protected workloads: an unobserved child must not be
+                // allowed to run forever. This remains a child-scoped experimental control.
                 outcome.measurement_supported = false;
+                let _ = child.kill();
+                let status = child.wait()?;
+                outcome.exit_status = Some(status);
+                outcome.killed_by_watchdog = true;
+                return Ok(outcome);
             }
             Err(ProcessMeasurementError::SysCallFailed { .. }) => {
                 // The child may have exited between try_wait and sample; try_wait on the next turn.
@@ -934,4 +1043,72 @@ mod tests {
         assert!(outcome.measurement_supported);
         assert!(outcome.killed_by_watchdog);
     }
+
+    #[test]
+    fn reconciliation_rejection_preserves_original_allocation_and_accounting() {
+        let metadata = std::mem::size_of::<Vec<u64>>() as u64;
+        let config = test_config(metadata + 16 + 8 - 1);
+        let gov = ResourceGovernor::new(config);
+        let mut v: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "reconcile-reject")
+            .unwrap();
+        v.try_push(7).unwrap();
+        let before = gov.ledger_snapshot().transient_working_bytes;
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(1));
+        let err = v.try_reserve_exact(v.capacity() + 1).unwrap_err();
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(0));
+        assert!(matches!(err, ResourceBudgetError::WorkingBudgetExceeded { .. }));
+        assert_eq!(v.as_slice(), &[7]);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, before);
+        drop(v);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn reconciliation_success_accounts_observed_excess_and_releases_exactly() {
+        let metadata = std::mem::size_of::<Vec<u64>>() as u64;
+        let config = test_config(metadata + 64 + 16);
+        let gov = ResourceGovernor::new(config);
+        let mut v: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "reconcile-success")
+            .unwrap();
+        v.try_push(7).unwrap();
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(1));
+        v.try_reserve_exact(v.capacity() + 1).unwrap();
+        TEST_REPORTED_EXTRA_CAPACITY_ELEMS.with(|x| x.set(0));
+        let expected = metadata + v.accounted_heap_bytes;
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, expected);
+        assert!(v.accounted_heap_bytes > 0);
+        drop(v);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn shared_governor_rejection_then_success_and_multiple_drops_are_deterministic() {
+        let metadata = std::mem::size_of::<Vec<u64>>() as u64;
+        let config = test_config(metadata * 2 + 32);
+        let gov = ResourceGovernor::new(config);
+        let mut a: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "shared-a")
+            .unwrap();
+        let mut b: BudgetedVec<u64> = gov
+            .budgeted_vec(CapacityClass::TransientWorking, "test", "shared-b")
+            .unwrap();
+        a.try_push(1).unwrap();
+        b.try_push(2).unwrap();
+        let occupied = gov.ledger_snapshot().transient_working_bytes;
+        let err = a.try_reserve_exact(100).unwrap_err();
+        assert!(matches!(err, ResourceBudgetError::WorkingBudgetExceeded { .. }));
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, occupied);
+        assert!(a.try_push(3).is_ok() || a.capacity() >= 2);
+        drop(a);
+        let after_a = gov.ledger_snapshot().transient_working_bytes;
+        assert!(after_a < occupied);
+        drop(b);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
 }

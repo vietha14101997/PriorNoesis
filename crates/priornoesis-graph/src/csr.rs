@@ -2106,22 +2106,29 @@ pub(crate) enum FramedSnapshotWriteError {
     Io(std::io::Error),
 }
 
+type StreamingWriterErrorState = std::sync::Arc<std::sync::Mutex<Option<(std::io::ErrorKind, String)>>>;
+type StreamingWriterLimitState = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
 struct StreamingPayloadWriter<'a, W: std::io::Write> {
     inner: &'a mut W,
     hasher: blake3::Hasher,
     len: u64,
-    io_error: Option<(std::io::ErrorKind, String)>,
-    limit_exceeded: bool,
+    io_error: StreamingWriterErrorState,
+    limit_exceeded: StreamingWriterLimitState,
 }
 
 impl<'a, W: std::io::Write> StreamingPayloadWriter<'a, W> {
-    fn new(inner: &'a mut W) -> Self {
+    fn new(
+        inner: &'a mut W,
+        io_error: StreamingWriterErrorState,
+        limit_exceeded: StreamingWriterLimitState,
+    ) -> Self {
         Self {
             inner,
             hasher: blake3::Hasher::new(),
             len: 0,
-            io_error: None,
-            limit_exceeded: false,
+            io_error,
+            limit_exceeded,
         }
     }
 }
@@ -2131,7 +2138,8 @@ impl<W: std::io::Write> std::io::Write for StreamingPayloadWriter<'_, W> {
         let max_payload = MAX_SNAPSHOT_BYTES.saturating_sub(PREAMBLE_SIZE as u64);
         let projected = self.len.saturating_add(bytes.len() as u64);
         if projected > max_payload {
-            self.limit_exceeded = true;
+            self.limit_exceeded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "streaming snapshot payload exceeds MAX_SNAPSHOT_BYTES",
@@ -2144,14 +2152,24 @@ impl<W: std::io::Write> std::io::Write for StreamingPayloadWriter<'_, W> {
                 Ok(n)
             }
             Err(e) => {
-                self.io_error = Some((e.kind(), e.to_string()));
+                if let Ok(mut slot) = self.io_error.lock() {
+                    *slot = Some((e.kind(), e.to_string()));
+                }
                 Err(e)
             }
         }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
+        match self.inner.flush() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if let Ok(mut slot) = self.io_error.lock() {
+                    *slot = Some((e.kind(), e.to_string()));
+                }
+                Err(e)
+            }
+        }
     }
 }
 
@@ -2204,41 +2222,50 @@ where
     output
         .seek(SeekFrom::Start(PREAMBLE_SIZE as u64))
         .map_err(FramedSnapshotWriteError::Io)?;
-    let payload_writer = StreamingPayloadWriter::new(output);
+    let writer_errors: StreamingWriterErrorState = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let writer_limit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let payload_writer = StreamingPayloadWriter::new(
+        output,
+        std::sync::Arc::clone(&writer_errors),
+        std::sync::Arc::clone(&writer_limit),
+    );
     let io_writer = rkyv::ser::writer::IoWriter::new(payload_writer);
     let serialized = rkyv::api::high::to_bytes_in::<_, rancor::Error>(payload_snap, io_writer);
     let io_writer = match serialized {
         Ok(writer) => writer,
         Err(e) => {
-            // IoWriter consumes the writer on error, so io failure details cannot be recovered
-            // through it here; treat serializer failure as a build failure unless it is a size
-            // limit encoded by the streaming writer itself.
-            let msg = e.to_string();
-            if msg.contains("streaming snapshot payload exceeds MAX_SNAPSHOT_BYTES") {
+            if writer_limit.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(FramedSnapshotWriteError::Build(limit_err(
                     "snapshot_bytes",
                     MAX_SNAPSHOT_BYTES + 1,
                     MAX_SNAPSHOT_BYTES,
                 )));
             }
+            if let Some((kind, msg)) = writer_errors.lock().ok().and_then(|mut slot| slot.take()) {
+                return Err(FramedSnapshotWriteError::Io(std::io::Error::new(kind, msg)));
+            }
             return Err(FramedSnapshotWriteError::Build(
-                CsrBuildError::SerializationFailed(msg),
+                CsrBuildError::SerializationFailed(e.to_string()),
             ));
         }
     };
     let payload_writer = io_writer.into_inner();
-    if payload_writer.limit_exceeded {
+    if payload_writer
+        .limit_exceeded
+        .load(std::sync::atomic::Ordering::SeqCst)
+    {
         return Err(FramedSnapshotWriteError::Build(limit_err(
             "snapshot_bytes",
             MAX_SNAPSHOT_BYTES + 1,
             MAX_SNAPSHOT_BYTES,
         )));
     }
-    if let Some((kind, msg)) = payload_writer.io_error {
-        return Err(FramedSnapshotWriteError::Io(std::io::Error::new(kind, msg)));
-    }
     let payload_len = payload_writer.len;
     let payload_blake3 = *payload_writer.hasher.finalize().as_bytes();
+    drop(payload_writer);
+    if let Some((kind, msg)) = writer_errors.lock().ok().and_then(|mut slot| slot.take()) {
+        return Err(FramedSnapshotWriteError::Io(std::io::Error::new(kind, msg)));
+    }
     let (preamble, hdr) = frame_header_for_payload(payload_snap.header, payload_len, payload_blake3)
         .map_err(FramedSnapshotWriteError::Build)?;
     output
