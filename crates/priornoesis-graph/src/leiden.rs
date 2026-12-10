@@ -1,5 +1,13 @@
+use crate::compact_ir::{
+    CompactGraphStore, CompactNodeRec, CompactValidationError, NODE_FLAG_MODULE,
+    NODE_FLAG_ORDINAL, NODE_FLAG_PARSE_ERROR,
+};
 use crate::csr::truncate_utf8_max_bytes;
+use crate::dep_store::CanonicalPathBinding;
 use crate::ir::{GraphIr, IrIdentityStability, NodeIdentityKind};
+use crate::resource::{
+    AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use thiserror::Error;
 
@@ -1485,6 +1493,859 @@ pub fn decide_or_recompute_communities(
         .unwrap_or(baseline_edges);
 
     Ok(CommunityDecision {
+        assignment,
+        cache_state,
+        recomputed: true,
+        edge_delta: delta,
+        baseline_edges,
+    })
+}
+
+/// Error type of the direct compact Leiden consumers.
+#[derive(Debug, Error)]
+pub enum CompactLeidenError {
+    #[error(transparent)]
+    Leiden(#[from] LeidenError),
+    #[error(transparent)]
+    Resource(#[from] ResourceBudgetError),
+    #[error("invalid compact reference")]
+    InvalidReference,
+    #[error("compact community assignment generation binding mismatch")]
+    GenerationMismatch,
+}
+
+/// Community assignment produced directly over a `CompactGraphStore`.
+/// Node communities are indexed by store node id (the record's position in
+/// `store.nodes`), file communities by store file id. The generation binding
+/// is the store's canonical-path binding captured at computation time; S2C
+/// consumers must verify it (and counts) against their store before use —
+/// ids are generation-scoped and meaningless across generations.
+#[derive(Debug)]
+pub struct CompactCommunityAssignment {
+    pub generation_binding: Option<CanonicalPathBinding>,
+    pub node_count: u32,
+    pub community_count: u32,
+    pub community_names: Vec<String>,
+    pub node_communities: BudgetedVec<u32>,
+    pub file_communities: BudgetedVec<u32>,
+}
+
+impl CompactCommunityAssignment {
+    pub fn verify_generation(
+        &self,
+        store: &CompactGraphStore,
+    ) -> Result<(), CompactLeidenError> {
+        let node_count_ok = usize::try_from(self.node_count).is_ok_and(|n| n == store.nodes.len());
+        if self.generation_binding != store.dependencies.generation_binding()
+            || !node_count_ok
+            || self.file_communities.len() != store.files.len()
+            || self.node_communities.len() != store.nodes.len()
+        {
+            return Err(CompactLeidenError::GenerationMismatch);
+        }
+        Ok(())
+    }
+}
+
+/// Decision returned by `decide_or_recompute_compact`, mirroring the legacy
+/// hysteresis decision while carrying the compact-native assignment. The
+/// cache state keeps the exact legacy persisted format/semantics.
+#[derive(Debug)]
+pub struct CompactCommunityDecision {
+    pub assignment: CompactCommunityAssignment,
+    pub cache_state: CommunityCacheState,
+    pub recomputed: bool,
+    pub edge_delta: u64,
+    pub baseline_edges: u64,
+}
+
+/// Direct Leiden projection over a `CompactGraphStore`: canonical node order,
+/// structural/semantic pairs in canonical positions (packed `(min,max)` u64),
+/// structural fingerprint, and the proven-core input graph. Owned by the
+/// caller; the governor admission guard for graph construction is held until
+/// this projection is dropped. Pair vectors are the S2C-reusable output:
+/// CSR connectivity validation can consume them without recomputing pair
+/// construction, after verifying the generation binding and node count
+/// against its store. Last required use inside S2B is community computation
+/// (plus hysteresis fingerprint/delta checks in `decide_or_recompute_compact`).
+pub struct CompactLeidenProjection {
+    pub generation_binding: Option<CanonicalPathBinding>,
+    pub canonical_order: BudgetedVec<u32>,
+    pub struct_pairs: BudgetedVec<u64>,
+    pub semantic_pairs: BudgetedVec<u64>,
+    pub struct_edges_blake3: [u8; 32],
+    pub graph: LeidenGraph,
+    pub(crate) semantic_edges: Vec<(u32, u32)>,
+    pub(crate) _guard: AdmissionGuard,
+}
+
+impl CompactLeidenProjection {
+    pub fn struct_pairs_iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.struct_pairs
+            .as_slice()
+            .iter()
+            .map(|&p| ((p >> 32) as usize, (p & 0xffff_ffff) as usize))
+    }
+
+    pub fn semantic_pairs_iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.semantic_pairs
+            .as_slice()
+            .iter()
+            .map(|&p| ((p >> 32) as usize, (p & 0xffff_ffff) as usize))
+    }
+}
+
+fn compact_index_vec(
+    gov: &mut ResourceGovernor,
+    len: usize,
+    resource: &'static str,
+) -> Result<BudgetedVec<u32>, CompactLeidenError> {
+    match CompactGraphStore::validation_index_vec(gov, len, resource) {
+        Ok(v) => Ok(v),
+        Err(CompactValidationError::Resource(e)) => Err(CompactLeidenError::Resource(e)),
+        Err(_) => Err(CompactLeidenError::InvalidReference),
+    }
+}
+
+fn compact_budgeted_vec_u32(
+    gov: &mut ResourceGovernor,
+    len: usize,
+    resource: &'static str,
+) -> Result<BudgetedVec<u32>, CompactLeidenError> {
+    let mut v = gov.budgeted_vec_with_capacity(
+        len,
+        CapacityClass::TransientWorking,
+        "compact-leiden",
+        resource,
+    )?;
+    v.try_resize(len, 0u32)?;
+    Ok(v)
+}
+
+fn compact_canonical_order(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+) -> Result<BudgetedVec<u32>, CompactLeidenError> {
+    // Decodability precheck: the comparator must be a total order on accepted
+    // records, so every map/canonical segment and file path must resolve
+    // before sorting (undecodable records are compact-only structural faults).
+    for (idx, rec) in store.nodes.as_slice().iter().enumerate() {
+        let idx_u32 = u32::try_from(idx)
+            .map_err(|_| CompactLeidenError::InvalidReference)?;
+        if rec.file_id as usize >= store.files.len()
+            || store.validation_canonical_segments(idx_u32).is_none()
+            || store.file_path(rec.file_id).is_none()
+        {
+            return Err(CompactLeidenError::InvalidReference);
+        }
+    }
+    let mut order = compact_index_vec(gov, store.nodes.len(), "leiden-node-order")?;
+    order.sort_unstable_by(|&a, &b| {
+        let (ra, rb) = (
+            &store.nodes.as_slice()[a as usize],
+            &store.nodes.as_slice()[b as usize],
+        );
+        match store.file_path(ra.file_id).cmp(&store.file_path(rb.file_id)) {
+            std::cmp::Ordering::Equal => store
+                .cmp_validation_canonical_keys(a, b)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            other => other,
+        }
+    });
+    for pair in order.as_slice().windows(2) {
+        if pair[0] != pair[1]
+            && store.cmp_validation_canonical_keys(pair[0], pair[1])
+                == Some(std::cmp::Ordering::Equal)
+        {
+            return Err(CompactLeidenError::InvalidReference);
+        }
+    }
+    Ok(order)
+}
+
+fn compact_inverse_order(
+    gov: &mut ResourceGovernor,
+    order: &[u32],
+    resource: &'static str,
+) -> Result<BudgetedVec<u32>, CompactLeidenError> {
+    let mut inv = compact_budgeted_vec_u32(gov, order.len(), resource)?;
+    for (pos, &store_idx) in order.iter().enumerate() {
+        let pos_u32 = u32::try_from(pos).map_err(|_| {
+            CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource,
+            })
+        })?;
+        inv.as_mut_slice()[store_idx as usize] = pos_u32;
+    }
+    Ok(inv)
+}
+
+fn compact_kind_str<'a>(
+    store: &'a CompactGraphStore,
+    rec: &CompactNodeRec,
+) -> Option<&'a str> {
+    store.interner_str(store.kind_vocab.get(rec.kind_id as usize).copied()?)
+}
+
+fn compact_file_language<'a>(store: &'a CompactGraphStore, file_id: u32) -> Option<&'a str> {
+    let rec = store.files.get(file_id as usize)?;
+    store.interner_str(rec.cap_language)
+}
+
+fn compact_structural_pairs(
+    store: &CompactGraphStore,
+    canonical_order: &[u32],
+) -> Result<BTreeSet<(usize, usize)>, CompactLeidenError> {
+    // Positions grouped by file path, in canonical order within each path
+    // (mirrors the legacy nodes_by_file grouping).
+    let mut by_path: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (pos, &store_idx) in canonical_order.iter().enumerate() {
+        let rec = &store.nodes.as_slice()[store_idx as usize];
+        let path = store
+            .file_path(rec.file_id)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        by_path.entry(path).or_default().push(pos);
+    }
+    let go_meta_by_fid: BTreeMap<u32, &crate::compact_ir::GoOwnershipRec> = store
+        .go_ownership
+        .as_slice()
+        .iter()
+        .map(|m| (m.file_id, m))
+        .collect();
+
+    let use_go_cross_file = !store.go_ownership.is_empty();
+    let mut dirs_with_missing_go_meta: BTreeSet<&str> = BTreeSet::new();
+    let mut go_pkg_top_level_decls: BTreeMap<(&str, &str, &str), Vec<(usize, bool)>> =
+        BTreeMap::new();
+    if use_go_cross_file {
+        for (fid, frec) in store.files.as_slice().iter().enumerate() {
+            if compact_file_language(store, fid as u32) == Some("go")
+                && !go_meta_by_fid.contains_key(&(fid as u32))
+            {
+                let path = store
+                    .file_path(fid as u32)
+                    .ok_or(CompactLeidenError::InvalidReference)?;
+                dirs_with_missing_go_meta.insert(rel_dir_of(path));
+            }
+            let _ = frec;
+        }
+        for (path, positions) in &by_path {
+            let Some(&first_pos) = positions.first() else {
+                continue;
+            };
+            let first_rec = &store.nodes.as_slice()[canonical_order[first_pos] as usize];
+            let fid = first_rec.file_id;
+            if compact_file_language(store, fid) != Some("go") {
+                continue;
+            }
+            let Some(meta) = go_meta_by_fid.get(&fid) else {
+                continue;
+            };
+            let package = store
+                .interner_str(meta.declared_package)
+                .ok_or(CompactLeidenError::InvalidReference)?;
+            if package.is_empty() {
+                continue;
+            }
+            let dir = rel_dir_of(path);
+            for &pos in positions {
+                let rec = &store.nodes.as_slice()[canonical_order[pos] as usize];
+                if rec.flags & NODE_FLAG_MODULE == 0 && rec.container.is_none() {
+                    let name = store
+                        .interner_str(rec.name)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    go_pkg_top_level_decls
+                        .entry((dir, package, name))
+                        .or_default()
+                        .push((pos, meta.is_test_file != 0));
+                }
+            }
+        }
+    }
+
+    let mut struct_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (path, positions) in &by_path {
+        let mut module_pos: Option<usize> = None;
+        let mut by_qname: BTreeMap<String, usize> = BTreeMap::new();
+        let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
+        for &pos in positions {
+            let rec = &store.nodes.as_slice()[canonical_order[pos] as usize];
+            if rec.flags & NODE_FLAG_MODULE != 0 {
+                module_pos = Some(pos);
+            } else {
+                let name = store
+                    .interner_str(rec.name)
+                    .ok_or(CompactLeidenError::InvalidReference)?;
+                let qname = match rec.qname_override {
+                    Some(id) => store
+                        .interner_str(id)
+                        .ok_or(CompactLeidenError::InvalidReference)?
+                        .to_string(),
+                    None => match rec.container {
+                        Some(cid) => {
+                            let container = store
+                                .interner_str(cid)
+                                .ok_or(CompactLeidenError::InvalidReference)?;
+                            format!("{container}.{name}")
+                        }
+                        None => name.to_string(),
+                    },
+                };
+                by_qname.insert(qname, pos);
+                by_name.entry(name).or_insert(pos);
+            }
+        }
+
+        for &pos in positions {
+            let rec = &store.nodes.as_slice()[canonical_order[pos] as usize];
+            if rec.flags & NODE_FLAG_MODULE != 0 {
+                continue;
+            }
+            let container_str = match rec.container {
+                Some(cid) => Some(
+                    store
+                        .interner_str(cid)
+                        .ok_or(CompactLeidenError::InvalidReference)?,
+                ),
+                None => None,
+            };
+            let same_file_parent = container_str
+                .and_then(|c| by_qname.get(c).copied().or_else(|| by_name.get(c).copied()));
+            let cross_file_go_owner = if same_file_parent.is_none()
+                && use_go_cross_file
+                && compact_kind_str(store, rec).is_some_and(|k| k == "method")
+                && rec.flags & NODE_FLAG_ORDINAL == 0
+                && rec.flags & NODE_FLAG_PARSE_ERROR == 0
+            {
+                // Mirrors the legacy closure exactly, returning None on any
+                // missing precondition record (undecodable strings needed for
+                // an actual lookup are structural faults).
+                (|| -> Result<Option<usize>, CompactLeidenError> {
+                    let Some(recv_name) = container_str else {
+                        return Ok(None);
+                    };
+                    let summary_m = store
+                        .files
+                        .get(rec.file_id as usize)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    if compact_file_language(store, rec.file_id) != Some("go")
+                        || store.interner_str(summary_m.parse_status) != Some("ok")
+                        || summary_m.parse_error_count != 0
+                    {
+                        return Ok(None);
+                    }
+                    let Some(meta_m) = go_meta_by_fid.get(&rec.file_id) else {
+                        return Ok(None);
+                    };
+                    let package_m = store
+                        .interner_str(meta_m.declared_package)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    if package_m.is_empty() || meta_m.has_build_constraint != 0 {
+                        return Ok(None);
+                    }
+                    let dir_m = rel_dir_of(path);
+                    if dirs_with_missing_go_meta.contains(dir_m) {
+                        return Ok(None);
+                    }
+                    let Some(cands) =
+                        go_pkg_top_level_decls.get(&(dir_m, package_m, recv_name))
+                    else {
+                        return Ok(None);
+                    };
+                    // Uniqueness across all visible candidates before eligibility
+                    // filtering (test-file candidates skipped for non-test files
+                    // in the legacy loop order).
+                    let mut unique_owner: Option<usize> = None;
+                    for &(cand_pos, cand_is_test) in cands {
+                        if cand_is_test && meta_m.is_test_file == 0 {
+                            continue;
+                        }
+                        if unique_owner.is_some() {
+                            return Ok(None);
+                        }
+                        unique_owner = Some(cand_pos);
+                    }
+                    let Some(owner_pos) = unique_owner else {
+                        return Ok(None);
+                    };
+                    let owner_rec =
+                        &store.nodes.as_slice()[canonical_order[owner_pos] as usize];
+                    let owner_path = store
+                        .file_path(owner_rec.file_id)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    let owner_kind = compact_kind_str(store, owner_rec)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    if owner_path == *path
+                        || !matches!(owner_kind, "struct" | "type")
+                        || owner_rec.flags & NODE_FLAG_ORDINAL != 0
+                        || owner_rec.flags & NODE_FLAG_PARSE_ERROR != 0
+                    {
+                        return Ok(None);
+                    }
+                    let owner_summary = store
+                        .files
+                        .get(owner_rec.file_id as usize)
+                        .ok_or(CompactLeidenError::InvalidReference)?;
+                    if compact_file_language(store, owner_rec.file_id) != Some("go")
+                        || store.interner_str(owner_summary.parse_status) != Some("ok")
+                        || owner_summary.parse_error_count != 0
+                    {
+                        return Ok(None);
+                    }
+                    let Some(owner_meta) = go_meta_by_fid.get(&owner_rec.file_id) else {
+                        return Ok(None);
+                    };
+                    if owner_meta.has_build_constraint != 0 {
+                        return Ok(None);
+                    }
+                    Ok(Some(owner_pos))
+                })()?
+            } else {
+                None
+            };
+            let parent = same_file_parent.or(cross_file_go_owner).or(module_pos);
+            if let Some(p) = parent {
+                if p != pos {
+                    let pair = if p < pos { (p, pos) } else { (pos, p) };
+                    struct_pairs.insert(pair);
+                }
+            }
+        }
+    }
+    Ok(struct_pairs)
+}
+
+/// Project a `CompactGraphStore` into canonical order, structural/semantic
+/// pairs, and the proven-core Leiden graph. The store must already satisfy
+/// S2A direct validation semantics for decodable identity strings;
+/// undecodable references are rejected as `InvalidReference`.
+pub fn project_compact_graph(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+) -> Result<CompactLeidenProjection, CompactLeidenError> {
+    let _node_count = u32::try_from(store.nodes.len()).map_err(|_| {
+        CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-leiden",
+            resource: "node-count",
+        })
+    })?;
+    let canonical_order = compact_canonical_order(store, gov)?;
+    let (struct_set, semantic_set) = {
+        let pos_of = compact_inverse_order(gov, canonical_order.as_slice(), "leiden-inverse-order")?;
+        let struct_set = compact_structural_pairs(store, canonical_order.as_slice())?;
+        let mut semantic_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for edge in store.edges.as_slice() {
+            if edge.src as usize >= store.nodes.len() || edge.dst as usize >= store.nodes.len() {
+                return Err(CompactLeidenError::InvalidReference);
+            }
+            let u = pos_of.as_slice()[edge.src as usize] as usize;
+            let v = pos_of.as_slice()[edge.dst as usize] as usize;
+            if u != v {
+                let pair = if u < v { (u, v) } else { (v, u) };
+                semantic_set.insert(pair);
+            }
+        }
+        (struct_set, semantic_set)
+    };
+    let struct_edges_blake3 = compute_struct_edges_blake3(&struct_set);
+
+    // Admission guard for the (unmanaged, legacy-shaped) graph construction
+    // and core working set: a conservative per-pair estimate admitted before
+    // any graph allocation, held by the projection until dropped.
+    let pairs_upper = struct_set.len().checked_add(semantic_set.len()).ok_or(
+        CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-leiden",
+            resource: "graph-construction-estimate",
+        }),
+    )?;
+    let est_pairs = u64::try_from(pairs_upper).map_err(|_| {
+        CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-leiden",
+            resource: "graph-construction-estimate",
+        })
+    })?;
+    let est_nodes = u64::try_from(store.nodes.len()).map_err(|_| {
+        CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-leiden",
+            resource: "graph-construction-estimate",
+        })
+    })?;
+    let estimate = est_pairs
+        .checked_mul(200)
+        .and_then(|v| v.checked_add(est_nodes.checked_mul(40)?))
+        .ok_or(CompactLeidenError::Resource(
+            ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "graph-construction-estimate",
+            },
+        ))?;
+    let guard = gov.try_admit_guard(
+        CapacityClass::TransientWorking,
+        "compact-leiden",
+        "graph-construction",
+        estimate,
+    )?;
+
+    let mut all_edges: Vec<(usize, usize, i128)> =
+        Vec::with_capacity(pairs_upper);
+    for &(u, v) in &struct_set {
+        all_edges.push((u, v, W_STRUCT));
+    }
+    for &(u, v) in &semantic_set {
+        all_edges.push((u, v, W_SEM));
+    }
+    let graph = LeidenGraph::from_undirected_edges(store.nodes.len(), &all_edges, vec![0; store.nodes.len()])?;
+    let semantic_edges: Vec<(u32, u32)> = semantic_set
+        .iter()
+        .map(|&(u, v)| {
+            Ok((
+                u32::try_from(u).map_err(|_| LeidenError::ArithmeticOverflow("semantic edge u32"))?,
+                u32::try_from(v).map_err(|_| LeidenError::ArithmeticOverflow("semantic edge u32"))?,
+            ))
+        })
+        .collect::<Result<Vec<(u32, u32)>, LeidenError>>()?;
+
+    let pack = |set: &BTreeSet<(usize, usize)>,
+                resource: &'static str|
+     -> Result<BudgetedVec<u64>, CompactLeidenError> {
+        let mut packed = gov.budgeted_vec_with_capacity(
+            set.len(),
+            CapacityClass::TransientWorking,
+            "compact-leiden",
+            resource,
+        )?;
+        packed.try_resize(set.len(), 0u64)?;
+        for (slot, &(u, v)) in packed.as_mut_slice().iter_mut().zip(set.iter()) {
+            *slot = ((u as u64) << 32) | (v as u64);
+        }
+        Ok(packed)
+    };
+    let struct_pairs = pack(&struct_set, "struct-pairs")?;
+    let semantic_pairs = pack(&semantic_set, "semantic-pairs")?;
+
+    Ok(CompactLeidenProjection {
+        generation_binding: store.dependencies.generation_binding(),
+        canonical_order,
+        struct_pairs,
+        semantic_pairs,
+        struct_edges_blake3,
+        graph,
+        semantic_edges,
+        _guard: guard,
+    })
+}
+
+fn compact_canonical_string(store: &CompactGraphStore, idx: u32) -> Option<String> {
+    let rec = store.nodes.get(idx as usize)?;
+    if let Some(override_id) = rec.canonical_override {
+        return Some(store.interner_str(override_id)?.to_string());
+    }
+    store.canonical_key_for(idx)
+}
+
+fn materialize_compact_assignment(
+    store: &CompactGraphStore,
+    canonical_order: &[u32],
+    graph: &LeidenGraph,
+    raw_partition: &[usize],
+    gov: &mut ResourceGovernor,
+) -> Result<CompactCommunityAssignment, CompactLeidenError> {
+    let n = canonical_order.len();
+    if raw_partition.len() != n || graph.node_count != n {
+        return Err(LeidenError::InvalidInput(
+            "partition length mismatch in materialize_compact_assignment".to_string(),
+        )
+        .into());
+    }
+    let generation_binding = store.dependencies.generation_binding();
+    if n == 0 {
+        let mut file_communities =
+            compact_budgeted_vec_u32(gov, store.files.len(), "file-communities")?;
+        file_communities.try_resize(store.files.len(), 0u32)?;
+        return Ok(CompactCommunityAssignment {
+            generation_binding,
+            node_count: 0,
+            community_count: 0,
+            community_names: Vec::new(),
+            node_communities: compact_budgeted_vec_u32(gov, 0, "node-communities")?,
+            file_communities,
+        });
+    }
+
+    let deg = graph.node_degrees()?;
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (u, &c) in raw_partition.iter().enumerate() {
+        groups.entry(c).or_default().push(u);
+    }
+    let mut sorted_groups: Vec<Vec<usize>> = groups.into_values().collect();
+    sorted_groups.sort_by(|a, b| {
+        b.len().cmp(&a.len()).then_with(|| {
+            store
+                .cmp_validation_canonical_keys(
+                    canonical_order[a[0]],
+                    canonical_order[b[0]],
+                )
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    });
+    let k_count = u32::try_from(sorted_groups.len())
+        .map_err(|_| LeidenError::ArithmeticOverflow("community_count u32"))?;
+
+    let mut cid_by_pos = compact_budgeted_vec_u32(gov, n, "node-communities-by-pos")?;
+    let mut community_names: Vec<String> = Vec::with_capacity(sorted_groups.len());
+    for (idx, members) in sorted_groups.iter().enumerate() {
+        let cid = (idx as u32) + 1;
+        let mut best_hub = members[0];
+        let mut best_deg = deg[best_hub];
+        for &u in members {
+            cid_by_pos.as_mut_slice()[u] = cid;
+            let du = deg[u];
+            if du > best_deg
+                || (du == best_deg
+                    && matches!(
+                        store.cmp_validation_canonical_keys(
+                            canonical_order[u],
+                            canonical_order[best_hub],
+                        ),
+                        Some(std::cmp::Ordering::Less)
+                    ))
+            {
+                best_hub = u;
+                best_deg = du;
+            }
+        }
+        let hub_rec = &store.nodes.as_slice()[canonical_order[best_hub] as usize];
+        let raw_label = if hub_rec.flags & NODE_FLAG_MODULE != 0 {
+            store
+                .file_path(hub_rec.file_id)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .to_string()
+        } else if let Some(cid) = hub_rec.container {
+            let container = store
+                .interner_str(cid)
+                .ok_or(CompactLeidenError::InvalidReference)?;
+            let name = store
+                .interner_str(hub_rec.name)
+                .ok_or(CompactLeidenError::InvalidReference)?;
+            format!("{container}.{name}")
+        } else {
+            store
+                .interner_str(hub_rec.name)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .to_string()
+        };
+        let trimmed = truncate_utf8_max_bytes(raw_label.trim(), u16::MAX as usize);
+        let final_name = if trimmed.is_empty() {
+            format!("Community {cid}")
+        } else {
+            trimmed.to_string()
+        };
+        community_names.push(final_name);
+    }
+
+    // Compact result indexed by store node id.
+    let mut node_communities = compact_budgeted_vec_u32(gov, n, "node-communities")?;
+    for (pos, &store_idx) in canonical_order.iter().enumerate() {
+        node_communities.as_mut_slice()[store_idx as usize] = cid_by_pos.as_slice()[pos];
+    }
+
+    // File majority vote, mirroring the legacy logic over canonical positions.
+    let mut by_file: BTreeMap<u32, (Option<u32>, BTreeMap<u32, usize>)> = BTreeMap::new();
+    for (pos, &store_idx) in canonical_order.iter().enumerate() {
+        let rec = &store.nodes.as_slice()[store_idx as usize];
+        let entry = by_file.entry(rec.file_id).or_insert_with(|| (None, BTreeMap::new()));
+        let cid = cid_by_pos.as_slice()[pos];
+        if rec.flags & NODE_FLAG_MODULE != 0 {
+            entry.0 = Some(cid);
+        } else {
+            *entry.1.entry(cid).or_insert(0) += 1;
+        }
+    }
+    let mut file_communities =
+        compact_budgeted_vec_u32(gov, store.files.len(), "file-communities")?;
+    for fid in 0..store.files.len() {
+        let file_cid = match by_file.get(&(fid as u32)) {
+            None => 0,
+            Some((module_cid, counts)) if counts.is_empty() => module_cid.unwrap_or(0),
+            Some((module_cid, counts)) => {
+                let mut best_cid = 0u32;
+                let mut best_cnt = 0usize;
+                for (&cid, &cnt) in counts {
+                    let is_better = if cnt != best_cnt {
+                        cnt > best_cnt
+                    } else if Some(cid) == *module_cid {
+                        true
+                    } else if Some(best_cid) == *module_cid {
+                        false
+                    } else {
+                        cid < best_cid
+                    };
+                    if is_better {
+                        best_cid = cid;
+                        best_cnt = cnt;
+                    }
+                }
+                best_cid
+            }
+        };
+        file_communities.as_mut_slice()[fid] = file_cid;
+    }
+
+    Ok(CompactCommunityAssignment {
+        generation_binding,
+        node_count: u32::try_from(n).map_err(|_| {
+            CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "node-count",
+            })
+        })?,
+        community_count: k_count,
+        community_names,
+        node_communities,
+        file_communities,
+    })
+}
+
+/// Direct community detection over a `CompactGraphStore`, preserving exact
+/// legacy community identifiers for identical logical graphs.
+pub fn detect_communities_compact(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    cfg: &LeidenConfig,
+) -> Result<CompactCommunityAssignment, CompactLeidenError> {
+    let projection = project_compact_graph(store, gov)?;
+    let raw_part = run_leiden_core(&projection.graph, cfg)?;
+    materialize_compact_assignment(
+        store,
+        projection.canonical_order.as_slice(),
+        &projection.graph,
+        &raw_part,
+        gov,
+    )
+}
+
+/// Hysteresis-aware direct community decision over a `CompactGraphStore`,
+/// mirroring `decide_or_recompute_communities` eligibility and decisions
+/// while producing the compact assignment representation.
+pub fn decide_or_recompute_compact(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    cached: Option<&CommunityCacheState>,
+    policy: CommunityPolicy,
+    cfg: &LeidenConfig,
+) -> Result<CompactCommunityDecision, CompactLeidenError> {
+    let projection = project_compact_graph(store, gov)?;
+    let has_go = store
+        .files
+        .as_slice()
+        .iter()
+        .any(|f| store.interner_str(f.cap_language) == Some("go"))
+        || !store.go_ownership.is_empty();
+
+    if let (CommunityPolicy::IncrementalHysteresis { threshold_bps }, Some(prev)) =
+        (policy, cached)
+    {
+        let keys_equal = prev.baseline_node_keys.len() == projection.canonical_order.len()
+            && projection
+                .canonical_order
+                .as_slice()
+                .iter()
+                .enumerate()
+                .all(|(pos, &store_idx)| {
+                    let Some((segs, len)) = store.validation_canonical_segments(store_idx)
+                    else {
+                        return false;
+                    };
+                    CompactGraphStore::cmp_validation_segments(
+                        &segs,
+                        len,
+                        &[prev.baseline_node_keys[pos].as_str(), "", ""],
+                        1,
+                    ) == std::cmp::Ordering::Equal
+                });
+        if keys_equal
+            && prev.baseline_node_communities.len() == projection.canonical_order.len()
+            && (!has_go || prev.baseline_struct_edges_blake3 == projection.struct_edges_blake3)
+        {
+            let baseline_edges = prev.baseline_semantic_edges.len() as u64;
+            let delta = symmetric_edge_delta(
+                &prev.baseline_semantic_edges,
+                &projection.semantic_edges,
+            );
+            let within_threshold = if baseline_edges == 0 {
+                delta == 0
+            } else {
+                (delta as u128) * 10_000 <= (threshold_bps as u128) * (baseline_edges as u128)
+            };
+            if within_threshold {
+                let reused_part: Vec<usize> = prev
+                    .baseline_node_communities
+                    .iter()
+                    .map(|&c| c as usize)
+                    .collect();
+                if verify_connected_communities(&projection.graph, &reused_part) {
+                    let assignment = materialize_compact_assignment(
+                        store,
+                        projection.canonical_order.as_slice(),
+                        &projection.graph,
+                        &reused_part,
+                        gov,
+                    )?;
+                    return Ok(CompactCommunityDecision {
+                        assignment,
+                        cache_state: prev.clone(),
+                        recomputed: false,
+                        edge_delta: delta,
+                        baseline_edges,
+                    });
+                }
+            }
+        }
+    }
+
+    let raw_part = run_leiden_core(&projection.graph, cfg)?;
+    let assignment = materialize_compact_assignment(
+        store,
+        projection.canonical_order.as_slice(),
+        &projection.graph,
+        &raw_part,
+        gov,
+    )?;
+    let mut baseline_node_keys: Vec<String> =
+        Vec::with_capacity(projection.canonical_order.len());
+    for &store_idx in projection.canonical_order.as_slice() {
+        baseline_node_keys.push(
+            compact_canonical_string(store, store_idx)
+                .ok_or(CompactLeidenError::InvalidReference)?,
+        );
+    }
+    let cache_state = CommunityCacheState {
+        baseline_node_keys,
+        baseline_semantic_edges: projection.semantic_edges.clone(),
+        baseline_node_communities: raw_part
+            .iter()
+            .map(|&c| {
+                u32::try_from(c).map_err(|_| {
+                    CompactLeidenError::Leiden(LeidenError::ArithmeticOverflow(
+                        "baseline_node_communities u32",
+                    ))
+                })
+            })
+            .collect::<Result<Vec<u32>, CompactLeidenError>>()?,
+        baseline_struct_edges_blake3: projection.struct_edges_blake3,
+    };
+    let baseline_edges = cache_state.baseline_semantic_edges.len() as u64;
+    let delta = cached
+        .map(|prev| {
+            symmetric_edge_delta(
+                &prev.baseline_semantic_edges,
+                &cache_state.baseline_semantic_edges,
+            )
+        })
+        .unwrap_or(baseline_edges);
+
+    Ok(CompactCommunityDecision {
         assignment,
         cache_state,
         recomputed: true,

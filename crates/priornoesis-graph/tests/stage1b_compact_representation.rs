@@ -2048,3 +2048,468 @@ fn s2a_direct_validation_valid_permuted_records_ok() {
         "valid permuted validation leaked scratch"
     );
 }
+
+// ---- S2B direct compact Leiden parity ----
+
+fn s2b_canonical_string(store: &CompactGraphStore, idx: u32) -> String {
+    let rec = &store.nodes.as_slice()[idx as usize];
+    if let Some(override_id) = rec.canonical_override {
+        return store.interner.get_str(override_id).unwrap().to_string();
+    }
+    let suffix = store.interner.get_str(rec.key_suffix).unwrap();
+    if rec.flags & priornoesis_graph::compact_ir::NODE_FLAG_NON_PREFIX_KEY != 0 {
+        return suffix.to_string();
+    }
+    let path = store.interner.get_str(store.files.as_slice()[rec.file_id as usize].path).unwrap();
+    format!("{path}::{suffix}")
+}
+
+fn s2b_legacy_mapping(
+    legacy: &priornoesis_graph::CommunityAssignment,
+) -> Vec<(String, u32)> {
+    legacy
+        .canonical_node_keys
+        .iter()
+        .cloned()
+        .zip(legacy.node_communities_vec.iter().copied())
+        .collect()
+}
+
+fn s2b_compact_mapping(
+    store: &CompactGraphStore,
+    proj: &priornoesis_graph::CompactLeidenProjection,
+    assignment: &priornoesis_graph::CompactCommunityAssignment,
+) -> Vec<(String, u32)> {
+    proj.canonical_order
+        .as_slice()
+        .iter()
+        .map(|&sidx| {
+            (
+                s2b_canonical_string(store, sidx),
+                assignment.node_communities.as_slice()[sidx as usize],
+            )
+        })
+        .collect()
+}
+
+fn s2b_assert_detect_parity(ir: &GraphIr, label: &str) {
+    let legacy = priornoesis_graph::leiden::detect_communities(ir, &priornoesis_graph::LeidenConfig::default())
+        .unwrap_or_else(|e| panic!("{label}: legacy detect failed: {e}"));
+    let mut gov = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov)
+        .unwrap_or_else(|e| panic!("{label}: conversion failed: {e}"));
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov)
+        .unwrap_or_else(|e| panic!("{label}: compact projection failed: {e}"));
+    let order_snapshot: Vec<u32> = proj.canonical_order.as_slice().to_vec();
+    drop(proj);
+    let transient_before = gov.ledger_snapshot().transient_working_bytes;
+    let compact = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap_or_else(|e| panic!("{label}: compact detect failed: {e}"));
+    // Leak check happens after the assignment is dropped at the end of this
+    // helper (its BudgetedVecs legitimately hold transient reservations
+    // while alive); see below.
+    compact.verify_generation(&store).unwrap();
+    assert_eq!(compact.community_count, legacy.community_count, "{label}: count");
+    assert_eq!(compact.community_names, legacy.community_names, "{label}: names");
+    let compact_map: Vec<(String, u32)> = order_snapshot
+        .iter()
+        .map(|&sidx| {
+            (
+                s2b_canonical_string(&store, sidx),
+                compact.node_communities.as_slice()[sidx as usize],
+            )
+        })
+        .collect();
+    assert_eq!(
+        compact_map,
+        s2b_legacy_mapping(&legacy),
+        "{label}: node community mapping"
+    );
+    let file_ids: Vec<u32> = ir
+        .files
+        .keys()
+        .enumerate()
+        .map(|(i, p)| {
+            let fid = i as u32;
+            assert_eq!(
+                compact.file_communities.as_slice()[fid as usize],
+                legacy.file_communities[p],
+                "{label}: file community for {p}"
+            );
+            fid
+        })
+        .collect();
+    assert_eq!(file_ids.len(), compact.file_communities.len(), "{label}: file count");
+    drop(compact);
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes,
+        transient_before,
+        "{label}: compact detect leaked scratch"
+    );
+}
+
+#[test]
+fn s2b_compact_detect_matches_legacy_valid_fixtures() {
+    s2b_assert_detect_parity(&python_fixture(), "python");
+    s2b_assert_detect_parity(&mixed_workspace_fixture(), "mixed workspace");
+    s2b_assert_detect_parity(&GraphIr::default(), "empty graph");
+
+    // Projection-level parity: proven-core graph, semantic edges, struct fp.
+    let ir = python_fixture();
+    let (keys, legacy_graph, legacy_semantic) =
+        priornoesis_graph::leiden::project_graph_ir(&ir).unwrap();
+    let mut gov = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    assert_eq!(proj.graph, legacy_graph, "LeidenGraph must be identical");
+    let packed_semantic: Vec<(u32, u32)> = proj
+        .semantic_pairs_iter()
+        .map(|(u, v)| (u as u32, v as u32))
+        .collect();
+    assert_eq!(packed_semantic, legacy_semantic);
+    let legacy_decision = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &ir,
+        None,
+        priornoesis_graph::CommunityPolicy::ForceRecompute,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        proj.struct_edges_blake3, legacy_decision.cache_state.baseline_struct_edges_blake3,
+        "structural fingerprint parity"
+    );
+    let proj_keys: Vec<String> = proj
+        .canonical_order
+        .as_slice()
+        .iter()
+        .map(|&i| s2b_canonical_string(&store, i))
+        .collect();
+    assert_eq!(proj_keys, keys, "canonical key order parity");
+}
+
+#[test]
+fn s2b_compact_permuted_records_match_legacy() {
+    let ir = python_fixture();
+    let legacy = priornoesis_graph::leiden::detect_communities(&ir, &priornoesis_graph::LeidenConfig::default()).unwrap();
+    let mut gov = governor();
+    let mut store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    // Permute physical node order (remapping edge/unresolved endpoints),
+    // reverse edges and unresolved records.
+    let n = store.nodes.len();
+    let new_pos_of_old: Vec<u32> = (0..n as u32).map(|i| (n as u32 - 1 - i) as u32).collect();
+    let old_nodes: Vec<_> = store.nodes.as_slice().to_vec();
+    for (old_idx, rec) in old_nodes.iter().enumerate() {
+        store.nodes.as_mut_slice()[new_pos_of_old[old_idx] as usize] = *rec;
+    }
+    for e in store.edges.as_mut_slice().iter_mut() {
+        e.src = new_pos_of_old[e.src as usize];
+        e.dst = new_pos_of_old[e.dst as usize];
+    }
+    for u in store.unresolved.as_mut_slice().iter_mut() {
+        if u.enclosing_symbol_idx != u32::MAX {
+            u.enclosing_symbol_idx = new_pos_of_old[u.enclosing_symbol_idx as usize];
+        }
+    }
+    store.edges.as_mut_slice().reverse();
+    store.unresolved.as_mut_slice().reverse();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let compact = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(compact.community_names, legacy.community_names);
+    assert_eq!(
+        s2b_compact_mapping(&store, &proj, &compact),
+        s2b_legacy_mapping(&legacy),
+        "permuted compact records must preserve exact community identity"
+    );
+}
+
+#[test]
+fn s2b_compact_utf8_and_prefix_pathological_match() {
+    // Prefix-pathological files (tuple vs concatenated string order) with
+    // isolated nodes: each node its own community, numbering must match.
+    let mut ir = GraphIr::default();
+    ir.files.insert("a".into(), s2a_summary("a", "a"));
+    ir.files.insert("a::b".into(), s2a_summary("a::b", "ab"));
+    ir.nodes.insert(
+        "a::z#function".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("a::z#function", "a", "a", "z")
+        }),
+    );
+    ir.nodes.insert(
+        "a::b::a#function".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("a::b::a#function", "a::b", "ab", "a")
+        }),
+    );
+    s2b_assert_detect_parity(&ir, "prefix pathological");
+
+    // Multibyte suffix segments.
+    let mut ir = GraphIr::default();
+    ir.files.insert("a.py".into(), s2a_summary("a.py", "a"));
+    ir.nodes.insert(
+        "a.py::xy".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("a.py::xy", "a.py", "a", "xy")
+        }),
+    );
+    ir.nodes.insert(
+        "a.py::xézz".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("a.py::xézz", "a.py", "a", "xézz")
+        }),
+    );
+    s2b_assert_detect_parity(&ir, "utf8 suffix");
+
+    // Vietnamese path segment.
+    let mut ir = GraphIr::default();
+    ir.files.insert("Việt.py".into(), s2a_summary("Việt.py", "viet"));
+    ir.files.insert("a.py".into(), s2a_summary("a.py", "a"));
+    ir.nodes.insert(
+        "Việt.py::z#function".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("Việt.py::z#function", "Việt.py", "viet", "z")
+        }),
+    );
+    ir.nodes.insert(
+        "a.py::a#function".into(),
+        std::sync::Arc::new(priornoesis_graph::ir::IrNode {
+            start_line: 1,
+            end_line: 1,
+            ..s2a_node("a.py::a#function", "a.py", "a", "a")
+        }),
+    );
+    s2b_assert_detect_parity(&ir, "utf8 vietnamese path");
+}
+
+fn s2b_go_fixture() -> GraphIr {
+    let sources = BTreeMap::from([
+        (
+            "go/p/a.go".to_string(),
+            b"package p\ntype S struct{}\n".to_vec(),
+        ),
+        (
+            "go/p/b.go".to_string(),
+            b"package p\nfunc (s S) M() int { return 1 }\nfunc Calling() int { return S{}.M() }\n".to_vec(),
+        ),
+        (
+            "go/p/helper.go".to_string(),
+            b"package p\nfunc helper() int { return 1 }\n".to_vec(),
+        ),
+        (
+            "go/p/a_test.go".to_string(),
+            b"package p\nimport \"testing\"\nfunc TestA(t *testing.T) {}\n".to_vec(),
+        ),
+        (
+            "go/p/ext_test.go".to_string(),
+            b"package p_test\nimport \"testing\"\nfunc TestExternal(t *testing.T) {}\n".to_vec(),
+        ),
+    ]);
+    priornoesis_graph::GoGraphBuilder::build_full_from_map(&sources).unwrap().into_graph()
+}
+
+#[test]
+fn s2b_compact_go_receiver_roles_match_legacy() {
+    let ir = s2b_go_fixture();
+    s2b_assert_detect_parity(&ir, "go receiver roles");
+    // Hysteresis fingerprint must also match on the Go fixture.
+    let legacy_decision = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &ir,
+        None,
+        priornoesis_graph::CommunityPolicy::ForceRecompute,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    let mut gov = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    assert_eq!(
+        proj.struct_edges_blake3, legacy_decision.cache_state.baseline_struct_edges_blake3,
+        "go structural fingerprint parity (receiver reparenting included)"
+    );
+}
+
+#[test]
+fn s2b_compact_hysteresis_decisions_match_legacy() {
+    let ir = python_fixture();
+    let cfg = priornoesis_graph::LeidenConfig::default();
+    let legacy_first = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &ir,
+        None,
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut gov = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    let compact_first = priornoesis_graph::decide_or_recompute_compact(
+        &store,
+        &mut gov,
+        Some(&legacy_first.cache_state),
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    assert!(
+        !compact_first.recomputed,
+        "same-cache compact decision must reuse like legacy"
+    );
+    assert_eq!(compact_first.cache_state, legacy_first.cache_state);
+    let legacy_second = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &ir,
+        Some(&legacy_first.cache_state),
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    assert!(!legacy_second.recomputed, "legacy second decision must reuse");
+    let compact_second = priornoesis_graph::decide_or_recompute_compact(
+        &store,
+        &mut gov,
+        Some(&legacy_first.cache_state),
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    assert!(!compact_second.recomputed, "compact second decision must reuse like legacy");
+    assert_eq!(compact_second.edge_delta, legacy_second.edge_delta);
+    assert_eq!(
+        compact_second.assignment.community_names, legacy_second.assignment.community_names
+    );
+}
+
+#[test]
+fn s2b_compact_negative_controls_detect_mutations() {
+    let ir = python_fixture();
+
+    // Mutation 1: semantic pair endpoint — remap the first edge's dst in the
+    // compact store only; the projection graph must differ from baseline.
+    {
+        let mut gov = governor();
+        let mut store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+        let baseline_graph =
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+        let first = store.edges.as_slice()[0];
+        let alt_dst = store
+            .nodes
+            .as_slice()
+            .iter()
+            .position(|n| n.file_id != store.nodes.as_slice()[first.dst as usize].file_id)
+            .expect("node in another file") as u32;
+        store.edges.as_mut_slice()[0].dst = alt_dst;
+        let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+        assert_ne!(
+            proj.graph, baseline_graph,
+            "semantic endpoint mutation must change the projection graph"
+        );
+    }
+
+    // Mutation 2: structural parent identity — point the Go method node's
+    // container (receiver "S") at a nonexistent name in the compact store
+    // only; the cross-file receiver pair must disappear from the projection.
+    {
+        let go_ir = s2b_go_fixture();
+        let mut gov = governor();
+        let mut store = CompactGraphStore::from_legacy_graph_ir(&go_ir, &mut gov).unwrap();
+        let baseline_graph =
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+        let target = store
+            .nodes
+            .as_slice()
+            .iter()
+            .position(|n| store.interner.get_str(n.name) == Some("M"))
+            .expect("method M node");
+        let bogus = store.interner.intern_str("no_such_receiver", &mut gov).unwrap();
+        store.nodes.as_mut_slice()[target].container = Some(bogus);
+        let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+        assert_ne!(
+            proj.graph, baseline_graph,
+            "structural parent mutation must change the projection graph"
+        );
+    }
+
+    // Mutation 3: arithmetic bound — an overflow-inducing gamma must error
+    // identically on both paths.
+    {
+        let cfg = priornoesis_graph::LeidenConfig {
+            gamma_num: i128::MAX,
+            gamma_den: 1,
+            ..priornoesis_graph::LeidenConfig::default()
+        };
+        let legacy_err = priornoesis_graph::leiden::detect_communities(&ir, &cfg).unwrap_err();
+        let mut gov = governor();
+        let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+        let compact_err =
+            priornoesis_graph::detect_communities_compact(&store, &mut gov, &cfg).unwrap_err();
+        match compact_err {
+            priornoesis_graph::CompactLeidenError::Leiden(inner) => {
+                assert_eq!(format!("{legacy_err:?}"), format!("{inner:?}"))
+            }
+            other => panic!("expected Leiden arithmetic overflow, got {other:?}"),
+        }
+    }
+
+    // Mutation 4: Go eligibility — removing Go ownership metadata from the
+    // compact store must remove the cross-file receiver pair (projection
+    // graph discriminator).
+    {
+        let go_ir = s2b_go_fixture();
+        let mut gov = governor();
+        let mut store = CompactGraphStore::from_legacy_graph_ir(&go_ir, &mut gov).unwrap();
+        assert!(
+            !store.go_ownership.is_empty(),
+            "go fixture must populate ownership metadata for this control"
+        );
+        let baseline_graph =
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+        store.go_ownership.truncate(0);
+        let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+        assert_ne!(
+            proj.graph, baseline_graph,
+            "go metadata removal must change the projection graph"
+        );
+    }
+}
+
+#[test]
+fn s2b_compact_resource_admission_rejects_and_cleans_up() {
+    let ir = python_fixture();
+    let mut gov = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+    let mut tight = ResourceGovernor::new(ResourceBudgetConfig {
+        max_managed_allocation_bytes: 16,
+        ..ResourceBudgetConfig::default()
+    });
+    let result = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut tight,
+        &priornoesis_graph::LeidenConfig::default(),
+    );
+    assert!(
+        matches!(result, Err(priornoesis_graph::CompactLeidenError::Resource(_))),
+        "tight governor must reject compact Leiden scratch, got {result:?}"
+    );
+    assert_eq!(
+        tight.ledger_snapshot().managed_total_bytes,
+        0,
+        "rejected compact Leiden leaked managed reservations"
+    );
+}

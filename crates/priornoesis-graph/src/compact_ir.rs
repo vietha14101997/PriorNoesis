@@ -354,21 +354,21 @@ impl CompactGraphStore {
         )
     }
 
-    fn interner_str(&self, id: StringId) -> Option<&str> {
+    pub(crate) fn interner_str(&self, id: StringId) -> Option<&str> {
         self.interner.get_str(id)
     }
 
-    fn blob_str(&self, id: StringId) -> Option<&str> {
+    pub(crate) fn blob_str(&self, id: StringId) -> Option<&str> {
         self.blobs.get_str(id)
     }
 
-    fn file_path(&self, file_id: u32) -> Option<&str> {
+    pub(crate) fn file_path(&self, file_id: u32) -> Option<&str> {
         self.files
             .get(file_id as usize)
             .and_then(|f| self.interner_str(f.path))
     }
 
-    fn canonical_key_for(&self, idx: u32) -> Option<String> {
+    pub(crate) fn canonical_key_for(&self, idx: u32) -> Option<String> {
         let rec = self.nodes.get(idx as usize)?;
         let suffix = self.interner_str(rec.key_suffix)?;
         if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
@@ -389,7 +389,7 @@ impl CompactGraphStore {
             .ok_or(CompactValidationError::InvalidReference)
     }
 
-    fn validation_map_key_segments(&self, idx: u32) -> Option<([&str; 3], usize)> {
+    pub(crate) fn validation_map_key_segments(&self, idx: u32) -> Option<([&str; 3], usize)> {
         let rec = self.nodes.get(idx as usize)?;
         let suffix = self.interner_str(rec.key_suffix)?;
         if rec.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
@@ -399,11 +399,51 @@ impl CompactGraphStore {
         Some(([path, "::", suffix], 3))
     }
 
+    pub(crate) fn validation_canonical_segments(
+        &self,
+        idx: u32,
+    ) -> Option<([&str; 3], usize)> {
+        let rec = self.nodes.get(idx as usize)?;
+        if let Some(override_id) = rec.canonical_override {
+            return Some(([self.interner_str(override_id)?, "", ""], 1));
+        }
+        self.validation_map_key_segments(idx)
+    }
+
     /// Lexicographic comparison of two logical map keys by streaming over their
     /// segments, without materialising either key string.
-    fn cmp_validation_map_keys(&self, a: u32, b: u32) -> Option<std::cmp::Ordering> {
+    pub(crate) fn cmp_validation_map_keys(
+        &self,
+        a: u32,
+        b: u32,
+    ) -> Option<std::cmp::Ordering> {
         let (a_segs, a_len) = self.validation_map_key_segments(a)?;
         let (b_segs, b_len) = self.validation_map_key_segments(b)?;
+        Some(Self::cmp_validation_segments(
+            &a_segs, a_len, &b_segs, b_len,
+        ))
+    }
+
+    /// Lexicographic comparison of two logical canonical keys (override when
+    /// present, otherwise the map key) by streaming segments.
+    pub(crate) fn cmp_validation_canonical_keys(
+        &self,
+        a: u32,
+        b: u32,
+    ) -> Option<std::cmp::Ordering> {
+        let (a_segs, a_len) = self.validation_canonical_segments(a)?;
+        let (b_segs, b_len) = self.validation_canonical_segments(b)?;
+        Some(Self::cmp_validation_segments(
+            &a_segs, a_len, &b_segs, b_len,
+        ))
+    }
+
+    pub(crate) fn cmp_validation_segments(
+        a_segs: &[&str; 3],
+        a_len: usize,
+        b_segs: &[&str; 3],
+        b_len: usize,
+    ) -> std::cmp::Ordering {
         let (mut ai, mut apos) = (0usize, 0usize);
         let (mut bi, mut bpos) = (0usize, 0usize);
         loop {
@@ -416,9 +456,9 @@ impl CompactGraphStore {
                 bpos = 0;
             }
             match (ai < a_len, bi < b_len) {
-                (false, false) => return Some(std::cmp::Ordering::Equal),
-                (false, true) => return Some(std::cmp::Ordering::Less),
-                (true, false) => return Some(std::cmp::Ordering::Greater),
+                (false, false) => return std::cmp::Ordering::Equal,
+                (false, true) => return std::cmp::Ordering::Less,
+                (true, false) => return std::cmp::Ordering::Greater,
                 (true, true) => {}
             }
             // Byte-slice comparison: a byte length is not necessarily a UTF-8
@@ -434,7 +474,7 @@ impl CompactGraphStore {
                     apos += n;
                     bpos += n;
                 }
-                other => return Some(other),
+                other => return other,
             }
         }
     }
@@ -851,7 +891,7 @@ impl CompactGraphStore {
         Ok(())
     }
 
-    fn validation_index_vec(
+    pub(crate) fn validation_index_vec(
         gov: &mut ResourceGovernor,
         len: usize,
         resource: &'static str,
