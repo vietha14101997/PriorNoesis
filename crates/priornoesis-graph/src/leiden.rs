@@ -1690,7 +1690,6 @@ fn compact_generation_digest(
 /// outputs cannot be tampered after creation, and reuse against a different
 /// or mutated store is rejected by `verify_generation`, which recomputes
 /// the streaming generation digest over the presented store.
-#[derive(Debug)]
 pub struct CompactCommunityAssignment {
     generation_digest: [u8; 32],
     generation_binding: Option<CanonicalPathBinding>,
@@ -1699,6 +1698,21 @@ pub struct CompactCommunityAssignment {
     community_names: Vec<String>,
     node_communities: BudgetedVec<u32>,
     file_communities: BudgetedVec<u32>,
+    _names_guard: AdmissionGuard,
+}
+
+impl std::fmt::Debug for CompactCommunityAssignment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactCommunityAssignment")
+            .field("generation_digest", &self.generation_digest)
+            .field("generation_binding", &self.generation_binding)
+            .field("node_count", &self.node_count)
+            .field("community_count", &self.community_count)
+            .field("community_names", &self.community_names)
+            .field("node_communities", &self.node_communities)
+            .field("file_communities", &self.file_communities)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CompactCommunityAssignment {
@@ -1747,13 +1761,25 @@ impl CompactCommunityAssignment {
 /// Decision returned by `decide_or_recompute_compact`, mirroring the legacy
 /// hysteresis decision while carrying the compact-native assignment. The
 /// cache state keeps the exact legacy persisted format/semantics.
-#[derive(Debug)]
 pub struct CompactCommunityDecision {
     assignment: CompactCommunityAssignment,
     cache_state: CommunityCacheState,
     recomputed: bool,
     edge_delta: u64,
     baseline_edges: u64,
+    _cache_guard: AdmissionGuard,
+}
+
+impl std::fmt::Debug for CompactCommunityDecision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CompactCommunityDecision")
+            .field("assignment", &self.assignment)
+            .field("cache_state", &self.cache_state)
+            .field("recomputed", &self.recomputed)
+            .field("edge_delta", &self.edge_delta)
+            .field("baseline_edges", &self.baseline_edges)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CompactCommunityDecision {
@@ -2521,6 +2547,12 @@ fn materialize_compact_assignment(
             community_names: Vec::new(),
             node_communities: compact_budgeted_vec_u32(gov, 0, "node-communities")?,
             file_communities,
+            _names_guard: gov.try_admit_guard(
+                CapacityClass::TransientWorking,
+                "compact-leiden",
+                "community-names",
+                0,
+            )?,
         });
     }
 
@@ -2542,6 +2574,46 @@ fn materialize_compact_assignment(
     });
     let k_count = u32::try_from(sorted_groups.len())
         .map_err(|_| LeidenError::ArithmeticOverflow("community_count u32"))?;
+
+    // Retained-output reservation for community names: admitted before any
+    // name string is built, held by the assignment for its full lifetime.
+    // Bound is the actual label-length sum over all nodes (a superset of the
+    // per-community hub labels actually materialized) + 24/node + 96 fixed.
+    let mut label_bytes: u64 = 96;
+    for rec in store.nodes.as_slice() {
+        let name = store
+            .interner_str(rec.name)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        let label_len = if rec.flags & NODE_FLAG_MODULE != 0 {
+            store
+                .file_path(rec.file_id)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .len()
+        } else if let Some(cid) = rec.container {
+            store
+                .interner_str(cid)
+                .ok_or(CompactLeidenError::InvalidReference)?
+                .len()
+                + 1
+                + name.len()
+        } else {
+            name.len()
+        };
+        label_bytes = label_bytes
+            .checked_add(label_len as u64 + 24)
+            .ok_or(CompactLeidenError::Resource(
+                ResourceBudgetError::CapacityArithmeticOverflow {
+                    phase: "compact-leiden",
+                    resource: "community-names",
+                },
+            ))?;
+    }
+    let names_guard = gov.try_admit_guard(
+        CapacityClass::TransientWorking,
+        "compact-leiden",
+        "community-names",
+        label_bytes,
+    )?;
 
     let mut cid_by_pos = compact_budgeted_vec_u32(gov, n, "node-communities-by-pos")?;
     let mut community_names: Vec<String> = Vec::with_capacity(sorted_groups.len());
@@ -2656,6 +2728,7 @@ fn materialize_compact_assignment(
         community_names,
         node_communities,
         file_communities,
+        _names_guard: names_guard,
     })
 }
 
@@ -2774,12 +2847,43 @@ pub fn decide_or_recompute_compact_with_projection(
                         gov,
                         projection.generation_digest,
                     )?;
+                    // Retained-output reservation for the cloned cache state,
+                    // admitted before cloning and held by the decision.
+                    let mut cache_bytes: u64 = 96;
+                    for key in &prev.baseline_node_keys {
+                        cache_bytes = cache_bytes
+                            .checked_add(key.len() as u64 + 24)
+                            .ok_or(CompactLeidenError::Resource(
+                                ResourceBudgetError::CapacityArithmeticOverflow {
+                                    phase: "compact-leiden",
+                                    resource: "community-cache-state",
+                                },
+                            ))?;
+                    }
+                    cache_bytes = cache_bytes
+                        .checked_add((prev.baseline_semantic_edges.len() as u64) * 8)
+                        .and_then(|v| {
+                            v.checked_add((prev.baseline_node_communities.len() as u64) * 4)
+                        })
+                        .ok_or(CompactLeidenError::Resource(
+                            ResourceBudgetError::CapacityArithmeticOverflow {
+                                phase: "compact-leiden",
+                                resource: "community-cache-state",
+                            },
+                        ))?;
+                    let cache_guard = gov.try_admit_guard(
+                        CapacityClass::TransientWorking,
+                        "compact-leiden",
+                        "community-cache-state",
+                        cache_bytes,
+                    )?;
                     return Ok(CompactCommunityDecision {
                         assignment,
                         cache_state: prev.clone(),
                         recomputed: false,
                         edge_delta: delta,
                         baseline_edges,
+                        _cache_guard: cache_guard,
                     });
                 }
             }
@@ -2794,6 +2898,38 @@ pub fn decide_or_recompute_compact_with_projection(
         &raw_part,
         gov,
         projection.generation_digest,
+    )?;
+    // Retained-output reservation for the recomputed cache state, admitted
+    // before any key string is built and held by the decision.
+    let mut cache_bytes: u64 = 96;
+    for &store_idx in projection.canonical_order.as_slice() {
+        let (segs, len) = store
+            .validation_canonical_segments(store_idx)
+            .ok_or(CompactLeidenError::InvalidReference)?;
+        let key_len: usize = segs[..len].iter().map(|s| s.len()).sum();
+        cache_bytes = cache_bytes
+            .checked_add(key_len as u64 + 24)
+            .ok_or(CompactLeidenError::Resource(
+                ResourceBudgetError::CapacityArithmeticOverflow {
+                    phase: "compact-leiden",
+                    resource: "community-cache-state",
+                },
+            ))?;
+    }
+    cache_bytes = cache_bytes
+        .checked_add((projection.semantic_edges.len() as u64) * 8)
+        .and_then(|v| v.checked_add((raw_part.len() as u64) * 4))
+        .ok_or(CompactLeidenError::Resource(
+            ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "community-cache-state",
+            },
+        ))?;
+    let cache_guard = gov.try_admit_guard(
+        CapacityClass::TransientWorking,
+        "compact-leiden",
+        "community-cache-state",
+        cache_bytes,
     )?;
     let mut baseline_node_keys: Vec<String> =
         Vec::with_capacity(projection.canonical_order.len());
@@ -2834,6 +2970,7 @@ pub fn decide_or_recompute_compact_with_projection(
         recomputed: true,
         edge_delta: delta,
         baseline_edges,
+        _cache_guard: cache_guard,
     })
 }
 

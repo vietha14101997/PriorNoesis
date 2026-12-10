@@ -3039,3 +3039,64 @@ fn s2b_compact_long_identity_resource_bound() {
     .unwrap();
     assert_eq!(accepted.community_count(), 1);
 }
+
+#[test]
+fn s2b_compact_retained_output_reservation() {
+    // Successful detect: transient reservations (including the retained
+    // names guard) are held while the assignment lives and released on drop.
+    let ir = python_fixture();
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let assignment = priornoesis_graph::detect_communities_compact(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    let while_alive = gov.ledger_snapshot().transient_working_bytes;
+    assert!(while_alive > 0, "retained output reservations must be held while alive");
+    drop(assignment);
+    assert_eq!(
+        gov.ledger_snapshot().transient_working_bytes, 0,
+        "dropping the assignment must release its reservations"
+    );
+
+    // Recompute decision: cache-state reservation is held while the decision
+    // lives and released on drop.
+    let decision = priornoesis_graph::decide_or_recompute_compact(
+        &store,
+        &mut gov,
+        None,
+        priornoesis_graph::CommunityPolicy::default(),
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    assert!(decision.recomputed());
+    assert!(gov.ledger_snapshot().transient_working_bytes > 0);
+    drop(decision);
+    assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+
+    // Reuse decision: cloned cache state is likewise reservation-backed.
+    let first = priornoesis_graph::decide_or_recompute_compact(
+        &store,
+        &mut gov,
+        None,
+        priornoesis_graph::CommunityPolicy::default(),
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    let reused = priornoesis_graph::decide_or_recompute_compact(
+        &store,
+        &mut gov,
+        Some(first.cache_state()),
+        priornoesis_graph::CommunityPolicy::default(),
+        &priornoesis_graph::LeidenConfig::default(),
+    )
+    .unwrap();
+    assert!(!reused.recomputed());
+    assert!(gov.ledger_snapshot().transient_working_bytes > 0);
+    drop(reused);
+    drop(first);
+    assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+}
