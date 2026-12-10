@@ -287,6 +287,7 @@ fn scan_workspace_worktree_inner(
     let mut skipped_symlinks = Vec::new();
     let mut skipped_special_files = Vec::new();
 
+    let mut retain_mode = WorkspaceScanMode::Retain;
     let resolved_root = scan_platform_workspace(
         root,
         hooks,
@@ -300,6 +301,7 @@ fn scan_workspace_worktree_inner(
         &mut swift_inventory,
         &mut skipped_symlinks,
         &mut skipped_special_files,
+        &mut retain_mode,
     )?;
 
     let git_oid = read_git_head_oid_bytes(&resolved_root)?;
@@ -338,13 +340,524 @@ fn scan_workspace_worktree_inner(
     })
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInventoryEntry {
+    pub rel_path: String,
+    pub size_bytes: u64,
+    pub content_blake3: [u8; 32],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInventory {
+    pub digest: WorktreeSnapshotDigest,
+    pub source_entries: Vec<WorktreeInventoryEntry>,
+    pub manifest_entries: Vec<WorktreeInventoryEntry>,
+    pub c_rejected_header_paths: BTreeSet<String>,
+    pub cpp_rejected_header_paths: BTreeSet<String>,
+    pub kotlin_inventory: KotlinPhysicalInventory,
+    pub swift_inventory: SwiftPhysicalInventory,
+    pub skipped_symlinks: Vec<String>,
+    pub skipped_special_files: Vec<String>,
+}
+
+#[derive(Debug)]
+struct StreamingInventoryBuilder {
+    source_entries: Vec<WorktreeInventoryEntry>,
+    manifest_entries: Vec<WorktreeInventoryEntry>,
+    seen_sources: BTreeSet<String>,
+    seen_manifests: BTreeSet<String>,
+    read_buf: Vec<u8>,
+}
+
+impl StreamingInventoryBuilder {
+    fn new() -> Self {
+        Self {
+            source_entries: Vec::new(),
+            manifest_entries: Vec::new(),
+            seen_sources: BTreeSet::new(),
+            seen_manifests: BTreeSet::new(),
+            read_buf: vec![0u8; 256 * 1024],
+        }
+    }
+}
+
+enum WorkspaceScanMode<'a> {
+    Retain,
+    Inventory(&'a mut StreamingInventoryBuilder),
+}
+
+struct StreamedFileDigest {
+    len: u64,
+    blake3: [u8; 32],
+    retained_bytes: Option<Vec<u8>>,
+}
+
+fn read_file_streaming_digest(
+    mut file: File,
+    scratch: &mut [u8],
+    retain_bytes: bool,
+    max_read_bytes: Option<u64>,
+) -> Result<StreamedFileDigest, std::io::Error> {
+    let mut hasher = blake3::Hasher::new();
+    let mut len = 0u64;
+    let mut retained = retain_bytes.then(Vec::new);
+    let cap = max_read_bytes.unwrap_or(u64::MAX);
+    while len < cap {
+        let n = file.read(scratch)?;
+        if n == 0 {
+            break;
+        }
+        let take = ((cap - len).min(n as u64)) as usize;
+        hasher.update(&scratch[..take]);
+        if let Some(out) = retained.as_mut() {
+            out.extend_from_slice(&scratch[..take]);
+        }
+        len += take as u64;
+        if take < n {
+            break;
+        }
+    }
+    Ok(StreamedFileDigest {
+        len,
+        blake3: *hasher.finalize().as_bytes(),
+        retained_bytes: retained,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_inventory_file(
+    builder: &mut StreamingInventoryBuilder,
+    file: File,
+    rel_path: String,
+    is_manifest: bool,
+    limits: Option<&ScanLimits>,
+    total_source_bytes: &mut usize,
+    total_manifest_bytes: &mut usize,
+    c_rejected_header_paths: &mut BTreeSet<String>,
+    cpp_rejected_header_paths: &mut BTreeSet<String>,
+    kotlin_inventory: &mut KotlinPhysicalInventory,
+    swift_inventory: &mut SwiftPhysicalInventory,
+) -> Result<bool, SnapshotScanError> {
+    let needs_bytes = !is_manifest
+        && (is_c_candidate_path(&rel_path)
+            || is_cpp_candidate_path(&rel_path)
+            || is_bash_candidate_path(&rel_path)
+            || is_kotlin_candidate_path(&rel_path)
+            || is_swift_candidate_path(&rel_path));
+    let max_read = if is_manifest {
+        let read_cap = if let Some(lim) = limits {
+            let rem = lim
+                .max_total_manifest_bytes
+                .saturating_sub(*total_manifest_bytes);
+            (MAX_MANIFEST_BYTES + 1).min((rem as u64).saturating_add(1))
+        } else {
+            MAX_MANIFEST_BYTES + 1
+        };
+        Some(read_cap)
+    } else if let Some(lim) = limits {
+        let rem = lim
+            .max_total_source_bytes
+            .saturating_sub(*total_source_bytes);
+        Some((rem as u64).saturating_add(1))
+    } else {
+        None
+    };
+    let streamed = {
+        let scratch = std::mem::take(&mut builder.read_buf);
+        let mut scratch = scratch;
+        let result = read_file_streaming_digest(file, &mut scratch[..], needs_bytes, max_read);
+        builder.read_buf = scratch;
+        result
+    }
+    .map_err(|source| SnapshotScanError::UnreadableEntry {
+        path: rel_path.clone(),
+        source,
+    })?;
+    let byte_len = usize::try_from(streamed.len).unwrap_or(usize::MAX);
+
+    if is_manifest {
+        if streamed.len > MAX_MANIFEST_BYTES {
+            return Err(SnapshotScanError::UnreadableEntry {
+                path: rel_path,
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "manifest exceeds MAX_MANIFEST_BYTES",
+                ),
+            });
+        }
+        if let Some(lim) = limits {
+            let next_m = total_manifest_bytes.saturating_add(byte_len);
+            if next_m > lim.max_total_manifest_bytes {
+                return Err(SnapshotScanError::BudgetExceeded {
+                    resource: "max_total_manifest_bytes",
+                    actual: next_m,
+                    limit: lim.max_total_manifest_bytes,
+                });
+            }
+            *total_manifest_bytes = next_m;
+        }
+    } else {
+        if let Some(lim) = limits {
+            let next_s = total_source_bytes.saturating_add(byte_len);
+            if next_s > lim.max_total_source_bytes {
+                return Err(SnapshotScanError::BudgetExceeded {
+                    resource: "max_observed_source_bytes",
+                    actual: next_s,
+                    limit: lim.max_total_source_bytes,
+                });
+            }
+        }
+        let bytes = streamed.retained_bytes.as_deref().unwrap_or(&[]);
+        if is_c_candidate_path(&rel_path) && !is_c_source_admitted(&rel_path, bytes) {
+            if is_c_header_path(&rel_path) {
+                let norm_path = normalize_rel_path_str(&rel_path);
+                if norm_path != rel_path || c_rejected_header_paths.contains(&norm_path) {
+                    return Err(SnapshotScanError::PathNormalizationCollision {
+                        raw: rel_path,
+                        normalized: norm_path,
+                    });
+                }
+                c_rejected_header_paths.insert(norm_path);
+            }
+            return Ok(false);
+        }
+        if is_cpp_candidate_path(&rel_path) && !is_cpp_source_admitted(&rel_path, bytes) {
+            if is_cpp_header_path(&rel_path) {
+                let norm_path = normalize_rel_path_str(&rel_path);
+                if norm_path != rel_path || cpp_rejected_header_paths.contains(&norm_path) {
+                    return Err(SnapshotScanError::PathNormalizationCollision {
+                        raw: rel_path,
+                        normalized: norm_path,
+                    });
+                }
+                cpp_rejected_header_paths.insert(norm_path);
+            }
+            return Ok(false);
+        }
+        if is_bash_candidate_path(&rel_path) && !is_bash_source_admitted(&rel_path, bytes) {
+            return Ok(false);
+        }
+        if is_kotlin_candidate_path(&rel_path) && !is_kotlin_source_admitted(&rel_path, bytes) {
+            let norm_path = normalize_rel_path_str(&rel_path);
+            if norm_path != rel_path || kotlin_inventory.rejected_kt_paths.contains(&norm_path) {
+                return Err(SnapshotScanError::PathNormalizationCollision {
+                    raw: rel_path,
+                    normalized: norm_path,
+                });
+            }
+            kotlin_inventory.rejected_kt_paths.insert(norm_path);
+            return Ok(false);
+        }
+        if is_swift_candidate_path(&rel_path) && !is_swift_source_admitted(&rel_path, bytes) {
+            let norm_path = normalize_rel_path_str(&rel_path);
+            if norm_path != rel_path || swift_inventory.rejected_swift_paths.contains(&norm_path) {
+                return Err(SnapshotScanError::PathNormalizationCollision {
+                    raw: rel_path,
+                    normalized: norm_path,
+                });
+            }
+            swift_inventory.rejected_swift_paths.insert(norm_path);
+            return Ok(false);
+        }
+    }
+
+    let norm_path = normalize_rel_path_str(&rel_path);
+    if is_manifest {
+        if norm_path != rel_path || builder.seen_manifests.contains(&norm_path) {
+            return Err(SnapshotScanError::PathNormalizationCollision {
+                raw: rel_path,
+                normalized: norm_path,
+            });
+        }
+        builder.seen_manifests.insert(norm_path.clone());
+        builder.manifest_entries.push(WorktreeInventoryEntry {
+            rel_path: norm_path,
+            size_bytes: streamed.len,
+            content_blake3: streamed.blake3,
+        });
+    } else {
+        if let Some(lim) = limits {
+            if builder.source_entries.len() >= lim.max_source_files {
+                return Err(SnapshotScanError::BudgetExceeded {
+                    resource: "max_observed_worktree_files",
+                    actual: builder.source_entries.len() + 1,
+                    limit: lim.max_source_files,
+                });
+            }
+            let next_s = total_source_bytes.saturating_add(byte_len);
+            if next_s > lim.max_total_source_bytes {
+                return Err(SnapshotScanError::BudgetExceeded {
+                    resource: "max_observed_source_bytes",
+                    actual: next_s,
+                    limit: lim.max_total_source_bytes,
+                });
+            }
+            *total_source_bytes = next_s;
+        }
+        if norm_path != rel_path || builder.seen_sources.contains(&norm_path) {
+            return Err(SnapshotScanError::PathNormalizationCollision {
+                raw: rel_path,
+                normalized: norm_path,
+            });
+        }
+        builder.seen_sources.insert(norm_path.clone());
+        builder.source_entries.push(WorktreeInventoryEntry {
+            rel_path: norm_path,
+            size_bytes: streamed.len,
+            content_blake3: streamed.blake3,
+        });
+    }
+    Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_dirty_sig_v2_inventory(
+    enabled_langs_mask: u32,
+    resolution_profile_id: u32,
+    git_oid_len: u8,
+    git_head_oid: &[u8; 32],
+    manifests: &[WorktreeInventoryEntry],
+    sources: &[WorktreeInventoryEntry],
+    c_rejected_header_paths: &BTreeSet<String>,
+    cpp_rejected_header_paths: &BTreeSet<String>,
+    kt_rejected_paths: &BTreeSet<String>,
+    kt_colocated_java_paths: &BTreeSet<String>,
+    swift_rejected_paths: &BTreeSet<String>,
+) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"jev-dirty-sig-v2\0");
+    h.update(&enabled_langs_mask.to_le_bytes());
+    h.update(&resolution_profile_id.to_le_bytes());
+    h.update(&[git_oid_len]);
+    h.update(git_head_oid);
+    h.update(&(manifests.len() as u64).to_le_bytes());
+    for entry in manifests {
+        h.update(&(entry.rel_path.len() as u32).to_le_bytes());
+        h.update(entry.rel_path.as_bytes());
+        h.update(&entry.size_bytes.to_le_bytes());
+        h.update(&entry.content_blake3);
+    }
+    h.update(&(sources.len() as u64).to_le_bytes());
+    for entry in sources {
+        h.update(&(entry.rel_path.len() as u32).to_le_bytes());
+        h.update(entry.rel_path.as_bytes());
+        h.update(&entry.size_bytes.to_le_bytes());
+        h.update(&entry.content_blake3);
+    }
+    let has_go_inputs = sources.iter().any(|e| e.rel_path.ends_with(".go"))
+        || manifests.iter().any(|e| {
+            let p = e.rel_path.as_str();
+            p == "go.mod" || p.ends_with("/go.mod") || p == "go.work" || p.ends_with("/go.work")
+        });
+    if (enabled_langs_mask & LANG_MASK_GO) != 0 && has_go_inputs {
+        h.update(b"go-sem-compat\0");
+        h.update(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_java_inputs = sources.iter().any(|e| e.rel_path.ends_with(".java"));
+    if (enabled_langs_mask & LANG_MASK_JAVA) != 0 && has_java_inputs {
+        h.update(b"java-sem-compat\0");
+        h.update(&JAVA_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_csharp_inputs = sources.iter().any(|e| e.rel_path.ends_with(".cs"))
+        || manifests.iter().any(|e| {
+            let fname = std::path::Path::new(&e.rel_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            fname.eq_ignore_ascii_case("Directory.Build.props")
+                || fname.eq_ignore_ascii_case("Directory.Build.targets")
+                || has_csproj_filename(fname)
+        });
+    if (enabled_langs_mask & LANG_MASK_CSHARP) != 0 && has_csharp_inputs {
+        h.update(b"csharp-sem-compat\0");
+        h.update(&CSHARP_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_c_inputs = sources
+        .iter()
+        .any(|e| is_c_candidate_path(&e.rel_path));
+    if (enabled_langs_mask & LANG_MASK_C) != 0 && has_c_inputs {
+        h.update(b"c-sem-compat\0");
+        h.update(&C_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !c_rejected_header_paths.is_empty() {
+            h.update(b"c-rej-hdrs\0");
+            h.update(&(c_rejected_header_paths.len() as u64).to_le_bytes());
+            for rej in c_rejected_header_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
+            }
+        }
+    }
+    let has_cpp_inputs = sources
+        .iter()
+        .any(|e| is_cpp_candidate_path(&e.rel_path));
+    if (enabled_langs_mask & LANG_MASK_CPP) != 0 && has_cpp_inputs {
+        h.update(b"cpp-sem-compat\0");
+        h.update(&CPP_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !cpp_rejected_header_paths.is_empty() {
+            h.update(b"cpp-rej-hdrs\0");
+            h.update(&(cpp_rejected_header_paths.len() as u64).to_le_bytes());
+            for rej in cpp_rejected_header_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
+            }
+        }
+    }
+    let has_bash_inputs = sources
+        .iter()
+        .any(|e| is_bash_candidate_path(&e.rel_path));
+    if (enabled_langs_mask & LANG_MASK_BASH) != 0 && has_bash_inputs {
+        h.update(b"bash-sem-compat\0");
+        h.update(&BASH_SEMANTICS_COMPAT_VER.to_le_bytes());
+    }
+    let has_kotlin_inputs = sources
+        .iter()
+        .any(|e| is_kotlin_candidate_path(&e.rel_path))
+        || !kt_rejected_paths.is_empty()
+        || !kt_colocated_java_paths.is_empty();
+    if (enabled_langs_mask & LANG_MASK_KOTLIN) != 0 && has_kotlin_inputs {
+        h.update(b"kotlin-sem-compat\0");
+        h.update(&KOTLIN_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !kt_rejected_paths.is_empty() {
+            h.update(b"kotlin-rej-srcs\0");
+            h.update(&(kt_rejected_paths.len() as u64).to_le_bytes());
+            for rej in kt_rejected_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
+            }
+        }
+        if !kt_colocated_java_paths.is_empty() {
+            h.update(b"kotlin-java-ctx\0");
+            h.update(&(kt_colocated_java_paths.len() as u64).to_le_bytes());
+            for jp in kt_colocated_java_paths {
+                h.update(&(jp.len() as u32).to_le_bytes());
+                h.update(jp.as_bytes());
+            }
+        }
+    }
+    let has_swift_admitted = sources
+        .iter()
+        .any(|e| is_swift_candidate_path(&e.rel_path));
+    if (enabled_langs_mask & LANG_MASK_SWIFT) != 0
+        && (has_swift_admitted || !swift_rejected_paths.is_empty())
+    {
+        h.update(b"swift-sem-compat\0");
+        h.update(&SWIFT_SEMANTICS_COMPAT_VER.to_le_bytes());
+        if !swift_rejected_paths.is_empty() {
+            h.update(b"swift-rej-srcs\0");
+            h.update(&(swift_rejected_paths.len() as u64).to_le_bytes());
+            for rej in swift_rejected_paths {
+                h.update(&(rej.len() as u32).to_le_bytes());
+                h.update(rej.as_bytes());
+            }
+        }
+    }
+    let out = h.finalize();
+    let mut sig = [0u8; 16];
+    sig.copy_from_slice(&out.as_bytes()[..16]);
+    sig
+}
+
+
+pub fn scan_workspace_inventory_with_options(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+) -> Result<WorktreeInventory, SnapshotScanError> {
+    scan_workspace_inventory_inner(root, hooks, opts, None)
+}
+
+pub fn scan_workspace_inventory_with_limits(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+    limits: &ScanLimits,
+) -> Result<WorktreeInventory, SnapshotScanError> {
+    scan_workspace_inventory_inner(root, hooks, opts, Some(limits))
+}
+
+fn scan_workspace_inventory_inner(
+    root: &Path,
+    hooks: &ScanHooks<'_>,
+    opts: ScanOptions,
+    limits: Option<&ScanLimits>,
+) -> Result<WorktreeInventory, SnapshotScanError> {
+    let mut sources = BTreeMap::new();
+    let mut manifests = BTreeMap::new();
+    let mut c_rejected_header_paths = BTreeSet::new();
+    let mut cpp_rejected_header_paths = BTreeSet::new();
+    let mut kotlin_inventory = KotlinPhysicalInventory::default();
+    let mut swift_inventory = SwiftPhysicalInventory::default();
+    let mut skipped_symlinks = Vec::new();
+    let mut skipped_special_files = Vec::new();
+    let mut builder = StreamingInventoryBuilder::new();
+    let mut mode = WorkspaceScanMode::Inventory(&mut builder);
+
+    let resolved_root = scan_platform_workspace(
+        root,
+        hooks,
+        opts.enabled_langs_mask,
+        limits,
+        &mut sources,
+        &mut manifests,
+        &mut c_rejected_header_paths,
+        &mut cpp_rejected_header_paths,
+        &mut kotlin_inventory,
+        &mut swift_inventory,
+        &mut skipped_symlinks,
+        &mut skipped_special_files,
+        &mut mode,
+    )?;
+    let builder = match mode {
+        WorkspaceScanMode::Inventory(builder) => builder,
+        WorkspaceScanMode::Retain => unreachable!(),
+    };
+
+    let git_oid = read_git_head_oid_bytes(&resolved_root)?;
+    let (git_oid_len, git_head_oid) = git_oid.to_header_fields();
+    builder.source_entries.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    builder
+        .manifest_entries
+        .sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let dirty_sig = compute_dirty_sig_v2_inventory(
+        opts.enabled_langs_mask,
+        opts.resolution_profile_id,
+        git_oid_len,
+        &git_head_oid,
+        &builder.manifest_entries,
+        &builder.source_entries,
+        &c_rejected_header_paths,
+        &cpp_rejected_header_paths,
+        &kotlin_inventory.rejected_kt_paths,
+        &kotlin_inventory.colocated_java_paths,
+        &swift_inventory.rejected_swift_paths,
+    );
+    let digest = WorktreeSnapshotDigest {
+        git_oid_len,
+        git_head_oid,
+        dirty_sig,
+        file_count: builder.source_entries.len(),
+    };
+    Ok(WorktreeInventory {
+        digest,
+        source_entries: std::mem::take(&mut builder.source_entries),
+        manifest_entries: std::mem::take(&mut builder.manifest_entries),
+        c_rejected_header_paths,
+        cpp_rejected_header_paths,
+        kotlin_inventory,
+        swift_inventory,
+        skipped_symlinks,
+        skipped_special_files,
+    })
+}
+
 pub fn scan_workspace_worktree_digest_only(
     root: &Path,
     hooks: &ScanHooks<'_>,
     opts: ScanOptions,
 ) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
-    let snap = scan_workspace_worktree_with_options(root, hooks, opts)?;
-    Ok(snap.digest)
+    let inventory = scan_workspace_inventory_with_options(root, hooks, opts)?;
+    Ok(inventory.digest)
 }
 
 pub fn scan_workspace_worktree_digest_only_with_limits(
@@ -353,8 +866,8 @@ pub fn scan_workspace_worktree_digest_only_with_limits(
     opts: ScanOptions,
     limits: &ScanLimits,
 ) -> Result<WorktreeSnapshotDigest, SnapshotScanError> {
-    let snap = scan_workspace_worktree_with_limits(root, hooks, opts, limits)?;
-    Ok(snap.digest)
+    let inventory = scan_workspace_inventory_with_limits(root, hooks, opts, limits)?;
+    Ok(inventory.digest)
 }
 
 #[inline]
@@ -1108,6 +1621,7 @@ fn scan_platform_workspace(
     swift_inventory: &mut SwiftPhysicalInventory,
     skipped_symlinks: &mut Vec<String>,
     skipped_special_files: &mut Vec<String>,
+    mode: &mut WorkspaceScanMode<'_>,
 ) -> Result<PathBuf, SnapshotScanError> {
     use std::ffi::{CStr, CString};
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -1230,6 +1744,7 @@ fn scan_platform_workspace(
         swift_inventory: &mut SwiftPhysicalInventory,
         skipped_symlinks: &mut Vec<String>,
         skipped_special_files: &mut Vec<String>,
+        mode: &mut WorkspaceScanMode<'_>,
     ) -> Result<(), SnapshotScanError> {
         let entries = read_sorted_entries_ws(dir_fd, rel_prefix)?;
         let dir_has_regular_go_mod = entries.iter().any(|(en, c_en)| {
@@ -1391,6 +1906,7 @@ fn scan_platform_workspace(
                     swift_inventory,
                     skipped_symlinks,
                     skipped_special_files,
+                    mode,
                 )?;
             } else if file_type == libc::S_IFREG {
                 if (enabled_langs_mask & LANG_MASK_KOTLIN) != 0 && rel_path.ends_with(".java") {
@@ -1474,6 +1990,22 @@ fn scan_platform_workspace(
                 })?;
                 if !meta.is_file() {
                     return Err(SnapshotScanError::ConcurrentMutation { path: rel_path });
+                }
+                if let WorkspaceScanMode::Inventory(builder) = mode {
+                    process_inventory_file(
+                        builder,
+                        file,
+                        rel_path,
+                        is_manifest,
+                        limits,
+                        total_source_bytes,
+                        total_manifest_bytes,
+                        c_rejected_header_paths,
+                        cpp_rejected_header_paths,
+                        kotlin_inventory,
+                        swift_inventory,
+                    )?;
+                    continue;
                 }
                 let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_MANIFEST_BYTES as usize));
                 if is_manifest {
@@ -1657,6 +2189,7 @@ fn scan_platform_workspace(
         swift_inventory,
         skipped_symlinks,
         skipped_special_files,
+        mode,
     )?;
     Ok(resolved_root)
 }
@@ -1676,6 +2209,7 @@ fn scan_platform_workspace(
     _swift_inventory: &mut SwiftPhysicalInventory,
     _skipped_symlinks: &mut Vec<String>,
     _skipped_special_files: &mut Vec<String>,
+    _mode: &mut WorkspaceScanMode<'_>,
 ) -> Result<PathBuf, SnapshotScanError> {
     Err(SnapshotScanError::UnsupportedPlatformNoFollow(
         "fail-closed O_NOFOLLOW worktree scanning requires Unix".to_string(),

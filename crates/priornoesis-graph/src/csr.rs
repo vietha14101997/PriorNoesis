@@ -2055,31 +2055,213 @@ pub fn decode_preamble(bytes: &[u8]) -> Result<IndexHeader, SnapshotValidationEr
     })
 }
 
+/// Serialized JEVIDX02 frame split into its stable byte sections.
+///
+/// Keeping the preamble and rkyv payload separate lets publication stream both sections
+/// directly to the output file without first materializing a second full-frame `Vec`.
+pub struct FramedSnapshotParts {
+    pub preamble: [u8; PREAMBLE_SIZE],
+    pub payload_bytes: rkyv::util::AlignedVec,
+    pub header: IndexHeader,
+}
+
+/// Serialize `CsrGraphSnapshot` into non-circular 128B preamble + `rkyv 0.8` payload (P0-FMT-2A4-01),
+/// returning frame sections without a whole-frame copy.
+pub fn serialize_framed_snapshot_parts(
+    snapshot: &CsrGraphSnapshot,
+) -> Result<FramedSnapshotParts, CsrBuildError> {
+    // CSR construction already archives zero checksum placeholders, so the production path
+    // does not need the historical whole-snapshot clone. Clone only for non-canonical callers.
+    let canonical_placeholders = snapshot.header.header_checksum == [0u8; 8]
+        && snapshot.header.payload_blake3 == [0u8; 32];
+    let mut normalized_owned;
+    let payload_snap = if canonical_placeholders {
+        snapshot
+    } else {
+        normalized_owned = snapshot.clone();
+        normalized_owned.header.header_checksum = [0u8; 8];
+        normalized_owned.header.payload_blake3 = [0u8; 32];
+        &normalized_owned
+    };
+
+    let payload_bytes = rkyv::to_bytes::<rancor::Error>(payload_snap)
+        .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
+    let payload_blake3 = *blake3::hash(payload_bytes.as_slice()).as_bytes();
+    let (preamble, pre_hdr) = frame_header_for_payload(
+        payload_snap.header,
+        payload_bytes.len() as u64,
+        payload_blake3,
+    )?;
+
+    Ok(FramedSnapshotParts {
+        preamble,
+        payload_bytes,
+        header: pre_hdr,
+    })
+}
+
+#[derive(Debug)]
+pub(crate) enum FramedSnapshotWriteError {
+    Build(CsrBuildError),
+    Io(std::io::Error),
+}
+
+struct StreamingPayloadWriter<'a, W: std::io::Write> {
+    inner: &'a mut W,
+    hasher: blake3::Hasher,
+    len: u64,
+    io_error: Option<(std::io::ErrorKind, String)>,
+    limit_exceeded: bool,
+}
+
+impl<'a, W: std::io::Write> StreamingPayloadWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            len: 0,
+            io_error: None,
+            limit_exceeded: false,
+        }
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for StreamingPayloadWriter<'_, W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let max_payload = MAX_SNAPSHOT_BYTES.saturating_sub(PREAMBLE_SIZE as u64);
+        let projected = self.len.saturating_add(bytes.len() as u64);
+        if projected > max_payload {
+            self.limit_exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "streaming snapshot payload exceeds MAX_SNAPSHOT_BYTES",
+            ));
+        }
+        match self.inner.write(bytes) {
+            Ok(n) => {
+                self.hasher.update(&bytes[..n]);
+                self.len = self.len.saturating_add(n as u64);
+                Ok(n)
+            }
+            Err(e) => {
+                self.io_error = Some((e.kind(), e.to_string()));
+                Err(e)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn zeroed_archive_snapshot<'a>(
+    snapshot: &'a CsrGraphSnapshot,
+    normalized_owned: &'a mut Option<CsrGraphSnapshot>,
+) -> &'a CsrGraphSnapshot {
+    if snapshot.header.header_checksum == [0u8; 8] && snapshot.header.payload_blake3 == [0u8; 32] {
+        snapshot
+    } else {
+        let mut cloned = snapshot.clone();
+        cloned.header.header_checksum = [0u8; 8];
+        cloned.header.payload_blake3 = [0u8; 32];
+        *normalized_owned = Some(cloned);
+        normalized_owned.as_ref().expect("normalized snapshot")
+    }
+}
+
+fn frame_header_for_payload(
+    archived_header: IndexHeader,
+    payload_len: u64,
+    payload_blake3: [u8; 32],
+) -> Result<([u8; PREAMBLE_SIZE], IndexHeader), CsrBuildError> {
+    let total_bytes = (PREAMBLE_SIZE as u64).saturating_add(payload_len);
+    if total_bytes > MAX_SNAPSHOT_BYTES {
+        return Err(limit_err("snapshot_bytes", total_bytes, MAX_SNAPSHOT_BYTES));
+    }
+    let mut pre_hdr = archived_header;
+    pre_hdr.payload_blake3 = payload_blake3;
+    let preamble = encode_preamble(&pre_hdr);
+    pre_hdr.header_checksum.copy_from_slice(&preamble[16..24]);
+    Ok((preamble, pre_hdr))
+}
+
+/// Serialize the exact JEVIDX02 frame into a seekable writer without materializing the rkyv
+/// payload as a second in-memory byte string. The payload is streamed at offset 128 while being
+/// hashed, then the derived preamble is backfilled. The temporary output is never visible before
+/// publication rename, so this backfill does not alter atomic crash-recovery semantics.
+pub(crate) fn serialize_framed_snapshot_to_seekable_writer<W>(
+    snapshot: &CsrGraphSnapshot,
+    output: &mut W,
+) -> Result<IndexHeader, FramedSnapshotWriteError>
+where
+    W: std::io::Write + std::io::Seek,
+{
+    use std::io::SeekFrom;
+
+    let mut normalized_owned = None;
+    let payload_snap = zeroed_archive_snapshot(snapshot, &mut normalized_owned);
+    output
+        .seek(SeekFrom::Start(PREAMBLE_SIZE as u64))
+        .map_err(FramedSnapshotWriteError::Io)?;
+    let payload_writer = StreamingPayloadWriter::new(output);
+    let io_writer = rkyv::ser::writer::IoWriter::new(payload_writer);
+    let serialized = rkyv::api::high::to_bytes_in::<_, rancor::Error>(payload_snap, io_writer);
+    let io_writer = match serialized {
+        Ok(writer) => writer,
+        Err(e) => {
+            // IoWriter consumes the writer on error, so io failure details cannot be recovered
+            // through it here; treat serializer failure as a build failure unless it is a size
+            // limit encoded by the streaming writer itself.
+            let msg = e.to_string();
+            if msg.contains("streaming snapshot payload exceeds MAX_SNAPSHOT_BYTES") {
+                return Err(FramedSnapshotWriteError::Build(limit_err(
+                    "snapshot_bytes",
+                    MAX_SNAPSHOT_BYTES + 1,
+                    MAX_SNAPSHOT_BYTES,
+                )));
+            }
+            return Err(FramedSnapshotWriteError::Build(
+                CsrBuildError::SerializationFailed(msg),
+            ));
+        }
+    };
+    let payload_writer = io_writer.into_inner();
+    if payload_writer.limit_exceeded {
+        return Err(FramedSnapshotWriteError::Build(limit_err(
+            "snapshot_bytes",
+            MAX_SNAPSHOT_BYTES + 1,
+            MAX_SNAPSHOT_BYTES,
+        )));
+    }
+    if let Some((kind, msg)) = payload_writer.io_error {
+        return Err(FramedSnapshotWriteError::Io(std::io::Error::new(kind, msg)));
+    }
+    let payload_len = payload_writer.len;
+    let payload_blake3 = *payload_writer.hasher.finalize().as_bytes();
+    let (preamble, hdr) = frame_header_for_payload(payload_snap.header, payload_len, payload_blake3)
+        .map_err(FramedSnapshotWriteError::Build)?;
+    output
+        .seek(SeekFrom::Start(0))
+        .map_err(FramedSnapshotWriteError::Io)?;
+    output
+        .write_all(&preamble)
+        .map_err(FramedSnapshotWriteError::Io)?;
+    output
+        .seek(SeekFrom::Start((PREAMBLE_SIZE as u64).saturating_add(payload_len)))
+        .map_err(FramedSnapshotWriteError::Io)?;
+    Ok(hdr)
+}
+
 /// Serialize `CsrGraphSnapshot` into non-circular 128B preamble + `rkyv 0.8` payload (P0-FMT-2A4-01).
 pub fn serialize_framed_snapshot(
     snapshot: &CsrGraphSnapshot,
 ) -> Result<(Vec<u8>, IndexHeader), CsrBuildError> {
-    let mut payload_snap = snapshot.clone();
-    payload_snap.header.header_checksum = [0u8; 8];
-    payload_snap.header.payload_blake3 = [0u8; 32];
-
-    let payload_bytes = rkyv::to_bytes::<rancor::Error>(&payload_snap)
-        .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
-    let total_bytes = (PREAMBLE_SIZE as u64).saturating_add(payload_bytes.len() as u64);
-    if total_bytes > MAX_SNAPSHOT_BYTES {
-        return Err(limit_err("snapshot_bytes", total_bytes, MAX_SNAPSHOT_BYTES));
-    }
-    let payload_blake3 = *blake3::hash(&payload_bytes).as_bytes();
-
-    let mut pre_hdr = payload_snap.header;
-    pre_hdr.payload_blake3 = payload_blake3;
-    let preamble = encode_preamble(&pre_hdr);
-    pre_hdr.header_checksum.copy_from_slice(&preamble[16..24]);
-
-    let mut out = Vec::with_capacity(PREAMBLE_SIZE + payload_bytes.len());
-    out.extend_from_slice(&preamble);
-    out.extend_from_slice(&payload_bytes);
-    Ok((out, pre_hdr))
+    let parts = serialize_framed_snapshot_parts(snapshot)?;
+    let mut out = Vec::with_capacity(PREAMBLE_SIZE + parts.payload_bytes.len());
+    out.extend_from_slice(&parts.preamble);
+    out.extend_from_slice(parts.payload_bytes.as_slice());
+    Ok((out, parts.header))
 }
 
 fn read_arena_str(arena: &[u8], off: u32, len: u16) -> Result<&str, SnapshotValidationError> {
@@ -5296,4 +5478,19 @@ mod tests {
             Err(CsrBuildError::IndexLimitExceeded { .. })
         ));
     }
+    #[test]
+    fn streaming_seekable_frame_serialization_is_byte_identical_and_valid() {
+        let ir = make_synthetic_doc_ir(&[("a.py", &[("streamed_term", None)])]);
+        let snap = compile_graph_ir_to_csr(&ir, sample_unit_meta(1)).unwrap();
+        let (expected, expected_hdr) = serialize_framed_snapshot(&snap).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let mut file = tmp.reopen().unwrap();
+        let streamed_hdr = serialize_framed_snapshot_to_seekable_writer(&snap, &mut file).unwrap();
+        drop(file);
+        let actual = std::fs::read(tmp.path()).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(streamed_hdr, expected_hdr);
+        assert!(validate_framed_snapshot(&actual, None).is_ok());
+    }
+
 }

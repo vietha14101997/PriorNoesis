@@ -64,6 +64,7 @@ pub mod mmap_view;
     feature = "lang-swift"
 ))]
 pub mod publish;
+pub mod resource;
 #[cfg(feature = "lang-python")]
 pub mod python;
 #[cfg(feature = "lang-python")]

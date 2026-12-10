@@ -1,5 +1,5 @@
 use crate::csr::{
-    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot, CsrBuildError,
+    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot_to_seekable_writer, CsrBuildError,
     CsrHeaderMetadata, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
     CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, MAX_SNAPSHOT_BYTES,
 };
@@ -27,7 +27,6 @@ use priornoesis_storage::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use thiserror::Error;
 
@@ -83,6 +82,8 @@ pub enum PublishError {
     Leiden(#[from] LeidenError),
     #[error("CSR build failed: {0}")]
     CsrBuild(#[from] CsrBuildError),
+    #[error("resource budget rejection: {0}")]
+    ResourceBudget(#[from] crate::resource::ResourceBudgetError),
     #[error("CSR self-validation failed: {0}")]
     SelfValidation(#[from] SnapshotValidationError),
     #[error("worktree mutated during build across {attempts} attempts; prior generation preserved")]
@@ -360,22 +361,24 @@ impl GraphPublisher {
                         let cached_digests = hydrated.cached_file_digests();
                         let enabled_sources =
                             filter_enabled_sources(&pre_snap.sources, scan_opts.enabled_langs_mask);
+                        let enabled_source_keys: BTreeSet<&str> =
+                            enabled_sources.iter().map(|(rel, _)| *rel).collect();
                         let mut upd_src = BTreeMap::new();
                         let mut rem_src = BTreeSet::new();
                         let mut hits = 0u64;
                         let mut misses = 0u64;
 
-                        for (rel, bytes) in &enabled_sources {
+                        for &(rel, bytes) in &enabled_sources {
                             let cur_b3 = hex::encode(blake3::hash(bytes).as_bytes());
                             if cached_digests.get(rel) == Some(&cur_b3) {
                                 hits += 1;
                             } else {
                                 misses += 1;
-                                upd_src.insert(rel.clone(), bytes.clone());
+                                upd_src.insert(rel.to_string(), bytes.to_vec());
                             }
                         }
                         for cached_rel in cached_digests.keys() {
-                            if !enabled_sources.contains_key(cached_rel) {
+                            if !enabled_source_keys.contains(cached_rel.as_str()) {
                                 rem_src.insert(cached_rel.clone());
                             }
                         }
@@ -464,6 +467,12 @@ impl GraphPublisher {
                     b
                 };
 
+                // The retained source-byte map is only needed to construct/hydrate the builder.
+                // Keep the small digest for the post-build consistency check, then release the
+                // full scan before CSR lowering and snapshot serialization.
+                let pre_digest = pre_snap.digest.clone();
+                drop(pre_snap);
+
                 let ir = builder.graph();
                 let comm_decision = decide_or_recompute_communities(
                     ir,
@@ -479,9 +488,9 @@ impl GraphPublisher {
                 let built_at_unix = now_unix_secs() as u64;
                 let meta = CsrHeaderMetadata {
                     generation_id: next_gen,
-                    git_oid_len: pre_snap.digest.git_oid_len,
-                    git_head_oid: pre_snap.digest.git_head_oid,
-                    dirty_sig: pre_snap.digest.dirty_sig,
+                    git_oid_len: pre_digest.git_oid_len,
+                    git_head_oid: pre_digest.git_head_oid,
+                    dirty_sig: pre_digest.dirty_sig,
                     built_at_unix,
                 };
                 let snapshot = compile_graph_ir_to_csr_with_communities(
@@ -489,14 +498,25 @@ impl GraphPublisher {
                     meta,
                     Some(&comm_decision.assignment),
                 )?;
-                let (framed_bytes, hdr) = serialize_framed_snapshot(&snapshot)?;
+                let snapshot_edge_count = snapshot.out_edges.len() as u32;
 
                 let tmp_path = layout.snapshot_tmp_path(next_gen);
                 let mut tmp_file = create_private_tmp_file(&tmp_path)?;
-                if let Err(e) = tmp_file.write_all(&framed_bytes) {
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(PublishError::Io(e));
-                }
+                let hdr = match serialize_framed_snapshot_to_seekable_writer(&snapshot, &mut tmp_file)
+                {
+                    Ok(hdr) => hdr,
+                    Err(crate::csr::FramedSnapshotWriteError::Build(e)) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::CsrBuild(e));
+                    }
+                    Err(crate::csr::FramedSnapshotWriteError::Io(e)) => {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(PublishError::Io(e));
+                    }
+                };
+                // Serialization is complete before validation; drop the owned CSR representation
+                // so the only full snapshot bytes are those read back from the tmp file.
+                drop(snapshot);
                 if let Err(e) = finalize_readonly_file(&tmp_file) {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(PublishError::Storage(e));
@@ -584,7 +604,7 @@ impl GraphPublisher {
                         return Err(PublishError::Scan(e));
                     }
                 };
-                if post_digest != pre_snap.digest {
+                if post_digest != pre_digest {
                     let _ = fs::remove_file(&tmp_path);
                     if attempts < max_attempts {
                         continue;
@@ -622,7 +642,7 @@ impl GraphPublisher {
                     built_at_unix: hdr.built_at_unix,
                     file_count: ir.files.len() as u32,
                     node_count: ir.nodes.len() as u32,
-                    edge_count: snapshot.out_edges.len() as u32,
+                    edge_count: snapshot_edge_count,
                     ast_coverage_bps: hdr.ast_coverage_bps,
                 };
                 let manifest_bytes = manifest.to_bounded_json_bytes()?;
@@ -726,11 +746,11 @@ impl GraphPublisher {
     }
 }
 
-fn filter_enabled_sources(
-    sources: &BTreeMap<String, Vec<u8>>,
+fn filter_enabled_sources<'a>(
+    sources: &'a BTreeMap<String, Vec<u8>>,
     enabled_langs_mask: u32,
-) -> BTreeMap<String, Vec<u8>> {
-    let mut out = BTreeMap::new();
+) -> Vec<(&'a str, &'a [u8])> {
+    let mut out = Vec::new();
     for (rel, bytes) in sources {
         let is_ts_js = {
             #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
@@ -779,7 +799,7 @@ fn filter_enabled_sources(
                     & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))
                     != 0));
         if keep {
-            out.insert(rel.clone(), bytes.clone());
+            out.push((rel.as_str(), bytes.as_slice()));
         }
     }
     out

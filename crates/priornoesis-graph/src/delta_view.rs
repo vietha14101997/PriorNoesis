@@ -406,6 +406,14 @@ pub enum DeltaViewError {
     CsrBuild(String),
     #[error("CSR validation error: {0}")]
     SnapshotValidation(String),
+    #[error("resource budget rejection: {0}")]
+    ResourceBudget(String),
+}
+
+impl From<crate::resource::ResourceBudgetError> for DeltaViewError {
+    fn from(e: crate::resource::ResourceBudgetError) -> Self {
+        Self::ResourceBudget(e.to_string())
+    }
 }
 
 impl From<CsrBuildError> for DeltaViewError {
