@@ -2335,26 +2335,42 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
     }
 
     // Body events resolution (calls, constructors, method references, field refs, local type refs)
+    let mut be_enc_context_cache: std::collections::HashMap<
+        String,
+        (Vec<String>, Vec<(TypeIdentity, BTreeSet<TypeIdentity>)>),
+    > = std::collections::HashMap::new();
     for be in &parsed.ext.body_events {
         let src_key = be.enclosing_key.clone();
         let owner_top = top_level_of_qname(&be.owner_type_qname);
-        let enc_type_qnames = enclosing_qname_prefixes(&be.owner_type_qname);
+        // Per-file memo of enclosing-context construction: body events repeatedly
+        // share the same owner type; inputs are immutable within this resolution.
+        if !be_enc_context_cache.contains_key(&be.owner_type_qname) {
+            let enc_type_qnames = enclosing_qname_prefixes(&be.owner_type_qname);
+            let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> =
+                Vec::new();
+            for enc_qn in &enc_type_qnames {
+                let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
+                let enc_id = TypeIdentity {
+                    file_path: parsed.rel_path.clone(),
+                    fqn: enc_fqn,
+                };
+                let (supers, _) =
+                    collect_type_supertypes_bfs(model, &enc_id, &mut deps, &mut waiters);
+                enclosing_supers.push((enc_id, supers.into_iter().collect()));
+            }
+            be_enc_context_cache.insert(
+                be.owner_type_qname.clone(),
+                (enc_type_qnames, enclosing_supers),
+            );
+        }
+        let (enc_type_qnames, enclosing_supers) = be_enc_context_cache
+            .get(&be.owner_type_qname)
+            .expect("inserted above");
         let caller_sym = sym_index_by_ck
             .get(src_key.as_str())
             .map(|&i| &parsed.ext.symbols[i]);
         let caller_tps =
             collect_type_params_for_enclosing(parsed, &enc_type_qnames, caller_sym);
-        let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> = Vec::new();
-        for enc_qn in &enc_type_qnames {
-            let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
-            let enc_id = TypeIdentity {
-                file_path: parsed.rel_path.clone(),
-                fqn: enc_fqn,
-            };
-            let (supers, _) =
-                collect_type_supertypes_bfs(model, &enc_id, &mut deps, &mut waiters);
-            enclosing_supers.push((enc_id, supers.into_iter().collect()));
-        }
 
         let mut scopes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
         let flat_locals = |sc: &[BTreeMap<String, String>]| -> BTreeMap<String, String> {

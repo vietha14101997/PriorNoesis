@@ -602,13 +602,25 @@ impl GraphIr {
 
     /// Verify all structural, epistemic confidence, ordinal-target, and reverse-dependency invariants.
     pub fn validate_invariants(&self) -> Result<(), IrInvariantError> {
+        // Transient borrowed indexes: preserve exact validation semantics and error
+        // precedence while avoiding repeated B-tree string-key comparisons.
+        let mut node_index: std::collections::HashMap<&str, &IrNode> =
+            std::collections::HashMap::with_capacity(self.nodes.len());
+        for (k, n) in &self.nodes {
+            node_index.insert(k.as_str(), n);
+        }
+        let mut file_index: std::collections::HashSet<&str> =
+            std::collections::HashSet::with_capacity(self.files.len());
+        for f in self.files.keys() {
+            file_index.insert(f.as_str());
+        }
         for edge in &self.edges {
-            if !self.nodes.contains_key(&edge.src) {
+            if !node_index.contains_key(edge.src.as_str()) {
                 return Err(IrInvariantError::DanglingEdgeSource {
                     src: edge.src.clone(),
                 });
             }
-            let Some(dst_node) = self.nodes.get(&edge.dst) else {
+            let Some(&dst_node) = node_index.get(edge.dst.as_str()) else {
                 return Err(IrInvariantError::DanglingEdgeTarget {
                     dst: edge.dst.clone(),
                 });
@@ -696,7 +708,7 @@ impl GraphIr {
                     node_key: node.canonical_key.clone(),
                 });
             }
-            if !self.files.contains_key(&node.file_path) {
+            if !file_index.contains(node.file_path.as_str()) {
                 return Err(IrInvariantError::NodeFileMissing {
                     canonical_key: node.canonical_key.clone(),
                     file_path: node.file_path.clone(),
@@ -709,8 +721,12 @@ impl GraphIr {
                     end_line: node.end_line,
                 });
             }
-            let expected_prefix = format!("{}::", node.file_path);
-            if !node.canonical_key.starts_with(&expected_prefix) {
+            // Allocation-free equivalent of starts_with(format!("{}::", file_path)).
+            let has_prefix = node
+                .canonical_key
+                .strip_prefix(node.file_path.as_str())
+                .is_some_and(|rest| rest.starts_with("::"));
+            if !has_prefix {
                 return Err(IrInvariantError::NodeKeyFilePrefixMismatch {
                     canonical_key: node.canonical_key.clone(),
                     file_path: node.file_path.clone(),
@@ -719,7 +735,7 @@ impl GraphIr {
         }
 
         for edge in &self.edges {
-            if !self.files.contains_key(&edge.provenance.site_file) {
+            if !file_index.contains(edge.provenance.site_file.as_str()) {
                 return Err(IrInvariantError::EdgeSiteFileMissing {
                     src: edge.src.clone(),
                     dst: edge.dst.clone(),
@@ -729,7 +745,7 @@ impl GraphIr {
         }
 
         for u in &self.unresolved_references {
-            if !self.files.contains_key(&u.file) {
+            if !file_index.contains(u.file.as_str()) {
                 return Err(IrInvariantError::UnresolvedFileMissing {
                     file: u.file.clone(),
                     raw_target: u.raw_target.clone(),
@@ -738,14 +754,14 @@ impl GraphIr {
         }
 
         for (file, deps) in &self.dependencies.forward_deps {
-            if !self.files.contains_key(file) {
+            if !file_index.contains(file.as_str()) {
                 return Err(IrInvariantError::DependencyFileMissing {
                     file: file.clone(),
                     target: file.clone(),
                 });
             }
             for dep in deps {
-                if !self.files.contains_key(dep) {
+                if !file_index.contains(dep.as_str()) {
                     return Err(IrInvariantError::DependencyFileMissing {
                         file: file.clone(),
                         target: dep.clone(),
@@ -756,7 +772,7 @@ impl GraphIr {
 
         for (module, waiters) in &self.dependencies.unresolved_module_waiters {
             for waiter in waiters {
-                if !self.files.contains_key(waiter) {
+                if !file_index.contains(waiter.as_str()) {
                     return Err(IrInvariantError::WaiterFileMissing {
                         module: module.clone(),
                         waiter: waiter.clone(),
