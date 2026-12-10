@@ -73,11 +73,82 @@ impl Default for CommunityPolicy {
     }
 }
 
+/// Flat CSR adjacency: contiguous neighbor storage indexed by row offsets.
+/// Row neighbor order matches the legacy `Vec<Vec<..>>` construction from
+/// sorted unique pairs (ascending neighbor ids), preserving every
+/// downstream iteration/tie-breaking behavior of the proven core.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatAdj {
+    offsets: Vec<u32>,
+    neighbors: Vec<(usize, i128)>,
+}
+
+impl FlatAdj {
+    pub fn from_sorted_pairs(
+        node_count: usize,
+        pairs: &[(usize, usize, i128)],
+    ) -> Result<Self, LeidenError> {
+        let mut offsets = vec![0u32; node_count + 1];
+        for &(a, b, _) in pairs {
+            for endpoint in [a, b] {
+                offsets[endpoint + 1] = offsets[endpoint + 1]
+                    .checked_add(1)
+                    .ok_or(LeidenError::ArithmeticOverflow("flat adjacency degree"))?;
+            }
+        }
+        let mut total: u32 = 0;
+        for off in offsets.iter_mut().skip(1) {
+            total = total
+                .checked_add(*off)
+                .ok_or(LeidenError::ArithmeticOverflow("flat adjacency total"))?;
+            *off = total;
+        }
+        let mut neighbors = vec![(0usize, 0i128); total as usize];
+        let mut cursors: Vec<u32> = offsets[..node_count].to_vec();
+        for &(a, b, w) in pairs {
+            neighbors[cursors[a] as usize] = (b, w);
+            cursors[a] += 1;
+            neighbors[cursors[b] as usize] = (a, w);
+            cursors[b] += 1;
+        }
+        Ok(Self {
+            offsets,
+            neighbors,
+        })
+    }
+
+    pub fn row(&self, u: usize) -> &[(usize, i128)] {
+        &self.neighbors[self.offsets[u] as usize..self.offsets[u + 1] as usize]
+    }
+
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[(usize, i128)]> + '_ {
+        self.offsets
+            .windows(2)
+            .map(|w| &self.neighbors[w[0] as usize..w[1] as usize])
+    }
+}
+
+impl std::ops::Index<usize> for FlatAdj {
+    type Output = [(usize, i128)];
+
+    fn index(&self, u: usize) -> &Self::Output {
+        self.row(u)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeidenGraph {
     pub node_count: usize,
     pub self_loops: Vec<i128>,
-    pub adj: Vec<Vec<(usize, i128)>>,
+    pub adj: FlatAdj,
     pub edges_undirected: Vec<(usize, usize, i128)>,
 }
 
@@ -129,15 +200,13 @@ impl LeidenGraph {
             }
         }
 
-        let mut adj = vec![Vec::new(); node_count];
         let mut edges_undirected = Vec::with_capacity(pair_weights.len());
         for ((a, b), w) in pair_weights {
             if w > 0 {
-                adj[a].push((b, w));
-                adj[b].push((a, w));
                 edges_undirected.push((a, b, w));
             }
         }
+        let adj = FlatAdj::from_sorted_pairs(node_count, &edges_undirected)?;
         Ok(Self {
             node_count,
             self_loops: total_self,
@@ -726,13 +795,12 @@ pub fn run_leiden_core(graph: &LeidenGraph, cfg: &LeidenConfig) -> Result<Vec<us
         }
         cur_n = next_n;
         cur_self = next_self;
-        cur_adj = vec![Vec::new(); cur_n];
-        for ((a, b), w) in super_edge_w {
-            if w > 0 {
-                cur_adj[a].push((b, w));
-                cur_adj[b].push((a, w));
-            }
-        }
+        let super_pairs: Vec<(usize, usize, i128)> = super_edge_w
+            .into_iter()
+            .filter(|(_, w)| *w > 0)
+            .map(|((a, b), w)| (a, b, w))
+            .collect();
+        cur_adj = FlatAdj::from_sorted_pairs(cur_n, &super_pairs)?;
         cur_part = next_part;
     }
 
@@ -1514,30 +1582,159 @@ pub enum CompactLeidenError {
     GenerationMismatch,
 }
 
+/// Streaming digest binding a compact Leiden output to the exact
+/// Leiden-relevant interpretation of one store at computation time: file
+/// paths/languages/parse status, node identity fields in store order, edge
+/// endpoints and packed metadata, evidence strings, and Go ownership
+/// records. Recomputed and compared at reuse; any mutation of those inputs
+/// (permuted ids, changed identity/topology/parents/Go eligibility) changes
+/// the digest. Undecodable covered references are structural faults.
+fn compact_generation_digest(
+    store: &CompactGraphStore,
+) -> Result<[u8; 32], CompactLeidenError> {
+    fn put_str(h: &mut blake3::Hasher, s: &str) {
+        h.update(&(s.len() as u64).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+    fn put_opt_str(
+        h: &mut blake3::Hasher,
+        s: Option<&str>,
+    ) -> Result<(), CompactLeidenError> {
+        match s {
+            Some(s) => {
+                h.update(&[1u8]);
+                put_str(h, s);
+                Ok(())
+            }
+            None => {
+                h.update(&[0u8]);
+                Ok(())
+            }
+        }
+    }
+    let invalid = || CompactLeidenError::InvalidReference;
+    let mut h = blake3::Hasher::new();
+    h.update(b"prioronoesis-compact-leiden-generation-v1");
+    h.update(&(store.files.len() as u64).to_le_bytes());
+    for frec in store.files.as_slice() {
+        put_str(&mut h, store.interner_str(frec.path).ok_or_else(invalid)?);
+        put_str(&mut h, store.interner_str(frec.cap_language).ok_or_else(invalid)?);
+        put_str(&mut h, store.interner_str(frec.parse_status).ok_or_else(invalid)?);
+        h.update(&frec.parse_error_count.to_le_bytes());
+    }
+    h.update(&(store.nodes.len() as u64).to_le_bytes());
+    for rec in store.nodes.as_slice() {
+        h.update(&rec.file_id.to_le_bytes());
+        put_str(&mut h, store.interner_str(rec.key_suffix).ok_or_else(invalid)?);
+        put_opt_str(
+            &mut h,
+            match rec.canonical_override {
+                Some(id) => Some(store.interner_str(id).ok_or_else(invalid)?),
+                None => None,
+            },
+        )?;
+        put_str(&mut h, store.interner_str(rec.name).ok_or_else(invalid)?);
+        put_opt_str(
+            &mut h,
+            match rec.container {
+                Some(id) => Some(store.interner_str(id).ok_or_else(invalid)?),
+                None => None,
+            },
+        )?;
+        put_opt_str(
+            &mut h,
+            match rec.qname_override {
+                Some(id) => Some(store.interner_str(id).ok_or_else(invalid)?),
+                None => None,
+            },
+        )?;
+        let kind_id = store
+            .kind_vocab
+            .get(rec.kind_id as usize)
+            .copied()
+            .ok_or_else(invalid)?;
+        put_str(&mut h, store.interner_str(kind_id).ok_or_else(invalid)?);
+        h.update(&rec.flags.to_le_bytes());
+    }
+    h.update(&(store.edges.len() as u64).to_le_bytes());
+    for edge in store.edges.as_slice() {
+        h.update(&edge.src.to_le_bytes());
+        h.update(&edge.dst.to_le_bytes());
+        h.update(&edge.meta_packed.to_le_bytes());
+        h.update(&edge.site_file_id.to_le_bytes());
+        h.update(&edge.site_line.to_le_bytes());
+        // Evidence strings are covered via the store's own helper.
+        let evidence = store
+            .validation_evidence_ids(edge)
+            .ok_or_else(invalid)?;
+        h.update(&(evidence.len() as u64).to_le_bytes());
+        for id in evidence {
+            put_str(&mut h, store.blob_str(*id).ok_or_else(invalid)?);
+        }
+    }
+    h.update(&(store.go_ownership.len() as u64).to_le_bytes());
+    for go in store.go_ownership.as_slice() {
+        h.update(&go.file_id.to_le_bytes());
+        put_str(
+            &mut h,
+            store.interner_str(go.declared_package).ok_or_else(invalid)?,
+        );
+        h.update(&[go.is_test_file, go.has_build_constraint]);
+    }
+    Ok(*h.finalize().as_bytes())
+}
+
 /// Community assignment produced directly over a `CompactGraphStore`.
 /// Node communities are indexed by store node id (the record's position in
-/// `store.nodes`), file communities by store file id. The generation binding
-/// is the store's canonical-path binding captured at computation time; S2C
-/// consumers must verify it (and counts) against their store before use —
-/// ids are generation-scoped and meaningless across generations.
+/// `store.nodes`), file communities by store file id. Fields are private:
+/// outputs cannot be tampered after creation, and reuse against a different
+/// or mutated store is rejected by `verify_generation`, which recomputes
+/// the streaming generation digest over the presented store.
 #[derive(Debug)]
 pub struct CompactCommunityAssignment {
-    pub generation_binding: Option<CanonicalPathBinding>,
-    pub node_count: u32,
-    pub community_count: u32,
-    pub community_names: Vec<String>,
-    pub node_communities: BudgetedVec<u32>,
-    pub file_communities: BudgetedVec<u32>,
+    generation_digest: [u8; 32],
+    generation_binding: Option<CanonicalPathBinding>,
+    node_count: u32,
+    community_count: u32,
+    community_names: Vec<String>,
+    node_communities: BudgetedVec<u32>,
+    file_communities: BudgetedVec<u32>,
 }
 
 impl CompactCommunityAssignment {
+    pub fn generation_digest(&self) -> [u8; 32] {
+        self.generation_digest
+    }
+
+    pub fn generation_binding(&self) -> Option<CanonicalPathBinding> {
+        self.generation_binding
+    }
+
+    pub fn node_count(&self) -> u32 {
+        self.node_count
+    }
+
+    pub fn community_count(&self) -> u32 {
+        self.community_count
+    }
+
+    pub fn community_names(&self) -> &[String] {
+        &self.community_names
+    }
+
+    pub fn node_communities(&self) -> &[u32] {
+        self.node_communities.as_slice()
+    }
+
+    pub fn file_communities(&self) -> &[u32] {
+        self.file_communities.as_slice()
+    }
+
     pub fn verify_generation(
         &self,
         store: &CompactGraphStore,
     ) -> Result<(), CompactLeidenError> {
-        let node_count_ok = usize::try_from(self.node_count).is_ok_and(|n| n == store.nodes.len());
-        if self.generation_binding != store.dependencies.generation_binding()
-            || !node_count_ok
+        if compact_generation_digest(store)? != self.generation_digest
             || self.file_communities.len() != store.files.len()
             || self.node_communities.len() != store.nodes.len()
         {
@@ -1552,11 +1749,33 @@ impl CompactCommunityAssignment {
 /// cache state keeps the exact legacy persisted format/semantics.
 #[derive(Debug)]
 pub struct CompactCommunityDecision {
-    pub assignment: CompactCommunityAssignment,
-    pub cache_state: CommunityCacheState,
-    pub recomputed: bool,
-    pub edge_delta: u64,
-    pub baseline_edges: u64,
+    assignment: CompactCommunityAssignment,
+    cache_state: CommunityCacheState,
+    recomputed: bool,
+    edge_delta: u64,
+    baseline_edges: u64,
+}
+
+impl CompactCommunityDecision {
+    pub fn assignment(&self) -> &CompactCommunityAssignment {
+        &self.assignment
+    }
+
+    pub fn cache_state(&self) -> &CommunityCacheState {
+        &self.cache_state
+    }
+
+    pub fn recomputed(&self) -> bool {
+        self.recomputed
+    }
+
+    pub fn edge_delta(&self) -> u64 {
+        self.edge_delta
+    }
+
+    pub fn baseline_edges(&self) -> u64 {
+        self.baseline_edges
+    }
 }
 
 /// Direct Leiden projection over a `CompactGraphStore`: canonical node order,
@@ -1569,17 +1788,50 @@ pub struct CompactCommunityDecision {
 /// against its store. Last required use inside S2B is community computation
 /// (plus hysteresis fingerprint/delta checks in `decide_or_recompute_compact`).
 pub struct CompactLeidenProjection {
-    pub generation_binding: Option<CanonicalPathBinding>,
-    pub canonical_order: BudgetedVec<u32>,
-    pub struct_pairs: BudgetedVec<u64>,
-    pub semantic_pairs: BudgetedVec<u64>,
-    pub struct_edges_blake3: [u8; 32],
-    pub graph: LeidenGraph,
+    generation_digest: [u8; 32],
+    generation_binding: Option<CanonicalPathBinding>,
+    canonical_order: BudgetedVec<u32>,
+    struct_pairs: BudgetedVec<u64>,
+    semantic_pairs: BudgetedVec<u64>,
+    struct_edges_blake3: [u8; 32],
+    graph: LeidenGraph,
     pub(crate) semantic_edges: Vec<(u32, u32)>,
     pub(crate) _guard: AdmissionGuard,
 }
 
 impl CompactLeidenProjection {
+    pub fn generation_digest(&self) -> [u8; 32] {
+        self.generation_digest
+    }
+
+    pub fn generation_binding(&self) -> Option<CanonicalPathBinding> {
+        self.generation_binding
+    }
+
+    pub fn canonical_order(&self) -> &[u32] {
+        self.canonical_order.as_slice()
+    }
+
+    pub fn struct_edges_blake3(&self) -> [u8; 32] {
+        self.struct_edges_blake3
+    }
+
+    pub fn graph(&self) -> &LeidenGraph {
+        &self.graph
+    }
+
+    pub fn verify_generation(
+        &self,
+        store: &CompactGraphStore,
+    ) -> Result<(), CompactLeidenError> {
+        if compact_generation_digest(store)? != self.generation_digest
+            || self.canonical_order.len() != store.nodes.len()
+        {
+            return Err(CompactLeidenError::GenerationMismatch);
+        }
+        Ok(())
+    }
+
     pub fn struct_pairs_iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
         self.struct_pairs
             .as_slice()
@@ -1930,30 +2182,23 @@ pub fn project_compact_graph(
             resource: "node-count",
         })
     })?;
+    let generation_digest = compact_generation_digest(store)?;
     let canonical_order = compact_canonical_order(store, gov)?;
-    let (struct_set, semantic_set) = {
-        let pos_of = compact_inverse_order(gov, canonical_order.as_slice(), "leiden-inverse-order")?;
-        let struct_set = compact_structural_pairs(store, canonical_order.as_slice())?;
-        let mut semantic_set: BTreeSet<(usize, usize)> = BTreeSet::new();
-        for edge in store.edges.as_slice() {
-            if edge.src as usize >= store.nodes.len() || edge.dst as usize >= store.nodes.len() {
-                return Err(CompactLeidenError::InvalidReference);
-            }
-            let u = pos_of.as_slice()[edge.src as usize] as usize;
-            let v = pos_of.as_slice()[edge.dst as usize] as usize;
-            if u != v {
-                let pair = if u < v { (u, v) } else { (v, u) };
-                semantic_set.insert(pair);
-            }
-        }
-        (struct_set, semantic_set)
-    };
-    let struct_edges_blake3 = compute_struct_edges_blake3(&struct_set);
 
-    // Admission guard for the (unmanaged, legacy-shaped) graph construction
-    // and core working set: a conservative per-pair estimate admitted before
-    // any graph allocation, held by the projection until dropped.
-    let pairs_upper = struct_set.len().checked_add(semantic_set.len()).ok_or(
+    // Admission guard BEFORE any ordinary (unmanaged) pair/graph allocation.
+    // Upper bounds: structural pairs ≤ nodes (one parent per node), semantic
+    // pairs ≤ edges. Itemized conservative bound (bytes):
+    //   per pair ≈ set entry 48 + all_edges 24 + pair_weights entry 56 +
+    //     flat neighbors 48 (2×24) + edges_undirected 24 + cloned adjacency
+    //     neighbors 48 + super-edge map entry 56 + packed pairs 16  ≈ 320,
+    //     rounded up to 512 for allocator overhead/fragmentation;
+    //   per node ≈ grouping/qname maps 96 + flat offsets 8 + self loops 16 +
+    //     core level vectors (deg/sigma/members/stamps) ≤256, rounded to 512;
+    //   +1024 fixed metadata/slack.
+    // Managed BudgetedVec allocations (canonical/inverse/packed/result) are
+    // admitted separately at creation and are not double-counted here. The
+    // guard is held by the projection for its full lifetime.
+    let pairs_upper = store.nodes.len().checked_add(store.edges.len()).ok_or(
         CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
             phase: "compact-leiden",
             resource: "graph-construction-estimate",
@@ -1972,8 +2217,9 @@ pub fn project_compact_graph(
         })
     })?;
     let estimate = est_pairs
-        .checked_mul(200)
-        .and_then(|v| v.checked_add(est_nodes.checked_mul(40)?))
+        .checked_mul(512)
+        .and_then(|v| v.checked_add(est_nodes.checked_mul(512)?))
+        .and_then(|v| v.checked_add(1024))
         .ok_or(CompactLeidenError::Resource(
             ResourceBudgetError::CapacityArithmeticOverflow {
                 phase: "compact-leiden",
@@ -1985,6 +2231,31 @@ pub fn project_compact_graph(
         "compact-leiden",
         "graph-construction",
         estimate,
+    )?;
+
+    let semantic_set = {
+        let pos_of = compact_inverse_order(gov, canonical_order.as_slice(), "leiden-inverse-order")?;
+        let mut semantic_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+        for edge in store.edges.as_slice() {
+            if edge.src as usize >= store.nodes.len() || edge.dst as usize >= store.nodes.len() {
+                return Err(CompactLeidenError::InvalidReference);
+            }
+            let u = pos_of.as_slice()[edge.src as usize] as usize;
+            let v = pos_of.as_slice()[edge.dst as usize] as usize;
+            if u != v {
+                let pair = if u < v { (u, v) } else { (v, u) };
+                semantic_set.insert(pair);
+            }
+        }
+        semantic_set
+    };
+    let struct_set = compact_structural_pairs(store, canonical_order.as_slice())?;
+    let struct_edges_blake3 = compute_struct_edges_blake3(&struct_set);
+    let pairs_upper = struct_set.len().checked_add(semantic_set.len()).ok_or(
+        CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-leiden",
+            resource: "graph-construction-estimate",
+        }),
     )?;
 
     let mut all_edges: Vec<(usize, usize, i128)> =
@@ -2025,6 +2296,7 @@ pub fn project_compact_graph(
     let semantic_pairs = pack(&semantic_set, "semantic-pairs")?;
 
     Ok(CompactLeidenProjection {
+        generation_digest,
         generation_binding: store.dependencies.generation_binding(),
         canonical_order,
         struct_pairs,
@@ -2050,6 +2322,7 @@ fn materialize_compact_assignment(
     graph: &LeidenGraph,
     raw_partition: &[usize],
     gov: &mut ResourceGovernor,
+    generation_digest: [u8; 32],
 ) -> Result<CompactCommunityAssignment, CompactLeidenError> {
     let n = canonical_order.len();
     if raw_partition.len() != n || graph.node_count != n {
@@ -2064,6 +2337,7 @@ fn materialize_compact_assignment(
             compact_budgeted_vec_u32(gov, store.files.len(), "file-communities")?;
         file_communities.try_resize(store.files.len(), 0u32)?;
         return Ok(CompactCommunityAssignment {
+            generation_digest,
             generation_binding,
             node_count: 0,
             community_count: 0,
@@ -2193,6 +2467,7 @@ fn materialize_compact_assignment(
     }
 
     Ok(CompactCommunityAssignment {
+        generation_digest,
         generation_binding,
         node_count: u32::try_from(n).map_err(|_| {
             CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
@@ -2215,6 +2490,20 @@ pub fn detect_communities_compact(
     cfg: &LeidenConfig,
 ) -> Result<CompactCommunityAssignment, CompactLeidenError> {
     let projection = project_compact_graph(store, gov)?;
+    detect_communities_compact_with_projection(store, gov, cfg, &projection)
+}
+
+/// Detection over an already-built projection (the S2C handoff): verifies the
+/// projection's generation digest against `store` before running the core, so
+/// retained structural/semantic pairs and the assignment provably describe
+/// the same store interpretation.
+pub fn detect_communities_compact_with_projection(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    cfg: &LeidenConfig,
+    projection: &CompactLeidenProjection,
+) -> Result<CompactCommunityAssignment, CompactLeidenError> {
+    projection.verify_generation(store)?;
     let raw_part = run_leiden_core(&projection.graph, cfg)?;
     materialize_compact_assignment(
         store,
@@ -2222,6 +2511,7 @@ pub fn detect_communities_compact(
         &projection.graph,
         &raw_part,
         gov,
+        projection.generation_digest,
     )
 }
 
@@ -2236,6 +2526,20 @@ pub fn decide_or_recompute_compact(
     cfg: &LeidenConfig,
 ) -> Result<CompactCommunityDecision, CompactLeidenError> {
     let projection = project_compact_graph(store, gov)?;
+    decide_or_recompute_compact_with_projection(store, gov, cached, policy, cfg, &projection)
+}
+
+/// Hysteresis decision over an already-built projection (S2C handoff);
+/// verifies the projection generation digest against `store` first.
+pub fn decide_or_recompute_compact_with_projection(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    cached: Option<&CommunityCacheState>,
+    policy: CommunityPolicy,
+    cfg: &LeidenConfig,
+    projection: &CompactLeidenProjection,
+) -> Result<CompactCommunityDecision, CompactLeidenError> {
+    projection.verify_generation(store)?;
     let has_go = store
         .files
         .as_slice()
@@ -2291,6 +2595,7 @@ pub fn decide_or_recompute_compact(
                         &projection.graph,
                         &reused_part,
                         gov,
+                        projection.generation_digest,
                     )?;
                     return Ok(CompactCommunityDecision {
                         assignment,
@@ -2311,6 +2616,7 @@ pub fn decide_or_recompute_compact(
         &projection.graph,
         &raw_part,
         gov,
+        projection.generation_digest,
     )?;
     let mut baseline_node_keys: Vec<String> =
         Vec::with_capacity(projection.canonical_order.len());

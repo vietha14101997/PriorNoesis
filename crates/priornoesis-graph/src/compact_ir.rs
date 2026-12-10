@@ -996,7 +996,7 @@ impl CompactGraphStore {
         Ok(())
     }
 
-    fn validation_evidence_ids(&self, rec: &CompactEdgeRec) -> Option<&[StringId]> {
+    pub(crate) fn validation_evidence_ids(&self, rec: &CompactEdgeRec) -> Option<&[StringId]> {
         if rec.evidence_aux == 0 {
             return Some(&[]);
         }

@@ -149,10 +149,12 @@ pub use lang_registry::{
     LanguageDescriptor, LanguageId, LanguageSupportStatus, LanguageTier,
 };
 pub use leiden::{
-    decide_or_recompute_compact, detect_communities_compact, project_compact_graph,
+    decide_or_recompute_compact, decide_or_recompute_compact_with_projection,
+    detect_communities_compact, detect_communities_compact_with_projection,
+    project_compact_graph,
     CommunityAssignment, CommunityCacheState, CommunityDecision, CommunityPolicy,
     CompactCommunityAssignment, CompactCommunityDecision, CompactLeidenError,
-    CompactLeidenProjection, LeidenConfig, LeidenError, LeidenGraph, W_SEM, W_STRUCT,
+    CompactLeidenProjection, FlatAdj, LeidenConfig, LeidenError, LeidenGraph, W_SEM, W_STRUCT,
 };
 pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
 #[cfg(any(

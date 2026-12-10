@@ -2080,13 +2080,12 @@ fn s2b_compact_mapping(
     proj: &priornoesis_graph::CompactLeidenProjection,
     assignment: &priornoesis_graph::CompactCommunityAssignment,
 ) -> Vec<(String, u32)> {
-    proj.canonical_order
-        .as_slice()
+    proj.canonical_order()
         .iter()
         .map(|&sidx| {
             (
                 s2b_canonical_string(store, sidx),
-                assignment.node_communities.as_slice()[sidx as usize],
+                assignment.node_communities()[sidx as usize],
             )
         })
         .collect()
@@ -2100,7 +2099,7 @@ fn s2b_assert_detect_parity(ir: &GraphIr, label: &str) {
         .unwrap_or_else(|e| panic!("{label}: conversion failed: {e}"));
     let proj = priornoesis_graph::project_compact_graph(&store, &mut gov)
         .unwrap_or_else(|e| panic!("{label}: compact projection failed: {e}"));
-    let order_snapshot: Vec<u32> = proj.canonical_order.as_slice().to_vec();
+    let order_snapshot: Vec<u32> = proj.canonical_order().to_vec();
     drop(proj);
     let transient_before = gov.ledger_snapshot().transient_working_bytes;
     let compact = priornoesis_graph::detect_communities_compact(
@@ -2113,14 +2112,14 @@ fn s2b_assert_detect_parity(ir: &GraphIr, label: &str) {
     // helper (its BudgetedVecs legitimately hold transient reservations
     // while alive); see below.
     compact.verify_generation(&store).unwrap();
-    assert_eq!(compact.community_count, legacy.community_count, "{label}: count");
-    assert_eq!(compact.community_names, legacy.community_names, "{label}: names");
+    assert_eq!(compact.community_count(), legacy.community_count, "{label}: count");
+    assert_eq!(compact.community_names(), legacy.community_names.as_slice(), "{label}: names");
     let compact_map: Vec<(String, u32)> = order_snapshot
         .iter()
         .map(|&sidx| {
             (
                 s2b_canonical_string(&store, sidx),
-                compact.node_communities.as_slice()[sidx as usize],
+                compact.node_communities()[sidx as usize],
             )
         })
         .collect();
@@ -2136,14 +2135,14 @@ fn s2b_assert_detect_parity(ir: &GraphIr, label: &str) {
         .map(|(i, p)| {
             let fid = i as u32;
             assert_eq!(
-                compact.file_communities.as_slice()[fid as usize],
+                compact.file_communities()[fid as usize],
                 legacy.file_communities[p],
                 "{label}: file community for {p}"
             );
             fid
         })
         .collect();
-    assert_eq!(file_ids.len(), compact.file_communities.len(), "{label}: file count");
+    assert_eq!(file_ids.len(), compact.file_communities().len(), "{label}: file count");
     drop(compact);
     assert_eq!(
         gov.ledger_snapshot().transient_working_bytes,
@@ -2165,7 +2164,7 @@ fn s2b_compact_detect_matches_legacy_valid_fixtures() {
     let mut gov = governor();
     let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
     let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
-    assert_eq!(proj.graph, legacy_graph, "LeidenGraph must be identical");
+    assert_eq!(proj.graph(), &legacy_graph, "LeidenGraph must be identical");
     let packed_semantic: Vec<(u32, u32)> = proj
         .semantic_pairs_iter()
         .map(|(u, v)| (u as u32, v as u32))
@@ -2179,12 +2178,11 @@ fn s2b_compact_detect_matches_legacy_valid_fixtures() {
     )
     .unwrap();
     assert_eq!(
-        proj.struct_edges_blake3, legacy_decision.cache_state.baseline_struct_edges_blake3,
+        proj.struct_edges_blake3(), legacy_decision.cache_state.baseline_struct_edges_blake3,
         "structural fingerprint parity"
     );
     let proj_keys: Vec<String> = proj
-        .canonical_order
-        .as_slice()
+        .canonical_order()
         .iter()
         .map(|&i| s2b_canonical_string(&store, i))
         .collect();
@@ -2223,7 +2221,7 @@ fn s2b_compact_permuted_records_match_legacy() {
         &priornoesis_graph::LeidenConfig::default(),
     )
     .unwrap();
-    assert_eq!(compact.community_names, legacy.community_names);
+    assert_eq!(compact.community_names(), legacy.community_names.as_slice());
     assert_eq!(
         s2b_compact_mapping(&store, &proj, &compact),
         s2b_legacy_mapping(&legacy),
@@ -2342,7 +2340,7 @@ fn s2b_compact_go_receiver_roles_match_legacy() {
     let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
     let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
     assert_eq!(
-        proj.struct_edges_blake3, legacy_decision.cache_state.baseline_struct_edges_blake3,
+        proj.struct_edges_blake3(), legacy_decision.cache_state.baseline_struct_edges_blake3,
         "go structural fingerprint parity (receiver reparenting included)"
     );
 }
@@ -2369,10 +2367,10 @@ fn s2b_compact_hysteresis_decisions_match_legacy() {
     )
     .unwrap();
     assert!(
-        !compact_first.recomputed,
+        !compact_first.recomputed(),
         "same-cache compact decision must reuse like legacy"
     );
-    assert_eq!(compact_first.cache_state, legacy_first.cache_state);
+    assert_eq!(compact_first.cache_state(), &legacy_first.cache_state);
     let legacy_second = priornoesis_graph::leiden::decide_or_recompute_communities(
         &ir,
         Some(&legacy_first.cache_state),
@@ -2389,10 +2387,10 @@ fn s2b_compact_hysteresis_decisions_match_legacy() {
         &cfg,
     )
     .unwrap();
-    assert!(!compact_second.recomputed, "compact second decision must reuse like legacy");
-    assert_eq!(compact_second.edge_delta, legacy_second.edge_delta);
+    assert!(!compact_second.recomputed(), "compact second decision must reuse like legacy");
+    assert_eq!(compact_second.edge_delta(), legacy_second.edge_delta);
     assert_eq!(
-        compact_second.assignment.community_names, legacy_second.assignment.community_names
+        compact_second.assignment().community_names(), legacy_second.assignment.community_names.as_slice()
     );
 }
 
@@ -2406,7 +2404,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
         let mut gov = governor();
         let mut store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
         let baseline_graph =
-            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph().clone();
         let first = store.edges.as_slice()[0];
         let alt_dst = store
             .nodes
@@ -2417,7 +2415,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
         store.edges.as_mut_slice()[0].dst = alt_dst;
         let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
         assert_ne!(
-            proj.graph, baseline_graph,
+            proj.graph(), &baseline_graph,
             "semantic endpoint mutation must change the projection graph"
         );
     }
@@ -2430,7 +2428,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
         let mut gov = governor();
         let mut store = CompactGraphStore::from_legacy_graph_ir(&go_ir, &mut gov).unwrap();
         let baseline_graph =
-            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph().clone();
         let target = store
             .nodes
             .as_slice()
@@ -2441,7 +2439,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
         store.nodes.as_mut_slice()[target].container = Some(bogus);
         let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
         assert_ne!(
-            proj.graph, baseline_graph,
+            proj.graph(), &baseline_graph,
             "structural parent mutation must change the projection graph"
         );
     }
@@ -2479,11 +2477,11 @@ fn s2b_compact_negative_controls_detect_mutations() {
             "go fixture must populate ownership metadata for this control"
         );
         let baseline_graph =
-            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph.clone();
+            priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap().graph().clone();
         store.go_ownership.truncate(0);
         let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
         assert_ne!(
-            proj.graph, baseline_graph,
+            proj.graph(), &baseline_graph,
             "go metadata removal must change the projection graph"
         );
     }
@@ -2511,5 +2509,403 @@ fn s2b_compact_resource_admission_rejects_and_cleans_up() {
         tight.ledger_snapshot().managed_total_bytes,
         0,
         "rejected compact Leiden leaked managed reservations"
+    );
+}
+
+#[test]
+fn s2b_compact_generation_binding_rejects_mutated_and_wrong_stores() {
+    use priornoesis_graph::CompactLeidenError;
+    let cfg = priornoesis_graph::LeidenConfig::default();
+    let ir = python_fixture();
+    let fresh = |ir: &GraphIr| {
+        let mut gov = governor();
+        CompactGraphStore::from_legacy_graph_ir(ir, &mut gov).unwrap()
+    };
+    let mut gov = governor();
+    let store = fresh(&ir);
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let assignment =
+        priornoesis_graph::detect_communities_compact_with_projection(&store, &mut gov, &cfg, &proj)
+            .unwrap();
+    assert!(proj.verify_generation(&store).is_ok());
+    assert!(assignment.verify_generation(&store).is_ok());
+
+    let expect_mismatch = |a: &priornoesis_graph::CompactCommunityAssignment,
+                           s: &CompactGraphStore,
+                           label: &str| {
+        assert!(
+            matches!(a.verify_generation(s), Err(CompactLeidenError::GenerationMismatch)),
+            "{label}: wrong/mutated store must be rejected"
+        );
+    };
+
+    // Wrong store entirely.
+    expect_mismatch(&assignment, &fresh(&s2b_go_fixture()), "wrong store");
+
+    // Permuted node ids (same logical graph, different store indices).
+    {
+        let mut permuted = fresh(&ir);
+        let n = permuted.nodes.len();
+        let new_pos: Vec<u32> = (0..n as u32).map(|i| (n as u32 - 1 - i) as u32).collect();
+        let old: Vec<_> = permuted.nodes.as_slice().to_vec();
+        for (old_idx, rec) in old.iter().enumerate() {
+            permuted.nodes.as_mut_slice()[new_pos[old_idx] as usize] = *rec;
+        }
+        for e in permuted.edges.as_mut_slice().iter_mut() {
+            e.src = new_pos[e.src as usize];
+            e.dst = new_pos[e.dst as usize];
+        }
+        expect_mismatch(&assignment, &permuted, "permuted node ids");
+        assert!(matches!(
+            proj.verify_generation(&permuted),
+            Err(CompactLeidenError::GenerationMismatch)
+        ));
+    }
+
+    // Same counts, changed canonical identity (node name mutation).
+    {
+        let mut mutated = fresh(&ir);
+        let changed = mutated.interner.intern_str("changed_name", &mut governor()).unwrap();
+        mutated.nodes.as_mut_slice()[0].name = changed;
+        expect_mismatch(&assignment, &mutated, "changed node identity");
+    }
+
+    // Same identities, changed semantic topology (edge endpoint remap).
+    {
+        let mut mutated = fresh(&ir);
+        let alt = mutated
+            .nodes
+            .as_slice()
+            .iter()
+            .position(|n| {
+                mutated.interner.get_str(n.name) == Some("callee")
+            })
+            .unwrap() as u32;
+        mutated.edges.as_mut_slice()[0].dst = alt;
+        expect_mismatch(&assignment, &mutated, "changed topology");
+    }
+
+    // Changed structural-parent input (container mutation).
+    {
+        let mut mutated = fresh(&ir);
+        let bogus = mutated.interner.intern_str("no_such_container", &mut governor()).unwrap();
+        let target = mutated
+            .nodes
+            .as_slice()
+            .iter()
+            .position(|n| mutated.interner.get_str(n.name) == Some("caller"))
+            .unwrap();
+        mutated.nodes.as_mut_slice()[target].container = Some(bogus);
+        expect_mismatch(&assignment, &mutated, "changed structural parent");
+    }
+
+    // Mutation after creation, on the very same store object.
+    {
+        let mut live = fresh(&ir);
+        let live_assignment =
+            priornoesis_graph::detect_communities_compact(&live, &mut governor(), &cfg).unwrap();
+        assert!(live_assignment.verify_generation(&live).is_ok());
+        live.edges.as_mut_slice()[0].dst = 0;
+        expect_mismatch(&live_assignment, &live, "post-creation mutation");
+    }
+
+    // Go eligibility mutation.
+    {
+        let go_ir = s2b_go_fixture();
+        let mut gov2 = governor();
+        let go_store = CompactGraphStore::from_legacy_graph_ir(&go_ir, &mut gov2).unwrap();
+        let go_assignment =
+            priornoesis_graph::detect_communities_compact(&go_store, &mut gov2, &cfg).unwrap();
+        assert!(go_assignment.verify_generation(&go_store).is_ok());
+        let mut mutated = CompactGraphStore::from_legacy_graph_ir(&go_ir, &mut gov2).unwrap();
+        assert!(!mutated.go_ownership.is_empty());
+        mutated.go_ownership.as_mut_slice()[0].is_test_file ^= 1;
+        expect_mismatch(&go_assignment, &mutated, "changed go eligibility");
+    }
+
+    // Empty stores: identical content verifies (harmless), different content rejects.
+    {
+        let empty_a = fresh(&GraphIr::default());
+        let empty_b = fresh(&GraphIr::default());
+        let empty_assignment =
+            priornoesis_graph::detect_communities_compact(&empty_a, &mut governor(), &cfg).unwrap();
+        assert!(empty_assignment.verify_generation(&empty_b).is_ok());
+        expect_mismatch(&empty_assignment, &store, "empty vs non-empty");
+    }
+}
+
+#[test]
+fn s2b_compact_go_receiver_discriminators_match_legacy() {
+    let cases: Vec<(&str, BTreeMap<String, Vec<u8>>)> = vec![
+        (
+            "ambiguous owner",
+            BTreeMap::from([
+                ("go/p/a.go".into(), b"package p\ntype S struct{}\n".to_vec()),
+                ("go/p/c.go".into(), b"package p\ntype S struct{}\n".to_vec()),
+                (
+                    "go/p/b.go".into(),
+                    b"package p\nfunc (s S) M() int { return 1 }\n".to_vec(),
+                ),
+            ]),
+        ),
+        (
+            "owner only in white-box test file",
+            BTreeMap::from([
+                (
+                    "go/p/a_test.go".into(),
+                    b"package p\ntype S struct{}\n".to_vec(),
+                ),
+                (
+                    "go/p/b.go".into(),
+                    b"package p\nfunc (s S) M() int { return 1 }\n".to_vec(),
+                ),
+            ]),
+        ),
+        (
+            "build constraint on method file",
+            BTreeMap::from([
+                ("go/p/a.go".into(), b"package p\ntype S struct{}\n".to_vec()),
+                (
+                    "go/p/b.go".into(),
+                    b"//go:build ignore\n\npackage p\nfunc (s S) M() int { return 1 }\n".to_vec(),
+                ),
+            ]),
+        ),
+        (
+            "parse error in method file",
+            BTreeMap::from([
+                ("go/p/a.go".into(), b"package p\ntype S struct{}\n".to_vec()),
+                (
+                    "go/p/b.go".into(),
+                    b"package p\nfunc (s S) M( {\n".to_vec(),
+                ),
+            ]),
+        ),
+        (
+            "unsupported owner kind",
+            BTreeMap::from([
+                ("go/p/a.go".into(), b"package p\nfunc S() int { return 1 }\n".to_vec()),
+                (
+                    "go/p/b.go".into(),
+                    b"package p\nfunc (s S) M() int { return 1 }\n".to_vec(),
+                ),
+            ]),
+        ),
+    ];
+    for (label, sources) in cases {
+        let ir = priornoesis_graph::GoGraphBuilder::build_full_from_map(&sources)
+            .unwrap()
+            .into_graph();
+        s2b_assert_detect_parity(&ir, label);
+        // Projection graph must also match exactly.
+        let (keys, legacy_graph, _) = priornoesis_graph::leiden::project_graph_ir(&ir).unwrap();
+        let _ = keys;
+        let mut gov = governor();
+        let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov).unwrap();
+        let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+        assert_eq!(proj.graph(), &legacy_graph, "{label}: projection graph parity");
+    }
+
+    // Missing ownership metadata for the method file (both sides mutated
+    // identically): parity must hold in the fallback behavior.
+    let mut ir = s2b_go_fixture();
+    let method_file = "go/p/b.go";
+    ir.go_file_ownership_meta.remove(method_file);
+    s2b_assert_detect_parity(&ir, "missing metadata for method file");
+}
+
+#[test]
+fn s2b_compact_hysteresis_scenarios_match_legacy() {
+    let cfg = priornoesis_graph::LeidenConfig::default();
+    let compare = |ir: &GraphIr,
+                   cached: Option<&priornoesis_graph::CommunityCacheState>,
+                   policy: priornoesis_graph::CommunityPolicy,
+                   label: &str| {
+        let legacy = priornoesis_graph::leiden::decide_or_recompute_communities(
+            ir, cached, policy, &cfg,
+        )
+        .unwrap();
+        let mut gov = governor();
+        let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov).unwrap();
+        let compact = priornoesis_graph::decide_or_recompute_compact(
+            &store, &mut gov, cached, policy, &cfg,
+        )
+        .unwrap();
+        assert_eq!(compact.recomputed(), legacy.recomputed, "{label}: recomputed");
+        assert_eq!(compact.edge_delta(), legacy.edge_delta, "{label}: delta");
+        assert_eq!(compact.baseline_edges(), legacy.baseline_edges, "{label}: baseline");
+        assert_eq!(compact.cache_state(), &legacy.cache_state, "{label}: cache state");
+        assert_eq!(
+            compact.assignment().community_names(),
+            legacy.assignment.community_names.as_slice(),
+            "{label}: names"
+        );
+        let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+        assert_eq!(
+            s2b_compact_mapping(&store, &proj, compact.assignment()),
+            s2b_legacy_mapping(&legacy.assignment),
+            "{label}: assignment mapping"
+        );
+        for (fid, path) in ir.files.keys().enumerate() {
+            assert_eq!(
+                compact.assignment().file_communities()[fid],
+                legacy.assignment.file_communities[path],
+                "{label}: file {path}"
+            );
+        }
+    };
+
+    let ir = python_fixture();
+    let first = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &ir,
+        None,
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    let cache = first.cache_state.clone();
+
+    // Identical cache reuse.
+    compare(
+        &ir,
+        Some(&cache),
+        priornoesis_graph::CommunityPolicy::default(),
+        "identical reuse",
+    );
+
+    // Below-threshold delta under a permissive policy: one extra semantic
+    // edge (callee -> caller) in the new graph.
+    let mut ir_below = ir.clone();
+    {
+        let (src, dst) = {
+            let caller = ir_below
+                .nodes
+                .keys()
+                .find(|k| k.contains("caller"))
+                .unwrap()
+                .clone();
+            let callee = ir_below
+                .nodes
+                .keys()
+                .find(|k| k.contains("callee"))
+                .unwrap()
+                .clone();
+            (callee, caller)
+        };
+        ir_below.edges.insert(std::sync::Arc::new(priornoesis_graph::ir::IrEdge::new(
+            src,
+            dst,
+            priornoesis_graph::RelationKind::Calls,
+            priornoesis_graph::ir::EdgeProvenanceKind::LexicalDirectCall,
+            "pkg/b.py",
+            1,
+            vec!["extra".into()],
+        )));
+    }
+    compare(
+        &ir_below,
+        Some(&cache),
+        priornoesis_graph::CommunityPolicy::IncrementalHysteresis { threshold_bps: 10_000 },
+        "below threshold (permissive)",
+    );
+
+    // Above-threshold delta under the default policy: all edges removed.
+    let mut ir_above = ir.clone();
+    ir_above.edges.clear();
+    compare(
+        &ir_above,
+        Some(&cache),
+        priornoesis_graph::CommunityPolicy::default(),
+        "above threshold",
+    );
+
+    // Same-count node identity replacement (callee -> callee2 everywhere).
+    let mut ir_replaced = ir.clone();
+    {
+        let old_key = ir_replaced
+            .nodes
+            .keys()
+            .find(|k| k.contains("callee"))
+            .unwrap()
+            .clone();
+        let mut node = (**ir_replaced.nodes.get(&old_key).unwrap()).clone();
+        node.canonical_key = old_key.replace("callee", "callee2");
+        node.name = "callee2".into();
+        node.qualified_name = "callee2".into();
+        ir_replaced.nodes.remove(&old_key);
+        ir_replaced.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node));
+        let new_key = old_key.replace("callee", "callee2");
+        let edges: Vec<_> = ir_replaced
+            .edges
+            .iter()
+            .map(|e| {
+                let mut c = (**e).clone();
+                if c.dst == old_key {
+                    c.dst = new_key.clone();
+                }
+                if c.src == old_key {
+                    c.src = new_key.clone();
+                }
+                std::sync::Arc::new(c)
+            })
+            .collect();
+        ir_replaced.edges = edges.into_iter().collect();
+    }
+    compare(
+        &ir_replaced,
+        Some(&cache),
+        priornoesis_graph::CommunityPolicy::default(),
+        "same-count identity replacement",
+    );
+
+    // Cached partition failing connectivity: force one community.
+    let mut tampered = cache.clone();
+    for c in tampered.baseline_node_communities.iter_mut() {
+        *c = 0;
+    }
+    compare(
+        &ir,
+        Some(&tampered),
+        priornoesis_graph::CommunityPolicy::default(),
+        "connectivity failure recomputes",
+    );
+
+    // ForceRecompute policy.
+    compare(
+        &ir,
+        Some(&cache),
+        priornoesis_graph::CommunityPolicy::ForceRecompute,
+        "force recompute",
+    );
+
+    // Go structural-fingerprint change: same keys, method container changed
+    // from the receiver type to a nonexistent name in the new graph.
+    let go_ir = s2b_go_fixture();
+    let go_first = priornoesis_graph::leiden::decide_or_recompute_communities(
+        &go_ir,
+        None,
+        priornoesis_graph::CommunityPolicy::default(),
+        &cfg,
+    )
+    .unwrap();
+    let mut go_ir2 = go_ir.clone();
+    {
+        let key = go_ir2
+            .nodes
+            .keys()
+            .find(|k| {
+                let n = go_ir2.nodes.get(*k).unwrap();
+                n.name == "M" && n.kind == "method"
+            })
+            .expect("method node")
+            .clone();
+        let node = std::sync::Arc::make_mut(go_ir2.nodes.get_mut(&key).unwrap());
+        node.container = Some("NoSuchType".into());
+    }
+    compare(
+        &go_ir2,
+        Some(&go_first.cache_state),
+        priornoesis_graph::CommunityPolicy::default(),
+        "go structural fingerprint change",
     );
 }
