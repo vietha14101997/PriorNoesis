@@ -352,3 +352,29 @@ fn s2c_direct_compact_resource_admission_failure_is_fail_closed() {
     let text = format!("{err}");
     assert!(text.contains("admission") || text.contains("managed allocation budget exceeded"), "expected resource admission failure, got {err}");
 }
+
+#[test]
+fn s2c_snapshot_comparator_detects_required_semantic_mutations() {
+    let ir = python_fixture();
+    let (store, assignment, handoff, mut gov) = compact_materials(&ir);
+    let compilation = compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut gov).unwrap();
+    let baseline = compilation.snapshot().clone();
+    let mut detected = 0usize;
+    let mut check = |label: &str, mutate: &mut dyn FnMut(&mut priornoesis_graph::CsrGraphSnapshot)| {
+        let mut changed = baseline.clone();
+        mutate(&mut changed);
+        assert_ne!(changed, baseline, "semantic mutation not detected: {label}");
+        detected += 1;
+    };
+    check("canonical key arena byte", &mut |s| s.string_arena[0] ^= 1);
+    check("node canonical reference", &mut |s| s.nodes[0].canonical_key_off += 1);
+    check("node ast fingerprint", &mut |s| s.nodes[0].ast_fp[0] ^= 1);
+    check("forward adjacency edge", &mut |s| s.out_edges[0].target_node += 1);
+    check("reverse adjacency edge", &mut |s| s.in_edges[0].target_node += 1);
+    check("edge ordering offset", &mut |s| s.out_offsets[1] += 1);
+    check("vocabulary identity", &mut |s| s.terms[0].0 += 1);
+    check("posting identity", &mut |s| s.posting_file_ids[0] += 1);
+    check("snapshot metadata", &mut |s| s.header.generation_id += 1);
+    check("capability encoding", &mut |s| s.file_capabilities[0].language += 1);
+    assert_eq!(detected, 10);
+}
