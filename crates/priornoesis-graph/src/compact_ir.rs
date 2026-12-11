@@ -1283,14 +1283,28 @@ impl CompactGraphStore {
             }
         }
 
+        let mut lookup_paths = gov.budgeted_vec_with_capacity(
+            files.len(),
+            CapacityClass::TransientWorking,
+            "compact-ir",
+            "endpoint-lookup-paths",
+        )?;
+        for (file_idx, f) in files.as_slice().iter().enumerate() {
+            let path_len = interner
+                .get_str(f.path)
+                .ok_or(CompactIrError::InvalidReference)?
+                .len();
+            lookup_paths.try_push((file_idx as u32, f.path, path_len))?;
+        }
+        lookup_paths.as_mut_slice().sort_by(|a, b| b.2.cmp(&a.2));
         let mut edge_aux = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edge-aux")?;
         let mut edge_evidence = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edge-evidence")?;
         let mut edges = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "edges")?;
         for edge_arc in &ir.edges {
             let edge = edge_arc.as_ref();
-            let src = compact_lookup_after_sort(&interner, &files, &nodes, &edge.src)
+            let src = compact_lookup_after_sort(&interner, &files, &nodes, lookup_paths.as_slice(), &edge.src)
                 .ok_or_else(|| CompactIrError::MissingNode(edge.src.clone()))?;
-            let dst = compact_lookup_after_sort(&interner, &files, &nodes, &edge.dst)
+            let dst = compact_lookup_after_sort(&interner, &files, &nodes, lookup_paths.as_slice(), &edge.dst)
                 .ok_or_else(|| CompactIrError::MissingNode(edge.dst.clone()))?;
             let site_file_id = ir.files.keys().position(|p| p == &edge.provenance.site_file)
                 .ok_or_else(|| CompactIrError::MissingFile(edge.provenance.site_file.clone()))? as u32;
@@ -1321,7 +1335,7 @@ impl CompactGraphStore {
             let file_id = ir.files.keys().position(|p| p == &u.file)
                 .ok_or_else(|| CompactIrError::MissingFile(u.file.clone()))? as u32;
             let enclosing = match &u.enclosing_symbol {
-                Some(key) => compact_lookup_after_sort(&interner, &files, &nodes, key)
+                Some(key) => compact_lookup_after_sort(&interner, &files, &nodes, lookup_paths.as_slice(), key)
                     .ok_or_else(|| CompactIrError::MissingNode(key.clone()))?,
                 None => u32::MAX,
             };
@@ -1715,24 +1729,20 @@ fn file_index_in_ir(ir: &GraphIr, path: &str) -> Option<u32> {
 
 fn compact_lookup_after_sort(
     interner: &CompactInternIndex,
-    files: &BudgetedVec<FileCompactRec>,
+    _files: &BudgetedVec<FileCompactRec>,
     nodes: &BudgetedVec<CompactNodeRec>,
+    lookup_paths: &[(u32, StringId, usize)],
     key: &str,
 ) -> Option<u32> {
-    // File paths may themselves contain `::`. Choose the longest represented
-    // file-path prefix rather than splitting at the first separator; then use
-    // the physical node ordering `(file_id, key_suffix)` for the bounded
-    // binary search. This preserves tuple ordering for prefix-pathological
-    // namespaces where byte-splitting the concatenated key is ambiguous.
-    let mut candidates: Vec<(u32, &str, &str)> = Vec::new();
-    for (file_idx, f) in files.as_slice().iter().enumerate() {
-        let path = interner.get_str(f.path)?;
-        if let Some(suffix) = key.strip_prefix(path).and_then(|rest| rest.strip_prefix("::")) {
-            candidates.push((file_idx as u32, path, suffix));
-        }
-    }
-    candidates.sort_by_key(|(_, path, _)| std::cmp::Reverse(path.len()));
-    for (file_id, _, suffix) in candidates {
+    // File paths may themselves contain `::`. Try represented file-path
+    // prefixes in precomputed descending length order; then use the physical
+    // node ordering `(file_id, key_suffix)` for the bounded binary search.
+    // No per-endpoint allocation or re-sorting occurs here.
+    for &(file_id, path_id, _) in lookup_paths {
+        let path = interner.get_str(path_id)?;
+        let Some(suffix) = key.strip_prefix(path).and_then(|rest| rest.strip_prefix("::")) else {
+            continue;
+        };
         let mut lo = 0usize;
         let mut hi = nodes.len();
         while lo < hi {

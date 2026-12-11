@@ -102,6 +102,9 @@ pub mod unified;
 ))]
 pub mod workspace_ir;
 
+#[cfg(feature = "compact-test-support")]
+pub use csr::compact_csr::compile_compact_store_to_csr_with_handoff_and_index_limits_for_test;
+
 pub use csr::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,
     compact_csr::compile_compact_store_to_csr_with_handoff,

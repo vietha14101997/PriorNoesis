@@ -238,8 +238,15 @@ pub struct CompactFileCapability {
 }
 
 impl CompactFileCapability {
-    pub fn from_file_capability(cap: &FileCapability) -> Result<Self, CsrBuildError> {
-        let language = match cap.language.as_str() {
+    pub(crate) fn from_capability_fields(
+        language_str: &str,
+        analysis_tier: u8,
+        parse_status_str: &str,
+        symbol_resolution_str: &str,
+        call_graph_str: &str,
+        unresolved_references: u32,
+    ) -> Result<Self, CsrBuildError> {
+        let language = match language_str {
             "unknown" => 0,
             "python" => 1,
             "typescript" => 2,
@@ -260,13 +267,13 @@ impl CompactFileCapability {
                 })
             }
         };
-        if !(1..=3).contains(&cap.analysis_tier) {
+        if !(1..=3).contains(&analysis_tier) {
             return Err(CsrBuildError::UnsupportedCapabilityValue {
                 field: "analysis_tier",
-                value: cap.analysis_tier.to_string(),
+                value: analysis_tier.to_string(),
             });
         }
-        let parse_status = match cap.parse_status.as_str() {
+        let parse_status = match parse_status_str {
             "ok" => 0,
             "partial_error" => 1,
             "failed" => 2,
@@ -277,7 +284,7 @@ impl CompactFileCapability {
                 })
             }
         };
-        let symbol_resolution = match cap.symbol_resolution.as_str() {
+        let symbol_resolution = match symbol_resolution_str {
             "unavailable" => 0,
             "ast_v2_local" => 1,
             other => {
@@ -287,7 +294,7 @@ impl CompactFileCapability {
                 })
             }
         };
-        let call_graph = match cap.call_graph.as_str() {
+        let call_graph = match call_graph_str {
             "unavailable" => 0,
             "pending_2a3" => 1,
             "python_ast_v2_cross_file" => 2,
@@ -311,12 +318,23 @@ impl CompactFileCapability {
         };
         Ok(Self {
             language,
-            analysis_tier: cap.analysis_tier,
+            analysis_tier,
             parse_status,
             symbol_resolution,
             call_graph,
-            unresolved_references: cap.unresolved_references,
+            unresolved_references,
         })
+    }
+
+    pub fn from_file_capability(cap: &FileCapability) -> Result<Self, CsrBuildError> {
+        Self::from_capability_fields(
+            cap.language.as_str(),
+            cap.analysis_tier,
+            cap.parse_status.as_str(),
+            cap.symbol_resolution.as_str(),
+            cap.call_graph.as_str(),
+            cap.unresolved_references,
+        )
     }
 
     pub fn to_file_capability(&self) -> Result<FileCapability, SnapshotValidationError> {
@@ -969,11 +987,12 @@ fn emit_folded_if_in_bounds(
     emit(folded)
 }
 
-fn tokenize_field(
+fn tokenize_field_with_scratch(
     s: &str,
+    chars_in_run: &mut Vec<(usize, char)>,
     mut emit: impl FnMut(&str) -> Result<(), CsrBuildError>,
 ) -> Result<(), CsrBuildError> {
-    let mut chars_in_run: Vec<(usize, char)> = Vec::new();
+    chars_in_run.clear();
     let mut run_start: Option<usize> = None;
 
     let flush_run = |run: &str,
@@ -1023,7 +1042,16 @@ fn tokenize_field(
     if let Some(start) = run_start {
         flush_run(&s[start..], &chars_in_run, &mut emit)?;
     }
+    chars_in_run.clear();
     Ok(())
+}
+
+fn tokenize_field(
+    s: &str,
+    emit: impl FnMut(&str) -> Result<(), CsrBuildError>,
+) -> Result<(), CsrBuildError> {
+    let mut chars_in_run: Vec<(usize, char)> = Vec::new();
+    tokenize_field_with_scratch(s, &mut chars_in_run, emit)
 }
 
 /// Deterministic L0 token extractor shared between CSR indexing and L2 Stage-1 queries.

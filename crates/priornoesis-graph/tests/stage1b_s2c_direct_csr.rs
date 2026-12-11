@@ -378,3 +378,131 @@ fn s2c_snapshot_comparator_detects_required_semantic_mutations() {
     check("capability encoding", &mut |s| s.file_capabilities[0].language += 1);
     assert_eq!(detected, 10);
 }
+
+#[test]
+fn s2c_direct_compact_insufficient_budget_rejects_before_construction_allocation() {
+    let ir = python_fixture();
+    let (store, assignment, handoff, _) = compact_materials(&ir);
+    let mut saw_preadmission_rejection = false;
+    for shift in 0..=24 {
+        let budget = 1u64 << shift;
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_managed_allocation_bytes: budget,
+            ..ResourceBudgetConfig::default()
+        });
+        match compile_compact_store_to_csr_with_handoff(&store, meta(), &assignment, &handoff, &mut gov) {
+            Err(err) => {
+                let text = format!("{err}");
+                if text.contains("before allocation") {
+                    saw_preadmission_rejection = true;
+                    assert_eq!(
+                        gov.ledger_snapshot().managed_total_bytes,
+                        0,
+                        "pre-allocation rejection leaked managed reservations at budget {budget}: {err}"
+                    );
+                    break;
+                }
+            }
+            Ok(_) => break,
+        }
+    }
+    assert!(
+        saw_preadmission_rejection,
+        "no budget exhibited rejection at the pre-allocation admission boundary"
+    );
+}
+
+#[test]
+fn s2c_direct_compact_non_prefix_identity_rejection_matches_legacy() {
+    let mut ir = GraphIr::default();
+    insert_module_and_symbol(&mut ir, "n.py", "n", "local");
+    let nk = "standalone#function";
+    let mut n = node(nk, "n.py", "n", "standalone", "function", false);
+    n.start_line = 3;
+    n.end_line = 3;
+    ir.nodes.insert(nk.into(), std::sync::Arc::new(n));
+    ir.edges.insert(std::sync::Arc::new(edge("n.py::local#function", nk, "n.py", 3)));
+
+    let legacy_ca = priornoesis_graph::leiden::detect_communities(&ir, &priornoesis_graph::LeidenConfig::default()).unwrap();
+    let legacy_err = compile_graph_ir_to_csr_with_communities(&ir, meta(), Some(&legacy_ca)).unwrap_err();
+    assert!(format!("{legacy_err}").contains("prefix"), "legacy did not reject non-prefix identity: {legacy_err}");
+
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let compact_ca = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    ).unwrap();
+    let handoff = proj.into_handoff(&store);
+    let direct_err = compile_compact_store_to_csr_with_handoff(&store, meta(), &compact_ca, &handoff, &mut gov).unwrap_err();
+    assert!(format!("{direct_err}").contains("prefix"), "direct compact did not preserve non-prefix rejection: {direct_err}");
+}
+
+#[test]
+fn s2c_compact_lookup_missing_endpoint_is_not_aliased() {
+    let mut ir = GraphIr::default();
+    insert_module_and_symbol(&mut ir, "a.py", "a", "f");
+    insert_module_and_symbol(&mut ir, "a.py::b.py", "ab", "g");
+    ir.edges.insert(std::sync::Arc::new(edge(
+        "a.py::f#function",
+        "a.py::b.py::missing#function",
+        "a.py",
+        4,
+    )));
+    let mut gov = governor();
+    let err = match CompactGraphStore::from_legacy_graph_ir(&ir, &mut gov) {
+        Ok(_) => panic!("missing endpoint was unexpectedly accepted"),
+        Err(err) => err,
+    };
+    assert!(
+        format!("{err}").contains("a.py::b.py::missing#function"),
+        "missing endpoint was silently aliased or misreported: {err}"
+    );
+}
+
+fn compile_with_limits(ir: &GraphIr, limits: (u32, u64, u64, u64, u64)) -> Result<String, String> {
+    let mut gov_cnv = governor();
+    let store = CompactGraphStore::from_legacy_graph_ir(ir, &mut gov_cnv).unwrap();
+    let mut gov = governor();
+    let proj = priornoesis_graph::project_compact_graph(&store, &mut gov).unwrap();
+    let ca = priornoesis_graph::detect_communities_compact_with_projection(
+        &store,
+        &mut gov,
+        &priornoesis_graph::LeidenConfig::default(),
+        &proj,
+    ).unwrap();
+    let handoff = proj.into_handoff(&store);
+    match priornoesis_graph::compile_compact_store_to_csr_with_handoff_and_index_limits_for_test(
+        &store,
+        meta(),
+        &ca,
+        &handoff,
+        &mut gov,
+        limits,
+    ) {
+        Ok(_) => Ok("accepted".into()),
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+#[test]
+fn s2c_inverted_index_limit_failures_are_fail_closed_and_clean() {
+    let mut ir = GraphIr::default();
+    insert_module_and_symbol(&mut ir, "idx/a.py", "idx.a", "tokenized_function_name");
+    let unlimited = (u32::MAX, u64::MAX, u64::MAX, u64::MAX, u64::MAX);
+    assert_eq!(compile_with_limits(&ir, unlimited).as_deref(), Ok("accepted"));
+    for (label, limits, resource) in [
+        ("doc tokens", (1, u64::MAX, u64::MAX, u64::MAX, u64::MAX), "doc_tokens"),
+        ("total tokens", (u32::MAX, 1, u64::MAX, u64::MAX, u64::MAX), "total_tokens"),
+        ("vocabulary", (u32::MAX, u64::MAX, 0, u64::MAX, u64::MAX), "vocab"),
+        ("postings", (u32::MAX, u64::MAX, u64::MAX, 0, u64::MAX), "postings"),
+        ("index bytes", (u32::MAX, u64::MAX, u64::MAX, u64::MAX, 1), "index_build_bytes"),
+    ] {
+        let err = compile_with_limits(&ir, limits).unwrap_err();
+        assert!(err.contains(resource), "{label}: expected {resource} failure, got {err}");
+    }
+}
