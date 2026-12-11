@@ -1368,3 +1368,309 @@ fn s2d_remediation_r3_real_701_node_snapshot_succeeds_under_adequate_budget() {
     assert_eq!(frame.len() as u64, frame_len);
     assert_eq!(frame.len() as u64 - 128, payload_len);
 }
+
+// ---------------------------------------------------------------------------
+// S2D-REMEDIATION-02 regression controls (D-R1-1, D-R2-1, D-R3-1).
+// Additive only; the remediation-01 controls above are preserved.
+// ---------------------------------------------------------------------------
+
+fn btree_block_formula_in_test(entries: u64, entry_size: u64) -> u64 {
+    // Independent recomputation of the measured std B-tree block bound:
+    // leaf = 16 + 11*entry, internal = leaf + 96, minimum fill 5.
+    if entries == 0 {
+        return 0;
+    }
+    let leaf = 16 + 11 * entry_size;
+    let internal = leaf + 96;
+    let mut leaves = if entries <= 11 { 1 } else { entries.div_ceil(5) };
+    let mut total = leaves * leaf;
+    while leaves > 1 {
+        leaves = leaves.div_ceil(5);
+        total += leaves * internal;
+    }
+    total
+}
+
+#[test]
+fn s2d_remediation02_d_r1_tiny_clone_first_block_and_300byte_governor() {
+    let budgets = OverlayBudgets::default();
+    // Historical D-R1-1 shape: one-entry map, 1-byte content.
+    let dirty = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Added {
+            rel_path: "a.py".to_string(),
+            new_bytes: vec![b'x'],
+        }],
+        &budgets,
+    )
+    .unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(compile_with_trace_and_trace(&dirty, &BTreeMap::new(), &budgets, &mut gov, &mut trace).unwrap());
+    // Exact block-formula expectation: content 1 + key 4 + shadowed 4
+    // + one 544-byte map leaf + one 280-byte set leaf = 833.
+    assert_eq!(trace.source_clone_admission_bytes, 833);
+    assert!(trace.source_clone_admission_bytes >= 549, "must cover measured 549-byte clone");
+
+    // The historical 300-byte governor must now reject at the clone boundary.
+    let mut finite_gov = ResourceGovernor::new(finite_working_config(300));
+    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut finite_gov,
+        &mut finite_trace,
+    ));
+    assert!(
+        err.to_string().contains("dirty-source-clone"),
+        "expected clone-boundary rejection at 300 bytes, got: {err}"
+    );
+    assert_eq!(finite_trace.source_clone_admission_bytes, 833);
+    assert_ledger_zero(&finite_gov);
+
+    // Multi-entry shape sweep: admission covers contents plus the full
+    // measured container-block structure at every count, including the
+    // split boundary at 12 entries and the 256-entry budget maximum.
+    let mut sweep_budgets = OverlayBudgets::default();
+    sweep_budgets.max_overlay_files = 256;
+    sweep_budgets.max_dirty_ops = 512;
+    for n in [1usize, 2, 4, 8, 11, 12, 32, 64, 256] {
+        let mut changes = Vec::new();
+        let mut key_bytes = 0u64;
+        for i in 0..n {
+            let key = format!("k{i:03}.py");
+            key_bytes += key.len() as u64;
+            changes.push(DirtyFileChange::Added {
+                rel_path: key,
+                new_bytes: vec![b'x'],
+            });
+        }
+        let cs = DirtyChangeSet::from_changes(changes, &sweep_budgets).unwrap();
+        let mut g = ResourceGovernor::new(unlimited_config());
+        let mut t = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+        drop(compile_with_trace_and_trace(&cs, &BTreeMap::new(), &sweep_budgets, &mut g, &mut t).unwrap());
+        let expected = (n as u64)
+            + 2 * key_bytes
+            + btree_block_formula_in_test(n as u64, 48)
+            + btree_block_formula_in_test(n as u64, 24);
+        assert_eq!(
+            t.source_clone_admission_bytes, expected,
+            "clone admission formula mismatch at n={n}"
+        );
+        // Lower bound independent of the formula constants: contents plus
+        // at least one full first leaf block (544) for the cloned map.
+        assert!(t.source_clone_admission_bytes >= key_bytes + n as u64 + 544);
+        assert_ledger_zero(&g);
+    }
+}
+
+#[test]
+fn s2d_remediation02_d_r2_wildcard_product_envelope_and_rejection() {
+    let mut budgets = OverlayBudgets::default();
+    budgets.max_delta_edges = 1;
+    let mut t_src = String::new();
+    for i in 0..600 {
+        t_src.push_str(&format!("def x{i}():pass\n"));
+    }
+    let mut w_src = String::new();
+    for _ in 0..600 {
+        w_src.push_str("from t import*\n");
+    }
+    let dirty = DirtyChangeSet::from_changes(
+        vec![
+            DirtyFileChange::Added {
+                rel_path: "t.py".to_string(),
+                new_bytes: t_src.into_bytes(),
+            },
+            DirtyFileChange::Added {
+                rel_path: "w.py".to_string(),
+                new_bytes: w_src.into_bytes(),
+            },
+        ],
+        &budgets,
+    )
+    .unwrap();
+    assert_eq!(dirty.aggregate_source_bytes(), 18490);
+
+    // Adequately funded: exact post-build edge error, envelope covers the
+    // actual edge records at the per-edge allowance and exceeds the
+    // historical falsified admission (122,433,074 = clone + old envelope).
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_edges",
+            actual: 360600,
+            limit: 1,
+        }
+    );
+    assert_ledger_zero(&gov);
+    let per_edge = std::mem::size_of::<priornoesis_graph::IrEdge>() as u64
+        + std::mem::size_of::<usize>() as u64
+        + 160;
+    assert!(
+        trace.legacy_ir_envelope_bytes >= 360600 * per_edge,
+        "legacy envelope {} must cover actual edges at per-edge allowance {}",
+        trace.legacy_ir_envelope_bytes,
+        360600 * per_edge
+    );
+    assert!(
+        trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes > 122_433_074,
+        "total admission must exceed the falsified historical limit"
+    );
+
+    // At the historical exact limit the compile must now reject at the
+    // legacy envelope admission, before builder construction.
+    let mut finite_gov = ResourceGovernor::new(finite_working_config(122_433_074));
+    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut finite_gov,
+        &mut finite_trace,
+    ));
+    assert!(
+        err.to_string().contains("legacy-dirty-ir-envelope"),
+        "expected pre-construction legacy rejection at historical limit, got: {err}"
+    );
+    assert_ledger_zero(&finite_gov);
+
+    // Node-before-edge precedence is preserved on the same fixture.
+    let mut both_tiny = budgets;
+    both_tiny.max_delta_nodes = 1;
+    let mut gov2 = ResourceGovernor::new(unlimited_config());
+    let mut trace2 = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &both_tiny,
+        &mut gov2,
+        &mut trace2,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_nodes",
+            actual: 602,
+            limit: 1,
+        }
+    );
+
+    // Scaled-down product shape (60 exports x 60 wildcard imports):
+    // edges = 60 * 61 = 3660, error exact, envelope covers actual edges.
+    let mut t_small = String::new();
+    for i in 0..60 {
+        t_small.push_str(&format!("def x{i}():pass\n"));
+    }
+    let w_small = "from t import*\n".repeat(60);
+    let dirty_small = DirtyChangeSet::from_changes(
+        vec![
+            DirtyFileChange::Added {
+                rel_path: "t.py".to_string(),
+                new_bytes: t_small.into_bytes(),
+            },
+            DirtyFileChange::Added {
+                rel_path: "w.py".to_string(),
+                new_bytes: w_small.into_bytes(),
+            },
+        ],
+        &budgets,
+    )
+    .unwrap();
+    let mut gov3 = ResourceGovernor::new(unlimited_config());
+    let mut trace3 = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty_small,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov3,
+        &mut trace3,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_edges",
+            actual: 3660,
+            limit: 1,
+        }
+    );
+    assert!(trace3.legacy_ir_envelope_bytes >= 3660 * per_edge);
+}
+
+#[test]
+fn s2d_remediation02_d_r3_tiny_snapshots_include_first_use_arena() {
+    let budgets = OverlayBudgets::default();
+    // Empty snapshot (empty changeset): scratch must include the 2,048-byte
+    // first-use arena block on top of capacity/frame/view terms.
+    let empty = DirtyChangeSet::from_changes(Vec::new(), &budgets).unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let mut frame_len = 0u64;
+    let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+        &empty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+        |bytes| frame_len = bytes.len() as u64,
+    )
+    .unwrap();
+    drop(view);
+    assert_eq!(frame_len, 504);
+    assert!(
+        trace.serialization_scratch_upper_bytes >= 1856 + 2048,
+        "empty scratch {} must cover historical 1856 plus first-use arena 2048",
+        trace.serialization_scratch_upper_bytes
+    );
+
+    // One-function snapshot: historical scratch upper 3,206, arena adds 2,048.
+    let one = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Added {
+            rel_path: "one.py".to_string(),
+            new_bytes: b"def f():\n    return 1\n".to_vec(),
+        }],
+        &budgets,
+    )
+    .unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let mut one_frame_len = 0u64;
+    let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+        &one,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+        |bytes| one_frame_len = bytes.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(view.node_count(), 2);
+    drop(view);
+    // Independent measured peak for the historical one-function fixture was
+    // 3,872 bytes (scratch without arena 3,206 + first-use arena deficit).
+    // The new scratch must cover that measured peak and decompose into
+    // arena (2,048) + payload capacity + frame terms.
+    let one_payload = one_frame_len - 128;
+    assert!(
+        trace.serialization_scratch_upper_bytes >= 3872,
+        "one-function scratch {} must cover measured peak 3872",
+        trace.serialization_scratch_upper_bytes
+    );
+    assert!(
+        trace.serialization_scratch_upper_bytes
+            >= 2048 + one_payload.next_power_of_two() + one_frame_len,
+        "one-function scratch {} must cover arena+capacity+frame {}",
+        trace.serialization_scratch_upper_bytes,
+        2048 + one_payload.next_power_of_two() + one_frame_len
+    );
+    assert_ledger_zero(&gov);
+}
