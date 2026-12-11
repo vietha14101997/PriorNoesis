@@ -229,3 +229,20 @@ Classification: control refinement; deterministic verification-infrastructure co
 Technical disposition: **PRIORNOESIS_RESOURCE_FIRST_STAGE_1B_S2B_VERIFIED**. The single formal campaign completed all ten measurements with exact digest/cardinality equality, passed both feature contracts and retained CLI observations, and the serial regression accepted 553 top-level passed, 0 failed, 4 exact pre-existing ignored identities, 0 filtered, 26 non-doc targets, 1 doc-test target and 2 separately accounted nested subprocess rows.  
 Skill-craft lesson: formal orchestration acceptance requires negative controls for identity, binding, path canonicalization, stale output, resource observations, process deadlines, exceptions and terminal receipts—not merely a successful positive rehearsal.  
 Evidence archive and SHA-256: `PRIORNOESIS-MAINTENANCE-01-STAGE-1B-S2B-ORCHESTRATOR-COMPLETION-evidence.tar.gz`, `126c005a78af27c272b4d78d23d3f61eff224906052363b4921db257518ef9a0`.
+
+### E24 — S2C direct compact CSR compilation and verified completion
+
+Date / campaign / entry ID: 2026-12-11 / S2C direct compact CSR / E24  
+Engineering model and runtime identity: SWE2.1 implementation and verification; one authorized live JEV batch at implementation outset.  
+Decision checkpoint and timing: before direct-consumer implementation.  
+Initial intended next action: inspect the accepted CSR compiler and compact generation/handoff interfaces, then implement a direct compact-to-CSR compiler without reconstructing GraphIr.  
+Decision-changing uncertainty / counterfactual flip test: whether integration should use a shared generic core or carefully mirrored compact compiler, and which missing compatibility probe would alter implementation order.  
+Invocation or SKIP and reason: one live batch, 7 atomic sanitized questions; no private source, paths, evidence, credentials, reviewer deliberations or journal content dispatched.  
+Actual answer signals / applicability: strongly favored shared generic compiler core and permuted-insertion parity probe; hazards included handoff length trust, index-input mutation and numeric-ID ordering confusion. Applicability was imperfect, so deterministic source audit remained authoritative.  
+Action after judgment and whether it changed: the probe priorities were useful, but implementation necessarily followed the accepted compiler behavior. A real first-`::` endpoint lookup defect, invalid fixtures and admission-before-allocation inadequacy were found deterministically and are not attributed to JEV.  
+Deterministic validation and evidence reference: direct/legacy normalized snapshots and framed bytes matched; 14/14 direct-CSR tests and complete release serial regression passed; 10 formal isolated release measurements yielded five exact cross-mode digest/cardinality pairs; 31/31 orchestrator controls and regression parser positive plus 8 negative controls passed.  
+Classification: control refinement plus known-obligation prioritization; major implementation corrections were deterministic verification findings.  
+Usage, wall time, cost, live/cache status, failures: live batch reported 1051 input tokens and cost $0.000044; detailed receipts are preserved in the evidence bundle.  
+Technical disposition: **PRIORNOESIS_RESOURCE_FIRST_STAGE_1B_S2C_VERIFIED**. Formal freeze `d622aec51311fbca9af48a575240a6948a916f7266b1616995c30fa04b2a3202`; formal campaign accepted all 15 steps; regression accepted 567 top-level passed, 0 failed, 4 exact pre-existing ignored identities, 27 non-doc targets, 1 doc-test target and 2 separately accounted nested rows.  
+Skill-craft lesson: representation parity depends on byte-exact canonical identity rather than numeric compact IDs; resource-governance acceptance requires admission before allocation plus construction-time scratch accounting, not merely a retained-output reservation.  
+Evidence archive and SHA-256: `PRIORNOESIS-MAINTENANCE-01-RESOURCE-FIRST-STAGE-1B-S2C-evidence.tar.gz`, `86bdd2789e99593e4ac6be5d5b0f5c8c2bc5bb19a56cc5e40df9d48148fe79b8`.
