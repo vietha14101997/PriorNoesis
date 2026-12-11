@@ -499,15 +499,22 @@ fn serialize_validate_digest(
             }
             Ok((bytes, hex::encode(digest.finalize().as_bytes())))
         })();
+        let validation_result = validation_result.and_then(|(bytes, digest)| {
+            let validation_buffer_bytes = bytes.len() as u64;
+            let t = Instant::now();
+            let validation_error = validate_framed_snapshot(&bytes, None)
+                .err()
+                .map(|e| format!("streamed frame validation failed: {e}"));
+            let validate_ms = ms(t);
+            drop(bytes);
+            match validation_error {
+                Some(err) => Err(err),
+                None => Ok((digest, validation_buffer_bytes, validate_ms)),
+            }
+        });
         gov.release(CapacityClass::TransientWorking, logical_file_bytes)
             .map_err(|e| format!("validation admission release failed: {e}"))?;
-        let (bytes, digest) = validation_result?;
-        let validation_buffer_bytes = bytes.len() as u64;
-        let t = Instant::now();
-        validate_framed_snapshot(&bytes, None)
-            .map_err(|e| format!("streamed frame validation failed: {e}"))?;
-        let validate_ms = ms(t);
-        drop(bytes);
+        let (digest, validation_buffer_bytes, validate_ms) = validation_result?;
         let serialized_bytes = logical_file_bytes as usize;
         drop(file);
         drop(tmp);
