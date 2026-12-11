@@ -773,3 +773,598 @@ fn s2d_budget_error_identity_fields_and_precedence_match_legacy() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// S2D-REMEDIATION-01 regression controls for the three REVIEW-01
+// counterexamples. These tests are additive; all pre-existing controls above
+// are preserved unchanged.
+// ---------------------------------------------------------------------------
+
+fn py_path_exact_len(len: usize, tag: &str) -> String {
+    let prefix = format!("lp{tag}_");
+    let suffix = ".py";
+    assert!(len > prefix.len() + suffix.len());
+    let fill = len - prefix.len() - suffix.len();
+    format!("{}{}{}", prefix, "a".repeat(fill), suffix)
+}
+
+fn dense_defs_source(n: usize) -> Vec<u8> {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!("def f{i}():\n pass\n"));
+    }
+    s.into_bytes()
+}
+
+fn finite_working_config(limit: u64) -> ResourceBudgetConfig {
+    ResourceBudgetConfig {
+        max_working_buffer_bytes: limit,
+        max_managed_allocation_bytes: u64::MAX,
+        max_disk_bytes: u64::MAX,
+        ..ResourceBudgetConfig::default()
+    }
+}
+
+fn compile_with_trace_and_trace(
+    dirty: &DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    budgets: &OverlayBudgets,
+    gov: &mut ResourceGovernor,
+    trace: &mut priornoesis_graph::delta_view::DirtyOverlayResourceTrace,
+) -> Result<priornoesis_graph::OwnedCsrView, DeltaViewError> {
+    priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+        dirty,
+        manifests,
+        budgets,
+        gov,
+        trace,
+        |_| {},
+    )
+}
+
+fn expect_compile_err(
+    result: Result<priornoesis_graph::OwnedCsrView, DeltaViewError>,
+) -> DeltaViewError {
+    match result {
+        Ok(_) => panic!("compile unexpectedly succeeded"),
+        Err(e) => e,
+    }
+}
+
+fn assert_ledger_zero(gov: &ResourceGovernor) {
+    let snap = gov.ledger_snapshot();
+    assert_eq!(snap.transient_working_bytes, 0, "transient residue");
+    assert_eq!(snap.persistent_graph_bytes, 0, "persistent residue");
+    assert_eq!(snap.managed_total_bytes, 0, "managed residue");
+}
+
+#[test]
+fn s2d_remediation_r1_long_paths_reject_at_clone_boundary_finite_1000() {
+    let budgets = OverlayBudgets::default();
+    let lengths = [300usize, 600, 1200];
+    let mut changes = Vec::new();
+    for (idx, len) in lengths.iter().enumerate() {
+        changes.push(DirtyFileChange::Added {
+            rel_path: py_path_exact_len(*len, &idx.to_string()),
+            new_bytes: b"pass\n".to_vec(),
+        });
+    }
+    // Accepted: no arbitrary path-length limit was introduced.
+    let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+    let cloned = dirty.upserted_sources();
+    let cloned_key_bytes: u64 = cloned.keys().map(|k| k.len() as u64).sum();
+    let cloned_content_bytes: u64 = cloned.values().map(|v| v.len() as u64).sum();
+    assert_eq!(cloned_key_bytes, 2100);
+    assert_eq!(cloned_content_bytes, 15);
+
+    let mut manifests = BTreeMap::new();
+    manifests.insert(format!("{}{}", "m".repeat(508), ".json"), b"{}".to_vec());
+    manifests.insert(format!("{}{}", "n".repeat(1020), ".json"), b"{}".to_vec());
+
+    // Under an adequate (unlimited) governor the long paths compile.
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let view = compile_with_trace_and_trace(&dirty, &manifests, &budgets, &mut gov, &mut trace).unwrap();
+    assert_eq!(view.file_count(), 3);
+    drop(view);
+    assert!(
+        trace.source_clone_admission_bytes >= cloned_key_bytes + cloned_content_bytes,
+        "clone admission {} must cover actual cloned key+content {}",
+        trace.source_clone_admission_bytes,
+        cloned_key_bytes + cloned_content_bytes
+    );
+
+    // Finite 1,000-byte governor: must reject at the clone boundary, before
+    // the clone, not later at the legacy-IR envelope.
+    let mut finite_gov = ResourceGovernor::new(finite_working_config(1000));
+    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &manifests,
+        &budgets,
+        &mut finite_gov,
+        &mut finite_trace,
+    ));
+    let msg = err.to_string();
+    assert!(
+        msg.contains("dirty-source-clone"),
+        "expected clone-boundary rejection, got: {msg}"
+    );
+    assert!(
+        finite_trace.source_clone_admission_bytes >= cloned_key_bytes + cloned_content_bytes,
+        "finite trace clone admission {} must cover actual cloned bytes {}",
+        finite_trace.source_clone_admission_bytes,
+        cloned_key_bytes + cloned_content_bytes
+    );
+    assert_ledger_zero(&finite_gov);
+}
+
+#[test]
+fn s2d_remediation_r1_unicode_rename_delete_permuted_and_manifest_key_accounting() {
+    let budgets = OverlayBudgets::default();
+
+    // Unicode multi-byte path: accounted bytes are UTF-8 bytes, not chars.
+    let unicode_path = "pkg/ΩΩΩ_μέγεθος.py".to_string();
+    assert!(unicode_path.len() > unicode_path.chars().count());
+    let unicode_changes = vec![DirtyFileChange::Added {
+        rel_path: unicode_path.clone(),
+        new_bytes: b"def unicode_value():\n    return 1\n".to_vec(),
+    }];
+    let dirty = DirtyChangeSet::from_changes(unicode_changes, &budgets).unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let view = compile_with_trace_and_trace(&dirty, &BTreeMap::new(), &budgets, &mut gov, &mut trace).unwrap();
+    drop(view);
+    let content_bytes: u64 = dirty
+        .upserted_sources()
+        .values()
+        .map(|v| v.len() as u64)
+        .sum();
+    assert!(
+        trace.source_clone_admission_bytes
+            >= unicode_path.len() as u64 + content_bytes,
+        "unicode clone admission {} must cover {} path bytes + {} content",
+        trace.source_clone_admission_bytes,
+        unicode_path.len(),
+        content_bytes
+    );
+
+    // Permuted input order: canonical changeset and identical clone admission.
+    let forward = rename_delete();
+    let mut reversed = forward.clone();
+    reversed.reverse();
+    let dirty_forward = DirtyChangeSet::from_changes(forward, &budgets).unwrap();
+    let dirty_reversed = DirtyChangeSet::from_changes(reversed, &budgets).unwrap();
+    assert_eq!(dirty_forward, dirty_reversed);
+    let mut gov_a = ResourceGovernor::new(unlimited_config());
+    let mut trace_a = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(
+        compile_with_trace_and_trace(&dirty_forward, &BTreeMap::new(), &budgets, &mut gov_a, &mut trace_a)
+            .unwrap(),
+    );
+    let mut gov_b = ResourceGovernor::new(unlimited_config());
+    let mut trace_b = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(
+        compile_with_trace_and_trace(&dirty_reversed, &BTreeMap::new(), &budgets, &mut gov_b, &mut trace_b)
+            .unwrap(),
+    );
+    assert_eq!(
+        trace_a.source_clone_admission_bytes,
+        trace_b.source_clone_admission_bytes,
+        "permuted order must not change clone admission"
+    );
+    // Rename + deletion path bytes (shadowed copies) are included: admission
+    // covers shadowed bytes plus upserted key+content bytes.
+    let shadowed_bytes: u64 = dirty_forward
+        .shadowed_paths()
+        .iter()
+        .map(|p| p.len() as u64)
+        .sum();
+    let upserted = dirty_forward.upserted_sources();
+    let upsert_bytes: u64 = upserted.keys().map(|k| k.len() as u64).sum::<u64>()
+        + upserted.values().map(|v| v.len() as u64).sum::<u64>();
+    assert!(
+        trace_a.source_clone_admission_bytes >= shadowed_bytes + upsert_bytes,
+        "rename/delete admission {} must cover shadowed {} + upserted {}",
+        trace_a.source_clone_admission_bytes,
+        shadowed_bytes,
+        upsert_bytes
+    );
+    assert!(dirty_forward.tombstone_paths().contains("pkg/old_name.py"));
+    assert!(dirty_forward.tombstone_paths().contains("pkg/removed.py"));
+
+    // Long manifest keys (513 and 1,025 bytes) are accounted in the legacy
+    // envelope: adding them strictly increases the admitted envelope by at
+    // least their key+value bytes.
+    let small = DirtyChangeSet::from_changes(small_python(), &budgets).unwrap();
+    let mut gov_plain = ResourceGovernor::new(unlimited_config());
+    let mut trace_plain = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(
+        compile_with_trace_and_trace(&small, &BTreeMap::new(), &budgets, &mut gov_plain, &mut trace_plain)
+            .unwrap(),
+    );
+    let mut manifests = BTreeMap::new();
+    manifests.insert(format!("{}{}", "m".repeat(508), ".json"), b"{}".to_vec());
+    manifests.insert(format!("{}{}", "n".repeat(1020), ".json"), b"{}".to_vec());
+    let mut gov_long = ResourceGovernor::new(unlimited_config());
+    let mut trace_long = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(
+        compile_with_trace_and_trace(&small, &manifests, &budgets, &mut gov_long, &mut trace_long)
+            .unwrap(),
+    );
+    let manifest_key_value_bytes = 513 + 1025 + 2 + 2;
+    assert!(
+        trace_long.legacy_ir_envelope_bytes
+            >= trace_plain.legacy_ir_envelope_bytes + manifest_key_value_bytes,
+        "long manifest keys must increase legacy envelope: plain={} long={}",
+        trace_plain.legacy_ir_envelope_bytes,
+        trace_long.legacy_ir_envelope_bytes
+    );
+}
+
+#[test]
+fn s2d_remediation_r2_dense3000_node_cap1_envelope_and_postbuild_precedence() {
+    let mut budgets = OverlayBudgets::default();
+    budgets.max_delta_nodes = 1;
+    budgets.max_delta_edges = 1;
+    let dirty = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Added {
+            rel_path: "dense.py".to_string(),
+            new_bytes: dense_defs_source(3000),
+        }],
+        &budgets,
+    )
+    .unwrap();
+
+    // Adequately funded (unlimited governor): post-build node check fires
+    // first (node-before-edge), with exact structured error fields.
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_nodes",
+            actual: 3001,
+            limit: 1,
+        }
+    );
+    assert_ledger_zero(&gov);
+
+    // The pre-construction envelope covers the old same-model cost with
+    // actual cardinalities (fixed + variable on the old input proxy +
+    // actual nodes/edges/files at the old per-record allowances).
+    let s = dirty.aggregate_source_bytes() as u64;
+    let old_input = s + 128;
+    let same_model_actual = 1024 * 1024
+        + 24 * old_input
+        + 3001 * (std::mem::size_of::<priornoesis_graph::IrNode>() as u64 + 160)
+        + 1 * (std::mem::size_of::<priornoesis_graph::FileIrSummary>() as u64 + 256);
+    assert!(
+        trace.legacy_ir_envelope_bytes >= same_model_actual,
+        "legacy envelope {} must cover same-model actual {}",
+        trace.legacy_ir_envelope_bytes,
+        same_model_actual
+    );
+
+    // Finite governor one byte below clone+legacy: rejection must occur at
+    // the legacy envelope admission, before builder construction.
+    let limit = trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes - 1;
+    let mut finite_gov = ResourceGovernor::new(finite_working_config(limit));
+    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut finite_gov,
+        &mut finite_trace,
+    ));
+    assert!(
+        err.to_string().contains("legacy-dirty-ir-envelope"),
+        "expected legacy-envelope rejection before builder, got: {err}"
+    );
+    assert_eq!(
+        finite_trace.source_clone_admission_bytes,
+        trace.source_clone_admission_bytes
+    );
+    assert_eq!(
+        finite_trace.legacy_ir_envelope_bytes,
+        trace.legacy_ir_envelope_bytes
+    );
+    assert_ledger_zero(&finite_gov);
+}
+
+#[test]
+fn s2d_remediation_r2_cyclic_edges_edge_cap1_envelope_and_postbuild_error() {
+    let mut budgets = OverlayBudgets::default();
+    budgets.max_delta_nodes = 48;
+    budgets.max_delta_edges = 1;
+    let mut cross = BTreeMap::new();
+    for i in 0..24usize {
+        let mut text = String::new();
+        for d in 1..=4 {
+            text.push_str(&format!("import m{:02}\n", (i + d) % 24));
+        }
+        let target = (i + 1) % 24;
+        text.push_str(&format!("def f{i}():\n return m{target:02}.f{target}()\n"));
+        cross.insert(format!("m{i:02}.py"), text.into_bytes());
+    }
+    let mut changes = Vec::new();
+    for (path, bytes) in &cross {
+        changes.push(DirtyFileChange::Added {
+            rel_path: path.clone(),
+            new_bytes: bytes.clone(),
+        });
+    }
+    let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_edges",
+            actual: 120,
+            limit: 1,
+        }
+    );
+    assert_ledger_zero(&gov);
+
+    let s = dirty.aggregate_source_bytes() as u64;
+    let old_input = s + 24 * 128;
+    let same_model_actual = 1024 * 1024
+        + 24 * old_input
+        + 48 * (std::mem::size_of::<priornoesis_graph::IrNode>() as u64 + 160)
+        + 120 * (std::mem::size_of::<priornoesis_graph::IrEdge>() as u64 + 160)
+        + 24 * (std::mem::size_of::<priornoesis_graph::FileIrSummary>() as u64 + 256);
+    assert!(
+        trace.legacy_ir_envelope_bytes >= same_model_actual,
+        "legacy envelope {} must cover same-model actual {}",
+        trace.legacy_ir_envelope_bytes,
+        same_model_actual
+    );
+
+    let limit = trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes - 1;
+    let mut finite_gov = ResourceGovernor::new(finite_working_config(limit));
+    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut finite_gov,
+        &mut finite_trace,
+    ));
+    assert!(
+        err.to_string().contains("legacy-dirty-ir-envelope"),
+        "expected legacy-envelope rejection before builder, got: {err}"
+    );
+    assert_ledger_zero(&finite_gov);
+}
+
+fn remediation_owned_string_bytes(ir: &priornoesis_graph::GraphIr) -> u64 {
+    use priornoesis_graph::UnresolvedRefReason;
+    let mut total = 0u64;
+    let mut add = |s: &str| total += s.len() as u64;
+    for (key, f) in &ir.files {
+        add(key);
+        add(&f.rel_path);
+        add(&f.module_name);
+        add(&f.content_blake3);
+        add(&f.body_fp);
+        add(&f.resolution_fp);
+        add(&f.capability.language);
+        add(&f.capability.parse_status);
+        add(&f.capability.symbol_resolution);
+        add(&f.capability.call_graph);
+    }
+    for (key, node) in &ir.nodes {
+        add(key);
+        let n = node.as_ref();
+        add(&n.canonical_key);
+        add(&n.file_path);
+        add(&n.module_name);
+        if let Some(s) = &n.container {
+            add(s);
+        }
+        add(&n.name);
+        add(&n.qualified_name);
+        add(&n.kind);
+        if let Some(s) = &n.ast_v2_fp {
+            add(s);
+        }
+        add(&n.resolution_fp);
+        if let Some(s) = &n.docstring {
+            add(s);
+        }
+    }
+    for edge in &ir.edges {
+        let e = edge.as_ref();
+        add(&e.src);
+        add(&e.dst);
+        add(&e.provenance.site_file);
+        for ev in &e.provenance.evidence {
+            add(ev);
+        }
+    }
+    for u in &ir.unresolved_references {
+        let u = u.as_ref();
+        add(&u.file);
+        if let Some(s) = &u.enclosing_symbol {
+            add(s);
+        }
+        add(&u.raw_target);
+        match &u.reason {
+            UnresolvedRefReason::AmbiguousTarget { candidates }
+            | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                for c in candidates {
+                    add(c);
+                }
+            }
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => add(detail),
+            _ => {}
+        }
+    }
+    for (k, vals) in &ir.dependencies.forward_deps {
+        add(k);
+        for v in vals {
+            add(v);
+        }
+    }
+    for (k, vals) in &ir.dependencies.reverse_deps {
+        add(k);
+        for v in vals {
+            add(v);
+        }
+    }
+    for (k, vals) in &ir.dependencies.unresolved_module_waiters {
+        add(k);
+        for v in vals {
+            add(v);
+        }
+    }
+    total
+}
+
+#[test]
+fn s2d_remediation_r2_longpath30_final_ir_floor_covered() {
+    let mut budgets = OverlayBudgets::default();
+    budgets.max_delta_nodes = 1;
+    budgets.max_delta_edges = 1;
+    let mut changes = Vec::new();
+    let mut sources = BTreeMap::new();
+    for i in 0..30 {
+        let path = py_path_exact_len(6000 + i, &format!("cap{i}"));
+        sources.insert(path.clone(), b"pass\n".to_vec());
+        changes.push(DirtyFileChange::Added {
+            rel_path: path,
+            new_bytes: b"pass\n".to_vec(),
+        });
+    }
+    let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+
+    // Independent final-IR storage floor from the real builder output.
+    let builder =
+        priornoesis_graph::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+            &sources,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let ir = builder.into_graph();
+    let strings = remediation_owned_string_bytes(&ir);
+    let floor = (ir.nodes.len() as u64)
+        * (std::mem::size_of::<priornoesis_graph::IrNode>()
+            + std::mem::size_of::<String>()
+            + std::mem::size_of::<usize>()) as u64
+        + (ir.edges.len() as u64)
+            * (std::mem::size_of::<priornoesis_graph::IrEdge>() + std::mem::size_of::<usize>())
+                as u64
+        + (ir.files.len() as u64)
+            * (std::mem::size_of::<priornoesis_graph::FileIrSummary>()
+                + std::mem::size_of::<String>()) as u64
+        + strings;
+    assert_eq!(ir.nodes.len(), 30);
+    assert_eq!(ir.files.len(), 30);
+
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let err = expect_compile_err(compile_with_trace_and_trace(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+    ));
+    assert_eq!(
+        err,
+        DeltaViewError::BudgetExceeded {
+            resource: "max_delta_nodes",
+            actual: 30,
+            limit: 1,
+        }
+    );
+    assert!(
+        trace.legacy_ir_envelope_bytes >= floor,
+        "legacy envelope {} must cover final-IR floor {}",
+        trace.legacy_ir_envelope_bytes,
+        floor
+    );
+    assert!(
+        trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes >= floor,
+        "total pre-builder admission must cover final-IR floor {floor}"
+    );
+}
+
+#[test]
+fn s2d_remediation_r3_real_701_node_snapshot_succeeds_under_adequate_budget() {
+    let budgets = OverlayBudgets::default();
+    let source = dense_defs_source(700);
+    let dirty = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Added {
+            rel_path: "dense_r3.py".to_string(),
+            new_bytes: source.clone(),
+        }],
+        &budgets,
+    )
+    .unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let mut frame_len = 0u64;
+    let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+        |bytes| frame_len = bytes.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(view.node_count(), 701);
+    assert_eq!(trace.serialization_frame_bytes, frame_len);
+    let payload_len = frame_len - 128;
+    let payload_capacity_bound = payload_len.next_power_of_two();
+    // Predicted envelope covers payload capacity plus frame and view copies.
+    assert!(
+        trace.serialization_scratch_upper_bytes >= payload_capacity_bound + frame_len,
+        "scratch {} must cover capacity bound {}",
+        trace.serialization_scratch_upper_bytes,
+        payload_capacity_bound + frame_len
+    );
+    assert!(
+        trace.serialization_scratch_upper_bytes >= 2 * frame_len - 128,
+        "scratch {} must cover actual payload+frame {}",
+        trace.serialization_scratch_upper_bytes,
+        2 * frame_len - 128
+    );
+    drop(view);
+    assert_ledger_zero(&gov);
+
+    // Independent archived-size accounting on the legacy snapshot for the
+    // same source: archived contents (52-byte nodes) plus root/padding must
+    // bound the actual payload, and the old native+4096 claim must not be
+    // relied upon (it is exceeded by this fixture).
+    use rkyv::Archive;
+    let legacy_snap = compile_legacy_snapshot_independent(&dirty, &BTreeMap::new(), &budgets).unwrap();
+    assert_eq!(legacy_snap.nodes.len(), 701);
+    let archived_node_bytes =
+        (legacy_snap.nodes.len() as u64) * (std::mem::size_of::<<priornoesis_graph::NodeRecord as Archive>::Archived>() as u64);
+    assert_eq!(archived_node_bytes, 701 * 52);
+    let native_node_bytes =
+        (legacy_snap.nodes.len() as u64) * (std::mem::size_of::<priornoesis_graph::NodeRecord>() as u64);
+    assert_eq!(native_node_bytes, 701 * 44);
+    let (frame, _) = serialize_framed_snapshot(&legacy_snap).unwrap();
+    assert_eq!(frame.len() as u64, frame_len);
+    assert_eq!(frame.len() as u64 - 128, payload_len);
+}

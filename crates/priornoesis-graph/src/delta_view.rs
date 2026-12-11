@@ -2249,115 +2249,708 @@ fn overlay_unbounded_production_resource_config() -> crate::resource::ResourceBu
     config
 }
 
+#[allow(dead_code)]
 fn overlay_capacity_overflow() -> crate::resource::ResourceBudgetError {
+    overlay_capacity_overflow_for("legacy-ir-envelope")
+}
+
+#[allow(dead_code)]
+fn overlay_capacity_overflow_for(resource: &'static str) -> crate::resource::ResourceBudgetError {
     crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
         phase: "dirty-overlay",
-        resource: "legacy-ir-envelope",
+        resource,
     }
 }
 
-/// Conservative pre-construction admission envelope for the temporary legacy
-/// dirty-subset intermediate. Record counts are bounded by input bytes plus the
-/// post-build OverlayBudgets cardinalities; string/content duplication is
-/// bounded by an explicit input multiplier. This is a logical checked admission
-/// envelope for an otherwise ordinary legacy allocation, not byte-exact physical
-/// memory enforcement by the Rust or tree-sitter allocators.
-fn legacy_dirty_ir_envelope(
+/// Checked-arithmetic helpers for overlay admission accounting. Every overflow
+/// is a typed `CapacityArithmeticOverflow`, never a wrap, saturation, or panic.
+#[allow(dead_code)]
+fn checked_add_u64(
+    a: u64,
+    b: u64,
+    resource: &'static str,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    a.checked_add(b)
+        .ok_or_else(|| overlay_capacity_overflow_for(resource))
+}
+
+#[allow(dead_code)]
+fn checked_mul_u64(
+    a: u64,
+    b: u64,
+    resource: &'static str,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    a.checked_mul(b)
+        .ok_or_else(|| overlay_capacity_overflow_for(resource))
+}
+
+/// Per-entry B-tree node-block allowance (bytes) used for map/set entries in
+/// the overlay admission model. A std B-tree node block stores a header plus
+/// up to `B` key/value (or key) slots and, for internal nodes, `B+1` child
+/// pointers; the per-entry amortized share of that block (header, child
+/// pointers, and slack) is conservatively bounded here as 48 bytes. Entry
+/// object sizes themselves (`String`, `Vec`, record bodies) are added
+/// separately from `size_of`, so this term covers container structure only.
+#[allow(dead_code)]
+const OVERLAY_BTREE_ENTRY_ALLOWANCE: u64 = 48;
+
+/// Actual byte lengths of every caller-controlled input that enters the
+/// temporary dirty-overlay adapter, computed once with checked arithmetic.
+/// Path lengths are UTF-8 byte lengths (`str::len`), so multi-byte Unicode
+/// paths are accounted by their true byte count. No arbitrary path-length
+/// limit is imposed anywhere in this accounting.
+#[allow(dead_code)]
+struct OverlayInputAccounting {
+    /// Sum of upserted source content bytes (`S`).
+    source_content_bytes: u64,
+    /// Sum of upsert path-key bytes (`P_up`): the keys cloned by
+    /// `upserted_sources()` and routed into the builder.
+    upsert_path_bytes: u64,
+    /// Sum of path bytes in the changeset shadowed-path set. The set holds
+    /// one clone of every op key (upserts, tombstones, and both sides of a
+    /// rename), and it stays alive for the whole compilation.
+    shadowed_path_bytes: u64,
+    /// Number of upserted source files (`F`).
+    upsert_count: u64,
+    /// Number of normalized ops (upserts plus tombstones).
+    op_count: u64,
+    /// Sum of manifest key bytes (`Mk`).
+    manifest_key_bytes: u64,
+    /// Sum of manifest value bytes (`Mv`).
+    manifest_value_bytes: u64,
+    /// Number of manifests.
+    manifest_count: u64,
+    /// Longest upsert path length (`P_max`).
+    max_path_bytes: u64,
+    /// `A = sum over upserts of (content_len + 1) * path_len`. Per file, the
+    /// number of nodes (module plus at most one per source byte), import
+    /// occurrences, unresolved references, and waiter memberships anchored
+    /// in that file are each at most `content_len + 1`, so `A` bounds the
+    /// total path-byte repetitions of all such per-file structures before
+    /// their per-structure copy factors are applied.
+    path_occurrence_anchor: u64,
+}
+
+#[allow(dead_code)]
+fn overlay_input_accounting(
     changes: &DirtyChangeSet,
-    total_manifest_bytes: usize,
-    budgets: &OverlayBudgets,
-) -> Result<u64, crate::resource::ResourceBudgetError> {
-    let source_bytes = u64::try_from(changes.aggregate_source_bytes())
-        .map_err(|_| overlay_capacity_overflow())?;
-    let manifest_bytes = u64::try_from(total_manifest_bytes)
-        .map_err(|_| overlay_capacity_overflow())?;
-    let upserts = u64::try_from(changes.upsert_count().max(1))
-        .map_err(|_| overlay_capacity_overflow())?;
-    let input = source_bytes
-        .checked_add(manifest_bytes)
-        .and_then(|v| v.checked_add(upserts.checked_mul(128)?))
-        .ok_or_else(overlay_capacity_overflow)?;
-    // Every synthesized module is bounded by upserted file count; non-module
-    // syntax nodes require at least one source byte in the temporary parser-mediated
-    // adapter. Edge provenance multiplicity is conservatively capped at sixteen
-    // recorded edges per input byte, then by the existing post-build edge budget.
-    let node_input_upper = input
-        .checked_add(upserts)
-        .ok_or_else(overlay_capacity_overflow)?;
-    let node_upper = node_input_upper.min(budgets.max_delta_nodes as u64);
-    let edge_input_upper = input
-        .checked_add(upserts)
-        .and_then(|v| v.checked_mul(16))
-        .ok_or_else(overlay_capacity_overflow)?;
-    let edge_upper = edge_input_upper.min(budgets.max_delta_edges as u64);
-    let per_node = (std::mem::size_of::<crate::ir::IrNode>() + 160) as u64;
-    let per_edge = (std::mem::size_of::<crate::ir::IrEdge>() + 160) as u64;
-    let per_file = (std::mem::size_of::<crate::ir::FileIrSummary>() + 256) as u64;
-    let fixed = 1024u64.checked_mul(1024).ok_or_else(overlay_capacity_overflow)?;
-    let variable_copy_upper = input
-        .checked_mul(24)
-        .ok_or_else(overlay_capacity_overflow)?;
-    fixed
-        .checked_add(variable_copy_upper)
-        .and_then(|v| v.checked_add(node_upper.checked_mul(per_node)?))
-        .and_then(|v| v.checked_add(edge_upper.checked_mul(per_edge)?))
-        .and_then(|v| v.checked_add(upserts.checked_mul(per_file)?))
-        .ok_or_else(overlay_capacity_overflow)
+    manifests: &BTreeMap<String, Vec<u8>>,
+) -> Result<OverlayInputAccounting, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "legacy-ir-envelope";
+    let mut accounting = OverlayInputAccounting {
+        source_content_bytes: 0,
+        upsert_path_bytes: 0,
+        shadowed_path_bytes: 0,
+        upsert_count: 0,
+        op_count: 0,
+        manifest_key_bytes: 0,
+        manifest_value_bytes: 0,
+        manifest_count: 0,
+        max_path_bytes: 0,
+        path_occurrence_anchor: 0,
+    };
+    for (rel_path, op) in &changes.ops {
+        accounting.op_count = checked_add_u64(accounting.op_count, 1, RESOURCE)?;
+        if let NormalizedOp::Upsert(bytes) = op {
+            let path_len = u64::try_from(rel_path.len())
+                .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+            let content_len = u64::try_from(bytes.len())
+                .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+            accounting.source_content_bytes =
+                checked_add_u64(accounting.source_content_bytes, content_len, RESOURCE)?;
+            accounting.upsert_path_bytes =
+                checked_add_u64(accounting.upsert_path_bytes, path_len, RESOURCE)?;
+            accounting.upsert_count = checked_add_u64(accounting.upsert_count, 1, RESOURCE)?;
+            accounting.max_path_bytes = accounting.max_path_bytes.max(path_len);
+            let anchor = checked_add_u64(content_len, 1, RESOURCE)?;
+            let term = checked_mul_u64(anchor, path_len, RESOURCE)?;
+            accounting.path_occurrence_anchor =
+                checked_add_u64(accounting.path_occurrence_anchor, term, RESOURCE)?;
+        }
+    }
+    for rel_path in &changes.shadowed_paths {
+        let path_len = u64::try_from(rel_path.len())
+            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+        accounting.shadowed_path_bytes =
+            checked_add_u64(accounting.shadowed_path_bytes, path_len, RESOURCE)?;
+    }
+    for (key, value) in manifests {
+        let key_len = u64::try_from(key.len())
+            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+        let value_len = u64::try_from(value.len())
+            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+        accounting.manifest_key_bytes =
+            checked_add_u64(accounting.manifest_key_bytes, key_len, RESOURCE)?;
+        accounting.manifest_value_bytes =
+            checked_add_u64(accounting.manifest_value_bytes, value_len, RESOURCE)?;
+        accounting.manifest_count = checked_add_u64(accounting.manifest_count, 1, RESOURCE)?;
+    }
+    Ok(accounting)
 }
 
-fn csr_snapshot_live_content_bytes(
-    snap: &crate::csr::CsrGraphSnapshot,
+/// Admission for the `upserted_sources()` clone, computed and admitted
+/// BEFORE any clone is materialized (S2D-REMEDIATION-01 R1).
+///
+/// Terms: actual cloned content bytes, actual cloned upsert key bytes,
+/// shadowed-path key bytes for every op (tombstone and rename-old paths are
+/// present here even though they are not cloned into the sources map),
+/// plus per-entry container overhead itemized from type sizes: each cloned
+/// map entry carries a `String` key object and a `Vec` value object, each
+/// shadowed set entry carries a `String` key object, and both carry the
+/// B-tree node-block allowance above. The previous fixed 128-bytes-per-upsert
+/// proxy is gone; actual key bytes are always accounted. (128 happens to be
+/// close to the itemized per-entry overhead of 48+48=96 plus alignment, but
+/// overhead is now derived from the types, not substituted for key bytes.)
+#[allow(dead_code)]
+fn dirty_source_clone_admission_bytes(
+    accounting: &OverlayInputAccounting,
 ) -> Result<u64, crate::resource::ResourceBudgetError> {
-    fn vec_len_bytes<T>(v: &Vec<T>) -> Result<u64, crate::resource::ResourceBudgetError> {
-        u64::try_from(v.len())
-            .ok()
-            .and_then(|n| n.checked_mul(std::mem::size_of::<T>() as u64))
-            .ok_or_else(overlay_capacity_overflow)
-    }
-    let mut total = 0u64;
-    macro_rules! add_vec {
-        ($field:ident) => {
-            total = total
-                .checked_add(vec_len_bytes(&snap.$field)?)
-                .ok_or_else(overlay_capacity_overflow)?;
-        };
-    }
-    add_vec!(string_arena);
-    add_vec!(files);
-    add_vec!(file_capabilities);
-    add_vec!(nodes);
-    add_vec!(out_offsets);
-    add_vec!(out_edges);
-    add_vec!(in_offsets);
-    add_vec!(in_edges);
-    add_vec!(terms);
-    add_vec!(term_idf_q16);
-    add_vec!(posting_offsets);
-    add_vec!(posting_file_ids);
-    add_vec!(posting_scores_q16);
-    add_vec!(community_names);
+    const RESOURCE: &str = "dirty-source-clone";
+    let string_obj = std::mem::size_of::<String>() as u64;
+    let vec_obj = std::mem::size_of::<Vec<u8>>() as u64;
+    let cloned_entry_overhead = checked_add_u64(
+        checked_add_u64(string_obj, vec_obj, RESOURCE)?,
+        OVERLAY_BTREE_ENTRY_ALLOWANCE,
+        RESOURCE,
+    )?;
+    let shadowed_entry_overhead = checked_add_u64(
+        string_obj,
+        OVERLAY_BTREE_ENTRY_ALLOWANCE,
+        RESOURCE,
+    )?;
+    let mut total = accounting.source_content_bytes;
+    total = checked_add_u64(total, accounting.upsert_path_bytes, RESOURCE)?;
+    total = checked_add_u64(total, accounting.shadowed_path_bytes, RESOURCE)?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(accounting.upsert_count, cloned_entry_overhead, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(accounting.op_count, shadowed_entry_overhead, RESOURCE)?,
+        RESOURCE,
+    )?;
     Ok(total)
 }
 
-/// Conservative upper bound for the two in-memory copies used by the legacy
-/// `serialize_framed_snapshot` implementation (the rkyv payload byte string and
-/// the final framed Vec). The payload contains each live vector byte range plus
-/// small fixed root/vector/alignment metadata. 4096 bytes is a conservative
-/// bound for that fixed metadata over the fourteen vector fields and header;
-/// live vector bytes are counted exactly rather than using capacity. This is a
-/// logical admission envelope for ordinary serializer allocations, not a claim
-/// of byte-exact control over the global Rust allocator.
+/// Conservative pre-construction admission envelope for the temporary legacy
+/// dirty-subset intermediate (S2D-REMEDIATION-01 R2, source-derived bound).
+///
+/// This envelope is computed and reserved BEFORE builder construction and
+/// never uses the post-build `max_delta_nodes`/`max_delta_edges` budgets:
+/// those budgets remain purely logical post-build validators (applied after
+/// `into_graph()`, node-before-edge), exactly as before. Cardinalities are
+/// anchored to caller input bytes:
+///
+/// - Nodes: at most one module node per upserted file (`F`) plus at most one
+///   non-module node per source-content byte (`S`). Every non-module node in
+///   the supported builders is anchored to a distinct named element whose
+///   identifier token occupies at least one source byte; empty files attain
+///   exactly the module term. Hence `node_upper = S + F`.
+/// - Edges: at most sixteen recorded edges per anchored reference byte
+///   (`S + Mk + Mv + F`). Each edge is anchored to a reference occurrence in
+///   a source file, a manifest-driven resolution entry, or a per-file
+///   synthesized import edge; the retained sixteen-per-byte multiplicity is
+///   the prior envelope's demonstrated bound, corroborated by the builders'
+///   export/re-export traversal depth caps of 16 and by bounded probes whose
+///   observed edge ratios were at most ~0.07 edges per source byte.
+/// - Unresolved references: at most one per anchored reference byte
+///   (`S + F + Mk + Mv`), by the same anchoring argument (probes observed at
+///   most ~0.04 per source byte).
+/// - Files: at most one file summary per upsert (`F`).
+///
+/// Per-record allowances are itemized from the record types in `ir.rs`:
+/// body size plus map/set key or Arc-pointer object, plus a fixed allowance
+/// decomposed as Arc header (16) + B-tree entry allowance (48) + fixed-length
+/// string contents (fingerprints and static kind/capability strings). String
+/// contents that scale with input (names, qualified names, containers,
+/// docstrings, evidence specifiers) are covered by the 24x input-copy term,
+/// retained from the prior envelope: builders copy input-derived strings a
+/// bounded number of times into extraction temporaries, symbol indexes, and
+/// final records, and 24 copies of every input byte (`S + P_up + Mk + Mv`)
+/// conservatively covers that non-path duplication. Path-derived string
+/// repetitions are NOT left to that multiplier: they are counted explicitly,
+/// because a long path is repeated per node/edge in canonical keys, file-path
+/// fields, module names, evidence paths, dependency maps, and waiter sets:
+///
+/// - Node/unresolved/waiter path repetitions: `9 * A`, where
+///   `A = sum_f (S_f + 1) * P_f` (see `OverlayInputAccounting`). Per node in
+///   file `f`, path bytes appear in the partition map key, the node's
+///   canonical key, its file-path field, its module-name field, the merged
+///   map key, and a partition-builder index copy (6 copies); per unresolved
+///   reference in `f`, in its file field and enclosing-symbol canonical key
+///   (2 copies); per waiter membership anchored in `f`, in the waiter file
+///   path (1 copy). Anchors per file are bounded by `S_f + 1`.
+/// - File path repetitions: `7 * P_up` (partition map key, summary rel_path
+///   and module_name, Go ownership key, merged map key, merged summary
+///   rel_path and module_name).
+/// - Edge path repetitions: edges anchored in file `f` repeat `f`'s path in
+///   the source canonical key and site file, and repeat a target path in the
+///   destination canonical key and in evidence (`2*P_f + 2*P_max` per edge,
+///   at most `16*S_f` edges); manifest-anchored edges repeat at most
+///   `4*P_max` each (at most `16*(Mk+Mv)` edges).
+/// - Dependency strings: distinct forward pairs are at most `F*(F-1)`; per
+///   pair, target-path bytes appear in the partition forward value, merged
+///   forward value, and merged reverse key (`3*P_max` per pair), plus one
+///   importer-path copy in the reverse value (`P_up*(F-1)` total), plus
+///   forward/reverse map-key copies (`3*P_up`), plus container entries.
+///   Waiter keys are source specifier bytes with a namespace prefix of at
+///   most 5 bytes per key.
+///
+/// Simultaneous builder copies are also counted: the workspace builder clones
+/// the source map during partition routing and clones manifests (normalized
+/// map plus per-partition projections, at most two copies), and during
+/// merging the per-partition intermediates coexist with the merged
+/// intermediate (file summaries are cloned into the merged graph; node, edge,
+/// and unresolved bodies are Arc-shared, so only their additional map/set
+/// entries are counted again). The retained 1 MiB fixed component covers
+/// fixed-size builder/workspace structures that do not scale with input.
+///
+/// This is a logical checked admission envelope for managed Rust structures,
+/// not byte-exact physical memory enforcement: tree-sitter's C allocator and
+/// the global Rust allocator remain outside the ledger (see `resource.rs`).
+#[allow(dead_code)]
+fn legacy_dirty_ir_envelope(
+    accounting: &OverlayInputAccounting,
+    changes: &DirtyChangeSet,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "legacy-ir-envelope";
+    let s = accounting.source_content_bytes;
+    let f = accounting.upsert_count;
+    let p_up = accounting.upsert_path_bytes;
+    let p_max = accounting.max_path_bytes;
+    let mk = accounting.manifest_key_bytes;
+    let mv = accounting.manifest_value_bytes;
+    let mn = accounting.manifest_count;
+
+    let mut total = 1024u64 * 1024;
+
+    // Variable input-derived string copies: 24 copies of every builder input
+    // byte (source content, upsert path keys, manifest keys and values).
+    let input = checked_add_u64(
+        checked_add_u64(checked_add_u64(s, p_up, RESOURCE)?, mk, RESOURCE)?,
+        mv,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, checked_mul_u64(input, 24, RESOURCE)?, RESOURCE)?;
+
+    // Cardinality uppers (never reduced by post-build budgets).
+    let node_upper = checked_add_u64(s, f, RESOURCE)?;
+    let edge_anchor = checked_add_u64(
+        checked_add_u64(checked_add_u64(s, mk, RESOURCE)?, mv, RESOURCE)?,
+        f,
+        RESOURCE,
+    )?;
+    let edge_upper = checked_mul_u64(edge_anchor, 16, RESOURCE)?;
+    let unresolved_upper = checked_add_u64(edge_anchor, 0, RESOURCE)?;
+
+    // Per-record allowances, itemized in the doc comment above.
+    let string_obj = std::mem::size_of::<String>() as u64;
+    let arc_ptr = std::mem::size_of::<usize>() as u64;
+    let per_node = checked_add_u64(
+        checked_add_u64(
+            std::mem::size_of::<crate::ir::IrNode>() as u64,
+            string_obj,
+            RESOURCE,
+        )?,
+        checked_add_u64(arc_ptr, 160, RESOURCE)?,
+        RESOURCE,
+    )?;
+    let per_edge = checked_add_u64(
+        checked_add_u64(
+            std::mem::size_of::<crate::ir::IrEdge>() as u64,
+            arc_ptr,
+            RESOURCE,
+        )?,
+        160,
+        RESOURCE,
+    )?;
+    let per_file = checked_add_u64(
+        checked_add_u64(
+            std::mem::size_of::<crate::ir::FileIrSummary>() as u64,
+            string_obj,
+            RESOURCE,
+        )?,
+        256,
+        RESOURCE,
+    )?;
+    let per_unresolved = checked_add_u64(
+        checked_add_u64(
+            std::mem::size_of::<crate::ir::UnresolvedReference>() as u64,
+            arc_ptr,
+            RESOURCE,
+        )?,
+        96,
+        RESOURCE,
+    )?;
+
+    // Record bodies and final container entries. File summaries are counted
+    // twice: once in the partition intermediate and once cloned into the
+    // merged intermediate.
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(node_upper, per_node, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(edge_upper, per_edge, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(checked_mul_u64(f, 2, RESOURCE)?, per_file, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(unresolved_upper, per_unresolved, RESOURCE)?,
+        RESOURCE,
+    )?;
+
+    // Explicit path repetitions anchored per file: 9 copies over the anchor
+    // sum `A` (6 node + 2 unresolved + 1 waiter, per the doc comment), plus
+    // 7 copies of every upsert path for file summaries and ownership keys.
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(accounting.path_occurrence_anchor, 9, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, checked_mul_u64(p_up, 7, RESOURCE)?, RESOURCE)?;
+
+    // Edge path repetitions, anchored per source file, plus manifest edges.
+    let mut edge_path = 0u64;
+    for (rel_path, op) in &changes.ops {
+        if let NormalizedOp::Upsert(bytes) = op {
+            let p_f = u64::try_from(rel_path.len())
+                .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+            let s_f = u64::try_from(bytes.len())
+                .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+            let per_edge_path = checked_add_u64(
+                checked_mul_u64(p_f, 2, RESOURCE)?,
+                checked_mul_u64(p_max, 2, RESOURCE)?,
+                RESOURCE,
+            )?;
+            let edges_f = checked_mul_u64(s_f, 16, RESOURCE)?;
+            edge_path =
+                checked_add_u64(edge_path, checked_mul_u64(edges_f, per_edge_path, RESOURCE)?, RESOURCE)?;
+        }
+    }
+    let manifest_edge_anchor = checked_add_u64(mk, mv, RESOURCE)?;
+    let manifest_edges = checked_mul_u64(manifest_edge_anchor, 16, RESOURCE)?;
+    edge_path = checked_add_u64(
+        edge_path,
+        checked_mul_u64(
+            manifest_edges,
+            checked_mul_u64(p_max, 4, RESOURCE)?,
+            RESOURCE,
+        )?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, edge_path, RESOURCE)?;
+
+    // Dependency and waiter strings and containers.
+    let pairs_upper = if f == 0 {
+        0
+    } else {
+        checked_mul_u64(f, f - 1, RESOURCE)?
+    };
+    let dep_strings = checked_add_u64(
+        checked_add_u64(
+            checked_mul_u64(
+                pairs_upper,
+                checked_mul_u64(p_max, 3, RESOURCE)?,
+                RESOURCE,
+            )?,
+            checked_mul_u64(
+                p_up,
+                if f == 0 { 0 } else { f - 1 },
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?,
+        checked_mul_u64(p_up, 3, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, dep_strings, RESOURCE)?;
+    let pair_container_entry = checked_add_u64(
+        checked_add_u64(string_obj, OVERLAY_BTREE_ENTRY_ALLOWANCE, RESOURCE)?,
+        OVERLAY_BTREE_ENTRY_ALLOWANCE,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(pairs_upper, pair_container_entry, RESOURCE)?,
+        RESOURCE,
+    )?;
+    let file_key_entry = checked_add_u64(string_obj, OVERLAY_BTREE_ENTRY_ALLOWANCE, RESOURCE)?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(
+            checked_mul_u64(f, 3, RESOURCE)?,
+            file_key_entry,
+            RESOURCE,
+        )?,
+        RESOURCE,
+    )?;
+    // Waiter keys: distinct specifier bytes from sources, plus at most a
+    // 5-byte namespace prefix per key (keys <= S + F + Mk + Mv memberships).
+    let waiter_memberships_upper = checked_add_u64(
+        checked_add_u64(
+            checked_add_u64(s, f, RESOURCE)?,
+            mk,
+            RESOURCE,
+        )?,
+        mv,
+        RESOURCE,
+    )?;
+    let waiter_strings = checked_add_u64(
+        s,
+        checked_mul_u64(waiter_memberships_upper, 5, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, waiter_strings, RESOURCE)?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(
+            checked_mul_u64(waiter_memberships_upper, 2, RESOURCE)?,
+            file_key_entry,
+            RESOURCE,
+        )?,
+        RESOURCE,
+    )?;
+
+    // Simultaneous builder clones: per-partition source routing clone (one
+    // copy) and manifest clones (normalized map plus projections, at most
+    // two copies), each with entry container overhead.
+    let entry_overhead = checked_add_u64(
+        checked_add_u64(string_obj, std::mem::size_of::<Vec<u8>>() as u64, RESOURCE)?,
+        OVERLAY_BTREE_ENTRY_ALLOWANCE,
+        RESOURCE,
+    )?;
+    let source_clones = checked_add_u64(
+        checked_add_u64(s, p_up, RESOURCE)?,
+        checked_mul_u64(f, entry_overhead, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, source_clones, RESOURCE)?;
+    let manifest_clones = checked_add_u64(
+        checked_mul_u64(checked_add_u64(mk, mv, RESOURCE)?, 2, RESOURCE)?,
+        checked_mul_u64(
+            checked_mul_u64(mn, 2, RESOURCE)?,
+            entry_overhead,
+            RESOURCE,
+        )?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(total, manifest_clones, RESOURCE)?;
+
+    // Merge duplication container entries for Arc-shared edges/unresolved:
+    // the merged set entries (Arc pointer plus B-tree share) coexist with the
+    // partition set entries already counted in the per-record terms.
+    let shared_entry = checked_add_u64(arc_ptr, OVERLAY_BTREE_ENTRY_ALLOWANCE, RESOURCE)?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(edge_upper, shared_entry, RESOURCE)?,
+        RESOURCE,
+    )?;
+    total = checked_add_u64(
+        total,
+        checked_mul_u64(unresolved_upper, shared_entry, RESOURCE)?,
+        RESOURCE,
+    )?;
+
+    Ok(total)
+}
+
+/// Exact archived-content byte count plus worst-case alignment padding for
+/// one vector of the CSR snapshot (S2D-REMEDIATION-01 R3).
+///
+/// Sizes are taken from the actual rkyv 0.8.18 archived representations
+/// (`<T as Archive>::Archived`), not native Rust sizes: e.g. `NodeRecord` is
+/// 44 bytes natively but 52 bytes archived, so native live bytes undercount
+/// the payload by 8 bytes per node. Each vector block is aligned at most
+/// once by the serializer (`align_for` in rkyv's slice serialization), so its
+/// padding is at most `align_of::<T::Archived>() - 1`; element archived sizes
+/// are multiples of their alignment, so blocks themselves are contiguous.
+#[allow(dead_code)]
+fn csr_snapshot_archived_content_and_pad_bytes(
+    snap: &crate::csr::CsrGraphSnapshot,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "serialization-double-buffer-envelope";
+    fn vec_archived_bytes<T>(
+        v: &Vec<T>,
+    ) -> Result<u64, crate::resource::ResourceBudgetError>
+    where
+        T: rkyv::Archive,
+    {
+        let len = u64::try_from(v.len())
+            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+        let elem = std::mem::size_of::<<T as rkyv::Archive>::Archived>() as u64;
+        let content = len
+            .checked_mul(elem)
+            .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+        let pad = (std::mem::align_of::<<T as rkyv::Archive>::Archived>() as u64)
+            .saturating_sub(1);
+        content
+            .checked_add(pad)
+            .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))
+    }
+    let mut total = 0u64;
+    macro_rules! add_vec {
+        ($expensive:expr) => {
+            total = total
+                .checked_add($expensive?)
+                .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+        };
+    }
+    add_vec!(vec_archived_bytes(&snap.string_arena));
+    add_vec!(vec_archived_bytes(&snap.files));
+    add_vec!(vec_archived_bytes(&snap.file_capabilities));
+    add_vec!(vec_archived_bytes(&snap.nodes));
+    add_vec!(vec_archived_bytes(&snap.out_offsets));
+    add_vec!(vec_archived_bytes(&snap.out_edges));
+    add_vec!(vec_archived_bytes(&snap.in_offsets));
+    add_vec!(vec_archived_bytes(&snap.in_edges));
+    add_vec!(vec_archived_bytes(&snap.terms));
+    add_vec!(vec_archived_bytes(&snap.term_idf_q16));
+    add_vec!(vec_archived_bytes(&snap.posting_offsets));
+    add_vec!(vec_archived_bytes(&snap.posting_file_ids));
+    add_vec!(vec_archived_bytes(&snap.posting_scores_q16));
+    add_vec!(vec_archived_bytes(&snap.community_names));
+    Ok(total)
+}
+
+/// Upper bound for the payload byte length alone: archived contents of all
+/// fourteen vectors, plus the archived root size (360 bytes on the target
+/// configuration, measured via `size_of`), plus at most one alignment pad
+/// per vector block and one root alignment pad. This replaces the previous
+/// `native_live + 4096` formula, which was invalid because native
+/// `NodeRecord` size (44) is smaller than its archived size (52), so the
+/// payload exceeds `live + 4096` once the node count is large enough
+/// (observed: 701 nodes, payload 81,464 vs claimed 79,584).
+#[allow(dead_code)]
+fn archived_payload_upper(
+    snap: &crate::csr::CsrGraphSnapshot,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "serialization-double-buffer-envelope";
+    let contents_and_pads = csr_snapshot_archived_content_and_pad_bytes(snap)?;
+    let root = std::mem::size_of::<<crate::csr::CsrGraphSnapshot as rkyv::Archive>::Archived>()
+        as u64;
+    let root_pad = (std::mem::align_of::<<crate::csr::CsrGraphSnapshot as rkyv::Archive>::Archived>()
+        as u64)
+        .saturating_sub(1);
+    contents_and_pads
+        .checked_add(root)
+        .and_then(|v| v.checked_add(root_pad))
+        .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))
+}
+
+/// Native snapshot-clone upper bound, used only when the serializer's
+/// normalization clone would actually trigger (non-canonical checksum/hash
+/// placeholders). The compact overlay compiler always emits canonical zero
+/// placeholders, so this is zero on the overlay path; it is included so the
+/// envelope remains sound for any snapshot shape that reaches this code.
+/// A `Vec` clone allocates at most its current capacity, so capacities (not
+/// lengths) are charged, plus the snapshot struct object itself.
+#[allow(dead_code)]
+fn snapshot_normalization_clone_upper(
+    snap: &crate::csr::CsrGraphSnapshot,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "serialization-double-buffer-envelope";
+    let canonical_placeholders = snap.header.header_checksum == [0u8; 8]
+        && snap.header.payload_blake3 == [0u8; 32];
+    if canonical_placeholders {
+        return Ok(0);
+    }
+    fn vec_capacity_bytes<T>(
+        v: &Vec<T>,
+    ) -> Result<u64, crate::resource::ResourceBudgetError> {
+        let cap = u64::try_from(v.capacity())
+            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+        cap.checked_mul(std::mem::size_of::<T>() as u64)
+            .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))
+    }
+    let mut total = std::mem::size_of::<crate::csr::CsrGraphSnapshot>() as u64;
+    macro_rules! add_cap {
+        ($field:ident) => {
+            total = total
+                .checked_add(vec_capacity_bytes(&snap.$field)?)
+                .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+        };
+    }
+    add_cap!(string_arena);
+    add_cap!(files);
+    add_cap!(file_capabilities);
+    add_cap!(nodes);
+    add_cap!(out_offsets);
+    add_cap!(out_edges);
+    add_cap!(in_offsets);
+    add_cap!(in_edges);
+    add_cap!(terms);
+    add_cap!(term_idf_q16);
+    add_cap!(posting_offsets);
+    add_cap!(posting_file_ids);
+    add_cap!(posting_scores_q16);
+    add_cap!(community_names);
+    Ok(total)
+}
+
+/// Conservative pre-admission upper bound for every allocation made by the
+/// serialization and ownership-transfer sequence in `compile_dirty_overlay`
+/// (S2D-REMEDIATION-01 R3), derived from the actual rkyv 0.8.18
+/// configuration (`little_endian`, `pointer_width_64`, high-level API):
+///
+/// - Payload buffer capacity: `rkyv::to_bytes` writes into an `AlignedVec`
+///   whose growth (`grow_capacity_to`) rounds the required capacity up to
+///   the next power of two. Measured capacity equals
+///   `next_power_of_two(payload_len)` in all probe cases, so capacity is
+///   bounded by `next_power_of_two(payload_upper)`. During a growth
+///   `realloc`, the previous power-of-two buffer can coexist with the new
+///   one, adding at most `capacity/2` more.
+/// - Normalization clone: the native snapshot clone described above
+///   (zero when placeholders are canonical, as on this path).
+/// - Frame buffer: `Vec::with_capacity(PREAMBLE + payload_len)` in
+///   `serialize_framed_snapshot`, bounded by `payload_upper + 128`, alive
+///   simultaneously with the payload buffer during the copy.
+/// - Retained-view copy: `OwnedCsrView::from_bytes` copies the frame into
+///   an aligned buffer of exactly frame length, bounded by the same frame
+///   upper bound, alive simultaneously with the frame buffer during the
+///   ownership transfer.
+///
+/// Sum: `capacity + capacity/2 + 2*frame_upper + normalization_clone`.
+/// This is admitted before any serializer allocation. The
+/// post-serialization comparison in the caller remains a secondary
+/// invariant only. This is a logical admission envelope, not a claim of
+/// byte-exact control over the global Rust allocator.
+#[allow(dead_code)]
 fn serialization_scratch_upper(
     snap: &crate::csr::CsrGraphSnapshot,
 ) -> Result<u64, crate::resource::ResourceBudgetError> {
-    let live = csr_snapshot_live_content_bytes(snap)?;
-    let payload_upper = live
-        .checked_add(4096)
-        .ok_or_else(overlay_capacity_overflow)?;
-    payload_upper
-        .checked_mul(2)
-        .and_then(|v| v.checked_add(crate::csr::PREAMBLE_SIZE as u64))
-        .ok_or_else(overlay_capacity_overflow)
+    const RESOURCE: &str = "serialization-double-buffer-envelope";
+    let payload_upper = archived_payload_upper(snap)?;
+    let payload_capacity_upper = payload_upper
+        .checked_next_power_of_two()
+        .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+    let realloc_overlap_upper = payload_capacity_upper / 2;
+    let frame_upper = payload_upper
+        .checked_add(crate::csr::PREAMBLE_SIZE as u64)
+        .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+    let normalization_clone_upper = snapshot_normalization_clone_upper(snap)?;
+    let mut total = 0u64;
+    for term in [
+        payload_capacity_upper,
+        realloc_overlap_upper,
+        frame_upper,
+        frame_upper,
+        normalization_clone_upper,
+    ] {
+        total = total
+            .checked_add(term)
+            .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
+    }
+    Ok(total)
 }
 
 /// Compile an ephemeral in-memory `OwnedCsrView` strictly from caller-captured dirty sources & manifests.
@@ -2438,15 +3031,13 @@ where
         }
     }
 
-    let clone_bytes = u64::try_from(changes.aggregate_source_bytes())
-        .map_err(|_| overlay_capacity_overflow())?
-        .checked_add(
-            u64::try_from(changes.upsert_count())
-                .map_err(|_| overlay_capacity_overflow())?
-                .checked_mul(128)
-                .ok_or_else(overlay_capacity_overflow)?,
-        )
-        .ok_or_else(overlay_capacity_overflow)?;
+    // R1: account actual path-key, content, shadowed-path, and manifest
+    // key/value bytes (checked) and admit the source clone BEFORE cloning.
+    // Manifest budget validation above intentionally remains value-bytes
+    // only, preserving its structured error fields and precedence; manifest
+    // key bytes enter the resource envelopes below, not that validation.
+    let accounting = overlay_input_accounting(changes, manifests)?;
+    let clone_bytes = dirty_source_clone_admission_bytes(&accounting)?;
     if let Some(t) = trace.as_mut() {
         t.source_clone_admission_bytes = clone_bytes;
     }
@@ -2458,7 +3049,10 @@ where
     )?;
     let sources = changes.upserted_sources();
 
-    let legacy_ir_bytes = legacy_dirty_ir_envelope(changes, total_manifest_bytes, budgets)?;
+    // R2: pre-construction envelope from source-derived bounds only. The
+    // post-build max_delta_nodes/max_delta_edges budgets are not consulted
+    // here; they are applied below as logical validators after construction.
+    let legacy_ir_bytes = legacy_dirty_ir_envelope(&accounting, changes)?;
     if let Some(t) = trace.as_mut() {
         t.legacy_ir_envelope_bytes = legacy_ir_bytes;
     }
@@ -2571,6 +3165,10 @@ where
     drop(snap);
     let serialized_len = u64::try_from(bytes.len())
         .map_err(|_| overlay_capacity_overflow())?;
+    // Secondary invariant only (never a substitute for the pre-admission
+    // above): the actual simultaneous payload+frame copies, and the frame
+    // plus retained-view copy allowance kept below, must fit the admitted
+    // scratch envelope.
     let simultaneous_payload_and_frame = serialized_len
         .checked_mul(2)
         .and_then(|v| v.checked_sub(crate::csr::PREAMBLE_SIZE as u64))
@@ -2580,11 +3178,21 @@ where
             "serialization scratch envelope proof incomplete".to_string(),
         ));
     }
-    serialization_reservation.release_part(scratch_upper - simultaneous_payload_and_frame);
-    let payload_copy_bytes = serialized_len
-        .checked_sub(crate::csr::PREAMBLE_SIZE as u64)
+    // Release all envelope slack except two actual frame lengths: one for
+    // the live frame `Vec` and one for the aligned retained-view copy made
+    // below (the envelope includes two frame-upper terms, each at least the
+    // actual frame length). The transient remainder is released after the
+    // copy completes; the persistent reservation attached to the view is
+    // adjusted separately to exactly the frame length.
+    let keep_transient = serialized_len
+        .checked_mul(2)
         .ok_or_else(overlay_capacity_overflow)?;
-    serialization_reservation.release_part(payload_copy_bytes);
+    if keep_transient > scratch_upper {
+        return Err(DeltaViewError::CsrBuild(
+            "serialization scratch envelope proof incomplete".to_string(),
+        ));
+    }
+    serialization_reservation.release_part(scratch_upper - keep_transient);
     let retained_view_bytes = serialized_len;
     if let Some(t) = trace.as_mut() {
         t.serialization_frame_bytes = serialized_len;
@@ -2687,4 +3295,204 @@ where
         Some(trace),
         observe_frame,
     )
+}
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+    use crate::csr::{
+        CompactEdge, CompactFileCapability, FileRecord, IndexHeader, NodeRecord,
+    };
+
+    fn fabricated_accounting() -> OverlayInputAccounting {
+        OverlayInputAccounting {
+            source_content_bytes: 0,
+            upsert_path_bytes: 0,
+            shadowed_path_bytes: 0,
+            upsert_count: 0,
+            op_count: 0,
+            manifest_key_bytes: 0,
+            manifest_value_bytes: 0,
+            manifest_count: 0,
+            max_path_bytes: 0,
+            path_occurrence_anchor: 0,
+        }
+    }
+
+    #[test]
+    fn remediation_clone_and_legacy_accounting_overflow_is_typed_not_wrap() {
+        // Clone admission overflow: checked multiplication/addition must
+        // surface CapacityArithmeticOverflow rather than wrapping.
+        let mut accounting = fabricated_accounting();
+        accounting.source_content_bytes = u64::MAX;
+        accounting.upsert_path_bytes = 1;
+        let err = dirty_source_clone_admission_bytes(&accounting).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::resource::ResourceBudgetError::CapacityArithmeticOverflow { .. }
+        ));
+
+        let mut accounting = fabricated_accounting();
+        accounting.upsert_count = u64::MAX / 2;
+        accounting.op_count = 1;
+        let err = dirty_source_clone_admission_bytes(&accounting).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::resource::ResourceBudgetError::CapacityArithmeticOverflow { .. }
+        ));
+
+        // Legacy envelope overflow from an extreme (fabricated) anchor sum.
+        let budgets = OverlayBudgets::default();
+        let changes = DirtyChangeSet::from_changes(Vec::new(), &budgets).unwrap();
+        let mut accounting = fabricated_accounting();
+        accounting.source_content_bytes = u64::MAX / 2;
+        accounting.upsert_count = 1;
+        accounting.path_occurrence_anchor = u64::MAX / 2;
+        let err = legacy_dirty_ir_envelope(&accounting, &changes).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::resource::ResourceBudgetError::CapacityArithmeticOverflow { .. }
+        ));
+    }
+
+    fn zero_header() -> IndexHeader {
+        IndexHeader {
+            magic: crate::csr::JEVIDX_MAGIC,
+            format_version: crate::csr::JEVIDX_FORMAT_VERSION,
+            abi_flags: crate::csr::CURRENT_ABI_FLAGS,
+            header_checksum: [0u8; 8],
+            payload_blake3: [0u8; 32],
+            generation_id: 0,
+            git_oid_len: 0,
+            git_head_oid: [0u8; 32],
+            dirty_sig: [0u8; 16],
+            built_at_unix: 0,
+            ast_coverage_bps: 0,
+        }
+    }
+
+    fn snapshot_with_lens(lens: [usize; 14]) -> crate::csr::CsrGraphSnapshot {
+        crate::csr::CsrGraphSnapshot {
+            header: zero_header(),
+            string_arena: vec![b'x'; lens[0]],
+            files: vec![
+                FileRecord {
+                    path_off: 0,
+                    path_len: 0,
+                    kind: 1,
+                    community_id: 0,
+                    node_range: (0, 0),
+                };
+                lens[1]
+            ],
+            file_capabilities: vec![
+                CompactFileCapability {
+                    language: 1,
+                    analysis_tier: 1,
+                    parse_status: 0,
+                    symbol_resolution: 1,
+                    call_graph: 1,
+                    unresolved_references: 0,
+                };
+                lens[2]
+            ],
+            nodes: vec![
+                NodeRecord {
+                    file_id: 0,
+                    canonical_key_off: 0,
+                    canonical_key_len: 0,
+                    label_off: 0,
+                    label_len: 0,
+                    rationale_off: 0,
+                    rationale_len: 0,
+                    start_line: 0,
+                    end_line: 0,
+                    community_id: 0,
+                    ast_fp: [0u8; 8],
+                    is_file_node: false,
+                };
+                lens[3]
+            ],
+            out_offsets: vec![0u32; lens[4]],
+            out_edges: vec![
+                CompactEdge {
+                    target_node: 0,
+                    relation: RelationKind::Calls,
+                    confidence: Confidence::Extracted,
+                    source_line: 0,
+                };
+                lens[5]
+            ],
+            in_offsets: vec![0u32; lens[6]],
+            in_edges: vec![
+                CompactEdge {
+                    target_node: 0,
+                    relation: RelationKind::Calls,
+                    confidence: Confidence::Extracted,
+                    source_line: 0,
+                };
+                lens[7]
+            ],
+            terms: vec![(0u32, 0u16); lens[8]],
+            term_idf_q16: vec![0u32; lens[9]],
+            posting_offsets: vec![0u32; lens[10]],
+            posting_file_ids: vec![0u32; lens[11]],
+            posting_scores_q16: vec![0u16; lens[12]],
+            community_names: vec![(0u32, 0u16); lens[13]],
+        }
+    }
+
+    #[test]
+    fn remediation_serialization_bound_covers_payload_capacity_frame_and_view() {
+        // Vector-count and alignment-boundary controls: all-empty, all-one,
+        // arena-length alignment sweep with a 701-node vector, primes, a
+        // mixed medium case, a large case, and a power-of-two boundary case.
+        let mut cases: Vec<[usize; 14]> = vec![
+            [0; 14],
+            [1; 14],
+            [1, 2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41],
+            [4093, 31, 29, 37, 101, 103, 107, 109, 113, 127, 131, 137, 139, 3],
+            [8191, 128, 128, 1024, 1025, 2048, 1025, 2048, 512, 512, 513, 4096, 4096, 8],
+            [8164, 0, 0, 701, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ];
+        for arena_len in 0..18usize {
+            cases.push([arena_len, 3, 3, 5, 17, 19, 23, 29, 31, 37, 41, 43, 47, 3]);
+        }
+        for lens in cases {
+            let snap = snapshot_with_lens(lens);
+            let payload_upper = archived_payload_upper(&snap).unwrap();
+            let scratch = serialization_scratch_upper(&snap).unwrap();
+            let parts = crate::csr::serialize_framed_snapshot_parts(&snap).unwrap();
+            let payload_len = parts.payload_bytes.len() as u64;
+            let payload_capacity = parts.payload_bytes.capacity() as u64;
+            let frame_len = payload_len + crate::csr::PREAMBLE_SIZE as u64;
+            assert!(
+                payload_upper >= payload_len,
+                "payload upper {payload_upper} < payload {payload_len} for {lens:?}"
+            );
+            assert_eq!(
+                payload_capacity,
+                payload_len.next_power_of_two(),
+                "serializer capacity growth model changed for {lens:?}"
+            );
+            // Scratch must cover payload capacity, the simultaneous frame
+            // copy, and the retained aligned view copy (frame length).
+            assert!(
+                scratch >= payload_capacity + frame_len,
+                "scratch {scratch} < capacity+frame {} for {lens:?}",
+                payload_capacity + frame_len
+            );
+            assert!(
+                scratch >= payload_len + frame_len,
+                "scratch {scratch} < payload+frame {} for {lens:?}",
+                payload_len + frame_len
+            );
+            assert!(
+                scratch >= 2 * frame_len,
+                "scratch {scratch} < frame+view {} for {lens:?}",
+                2 * frame_len
+            );
+        }
+    }
+
 }
