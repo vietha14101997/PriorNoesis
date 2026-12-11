@@ -104,6 +104,10 @@ pub mod workspace_ir;
 
 #[cfg(feature = "compact-test-support")]
 pub use csr::compact_csr::compile_compact_store_to_csr_with_handoff_and_index_limits_for_test;
+#[cfg(feature = "compact-test-support")]
+pub use csr::compile_graph_ir_to_csr_with_communities_and_index_limits_for_test;
+#[cfg(feature = "compact-test-support")]
+pub use csr::serialize_framed_snapshot_to_seekable_writer_for_test;
 
 pub use csr::{
     compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,

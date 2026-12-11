@@ -3,13 +3,12 @@
 //! `IrNode`, or `IrEdge` collections as a compatibility bridge.
 
 use super::{
-    append_rationale_truncated, append_string_checked, checked_u32, check_index_budget,
-    compute_idf_q16_with_ln2, compute_posting_score_q16, atanh2_enclosure, ATANH_K_192,
-    estimate_index_build_bytes, extract_ast_fp_prefix, limit_err, tokenize_field_with_scratch,
-    u8_to_confidence, u8_to_relation, MAX_INDEX_TERM_BYTES,
-    CompactEdge, CompactFileCapability, CsrBuildError, CsrGraphSnapshot, CsrHeaderMetadata,
-    FileKind, FileRecord, IndexBuildLimits, IndexHeader, NodeRecord, CURRENT_ABI_FLAGS,
-    JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC,
+    ATANH_K_192, CURRENT_ABI_FLAGS, CompactEdge, CompactFileCapability, CsrBuildError,
+    CsrGraphSnapshot, CsrHeaderMetadata, FileKind, FileRecord, IndexBuildLimits, IndexHeader,
+    JEVIDX_FORMAT_VERSION, JEVIDX_MAGIC, MAX_INDEX_TERM_BYTES, NodeRecord, append_string_checked,
+    atanh2_enclosure, check_index_budget, checked_u32, compute_idf_q16_with_ln2,
+    compute_posting_score_q16, extract_ast_fp_prefix, limit_err, tokenize_field_with_scratch,
+    u8_to_confidence, u8_to_relation,
 };
 use crate::compact_ir::{CompactGraphStore, NODE_FLAG_MODULE, NODE_FLAG_PARSE_ERROR};
 use crate::leiden::{CompactCommunityAssignment, CompactLeidenHandoff};
@@ -20,6 +19,47 @@ fn invalid_input(msg: impl Into<String>) -> CsrBuildError {
 
 fn compact_err() -> CsrBuildError {
     CsrBuildError::InvalidCompactInput("invalid compact reference".to_string())
+}
+
+fn controlled_vec_with_capacity<T>(
+    capacity: usize,
+    resource: &'static str,
+) -> Result<Vec<T>, CsrBuildError> {
+    let bytes = (capacity as u64)
+        .checked_mul(std::mem::size_of::<T>() as u64)
+        .ok_or_else(|| limit_err(resource, u64::MAX, u64::MAX))?;
+    let mut v = Vec::new();
+    v.try_reserve_exact(capacity)
+        .map_err(|_| limit_err(resource, bytes, u64::MAX))?;
+    Ok(v)
+}
+
+fn controlled_clone_slice<T: Clone>(
+    slice: &[T],
+    resource: &'static str,
+) -> Result<Vec<T>, CsrBuildError> {
+    let mut out = controlled_vec_with_capacity(slice.len(), resource)?;
+    out.extend_from_slice(slice);
+    Ok(out)
+}
+
+fn append_string_bounded(
+    arena: &mut Vec<u8>,
+    value: &str,
+    field: &'static str,
+) -> Result<(u32, u16), CsrBuildError> {
+    let end = arena
+        .len()
+        .checked_add(value.len())
+        .ok_or_else(|| limit_err("string_arena", u64::MAX, arena.capacity() as u64))?;
+    if end > arena.capacity() {
+        return Err(limit_err(
+            "string_arena",
+            end as u64,
+            arena.capacity() as u64,
+        ));
+    }
+    append_string_checked(arena, value, field)
 }
 
 fn canonical_key_len(store: &CompactGraphStore, idx: u32) -> Result<u64, CsrBuildError> {
@@ -44,8 +84,8 @@ fn append_canonical_key_checked(
         .validation_canonical_segments(idx)
         .ok_or_else(compact_err)?;
     let total = canonical_key_len(store, idx)?;
-    let len_u16 = u16::try_from(total)
-        .map_err(|_| limit_err("canonical_key", total, u16::MAX as u64))?;
+    let len_u16 =
+        u16::try_from(total).map_err(|_| limit_err("canonical_key", total, u16::MAX as u64))?;
     let off = checked_u32(arena.len(), "string_arena")?;
     let end = (off as u64)
         .checked_add(total)
@@ -60,12 +100,20 @@ fn append_canonical_key_checked(
 }
 
 fn node_module_valid(store: &CompactGraphStore, store_idx: u32) -> Result<bool, CsrBuildError> {
-    let rec = store.nodes.as_slice().get(store_idx as usize).ok_or_else(compact_err)?;
+    let rec = store
+        .nodes
+        .as_slice()
+        .get(store_idx as usize)
+        .ok_or_else(compact_err)?;
     if rec.flags & NODE_FLAG_MODULE == 0 {
         return Ok(false);
     }
     let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
-    let kind_id = store.kind_vocab.as_slice().get(rec.kind_id as usize).ok_or_else(compact_err)?;
+    let kind_id = store
+        .kind_vocab
+        .as_slice()
+        .get(rec.kind_id as usize)
+        .ok_or_else(compact_err)?;
     let kind = store.interner_str(*kind_id).ok_or_else(compact_err)?;
     let path = store.file_path(rec.file_id).ok_or_else(compact_err)?;
     if kind != "module" || name != "<module>" {
@@ -75,8 +123,10 @@ fn node_module_valid(store: &CompactGraphStore, store_idx: u32) -> Result<bool, 
         .validation_canonical_segments(store_idx)
         .ok_or_else(compact_err)?;
     let expected = [path, "::", "<module>#module"];
-    Ok(CompactGraphStore::cmp_validation_segments(&actual, actual_len, &expected, 3)
-        == std::cmp::Ordering::Equal)
+    Ok(
+        CompactGraphStore::cmp_validation_segments(&actual, actual_len, &expected, 3)
+            == std::cmp::Ordering::Equal,
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -111,7 +161,10 @@ impl IndexTerm {
         debug_assert!(s.len() <= MAX_INDEX_TERM_BYTES);
         let mut bytes = [0u8; MAX_INDEX_TERM_BYTES];
         bytes[..s.len()].copy_from_slice(s.as_bytes());
-        Self { len: s.len() as u8, bytes }
+        Self {
+            len: s.len() as u8,
+            bytes,
+        }
     }
     fn as_bytes(&self) -> &[u8] {
         &self.bytes[..self.len as usize]
@@ -138,22 +191,22 @@ struct FlatDocTerm {
     term: IndexTerm,
     fid: u32,
     tf: u32,
+    seq: u32,
 }
 
 fn posting_capacity_for_len(len: u64) -> u64 {
     if len == 0 {
         0
     } else {
-        len.checked_next_power_of_two()
-            .unwrap_or(u64::MAX)
-            .max(4)
+        len.checked_next_power_of_two().unwrap_or(u64::MAX).max(4)
     }
 }
 
 /// Compact-input counterpart of the accepted inverted-index builder. It uses
-/// flat, admission-covered arrays instead of ungoverned BTreeMap allocations,
-/// while preserving token order, document identity, vocabulary order, posting
-/// order, exact scoring arithmetic, and the accepted logical limit predicates.
+/// flat, admission-covered arrays instead of ungoverned BTreeMap allocations.
+/// Token occurrence order, per-document lexicographic term merge order, global
+/// vocabulary identity/order, posting order, scoring arithmetic, and the exact
+/// incremental limit/error precedence of the legacy builder are preserved.
 fn build_inverted_index_compact<'a>(
     file_rows: &[(&'a str, Vec<CompactIndexNode<'a>>)],
     string_arena: &mut Vec<u8>,
@@ -175,60 +228,62 @@ fn build_inverted_index_compact<'a>(
             }
         }
     }
-    let mut token_scratch: Vec<(usize, char)> = Vec::with_capacity(max_field_bytes);
-    let mut dl_by_fid: Vec<u32> = Vec::with_capacity(file_rows.len());
-    let mut doc_count = 0u32;
-    let mut total_tokens = 0u64;
+    let mut token_scratch =
+        controlled_vec_with_capacity(max_field_bytes, "index_tokenizer_scratch")?;
+    let mut dl_by_fid = controlled_vec_with_capacity(file_rows.len(), "index_document_lengths")?;
+    dl_by_fid.resize(file_rows.len(), 0u32);
 
-    // First pass: exact token cardinalities and accepted token-count failures,
-    // without retaining token records.
-    for (file_idx, (rel_path, nodes)) in file_rows.iter().enumerate() {
-        let eligible = compact_file_has_valid_module_node(nodes);
-        let mut doc_dl = 0u32;
-        if eligible {
-            doc_count = doc_count.checked_add(1).ok_or_else(|| limit_err("documents", u64::from(doc_count) + 1, u64::from(u32::MAX)))?;
-            let mut record_count = |_tok: &str| -> Result<(), CsrBuildError> {
-                if doc_dl >= limits.max_doc_tokens {
-                    return Err(limit_err("doc_tokens", u64::from(doc_dl) + 1, u64::from(limits.max_doc_tokens)));
-                }
-                if total_tokens >= limits.max_total_tokens {
-                    return Err(limit_err("total_tokens", total_tokens + 1, limits.max_total_tokens));
-                }
-                doc_dl = doc_dl.checked_add(1).ok_or_else(|| limit_err("doc_tokens", u64::MAX, u64::from(u32::MAX)))?;
-                total_tokens = total_tokens.checked_add(1).ok_or_else(|| limit_err("total_tokens", u64::MAX, limits.max_total_tokens))?;
-                Ok(())
-            };
-            tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut record_count)?;
-            for node in nodes {
-                if node.is_module {
-                    continue;
-                }
-                tokenize_field_with_scratch(node.name, &mut token_scratch, &mut record_count)?;
-                if let Some(container) = node.container {
-                    tokenize_field_with_scratch(container, &mut token_scratch, &mut record_count)?;
-                }
+    // First pass: exact token cardinality without applying budget failures. The
+    // authoritative failures are replayed below in legacy document/merge order;
+    // counting all tokens here is semantic-neutral scratch sizing work.
+    let mut total_token_count = 0u64;
+    for (rel_path, nodes) in file_rows.iter() {
+        if !compact_file_has_valid_module_node(nodes) {
+            continue;
+        }
+        let mut count_token = |_tok: &str| -> Result<(), CsrBuildError> {
+            total_token_count = total_token_count
+                .checked_add(1)
+                .ok_or_else(|| limit_err("total_tokens", u64::MAX, limits.max_total_tokens))?;
+            Ok(())
+        };
+        tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut count_token)?;
+        for node in nodes {
+            if node.is_module {
+                continue;
+            }
+            tokenize_field_with_scratch(node.name, &mut token_scratch, &mut count_token)?;
+            if let Some(container) = node.container {
+                tokenize_field_with_scratch(container, &mut token_scratch, &mut count_token)?;
             }
         }
-        dl_by_fid.push(doc_dl);
-        let _ = file_idx;
     }
-
-    if total_tokens == 0 {
+    if total_token_count == 0 {
         return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
     }
-    let occurrence_len = usize::try_from(total_tokens)
-        .map_err(|_| limit_err("total_tokens", total_tokens, usize::MAX as u64))?;
-    let mut flat: Vec<FlatDocTerm> = Vec::with_capacity(occurrence_len);
+    let occurrence_len = usize::try_from(total_token_count)
+        .map_err(|_| limit_err("total_tokens", total_token_count, usize::MAX as u64))?;
 
-    // Second pass: retain exact fixed-size token occurrences. Capacity is exact,
-    // so no growth or reallocation occurs inside the vector.
+    // Second pass: retain exact fixed-size occurrences in original token order.
+    let mut occurrences: Vec<FlatDocTerm> =
+        controlled_vec_with_capacity(occurrence_len, "index_token_occurrences")?;
+    let mut doc_ranges: Vec<(usize, usize)> =
+        controlled_vec_with_capacity(file_rows.len(), "index_document_ranges")?;
+    doc_ranges.resize(file_rows.len(), (0usize, 0usize));
     for (file_idx, (rel_path, nodes)) in file_rows.iter().enumerate() {
         if !compact_file_has_valid_module_node(nodes) {
             continue;
         }
         let fid = checked_u32(file_idx, "files")?;
+        let start = occurrences.len();
         let mut record_flat = |tok: &str| -> Result<(), CsrBuildError> {
-            flat.push(FlatDocTerm { term: IndexTerm::new(tok), fid, tf: 0 });
+            let seq = checked_u32(occurrences.len(), "total_tokens")?;
+            occurrences.push(FlatDocTerm {
+                term: IndexTerm::new(tok),
+                fid,
+                tf: 0,
+                seq,
+            });
             Ok(())
         };
         tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut record_flat)?;
@@ -241,165 +296,305 @@ fn build_inverted_index_compact<'a>(
                 tokenize_field_with_scratch(container, &mut token_scratch, &mut record_flat)?;
             }
         }
+        doc_ranges[file_idx] = (start, occurrences.len());
     }
     drop(token_scratch);
-    debug_assert_eq!(flat.len(), occurrence_len);
+    debug_assert_eq!(occurrences.len(), occurrence_len);
 
-    // Frequency compaction in-place in (file, term) order. Retaining the full
-    // occurrence capacity until the end is deliberate: it avoids an additional
-    // copy/reallocation overlap and is already covered by the scratch envelope.
-    flat.sort_unstable_by(|a, b| (a.fid, a.term).cmp(&(b.fid, b.term)));
-    let mut doc_unique = vec![0u64; file_rows.len()];
-    let mut doc_term_bytes = vec![0u64; file_rows.len()];
-    let mut write = 0usize;
+    // Frequency-compact a controlled copy in (file, term) order. This reproduces
+    // the lexicographic iteration order of the legacy per-document BTreeMap
+    // without using a map. first_unique marks the original token position at
+    // which each document-local term first appeared.
+    let mut ordered: Vec<FlatDocTerm> =
+        controlled_vec_with_capacity(occurrences.len(), "index_ordered_occurrences")?;
+    ordered.extend_from_slice(&occurrences);
+    ordered.sort_unstable_by(|a, b| (a.fid, a.term, a.seq).cmp(&(b.fid, b.term, b.seq)));
+    let mut first_unique =
+        controlled_vec_with_capacity(occurrences.len(), "index_first_unique_flags")?;
+    first_unique.resize(occurrences.len(), false);
+    let mut unique: Vec<FlatDocTerm> =
+        controlled_vec_with_capacity(ordered.len(), "index_unique_postings")?;
+    let mut unique_ranges: Vec<(usize, usize)> =
+        controlled_vec_with_capacity(file_rows.len(), "index_unique_ranges")?;
+    unique_ranges.resize(file_rows.len(), (0usize, 0usize));
     let mut read = 0usize;
-    while read < flat.len() {
-        let fid = flat[read].fid;
-        let term = flat[read].term;
+    while read < ordered.len() {
+        let fid = ordered[read].fid;
+        let term = ordered[read].term;
+        let first_seq = ordered[read].seq;
         let mut count = 1u32;
         read += 1;
-        while read < flat.len() && flat[read].fid == fid && flat[read].term == term {
-            count = count.checked_add(1).ok_or_else(|| limit_err("doc_tokens", u64::from(count) + 1, u64::from(u32::MAX)))?;
+        while read < ordered.len() && ordered[read].fid == fid && ordered[read].term == term {
+            count = count.checked_add(1).ok_or_else(|| {
+                limit_err("doc_tokens", u64::from(count) + 1, u64::from(u32::MAX))
+            })?;
             read += 1;
         }
-        flat[write] = FlatDocTerm { term, fid, tf: count };
-        write += 1;
-        let fi = fid as usize;
-        doc_unique[fi] += 1;
-        doc_term_bytes[fi] = doc_term_bytes[fi]
-            .checked_add(term.as_bytes().len() as u64)
-            .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
+        first_unique[first_seq as usize] = true;
+        let pos = unique.len();
+        unique.push(FlatDocTerm {
+            term,
+            fid,
+            tf: count,
+            seq: first_seq,
+        });
+        let (start, end) = unique_ranges[fid as usize];
+        unique_ranges[fid as usize] = (if end == 0 { pos } else { start }, pos + 1);
     }
-    flat.truncate(write);
-    let posting_count = flat.len() as u64;
+    drop(ordered);
 
-    // Establish global vocabulary identity/order and per-file introduction /
-    // posting-capacity increments. Posting vectors in the accepted builder have
-    // capacity max(4,next_power_of_two(len)) for their element type on the
-    // accepted toolchain; ordinal increments reproduce the same logical growth
-    // sequence without performing ungoverned allocations here.
-    flat.sort_unstable_by(|a, b| (a.term, a.fid).cmp(&(b.term, b.fid)));
-    let mut new_unique = vec![0u64; file_rows.len()];
-    let mut new_bytes = vec![0u64; file_rows.len()];
-    let mut cap_increment = vec![0u64; file_rows.len()];
-    let mut vocab_count = 0u64;
-    let mut vocab_bytes = 0u64;
-    let mut i = 0usize;
-    while i < flat.len() {
-        let term = flat[i].term;
-        vocab_count += 1;
-        vocab_bytes = vocab_bytes
-            .checked_add(term.as_bytes().len() as u64)
-            .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
-        let mut ordinal = 0u64;
-        let mut previous_cap = 0u64;
-        while i < flat.len() && flat[i].term == term {
-            ordinal += 1;
-            let fid = flat[i].fid as usize;
-            if ordinal == 1 {
-                new_unique[fid] += 1;
-                new_bytes[fid] += term.as_bytes().len() as u64;
-            }
-            let cap = posting_capacity_for_len(ordinal);
-            cap_increment[fid] = cap_increment[fid]
-                .checked_add(cap - previous_cap)
-                .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
-            previous_cap = cap;
-            i += 1;
-        }
+    // Establish global vocabulary order once from immutable input. The replay
+    // below uses these IDs only to simulate per-term posting vector state; it
+    // does not alter the legacy error ordering.
+    let mut order: Vec<usize> =
+        controlled_vec_with_capacity(unique.len(), "index_vocabulary_order")?;
+    order.extend(0..unique.len());
+    order.sort_unstable_by(|&a, &b| unique[a].term.cmp(&unique[b].term));
+    let mut term_id_by_unique = controlled_vec_with_capacity(unique.len(), "index_term_ids")?;
+    term_id_by_unique.resize(unique.len(), 0u32);
+    let mut vocabulary: Vec<IndexTerm> =
+        controlled_vec_with_capacity(unique.len(), "index_vocabulary_scratch")?;
+    let mut vocab_bytes_total = 0u64;
+    for unique_idx in order.iter().copied() {
+        let term = unique[unique_idx].term;
+        let id = if vocabulary.last().is_some_and(|&last| last == term) {
+            vocabulary.len() - 1
+        } else {
+            vocabulary.push(term);
+            vocab_bytes_total = vocab_bytes_total
+                .checked_add(term.as_bytes().len() as u64)
+                .ok_or_else(|| {
+                    limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
+                })?;
+            vocabulary.len() - 1
+        };
+        term_id_by_unique[unique_idx] = checked_u32(id, "vocab")?;
     }
+    let vocab_capacity = vocabulary.len();
+    let mut term_len = controlled_vec_with_capacity(vocab_capacity, "index_term_posting_lengths")?;
+    term_len.resize(vocab_capacity, 0u64);
+    let mut term_cap =
+        controlled_vec_with_capacity(vocab_capacity, "index_term_posting_capacities")?;
+    term_cap.resize(vocab_capacity, 0u64);
 
-    // Simulate the accepted end-of-document logical budget states in ascending
-    // document order. This preserves the same failure resources and cardinalities
-    // without reproducing irrelevant heap-layout side effects.
-    let mut vocab_end = 0u64;
-    let mut vocab_bytes_end = 0u64;
-    let mut postings_end = 0u64;
-    let mut cap_end = 0u64;
-    for fid in 0..file_rows.len() {
-        if !compact_file_has_valid_module_node(&file_rows[fid].1) {
+    // Exact logical replay of the legacy builder. Token failures are evaluated
+    // while scanning each document; vocabulary/posting/capacity failures are
+    // evaluated only after that document's token map is complete, in the same
+    // lexicographic term order and global document order as the authority.
+    let mut doc_count: u32 = 0;
+    let mut t_total: u64 = 0;
+    let mut vocab_count: u64 = 0;
+    let mut vocab_bytes: u64 = 0;
+    let mut posting_count: u64 = 0;
+    let mut posting_cap_total: u64 = 0;
+    for (file_idx, (_rel_path, nodes)) in file_rows.iter().enumerate() {
+        if !compact_file_has_valid_module_node(nodes) {
             continue;
         }
-        let before_postings = postings_end;
-        postings_end = postings_end
-            .checked_add(doc_unique[fid])
-            .ok_or_else(|| limit_err("postings", u64::MAX, limits.max_postings))?;
-        if postings_end > limits.max_postings {
-            return Err(limit_err("postings", before_postings + 1, limits.max_postings));
-        }
-        let before_vocab = vocab_end;
-        vocab_end = vocab_end
-            .checked_add(new_unique[fid])
-            .ok_or_else(|| limit_err("vocab", u64::MAX, limits.max_vocab))?;
-        if vocab_end > limits.max_vocab {
-            return Err(limit_err("vocab", before_vocab + 1, limits.max_vocab));
-        }
-        vocab_bytes_end = vocab_bytes_end
-            .checked_add(new_bytes[fid])
-            .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
-        cap_end = cap_end
-            .checked_add(cap_increment[fid])
-            .ok_or_else(|| limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes))?;
-        if let Some(est) = estimate_index_build_bytes(
-            file_count,
-            doc_unique[fid],
-            doc_term_bytes[fid],
-            vocab_end,
-            vocab_bytes_end,
-            postings_end,
-            cap_end,
-            vocab_bytes_end,
-        ) {
-            if est > limits.max_index_build_bytes {
-                return Err(limit_err("index_build_bytes", est, limits.max_index_build_bytes));
+        doc_count = doc_count
+            .checked_add(1)
+            .ok_or_else(|| limit_err("documents", u64::from(doc_count) + 1, u64::from(u32::MAX)))?;
+        let mut doc_dl: u32 = 0;
+        let mut doc_unique_terms: u64 = 0;
+        let mut doc_term_bytes: u64 = 0;
+        let (doc_start, doc_end) = doc_ranges[file_idx];
+        for pos in doc_start..doc_end {
+            if doc_dl >= limits.max_doc_tokens {
+                return Err(limit_err(
+                    "doc_tokens",
+                    u64::from(doc_dl) + 1,
+                    u64::from(limits.max_doc_tokens),
+                ));
             }
-        } else {
-            return Err(limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes));
+            if t_total >= limits.max_total_tokens {
+                return Err(limit_err(
+                    "total_tokens",
+                    t_total + 1,
+                    limits.max_total_tokens,
+                ));
+            }
+            if first_unique[pos] {
+                let tok_len = occurrences[pos].term.as_bytes().len() as u64;
+                let next_du = doc_unique_terms + 1;
+                let next_db = doc_term_bytes.checked_add(tok_len).ok_or_else(|| {
+                    limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
+                })?;
+                check_index_budget(
+                    limits,
+                    file_count,
+                    next_du,
+                    next_db,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count,
+                    posting_cap_total,
+                    vocab_bytes,
+                )?;
+                doc_unique_terms = next_du;
+                doc_term_bytes = next_db;
+            }
+            doc_dl = doc_dl
+                .checked_add(1)
+                .ok_or_else(|| limit_err("doc_tokens", u64::MAX, u64::from(u32::MAX)))?;
+            t_total = t_total
+                .checked_add(1)
+                .ok_or_else(|| limit_err("total_tokens", u64::MAX, limits.max_total_tokens))?;
+        }
+        dl_by_fid[file_idx] = doc_dl;
+
+        let (ustart, uend) = unique_ranges[file_idx];
+        for uidx in ustart..uend {
+            let rec = unique[uidx];
+            if posting_count >= limits.max_postings {
+                return Err(limit_err(
+                    "postings",
+                    posting_count + 1,
+                    limits.max_postings,
+                ));
+            }
+            let tid = term_id_by_unique[uidx] as usize;
+            if term_len[tid] > 0 {
+                let old_cap = term_cap[tid];
+                let len = term_len[tid];
+                let prospective_cap_total = if len == old_cap {
+                    let grow_to = old_cap.max(4).max(old_cap.saturating_mul(2));
+                    posting_cap_total
+                        .saturating_sub(old_cap)
+                        .saturating_add(grow_to)
+                } else {
+                    posting_cap_total
+                };
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count + 1,
+                    prospective_cap_total,
+                    vocab_bytes,
+                )?;
+                let new_len = len + 1;
+                let new_cap = posting_capacity_for_len(new_len).max(old_cap);
+                term_len[tid] = new_len;
+                term_cap[tid] = new_cap;
+                posting_cap_total = posting_cap_total
+                    .saturating_sub(old_cap)
+                    .saturating_add(new_cap);
+                posting_count += 1;
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count,
+                    posting_cap_total,
+                    vocab_bytes,
+                )?;
+            } else {
+                if vocab_count >= limits.max_vocab {
+                    return Err(limit_err("vocab", vocab_count + 1, limits.max_vocab));
+                }
+                let next_v = vocab_count + 1;
+                let next_vb = vocab_bytes
+                    .checked_add(rec.term.as_bytes().len() as u64)
+                    .ok_or_else(|| {
+                        limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
+                    })?;
+                let next_p = posting_count + 1;
+                let prospective_cap_total = posting_cap_total.checked_add(4).ok_or_else(|| {
+                    limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
+                })?;
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    next_v,
+                    next_vb,
+                    next_p,
+                    prospective_cap_total,
+                    next_vb,
+                )?;
+                term_len[tid] = 1;
+                term_cap[tid] = 4;
+                vocab_count = next_v;
+                vocab_bytes = next_vb;
+                posting_count = next_p;
+                posting_cap_total = posting_cap_total.saturating_add(4);
+                check_index_budget(
+                    limits,
+                    file_count,
+                    doc_unique_terms,
+                    doc_term_bytes,
+                    vocab_count,
+                    vocab_bytes,
+                    posting_count,
+                    posting_cap_total,
+                    vocab_bytes,
+                )?;
+            }
         }
     }
+
+    if t_total == 0 || vocab_count == 0 || posting_count == 0 {
+        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
+    }
+    debug_assert_eq!(vocab_bytes, vocab_bytes_total);
+
+    // Final output uses global vocabulary order and per-term file-ascending
+    // posting order, exactly as the legacy BTreeMap population order produces.
+    unique.sort_unstable_by(|a, b| (a.term, a.fid).cmp(&(b.term, b.fid)));
     check_index_budget(
         limits,
         file_count,
         0,
         0,
-        vocab_end,
-        vocab_bytes_end,
-        postings_end,
-        cap_end,
-        vocab_bytes_end,
+        vocab_count,
+        vocab_bytes,
+        posting_count,
+        posting_cap_total,
+        vocab_bytes,
     )?;
 
-    if vocab_count == 0 || posting_count == 0 {
-        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
-    }
-
-    let arena_end = (string_arena.len() as u64).checked_add(vocab_bytes).ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
+    let arena_end = (string_arena.len() as u64)
+        .checked_add(vocab_bytes)
+        .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
     if arena_end > u64::from(u32::MAX) {
         return Err(limit_err("string_arena", arena_end, u64::from(u32::MAX)));
     }
-    let v_usize = usize::try_from(vocab_count).map_err(|_| limit_err("vocab", vocab_count, u64::from(u32::MAX)))?;
-    let p_usize = usize::try_from(posting_count).map_err(|_| limit_err("postings", posting_count, u64::from(u32::MAX)))?;
-    let offsets_usize = v_usize.checked_add(1).ok_or_else(|| limit_err("posting_offsets", vocab_count + 1, u64::from(u32::MAX)))?;
-    let vb_usize = usize::try_from(vocab_bytes).map_err(|_| limit_err("string_arena", vocab_bytes, u64::from(u32::MAX)))?;
-    let mut terms = Vec::new();
-    let mut term_idf_q16 = Vec::new();
-    let mut posting_offsets = Vec::new();
-    let mut posting_file_ids = Vec::new();
-    let mut posting_scores_q16 = Vec::new();
-    terms.try_reserve_exact(v_usize).map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
-    term_idf_q16.try_reserve_exact(v_usize).map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
-    posting_offsets.try_reserve_exact(offsets_usize).map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
-    posting_file_ids.try_reserve_exact(p_usize).map_err(|_| limit_err("index_build_bytes", posting_count, limits.max_index_build_bytes))?;
-    posting_scores_q16.try_reserve_exact(p_usize).map_err(|_| limit_err("index_build_bytes", posting_count, limits.max_index_build_bytes))?;
-    string_arena.try_reserve_exact(vb_usize).map_err(|_| limit_err("index_build_bytes", vocab_bytes, limits.max_index_build_bytes))?;
+    let v_usize = usize::try_from(vocab_count)
+        .map_err(|_| limit_err("vocab", vocab_count, u64::from(u32::MAX)))?;
+    let p_usize = usize::try_from(posting_count)
+        .map_err(|_| limit_err("postings", posting_count, u64::from(u32::MAX)))?;
+    let offsets_usize = v_usize
+        .checked_add(1)
+        .ok_or_else(|| limit_err("posting_offsets", vocab_count + 1, u64::from(u32::MAX)))?;
+    let vb_usize = usize::try_from(vocab_bytes)
+        .map_err(|_| limit_err("string_arena", vocab_bytes, u64::from(u32::MAX)))?;
+    let mut terms = controlled_vec_with_capacity(v_usize, "index_terms")?;
+    let mut term_idf_q16 = controlled_vec_with_capacity(v_usize, "index_term_idf")?;
+    let mut posting_offsets = controlled_vec_with_capacity(offsets_usize, "index_posting_offsets")?;
+    let mut posting_file_ids = controlled_vec_with_capacity(p_usize, "index_posting_file_ids")?;
+    let mut posting_scores_q16 = controlled_vec_with_capacity(p_usize, "index_posting_scores")?;
+    string_arena.try_reserve_exact(vb_usize).map_err(|_| {
+        limit_err(
+            "index_build_bytes",
+            vocab_bytes,
+            limits.max_index_build_bytes,
+        )
+    })?;
     let ln2_192 = atanh2_enclosure::<4>(1, 3, ATANH_K_192);
     let mut cur_offset = 0u32;
     posting_offsets.push(0);
     let mut idx = 0usize;
-    while idx < flat.len() {
-        let term = flat[idx].term;
+    while idx < unique.len() {
+        let term = unique[idx].term;
         let start = idx;
-        while idx < flat.len() && flat[idx].term == term {
+        while idx < unique.len() && unique[idx].term == term {
             idx += 1;
         }
         let df = checked_u32(idx - start, "postings")?;
@@ -407,16 +602,24 @@ fn build_inverted_index_compact<'a>(
         let (idf_q16, _) = compute_idf_q16_with_ln2(doc_count, df, &ln2_192)?;
         terms.push((term_off, term_len));
         term_idf_q16.push(idf_q16);
-        for rec in &flat[start..idx] {
+        for rec in &unique[start..idx] {
             let dl = dl_by_fid[rec.fid as usize];
-            let q = compute_posting_score_q16(doc_count, total_tokens, dl, rec.tf)?;
+            let q = compute_posting_score_q16(doc_count, t_total, dl, rec.tf)?;
             posting_file_ids.push(rec.fid);
             posting_scores_q16.push(q);
-            cur_offset = cur_offset.checked_add(1).ok_or_else(|| limit_err("postings", u64::from(cur_offset) + 1, u64::from(u32::MAX)))?;
+            cur_offset = cur_offset.checked_add(1).ok_or_else(|| {
+                limit_err("postings", u64::from(cur_offset) + 1, u64::from(u32::MAX))
+            })?;
         }
         posting_offsets.push(cur_offset);
     }
-    Ok((terms, term_idf_q16, posting_offsets, posting_file_ids, posting_scores_q16))
+    Ok((
+        terms,
+        term_idf_q16,
+        posting_offsets,
+        posting_file_ids,
+        posting_scores_q16,
+    ))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -438,31 +641,47 @@ fn build_flat_adjacency(
     } else {
         edges.sort_unstable_by_key(|e| (e.dst, e.src, e.rel, e.conf, e.line));
     }
-    let mut counts = vec![0u32; node_count];
+    let mut counts = controlled_vec_with_capacity(node_count, "adjacency_counts")?;
+    counts.resize(node_count, 0u32);
     let mut prev: Option<LoweredEdge> = None;
     for e in &edges {
-        let key = LoweredEdge { src: e.src, dst: e.dst, rel: e.rel, conf: e.conf, line: e.line };
+        let key = LoweredEdge {
+            src: e.src,
+            dst: e.dst,
+            rel: e.rel,
+            conf: e.conf,
+            line: e.line,
+        };
         let duplicate = prev.is_some_and(|p| {
             if forward {
-                (p.src, p.dst, p.rel, p.conf, p.line) == (key.src, key.dst, key.rel, key.conf, key.line)
+                (p.src, p.dst, p.rel, p.conf, p.line)
+                    == (key.src, key.dst, key.rel, key.conf, key.line)
             } else {
-                (p.dst, p.src, p.rel, p.conf, p.line) == (key.dst, key.src, key.rel, key.conf, key.line)
+                (p.dst, p.src, p.rel, p.conf, p.line)
+                    == (key.dst, key.src, key.rel, key.conf, key.line)
             }
         });
         if !duplicate {
             let owner = if forward { e.src } else { e.dst } as usize;
-            counts[owner] = counts[owner].checked_add(1).ok_or_else(|| limit_err("adjacency", node_count as u64, u32::MAX as u64))?;
+            counts[owner] = counts[owner]
+                .checked_add(1)
+                .ok_or_else(|| limit_err("adjacency", node_count as u64, u32::MAX as u64))?;
         }
         prev = Some(key);
     }
-    let mut offsets = Vec::with_capacity(node_count + 1);
+    let offsets_capacity = node_count
+        .checked_add(1)
+        .ok_or_else(|| limit_err("adjacency_offsets", u64::MAX, u64::MAX))?;
+    let mut offsets = controlled_vec_with_capacity(offsets_capacity, "adjacency_offsets")?;
     offsets.push(0);
     let mut total = 0u32;
     for count in counts {
-        total = total.checked_add(count).ok_or_else(|| limit_err("adjacency", total as u64 + 1, u32::MAX as u64))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| limit_err("adjacency", total as u64 + 1, u32::MAX as u64))?;
         offsets.push(total);
     }
-    let mut out = Vec::with_capacity(total as usize);
+    let mut out = controlled_vec_with_capacity(total as usize, "adjacency_edges")?;
     prev = None;
     for e in edges {
         let duplicate = prev.is_some_and(|p| {
@@ -498,25 +717,36 @@ fn build_flat_undirected_adjacency(
 ) -> Result<(Vec<u32>, Vec<u32>), CsrBuildError> {
     pairs.sort_unstable();
     pairs.dedup();
-    let mut counts = vec![0u32; node_count];
+    let mut counts = controlled_vec_with_capacity(node_count, "connectivity_counts")?;
+    counts.resize(node_count, 0u32);
     for &p in &pairs {
         let u = (p >> 32) as usize;
         let v = (p & 0xffff_ffff) as usize;
         if u >= node_count || v >= node_count {
             return Err(invalid_input("structural/connectivity pair out of bounds"));
         }
-        counts[u] = counts[u].checked_add(1).ok_or_else(|| limit_err("connectivity_adjacency", u as u64 + 1, u32::MAX as u64))?;
-        counts[v] = counts[v].checked_add(1).ok_or_else(|| limit_err("connectivity_adjacency", v as u64 + 1, u32::MAX as u64))?;
+        counts[u] = counts[u]
+            .checked_add(1)
+            .ok_or_else(|| limit_err("connectivity_adjacency", u as u64 + 1, u32::MAX as u64))?;
+        counts[v] = counts[v]
+            .checked_add(1)
+            .ok_or_else(|| limit_err("connectivity_adjacency", v as u64 + 1, u32::MAX as u64))?;
     }
-    let mut offsets = Vec::with_capacity(node_count + 1);
+    let offsets_capacity = node_count
+        .checked_add(1)
+        .ok_or_else(|| limit_err("connectivity_offsets", u64::MAX, u64::MAX))?;
+    let mut offsets = controlled_vec_with_capacity(offsets_capacity, "connectivity_offsets")?;
     offsets.push(0);
     let mut total = 0u32;
     for count in counts {
-        total = total.checked_add(count).ok_or_else(|| limit_err("connectivity_adjacency", total as u64 + 1, u32::MAX as u64))?;
+        total = total.checked_add(count).ok_or_else(|| {
+            limit_err("connectivity_adjacency", total as u64 + 1, u32::MAX as u64)
+        })?;
         offsets.push(total);
     }
-    let mut neighbors = vec![0u32; total as usize];
-    let mut cursor = offsets.clone();
+    let mut neighbors = controlled_vec_with_capacity(total as usize, "connectivity_neighbors")?;
+    neighbors.resize(total as usize, 0u32);
+    let mut cursor = controlled_clone_slice(&offsets, "connectivity_cursor")?;
     for &p in &pairs {
         let u = (p >> 32) as u32;
         let v = (p & 0xffff_ffff) as u32;
@@ -534,23 +764,34 @@ fn build_community_members(
     lowered_node_cids: &[u32],
     community_count: u32,
 ) -> Result<(Vec<u32>, Vec<u32>), CsrBuildError> {
-    let mut counts = vec![0u32; community_count as usize];
+    let mut counts = controlled_vec_with_capacity(community_count as usize, "community_counts")?;
+    counts.resize(community_count as usize, 0u32);
     for &cid in lowered_node_cids {
         if cid == 0 || cid > community_count {
-            return Err(invalid_input("node community id out of range while building member index"));
+            return Err(invalid_input(
+                "node community id out of range while building member index",
+            ));
         }
         let idx = (cid - 1) as usize;
-        counts[idx] = counts[idx].checked_add(1).ok_or_else(|| limit_err("community_members", idx as u64 + 1, u32::MAX as u64))?;
+        counts[idx] = counts[idx]
+            .checked_add(1)
+            .ok_or_else(|| limit_err("community_members", idx as u64 + 1, u32::MAX as u64))?;
     }
-    let mut offsets = Vec::with_capacity(community_count as usize + 1);
+    let offsets_capacity = (community_count as usize)
+        .checked_add(1)
+        .ok_or_else(|| limit_err("community_member_offsets", u64::MAX, u64::MAX))?;
+    let mut offsets = controlled_vec_with_capacity(offsets_capacity, "community_member_offsets")?;
     offsets.push(0);
     let mut total = 0u32;
     for count in counts {
-        total = total.checked_add(count).ok_or_else(|| limit_err("community_members", total as u64 + 1, u32::MAX as u64))?;
+        total = total
+            .checked_add(count)
+            .ok_or_else(|| limit_err("community_members", total as u64 + 1, u32::MAX as u64))?;
         offsets.push(total);
     }
-    let mut members = vec![0u32; total as usize];
-    let mut cursor = offsets.clone();
+    let mut members = controlled_vec_with_capacity(total as usize, "community_members")?;
+    members.resize(total as usize, 0u32);
+    let mut cursor = controlled_clone_slice(&offsets, "community_member_cursor")?;
     for (node, &cid) in lowered_node_cids.iter().enumerate() {
         let c = (cid - 1) as usize;
         members[cursor[c] as usize] = node as u32;
@@ -558,7 +799,6 @@ fn build_community_members(
     }
     Ok((offsets, members))
 }
-
 
 /// Retained output of direct compact CSR compilation. The snapshot remains
 /// generation-agnostic data, but the compilation object owns the governor
@@ -571,7 +811,9 @@ pub struct CompactCsrCompilation {
 
 impl std::fmt::Debug for CompactCsrCompilation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CompactCsrCompilation").field("snapshot", &self.snapshot).finish_non_exhaustive()
+        f.debug_struct("CompactCsrCompilation")
+            .field("snapshot", &self.snapshot)
+            .finish_non_exhaustive()
     }
 }
 
@@ -582,32 +824,38 @@ impl CompactCsrCompilation {
 }
 
 fn retained_output_bytes(snapshot: &CsrGraphSnapshot) -> Result<u64, CsrBuildError> {
-    fn vecbytes<T>(v: &Vec<T>) -> u64 {
-        (v.capacity() as u64).saturating_mul(std::mem::size_of::<T>() as u64)
+    fn vecbytes<T>(v: &Vec<T>) -> Result<u64, CsrBuildError> {
+        (v.capacity() as u64)
+            .checked_mul(std::mem::size_of::<T>() as u64)
+            .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))
     }
-    let total = vecbytes(&snapshot.string_arena)
-        .saturating_add(vecbytes(&snapshot.files))
-        .saturating_add(vecbytes(&snapshot.file_capabilities))
-        .saturating_add(vecbytes(&snapshot.nodes))
-        .saturating_add(vecbytes(&snapshot.out_offsets))
-        .saturating_add(vecbytes(&snapshot.out_edges))
-        .saturating_add(vecbytes(&snapshot.in_offsets))
-        .saturating_add(vecbytes(&snapshot.in_edges))
-        .saturating_add(vecbytes(&snapshot.terms))
-        .saturating_add(vecbytes(&snapshot.term_idf_q16))
-        .saturating_add(vecbytes(&snapshot.posting_offsets))
-        .saturating_add(vecbytes(&snapshot.posting_file_ids))
-        .saturating_add(vecbytes(&snapshot.posting_scores_q16))
-        .saturating_add(vecbytes(&snapshot.community_names));
-    if total == u64::MAX {
-        return Err(limit_err("csr_retained_output", u64::MAX, u64::MAX));
+    fn add(total: &mut u64, n: u64) -> Result<(), CsrBuildError> {
+        *total = total
+            .checked_add(n)
+            .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+        Ok(())
     }
+    let mut total = 0u64;
+    add(&mut total, vecbytes(&snapshot.string_arena)?)?;
+    add(&mut total, vecbytes(&snapshot.files)?)?;
+    add(&mut total, vecbytes(&snapshot.file_capabilities)?)?;
+    add(&mut total, vecbytes(&snapshot.nodes)?)?;
+    add(&mut total, vecbytes(&snapshot.out_offsets)?)?;
+    add(&mut total, vecbytes(&snapshot.out_edges)?)?;
+    add(&mut total, vecbytes(&snapshot.in_offsets)?)?;
+    add(&mut total, vecbytes(&snapshot.in_edges)?)?;
+    add(&mut total, vecbytes(&snapshot.terms)?)?;
+    add(&mut total, vecbytes(&snapshot.term_idf_q16)?)?;
+    add(&mut total, vecbytes(&snapshot.posting_offsets)?)?;
+    add(&mut total, vecbytes(&snapshot.posting_file_ids)?)?;
+    add(&mut total, vecbytes(&snapshot.posting_scores_q16)?)?;
+    add(&mut total, vecbytes(&snapshot.community_names)?)?;
     Ok(total)
 }
 
-
 struct CompileInputBounds {
     max_token_field_bytes: u64,
+    fixed_arena_bytes: u64,
     arena_upper_bytes: u64,
     token_count_upper: u64,
 }
@@ -649,7 +897,11 @@ fn compile_input_bounds(
         if let Some(doc_id) = rec.docstring {
             let doc = store.blob_str(doc_id).ok_or_else(compact_err)?;
             if !doc.is_empty() {
-                add(&mut fixed_arena, super::truncate_utf8_max_bytes(doc, u16::MAX as usize).len(), "string_arena")?;
+                add(
+                    &mut fixed_arena,
+                    super::truncate_utf8_max_bytes(doc, u16::MAX as usize).len(),
+                    "string_arena",
+                )?;
             }
         }
         if rec.flags & NODE_FLAG_MODULE == 0 {
@@ -675,6 +927,7 @@ fn compile_input_bounds(
         .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
     Ok(CompileInputBounds {
         max_token_field_bytes: max_field,
+        fixed_arena_bytes: fixed_arena,
         arena_upper_bytes,
         token_count_upper,
     })
@@ -715,7 +968,10 @@ fn construction_envelopes(
     // Retained output upper bounds. Record cardinalities are exact; token-derived
     // index cardinalities and vocabulary bytes use the demonstrated input-bound.
     add(&mut output, mul(files, std::mem::size_of::<FileRecord>())?)?;
-    add(&mut output, mul(files, std::mem::size_of::<CompactFileCapability>())?)?;
+    add(
+        &mut output,
+        mul(files, std::mem::size_of::<CompactFileCapability>())?,
+    )?;
     add(&mut output, mul(nodes, std::mem::size_of::<NodeRecord>())?)?;
     add(&mut output, mul(comms, std::mem::size_of::<(u32, u16)>())?)?;
     add(&mut output, mul(nodes + 1, std::mem::size_of::<u32>())?)?;
@@ -727,26 +983,50 @@ fn construction_envelopes(
     add(&mut output, mul(p + 1, std::mem::size_of::<u32>())?)?;
     add(&mut output, mul(p, std::mem::size_of::<u32>())?)?;
     add(&mut output, mul(p, std::mem::size_of::<u16>())?)?;
-    add(&mut output, bounds.arena_upper_bytes.saturating_mul(2))?;
+    add(&mut output, mul(bounds.arena_upper_bytes, 2)?)?;
 
     // Canonical remap, per-file rows, vote scratch, lowered edges, counting,
     // connectivity and BFS scratch. Factors are explicit worst-case simultaneous
     // lifetimes, not merely final retained lengths.
     add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // inverse
-    add(&mut scratch, mul(files, std::mem::size_of::<Vec<(u32, u32)>>())?)?;
+    add(
+        &mut scratch,
+        mul(files, std::mem::size_of::<Vec<(u32, u32)>>())?,
+    )?;
     add(&mut scratch, mul(nodes, std::mem::size_of::<(u32, u32)>())?)?;
     add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // lowered cids
-    add(&mut scratch, mul(files, std::mem::size_of::<(&str, Vec<CompactIndexNode<'_>>)>())?)?;
-    add(&mut scratch, mul(nodes, std::mem::size_of::<CompactIndexNode<'_>>())?)?;
+    add(
+        &mut scratch,
+        mul(
+            files,
+            std::mem::size_of::<(&str, Vec<CompactIndexNode<'_>>)>(),
+        )?,
+    )?;
+    add(
+        &mut scratch,
+        mul(nodes, std::mem::size_of::<CompactIndexNode<'_>>())?,
+    )?;
     add(&mut scratch, mul(comms, std::mem::size_of::<usize>())?)?; // member counts
     add(&mut scratch, mul(comms, std::mem::size_of::<usize>())?)?; // vote tally scratch
     add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // touched vote scratch
-    add(&mut scratch, mul(edges.saturating_mul(2), std::mem::size_of::<LoweredEdge>())?)?; // logical + working copy
+    let double_edges = edges
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(
+        &mut scratch,
+        mul(double_edges, std::mem::size_of::<LoweredEdge>())?,
+    )?; // logical + working copy
     add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // adjacency counts
     add(&mut scratch, mul(pairs, std::mem::size_of::<u64>())?)?; // packed connectivity pairs
     add(&mut scratch, mul(nodes + 1, std::mem::size_of::<u32>())?)?; // connectivity offsets
-    add(&mut scratch, mul(pairs.saturating_mul(2), std::mem::size_of::<u32>())?)?; // undirected neighbors
-    add(&mut scratch, mul(nodes.saturating_mul(2), std::mem::size_of::<u32>())?)?; // connectivity cursor + BFS queue
+    let double_pairs = pairs
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(&mut scratch, mul(double_pairs, std::mem::size_of::<u32>())?)?; // undirected neighbors
+    let double_nodes = nodes
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(&mut scratch, mul(double_nodes, std::mem::size_of::<u32>())?)?; // connectivity cursor + BFS queue
     add(&mut scratch, mul(comms + 1, std::mem::size_of::<u32>())?)?; // member offsets
     add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // members
     add(&mut scratch, mul(comms, std::mem::size_of::<u32>())?)?; // member cursor
@@ -756,14 +1036,44 @@ fn construction_envelopes(
     // accounting arrays, and reusable tokenizer scratch. Capacity is bounded by
     // the demonstrated token-count input bound before any allocation.
     add(&mut scratch, mul(files, std::mem::size_of::<u32>())?)?; // document lengths
-    add(&mut scratch, mul(p, std::mem::size_of::<FlatDocTerm>())?)?; // exact flat token occurrences
-    add(&mut scratch, mul(files.saturating_mul(6), std::mem::size_of::<u64>())?)?; // per-file index accounting arrays
-    add(&mut scratch, mul(bounds.max_token_field_bytes, std::mem::size_of::<(usize, char)>())?)?; // reusable tokenizer run scratch
+    let triple_p = p
+        .checked_mul(3)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(
+        &mut scratch,
+        mul(triple_p, std::mem::size_of::<FlatDocTerm>())?,
+    )?; // original, ordered-copy and unique token rows
+    add(
+        &mut scratch,
+        mul(
+            p,
+            std::mem::size_of::<bool>()
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<u32>()
+                + std::mem::size_of::<IndexTerm>()
+                + 16,
+        )?,
+    )?; // first-token flags, vocabulary order/IDs, term state
+    let range_pair_bytes = std::mem::size_of::<(usize, usize)>()
+        .checked_mul(2)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(&mut scratch, mul(files, range_pair_bytes)?)?; // occurrence and unique ranges per file
+    let six_files = files
+        .checked_mul(6)
+        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    add(&mut scratch, mul(six_files, std::mem::size_of::<u64>())?)?; // per-file index accounting arrays
+    add(
+        &mut scratch,
+        mul(
+            bounds.max_token_field_bytes,
+            std::mem::size_of::<(usize, char)>(),
+        )?,
+    )?; // reusable tokenizer run scratch
 
     // String-arena growth old/new reallocation overlap beyond final retained
     // capacity. Three additional final-upper copies cover the conservative
     // doubling sequence while the output guard covers one final-upper copy.
-    add(&mut scratch, bounds.arena_upper_bytes.saturating_mul(3))?;
+    add(&mut scratch, mul(bounds.arena_upper_bytes, 3)?)?;
     Ok(ConstructionEnvelopes {
         output_upper_bytes: output,
         scratch_upper_bytes: scratch,
@@ -783,28 +1093,54 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     gov: &mut crate::resource::ResourceGovernor,
     index_limits: IndexBuildLimits,
 ) -> Result<CompactCsrCompilation, CsrBuildError> {
-    store.validate_invariants_direct(gov).map_err(|e| invalid_input(format!("compact direct validation failed: {e}")))?;
-    handoff.verify_generation(store).map_err(|e| invalid_input(format!("handoff generation verification failed: {e}")))?;
-    assignment.verify_generation(store).map_err(|e| invalid_input(format!("assignment generation verification failed: {e}")))?;
-    if handoff.node_count() as usize != store.nodes.len() || handoff.file_count() as usize != store.files.len() {
+    store
+        .validate_invariants_direct(gov)
+        .map_err(|e| invalid_input(format!("compact direct validation failed: {e}")))?;
+    handoff
+        .verify_generation(store)
+        .map_err(|e| invalid_input(format!("handoff generation verification failed: {e}")))?;
+    assignment
+        .verify_generation(store)
+        .map_err(|e| invalid_input(format!("assignment generation verification failed: {e}")))?;
+    if handoff.node_count() as usize != store.nodes.len()
+        || handoff.file_count() as usize != store.files.len()
+    {
         return Err(invalid_input("handoff node/file count mismatch"));
     }
-    if assignment.node_count() as usize != store.nodes.len() || assignment.node_communities().len() != store.nodes.len() || assignment.file_communities().len() != store.files.len() {
+    if assignment.node_count() as usize != store.nodes.len()
+        || assignment.node_communities().len() != store.nodes.len()
+        || assignment.file_communities().len() != store.files.len()
+    {
         return Err(invalid_input("assignment cardinality mismatch"));
     }
-    if !matches!(meta.git_oid_len, 0 | 20 | 32) || meta.git_head_oid[meta.git_oid_len as usize..].iter().any(|&b| b != 0) {
-        return Err(CsrBuildError::UnsupportedCapabilityValue { field: "git_oid_len", value: meta.git_oid_len.to_string() });
+    if !matches!(meta.git_oid_len, 0 | 20 | 32)
+        || meta.git_head_oid[meta.git_oid_len as usize..]
+            .iter()
+            .any(|&b| b != 0)
+    {
+        return Err(CsrBuildError::UnsupportedCapabilityValue {
+            field: "git_oid_len",
+            value: meta.git_oid_len.to_string(),
+        });
     }
 
     let expected_comm_count = assignment.community_count();
     if assignment.community_names().len() != expected_comm_count as usize {
-        return Err(invalid_input(format!("community_names len {} != community_count {}", assignment.community_names().len(), expected_comm_count)));
+        return Err(invalid_input(format!(
+            "community_names len {} != community_count {}",
+            assignment.community_names().len(),
+            expected_comm_count
+        )));
     }
     if store.nodes.is_empty() && expected_comm_count != 0 {
-        return Err(invalid_input("empty compact store cannot declare non-zero community_count"));
+        return Err(invalid_input(
+            "empty compact store cannot declare non-zero community_count",
+        ));
     }
     if !store.nodes.is_empty() && expected_comm_count == 0 {
-        return Err(invalid_input("non-empty compact store cannot have community_count == 0"));
+        return Err(invalid_input(
+            "non-empty compact store cannot have community_count == 0",
+        ));
     }
     let input_bounds = compile_input_bounds(store, assignment)?;
     let envelopes = construction_envelopes(store, handoff, assignment, &input_bounds)?;
@@ -815,7 +1151,11 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             "retained-csr-output-upper",
             envelopes.output_upper_bytes,
         )
-        .map_err(|e| invalid_input(format!("CSR retained-output admission failed before allocation: {e}")))?;
+        .map_err(|e| {
+            invalid_input(format!(
+                "CSR retained-output admission failed before allocation: {e}"
+            ))
+        })?;
     let construction_reservation = gov
         .try_admit_guard(
             crate::resource::CapacityClass::TransientWorking,
@@ -823,14 +1163,32 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             "construction-scratch-envelope",
             envelopes.scratch_upper_bytes,
         )
-        .map_err(|e| invalid_input(format!("CSR scratch admission failed before allocation: {e}")))?;
-    let mut string_arena: Vec<u8> = Vec::new();
-    let mut community_names = Vec::with_capacity(assignment.community_names().len());
+        .map_err(|e| {
+            invalid_input(format!(
+                "CSR scratch admission failed before allocation: {e}"
+            ))
+        })?;
+    let fixed_arena_usize = usize::try_from(input_bounds.fixed_arena_bytes).map_err(|_| {
+        limit_err(
+            "string_arena",
+            input_bounds.fixed_arena_bytes,
+            usize::MAX as u64,
+        )
+    })?;
+    let mut string_arena = controlled_vec_with_capacity::<u8>(fixed_arena_usize, "string_arena")?;
+    let mut community_names =
+        controlled_vec_with_capacity(assignment.community_names().len(), "community_names")?;
     for (idx, cname) in assignment.community_names().iter().enumerate() {
         if cname.is_empty() {
-            return Err(invalid_input(format!("empty community name at index {idx}")));
+            return Err(invalid_input(format!(
+                "empty community name at index {idx}"
+            )));
         }
-        community_names.push(append_string_checked(&mut string_arena, cname, "community_name")?);
+        community_names.push(append_string_bounded(
+            &mut string_arena,
+            cname,
+            "community_name",
+        )?);
     }
 
     let node_count = store.nodes.len();
@@ -838,20 +1196,26 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     if handoff.canonical_order().len() != node_count {
         return Err(invalid_input("handoff canonical order length mismatch"));
     }
-    let mut inverse = vec![u32::MAX; node_count];
-    let mut positions_by_file: Vec<Vec<(u32, u32)>> = Vec::with_capacity(file_count);
+    let mut inverse = controlled_vec_with_capacity(node_count, "canonical_inverse")?;
+    inverse.resize(node_count, u32::MAX);
+    let mut positions_by_file: Vec<Vec<(u32, u32)>> =
+        controlled_vec_with_capacity(file_count, "positions_by_file")?;
     for file in store.files.as_slice() {
         let len = file.node_range.1.saturating_sub(file.node_range.0) as usize;
-        positions_by_file.push(Vec::with_capacity(len));
+        positions_by_file.push(controlled_vec_with_capacity(len, "positions_by_file_rows")?);
     }
     let mut previous_file: Option<u32> = None;
     let mut previous_node_in_file: Option<u32> = None;
     for (pos, &store_idx) in handoff.canonical_order().iter().enumerate() {
         if store_idx as usize >= node_count {
-            return Err(invalid_input("handoff canonical order contains out-of-range node"));
+            return Err(invalid_input(
+                "handoff canonical order contains out-of-range node",
+            ));
         }
         if inverse[store_idx as usize] != u32::MAX {
-            return Err(invalid_input("handoff canonical order contains duplicate node"));
+            return Err(invalid_input(
+                "handoff canonical order contains duplicate node",
+            ));
         }
         inverse[store_idx as usize] = pos as u32;
         let rec = &store.nodes.as_slice()[store_idx as usize];
@@ -864,7 +1228,11 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             if let Some(prev_idx) = previous_node_in_file {
                 match store.cmp_validation_canonical_keys(prev_idx, store_idx) {
                     Some(std::cmp::Ordering::Less) => {}
-                    _ => return Err(invalid_input("handoff canonical order is not canonical within file")),
+                    _ => {
+                        return Err(invalid_input(
+                            "handoff canonical order is not canonical within file",
+                        ));
+                    }
                 }
             }
         }
@@ -876,41 +1244,58 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         return Err(invalid_input("handoff canonical order omits a store node"));
     }
 
-    let mut files: Vec<FileRecord> = Vec::with_capacity(file_count);
-    let mut file_capabilities: Vec<CompactFileCapability> = Vec::with_capacity(file_count);
-    let mut nodes: Vec<NodeRecord> = Vec::with_capacity(node_count);
-    let mut lowered_node_cids: Vec<u32> = Vec::with_capacity(node_count);
-    let mut comm_member_counts = vec![0usize; expected_comm_count as usize];
-    let mut vote_tally = vec![0usize; expected_comm_count as usize];
-    let mut vote_touched: Vec<u32> = Vec::with_capacity(node_count);
-    let mut index_rows: Vec<(&str, Vec<CompactIndexNode<'_>>)> = Vec::with_capacity(file_count);
+    let mut files: Vec<FileRecord> = controlled_vec_with_capacity(file_count, "files")?;
+    let mut file_capabilities: Vec<CompactFileCapability> =
+        controlled_vec_with_capacity(file_count, "file_capabilities")?;
+    let mut nodes: Vec<NodeRecord> = controlled_vec_with_capacity(node_count, "nodes")?;
+    let mut lowered_node_cids: Vec<u32> =
+        controlled_vec_with_capacity(node_count, "lowered_node_cids")?;
+    let mut comm_member_counts =
+        controlled_vec_with_capacity(expected_comm_count as usize, "community_member_counts")?;
+    comm_member_counts.resize(expected_comm_count as usize, 0usize);
+    let mut vote_tally = controlled_vec_with_capacity(expected_comm_count as usize, "vote_tally")?;
+    vote_tally.resize(expected_comm_count as usize, 0usize);
+    let mut vote_touched: Vec<u32> = controlled_vec_with_capacity(node_count, "vote_touched")?;
+    let mut index_rows: Vec<(&str, Vec<CompactIndexNode<'_>>)> =
+        controlled_vec_with_capacity(file_count, "index_rows")?;
     let mut clean_ast_files = 0u64;
 
     for (file_idx, file_rec) in store.files.as_slice().iter().enumerate() {
         let rel_path = store.file_path(file_idx as u32).ok_or_else(compact_err)?;
-        let parse_status = store.interner_str(file_rec.parse_status).ok_or_else(compact_err)?;
+        let parse_status = store
+            .interner_str(file_rec.parse_status)
+            .ok_or_else(compact_err)?;
         if file_rec.parse_error_count == 0 && parse_status == "ok" {
             clean_ast_files += 1;
         }
         file_capabilities.push(CompactFileCapability::from_capability_fields(
-            store.interner_str(file_rec.cap_language).ok_or_else(compact_err)?,
+            store
+                .interner_str(file_rec.cap_language)
+                .ok_or_else(compact_err)?,
             file_rec.analysis_tier,
             parse_status,
-            store.interner_str(file_rec.symbol_resolution).ok_or_else(compact_err)?,
-            store.interner_str(file_rec.call_graph).ok_or_else(compact_err)?,
+            store
+                .interner_str(file_rec.symbol_resolution)
+                .ok_or_else(compact_err)?,
+            store
+                .interner_str(file_rec.call_graph)
+                .ok_or_else(compact_err)?,
             file_rec.unresolved_references,
         )?);
-        let (path_off, path_len) = append_string_checked(&mut string_arena, rel_path, "file_path")?;
+        let (path_off, path_len) = append_string_bounded(&mut string_arena, rel_path, "file_path")?;
         let start_node = checked_u32(nodes.len(), "nodes")?;
         let mut vote_module_cid: Option<u32> = None;
         for touched in vote_touched.drain(..) {
             vote_tally[(touched - 1) as usize] = 0;
         }
-        let mut index_nodes = Vec::with_capacity(positions_by_file[file_idx].len());
+        let mut index_nodes =
+            controlled_vec_with_capacity(positions_by_file[file_idx].len(), "index_file_nodes")?;
 
         for &(canonical_pos, store_idx) in &positions_by_file[file_idx] {
             if canonical_pos as usize != nodes.len() {
-                return Err(invalid_input("handoff canonical positions are not contiguous CSR order"));
+                return Err(invalid_input(
+                    "handoff canonical positions are not contiguous CSR order",
+                ));
             }
             let rec = &store.nodes.as_slice()[store_idx as usize];
             let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
@@ -920,26 +1305,61 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 Some(id) => Some(store.interner_str(id).ok_or_else(compact_err)?),
                 None => None,
             };
-            index_nodes.push(CompactIndexNode { module_valid, is_module, name, container });
+            index_nodes.push(CompactIndexNode {
+                module_valid,
+                is_module,
+                name,
+                container,
+            });
             let nid = checked_u32(nodes.len(), "nodes")?;
-            let (ck_off, ck_len) = append_canonical_key_checked(&mut string_arena, store, store_idx)?;
-            let (lbl_off, lbl_len) = append_string_checked(&mut string_arena, name, "label")?;
+            let projected_ck_end = string_arena
+                .len()
+                .checked_add(canonical_key_len(store, store_idx)? as usize)
+                .ok_or_else(|| {
+                    limit_err("string_arena", u64::MAX, string_arena.capacity() as u64)
+                })?;
+            if projected_ck_end > string_arena.capacity() {
+                return Err(limit_err(
+                    "string_arena",
+                    projected_ck_end as u64,
+                    string_arena.capacity() as u64,
+                ));
+            }
+            let (ck_off, ck_len) =
+                append_canonical_key_checked(&mut string_arena, store, store_idx)?;
+            let (lbl_off, lbl_len) = append_string_bounded(&mut string_arena, name, "label")?;
             let doc = match rec.docstring {
                 Some(id) => Some(store.blob_str(id).ok_or_else(compact_err)?),
                 None => None,
             };
             let (rat_off, rat_len) = match doc {
-                Some(doc) if !doc.is_empty() => append_rationale_truncated(&mut string_arena, doc)?,
+                Some(doc) if !doc.is_empty() => append_string_bounded(
+                    &mut string_arena,
+                    super::truncate_utf8_max_bytes(doc, u16::MAX as usize),
+                    "rationale",
+                )?,
                 _ => (0, 0),
             };
             let ast_raw = match rec.ast_fp {
                 Some(id) => Some(store.interner_str(id).ok_or_else(compact_err)?),
                 None => None,
             };
-            let ast_fp = extract_ast_fp_prefix(ast_raw, rec.flags & NODE_FLAG_PARSE_ERROR != 0, is_module);
-            let cid = assignment.node_communities().get(store_idx as usize).copied().ok_or_else(|| invalid_input("missing compact node community"))?;
+            let ast_fp =
+                extract_ast_fp_prefix(ast_raw, rec.flags & NODE_FLAG_PARSE_ERROR != 0, is_module);
+            let cid = assignment
+                .node_communities()
+                .get(store_idx as usize)
+                .copied()
+                .ok_or_else(|| invalid_input("missing compact node community"))?;
             if cid == 0 || cid > expected_comm_count {
-                return Err(invalid_input(format!("node '{}' community_id {} out of 1..={}", store.canonical_key_for(store_idx).unwrap_or_else(|| "<invalid>".to_string()), cid, expected_comm_count)));
+                return Err(invalid_input(format!(
+                    "node '{}' community_id {} out of 1..={}",
+                    store
+                        .canonical_key_for(store_idx)
+                        .unwrap_or_else(|| "<invalid>".to_string()),
+                    cid,
+                    expected_comm_count
+                )));
             }
             comm_member_counts[(cid - 1) as usize] += 1;
             lowered_node_cids.push(cid);
@@ -972,15 +1392,25 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         }
         index_rows.push((rel_path, index_nodes));
         let end_node = checked_u32(nodes.len(), "nodes")?;
-        let assigned_file_cid = assignment.file_communities().get(file_idx).copied().ok_or_else(|| invalid_input("missing compact file community"))?;
+        let assigned_file_cid = assignment
+            .file_communities()
+            .get(file_idx)
+            .copied()
+            .ok_or_else(|| invalid_input("missing compact file community"))?;
         let file_cid = if start_node == end_node {
             if assigned_file_cid != 0 {
-                return Err(invalid_input(format!("empty file '{}' community_id {} != expected majority-vote 0", rel_path, assigned_file_cid)));
+                return Err(invalid_input(format!(
+                    "empty file '{}' community_id {} != expected majority-vote 0",
+                    rel_path, assigned_file_cid
+                )));
             }
             0
         } else {
             if assigned_file_cid == 0 || assigned_file_cid > expected_comm_count {
-                return Err(invalid_input(format!("file '{}' community_id {} out of 1..={}", rel_path, assigned_file_cid, expected_comm_count)));
+                return Err(invalid_input(format!(
+                    "file '{}' community_id {} out of 1..={}",
+                    rel_path, assigned_file_cid, expected_comm_count
+                )));
             }
             let expected_cid = if vote_touched.is_empty() {
                 vote_module_cid.unwrap_or(0)
@@ -1007,7 +1437,10 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 best_cid
             };
             if assigned_file_cid != expected_cid {
-                return Err(invalid_input(format!("file '{}' community_id {} != expected majority-vote {}", rel_path, assigned_file_cid, expected_cid)));
+                return Err(invalid_input(format!(
+                    "file '{}' community_id {} != expected majority-vote {}",
+                    rel_path, assigned_file_cid, expected_cid
+                )));
             }
             assigned_file_cid
         };
@@ -1022,11 +1455,14 @@ fn compile_compact_store_to_csr_with_handoff_impl(
 
     for (idx, &count) in comm_member_counts.iter().enumerate() {
         if count == 0 {
-            return Err(invalid_input(format!("declared community {} has zero assigned nodes", idx + 1)));
+            return Err(invalid_input(format!(
+                "declared community {} has zero assigned nodes",
+                idx + 1
+            )));
         }
     }
 
-    let mut lowered_edges = Vec::with_capacity(store.edges.len());
+    let mut lowered_edges = controlled_vec_with_capacity(store.edges.len(), "lowered_edges")?;
     for rec in store.edges.as_slice() {
         if rec.src as usize >= node_count || rec.dst as usize >= node_count {
             return Err(compact_err());
@@ -1039,21 +1475,30 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             line: rec.site_line,
         });
     }
-    let (out_offsets, out_edges) = build_flat_adjacency(lowered_edges.clone(), node_count, true)?;
-    let (in_offsets, in_edges) = build_flat_adjacency(lowered_edges.clone(), node_count, false)?;
+    let forward_edges = controlled_clone_slice(&lowered_edges, "forward_edge_scratch")?;
+    let (out_offsets, out_edges) = build_flat_adjacency(forward_edges, node_count, true)?;
+    let reverse_edges = controlled_clone_slice(&lowered_edges, "reverse_edge_scratch")?;
+    let (in_offsets, in_edges) = build_flat_adjacency(reverse_edges, node_count, false)?;
 
     if node_count != 0 {
-        let mut connectivity_pairs = Vec::with_capacity(handoff.struct_pairs().len() + lowered_edges.len());
+        let mut connectivity_pairs = controlled_vec_with_capacity(
+            handoff.struct_pairs().len() + lowered_edges.len(),
+            "connectivity_pairs",
+        )?;
         connectivity_pairs.extend_from_slice(handoff.struct_pairs());
         for edge in &lowered_edges {
             if edge.src != edge.dst {
                 connectivity_pairs.push(packed_pair(edge.src, edge.dst));
             }
         }
-        let (adj_offsets, adj_neighbors) = build_flat_undirected_adjacency(connectivity_pairs, node_count)?;
-        let (member_offsets, members) = build_community_members(&lowered_node_cids, expected_comm_count)?;
-        let mut visited = vec![false; node_count];
-        let mut queue: Vec<u32> = Vec::with_capacity(node_count);
+        let (adj_offsets, adj_neighbors) =
+            build_flat_undirected_adjacency(connectivity_pairs, node_count)?;
+        let (member_offsets, members) =
+            build_community_members(&lowered_node_cids, expected_comm_count)?;
+        let mut visited = controlled_vec_with_capacity(node_count, "connectivity_visited")?;
+        visited.resize(node_count, false);
+        let mut queue: Vec<u32> =
+            controlled_vec_with_capacity(node_count, "connectivity_bfs_queue")?;
         let mut queue_head: usize;
         for cid in 1..=expected_comm_count {
             let c = (cid - 1) as usize;
@@ -1085,7 +1530,9 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 }
             }
             if seen != end - start {
-                return Err(invalid_input("community assignment contains a disconnected community"));
+                return Err(invalid_input(
+                    "community assignment contains a disconnected community",
+                ));
             }
         }
     }
@@ -1099,7 +1546,11 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     drop(index_rows);
     drop(lowered_node_cids);
     drop(lowered_edges);
-    let ast_coverage_bps = if files.is_empty() { 0 } else { ((clean_ast_files * 10_000) / (files.len() as u64)) as u16 };
+    let ast_coverage_bps = if files.is_empty() {
+        0
+    } else {
+        ((clean_ast_files * 10_000) / (files.len() as u64)) as u16
+    };
     let header = IndexHeader {
         magic: JEVIDX_MAGIC,
         format_version: JEVIDX_FORMAT_VERSION,
@@ -1145,7 +1596,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     })
 }
 
-
 /// Compile using the production default inverted-index limits.
 pub fn compile_compact_store_to_csr_with_handoff(
     store: &CompactGraphStore,
@@ -1182,12 +1632,5 @@ pub fn compile_compact_store_to_csr_with_handoff_and_index_limits_for_test(
         max_postings: index_limits.3,
         max_index_build_bytes: index_limits.4,
     };
-    compile_compact_store_to_csr_with_handoff_impl(
-        store,
-        meta,
-        assignment,
-        handoff,
-        gov,
-        limits,
-    )
+    compile_compact_store_to_csr_with_handoff_impl(store, meta, assignment, handoff, gov, limits)
 }

@@ -1558,6 +1558,32 @@ pub fn compile_graph_ir_to_csr_with_communities(
     )
 }
 
+
+/// Narrow test-support legacy compilation with explicit index limits. This is
+/// used only by differential controls so compact failure payloads are compared
+/// against the authoritative legacy implementation rather than duplicated
+/// expectations.
+#[cfg(feature = "compact-test-support")]
+pub fn compile_graph_ir_to_csr_with_communities_and_index_limits_for_test(
+    ir: &GraphIr,
+    meta: CsrHeaderMetadata,
+    communities: Option<&crate::leiden::CommunityAssignment>,
+    limits: (u32, u64, u64, u64, u64),
+) -> Result<CsrGraphSnapshot, CsrBuildError> {
+    compile_graph_ir_to_csr_with_communities_and_limits(
+        ir,
+        meta,
+        communities,
+        IndexBuildLimits {
+            max_doc_tokens: limits.0,
+            max_total_tokens: limits.1,
+            max_vocab: limits.2,
+            max_postings: limits.3,
+            max_index_build_bytes: limits.4,
+        },
+    )
+}
+
 pub(crate) fn compile_graph_ir_to_csr_with_communities_and_limits(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,
@@ -2321,6 +2347,26 @@ pub fn serialize_framed_snapshot(
     out.extend_from_slice(&parts.preamble);
     out.extend_from_slice(parts.payload_bytes.as_slice());
     Ok((out, parts.header))
+}
+
+
+/// Narrow test-support access to the accepted streaming writer. This avoids
+/// expanding the ordinary runtime API while allowing controlled S2C differential
+/// measurement executables and integration controls to exercise the exact writer.
+#[cfg(feature = "compact-test-support")]
+pub fn serialize_framed_snapshot_to_seekable_writer_for_test<W>(
+    snapshot: &CsrGraphSnapshot,
+    output: &mut W,
+) -> Result<IndexHeader, CsrBuildError>
+where
+    W: std::io::Write + std::io::Seek,
+{
+    serialize_framed_snapshot_to_seekable_writer(snapshot, output).map_err(|e| match e {
+        FramedSnapshotWriteError::Build(err) => err,
+        FramedSnapshotWriteError::Io(err) => {
+            CsrBuildError::SerializationFailed(format!("streaming I/O failure: {err}"))
+        }
+    })
 }
 
 fn read_arena_str(arena: &[u8], off: u32, len: u16) -> Result<&str, SnapshotValidationError> {
