@@ -2217,6 +2217,149 @@ pub fn compute_effective_generation_id_v2(
     format!("{base_generation_id}+delta:{hex16}")
 }
 
+/// Development-measurement trace for the temporary dirty-overlay adapter.
+/// Values are logical governor admissions/envelopes unless their names say
+/// otherwise; they are not byte-exact physical allocator measurements.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DirtyOverlayResourceTrace {
+    pub source_clone_admission_bytes: u64,
+    pub legacy_ir_envelope_bytes: u64,
+    pub persistent_after_compact_conversion_bytes: u64,
+    pub transient_after_legacy_release_bytes: u64,
+    pub persistent_before_csr_compile_bytes: u64,
+    pub transient_before_csr_compile_bytes: u64,
+    pub csr_output_upper_bytes: u64,
+    pub csr_construction_scratch_upper_bytes: u64,
+    pub csr_retained_output_bytes: u64,
+    pub serialization_scratch_upper_bytes: u64,
+    pub serialization_frame_bytes: u64,
+    pub retained_view_bytes: u64,
+}
+
+fn overlay_unbounded_production_resource_config() -> crate::resource::ResourceBudgetConfig {
+    let mut config = crate::resource::ResourceBudgetConfig::default();
+    // compile_dirty_overlay previously performed no governor admission at all.
+    // The production entrypoint therefore uses unlimited logical ceilings so the
+    // temporary S2D adapter does not silently introduce stricter input acceptance.
+    // Development measurement uses the explicit finite test-support entrypoint.
+    config.max_working_buffer_bytes = u64::MAX;
+    config.max_managed_allocation_bytes = u64::MAX;
+    config.max_disk_bytes = u64::MAX;
+    config
+}
+
+fn overlay_capacity_overflow() -> crate::resource::ResourceBudgetError {
+    crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
+        phase: "dirty-overlay",
+        resource: "legacy-ir-envelope",
+    }
+}
+
+/// Conservative pre-construction admission envelope for the temporary legacy
+/// dirty-subset intermediate. Record counts are bounded by input bytes plus the
+/// post-build OverlayBudgets cardinalities; string/content duplication is
+/// bounded by an explicit input multiplier. This is a logical checked admission
+/// envelope for an otherwise ordinary legacy allocation, not byte-exact physical
+/// memory enforcement by the Rust or tree-sitter allocators.
+fn legacy_dirty_ir_envelope(
+    changes: &DirtyChangeSet,
+    total_manifest_bytes: usize,
+    budgets: &OverlayBudgets,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    let source_bytes = u64::try_from(changes.aggregate_source_bytes())
+        .map_err(|_| overlay_capacity_overflow())?;
+    let manifest_bytes = u64::try_from(total_manifest_bytes)
+        .map_err(|_| overlay_capacity_overflow())?;
+    let upserts = u64::try_from(changes.upsert_count().max(1))
+        .map_err(|_| overlay_capacity_overflow())?;
+    let input = source_bytes
+        .checked_add(manifest_bytes)
+        .and_then(|v| v.checked_add(upserts.checked_mul(128)?))
+        .ok_or_else(overlay_capacity_overflow)?;
+    // Every synthesized module is bounded by upserted file count; non-module
+    // syntax nodes require at least one source byte in the temporary parser-mediated
+    // adapter. Edge provenance multiplicity is conservatively capped at sixteen
+    // recorded edges per input byte, then by the existing post-build edge budget.
+    let node_input_upper = input
+        .checked_add(upserts)
+        .ok_or_else(overlay_capacity_overflow)?;
+    let node_upper = node_input_upper.min(budgets.max_delta_nodes as u64);
+    let edge_input_upper = input
+        .checked_add(upserts)
+        .and_then(|v| v.checked_mul(16))
+        .ok_or_else(overlay_capacity_overflow)?;
+    let edge_upper = edge_input_upper.min(budgets.max_delta_edges as u64);
+    let per_node = (std::mem::size_of::<crate::ir::IrNode>() + 160) as u64;
+    let per_edge = (std::mem::size_of::<crate::ir::IrEdge>() + 160) as u64;
+    let per_file = (std::mem::size_of::<crate::ir::FileIrSummary>() + 256) as u64;
+    let fixed = 1024u64.checked_mul(1024).ok_or_else(overlay_capacity_overflow)?;
+    let variable_copy_upper = input
+        .checked_mul(24)
+        .ok_or_else(overlay_capacity_overflow)?;
+    fixed
+        .checked_add(variable_copy_upper)
+        .and_then(|v| v.checked_add(node_upper.checked_mul(per_node)?))
+        .and_then(|v| v.checked_add(edge_upper.checked_mul(per_edge)?))
+        .and_then(|v| v.checked_add(upserts.checked_mul(per_file)?))
+        .ok_or_else(overlay_capacity_overflow)
+}
+
+fn csr_snapshot_live_content_bytes(
+    snap: &crate::csr::CsrGraphSnapshot,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    fn vec_len_bytes<T>(v: &Vec<T>) -> Result<u64, crate::resource::ResourceBudgetError> {
+        u64::try_from(v.len())
+            .ok()
+            .and_then(|n| n.checked_mul(std::mem::size_of::<T>() as u64))
+            .ok_or_else(overlay_capacity_overflow)
+    }
+    let mut total = 0u64;
+    macro_rules! add_vec {
+        ($field:ident) => {
+            total = total
+                .checked_add(vec_len_bytes(&snap.$field)?)
+                .ok_or_else(overlay_capacity_overflow)?;
+        };
+    }
+    add_vec!(string_arena);
+    add_vec!(files);
+    add_vec!(file_capabilities);
+    add_vec!(nodes);
+    add_vec!(out_offsets);
+    add_vec!(out_edges);
+    add_vec!(in_offsets);
+    add_vec!(in_edges);
+    add_vec!(terms);
+    add_vec!(term_idf_q16);
+    add_vec!(posting_offsets);
+    add_vec!(posting_file_ids);
+    add_vec!(posting_scores_q16);
+    add_vec!(community_names);
+    Ok(total)
+}
+
+/// Conservative upper bound for the two in-memory copies used by the legacy
+/// `serialize_framed_snapshot` implementation (the rkyv payload byte string and
+/// the final framed Vec). The payload contains each live vector byte range plus
+/// small fixed root/vector/alignment metadata. 4096 bytes is a conservative
+/// bound for that fixed metadata over the fourteen vector fields and header;
+/// live vector bytes are counted exactly rather than using capacity. This is a
+/// logical admission envelope for ordinary serializer allocations, not a claim
+/// of byte-exact control over the global Rust allocator.
+fn serialization_scratch_upper(
+    snap: &crate::csr::CsrGraphSnapshot,
+) -> Result<u64, crate::resource::ResourceBudgetError> {
+    let live = csr_snapshot_live_content_bytes(snap)?;
+    let payload_upper = live
+        .checked_add(4096)
+        .ok_or_else(overlay_capacity_overflow)?;
+    payload_upper
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(crate::csr::PREAMBLE_SIZE as u64))
+        .ok_or_else(overlay_capacity_overflow)
+}
+
 /// Compile an ephemeral in-memory `OwnedCsrView` strictly from caller-captured dirty sources & manifests.
 /// Never touches `manifest.json`, `snapshots/`, or `ir_cache.sqlite` (OD-L2-STALE-BEHAVIOR / ER-L2-04).
 #[cfg(any(
@@ -2241,6 +2384,40 @@ pub fn compile_dirty_overlay(
     manifests: &BTreeMap<String, Vec<u8>>,
     budgets: &OverlayBudgets,
 ) -> Result<OwnedCsrView, DeltaViewError> {
+    let mut gov = crate::resource::ResourceGovernor::new(
+        overlay_unbounded_production_resource_config(),
+    );
+    compile_dirty_overlay_with_frame_observer(changes, manifests, budgets, &mut gov, None, |_| {})
+}
+
+#[cfg(any(
+    feature = "lang-python",
+    feature = "tier1a-langs",
+    feature = "tier1b-langs",
+    feature = "tier2-langs",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-bash",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+fn compile_dirty_overlay_with_frame_observer<F>(
+    changes: &DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    budgets: &OverlayBudgets,
+    mut gov: &mut crate::resource::ResourceGovernor,
+    mut trace: Option<&mut DirtyOverlayResourceTrace>,
+    mut observe_frame: F,
+) -> Result<OwnedCsrView, DeltaViewError>
+where
+    F: FnMut(&[u8]),
+{
     budgets.validate()?;
     let mut total_manifest_bytes = 0usize;
     for bytes in manifests.values() {
@@ -2261,9 +2438,40 @@ pub fn compile_dirty_overlay(
         }
     }
 
+    let clone_bytes = u64::try_from(changes.aggregate_source_bytes())
+        .map_err(|_| overlay_capacity_overflow())?
+        .checked_add(
+            u64::try_from(changes.upsert_count())
+                .map_err(|_| overlay_capacity_overflow())?
+                .checked_mul(128)
+                .ok_or_else(overlay_capacity_overflow)?,
+        )
+        .ok_or_else(overlay_capacity_overflow)?;
+    if let Some(t) = trace.as_mut() {
+        t.source_clone_admission_bytes = clone_bytes;
+    }
+    let source_clone_reservation = gov.try_admit_guard(
+        crate::resource::CapacityClass::TransientWorking,
+        "dirty-overlay",
+        "dirty-source-clone",
+        clone_bytes,
+    )?;
     let sources = changes.upserted_sources();
+
+    let legacy_ir_bytes = legacy_dirty_ir_envelope(changes, total_manifest_bytes, budgets)?;
+    if let Some(t) = trace.as_mut() {
+        t.legacy_ir_envelope_bytes = legacy_ir_bytes;
+    }
+    let legacy_ir_reservation = gov.try_admit_guard(
+        crate::resource::CapacityClass::TransientWorking,
+        "dirty-overlay",
+        "legacy-dirty-ir-envelope",
+        legacy_ir_bytes,
+    )?;
     let builder = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, manifests)
         .map_err(|e| DeltaViewError::CsrBuild(e.to_string()))?;
+    drop(sources);
+    drop(source_clone_reservation);
     let ir = builder.into_graph();
     if ir.nodes.len() > budgets.max_delta_nodes {
         return Err(DeltaViewError::BudgetExceeded {
@@ -2280,8 +2488,38 @@ pub fn compile_dirty_overlay(
         });
     }
 
-    let snap = crate::compile_graph_ir_to_csr(
+    // Temporary S2D vertical adapter: the legacy dirty subset exists only inside
+    // this call, is pre-admitted above, is never retained or published, and is
+    // destroyed deterministically immediately after compact conversion. S3 must
+    // retire this adapter when language builders emit compact records directly.
+    let store = crate::compact_ir::CompactGraphStore::from_legacy_dirty_overlay_subset_for_overlay(
         &ir,
+        &mut gov,
+    )
+    .map_err(|e| DeltaViewError::CsrBuild(format!("compact dirty-overlay conversion failed: {e}")))?;
+    if let Some(t) = trace.as_mut() {
+        t.persistent_after_compact_conversion_bytes = gov.ledger_snapshot().persistent_graph_bytes;
+    }
+    drop(ir);
+    drop(legacy_ir_reservation);
+    if let Some(t) = trace.as_mut() {
+        t.transient_after_legacy_release_bytes = gov.ledger_snapshot().transient_working_bytes;
+    }
+
+    let handoff = crate::leiden::CompactLeidenHandoff::overlay_zero_community_handoff(
+        &store,
+        &mut gov,
+    )
+    .map_err(|e| DeltaViewError::CsrBuild(format!("overlay zero-community handoff failed: {e}")))?;
+    let zero_assignment = crate::leiden::OverlayZeroCommunityAssignment::new(&store, &mut gov)
+        .map_err(|e| DeltaViewError::CsrBuild(format!("overlay zero-community assignment failed: {e}")))?;
+    if let Some(t) = trace.as_mut() {
+        let ledger = gov.ledger_snapshot();
+        t.persistent_before_csr_compile_bytes = ledger.persistent_graph_bytes;
+        t.transient_before_csr_compile_bytes = ledger.transient_working_bytes;
+    }
+    let compilation = crate::csr::compact_csr::compile_compact_store_to_csr_overlay_zero_community(
+        &store,
         crate::csr::CsrHeaderMetadata {
             generation_id: 0,
             git_oid_len: 0,
@@ -2289,7 +2527,22 @@ pub fn compile_dirty_overlay(
             dirty_sig: [0u8; 16],
             built_at_unix: 0,
         },
+        &zero_assignment,
+        &handoff,
+        &mut gov,
     )?;
+    let (
+        snap,
+        retained_snapshot_bytes,
+        csr_output_upper_bytes,
+        csr_construction_scratch_upper_bytes,
+        mut output_reservation,
+    ) = compilation.into_snapshot_and_reservation();
+    if let Some(t) = trace.as_mut() {
+        t.csr_output_upper_bytes = csr_output_upper_bytes;
+        t.csr_construction_scratch_upper_bytes = csr_construction_scratch_upper_bytes;
+        t.csr_retained_output_bytes = retained_snapshot_bytes;
+    }
     if snap.string_arena.len() > budgets.max_delta_string_arena_bytes as usize {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_string_arena_bytes",
@@ -2304,6 +2557,134 @@ pub fn compile_dirty_overlay(
             limit: budgets.max_delta_postings as usize,
         });
     }
+    let scratch_upper = serialization_scratch_upper(&snap)?;
+    if let Some(t) = trace.as_mut() {
+        t.serialization_scratch_upper_bytes = scratch_upper;
+    }
+    let mut serialization_reservation = gov.try_admit_guard(
+        crate::resource::CapacityClass::TransientWorking,
+        "dirty-overlay",
+        "serialization-double-buffer-envelope",
+        scratch_upper,
+    )?;
     let (bytes, _) = crate::serialize_framed_snapshot(&snap)?;
-    Ok(OwnedCsrView::from_bytes(&bytes)?)
+    drop(snap);
+    let serialized_len = u64::try_from(bytes.len())
+        .map_err(|_| overlay_capacity_overflow())?;
+    let simultaneous_payload_and_frame = serialized_len
+        .checked_mul(2)
+        .and_then(|v| v.checked_sub(crate::csr::PREAMBLE_SIZE as u64))
+        .ok_or_else(overlay_capacity_overflow)?;
+    if simultaneous_payload_and_frame > scratch_upper {
+        return Err(DeltaViewError::CsrBuild(
+            "serialization scratch envelope proof incomplete".to_string(),
+        ));
+    }
+    serialization_reservation.release_part(scratch_upper - simultaneous_payload_and_frame);
+    let payload_copy_bytes = serialized_len
+        .checked_sub(crate::csr::PREAMBLE_SIZE as u64)
+        .ok_or_else(overlay_capacity_overflow)?;
+    serialization_reservation.release_part(payload_copy_bytes);
+    let retained_view_bytes = serialized_len;
+    if let Some(t) = trace.as_mut() {
+        t.serialization_frame_bytes = serialized_len;
+        t.retained_view_bytes = retained_view_bytes;
+    }
+    if retained_view_bytes <= retained_snapshot_bytes {
+        output_reservation.release_part(retained_snapshot_bytes - retained_view_bytes);
+    } else {
+        let additional = retained_view_bytes - retained_snapshot_bytes;
+        let extra = gov.try_admit_guard(
+            crate::resource::CapacityClass::PersistentGraph,
+            "dirty-overlay",
+            "retained-owned-view-delta",
+            additional,
+        )?;
+        output_reservation.absorb(extra);
+    }
+    let mut view = OwnedCsrView::from_bytes(&bytes)?;
+    view.attach_retained_reservation(output_reservation);
+    observe_frame(&bytes);
+    drop(bytes);
+    drop(serialization_reservation);
+    Ok(view)
+}
+
+/// Finite-resource measurement entrypoint for the S2D campaign. It is available
+/// only with `compact-test-support`; production callers use the unrestricted
+/// legacy-compatible public wrapper above.
+#[cfg(all(
+    feature = "compact-test-support",
+    any(
+        feature = "lang-python",
+        feature = "tier1a-langs",
+        feature = "tier1b-langs",
+        feature = "tier2-langs",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-rust",
+        feature = "lang-go",
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-c",
+        feature = "lang-cpp",
+        feature = "lang-bash",
+        feature = "lang-kotlin",
+        feature = "lang-swift"
+    )
+))]
+pub fn compile_dirty_overlay_with_frame_observer_for_test<F>(
+    changes: &DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    budgets: &OverlayBudgets,
+    gov: &mut crate::resource::ResourceGovernor,
+    observe_frame: F,
+) -> Result<OwnedCsrView, DeltaViewError>
+where
+    F: FnMut(&[u8]),
+{
+    compile_dirty_overlay_with_frame_observer(changes, manifests, budgets, gov, None, observe_frame)
+}
+
+/// Trace-emitting variant used by the development measurement harness. The
+/// trace is test/measurement evidence only and does not alter compilation.
+#[cfg(all(
+    feature = "compact-test-support",
+    any(
+        feature = "lang-python",
+        feature = "tier1a-langs",
+        feature = "tier1b-langs",
+        feature = "tier2-langs",
+        feature = "lang-typescript",
+        feature = "lang-javascript",
+        feature = "lang-rust",
+        feature = "lang-go",
+        feature = "lang-java",
+        feature = "lang-csharp",
+        feature = "lang-c",
+        feature = "lang-cpp",
+        feature = "lang-bash",
+        feature = "lang-kotlin",
+        feature = "lang-swift"
+    )
+))]
+pub fn compile_dirty_overlay_with_frame_observer_and_trace_for_test<F>(
+    changes: &DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    budgets: &OverlayBudgets,
+    gov: &mut crate::resource::ResourceGovernor,
+    trace: &mut DirtyOverlayResourceTrace,
+    observe_frame: F,
+) -> Result<OwnedCsrView, DeltaViewError>
+where
+    F: FnMut(&[u8]),
+{
+    compile_dirty_overlay_with_frame_observer(
+        changes,
+        manifests,
+        budgets,
+        gov,
+        Some(trace),
+        observe_frame,
+    )
 }

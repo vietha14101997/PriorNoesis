@@ -1,11 +1,16 @@
 use crate::arena::{CompactInternIndex, StringId, TextBlobArena};
 use crate::dep_store::{CompactFileId, DependencyStore};
 use crate::ir::{
-    EdgeProvenanceKind, GraphIr, GoFileOwnershipMeta, IrIdentityStability, IrInvariantError,
-    IrNode, IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
+    EdgeProvenanceKind, GraphIr, IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
+    NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
 };
+#[cfg(feature = "compact-test-support")]
+use crate::ir::{GoFileOwnershipMeta, IrNode};
 use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
-use crate::{Confidence, FileCapability, RelationKind};
+#[cfg(feature = "compact-test-support")]
+use crate::FileCapability;
+use crate::{Confidence, RelationKind};
+#[cfg(feature = "compact-test-support")]
 use std::sync::Arc;
 use thiserror::Error;
 
@@ -237,6 +242,7 @@ fn unresolved_kind_tag(v: UnresolvedRefKind) -> u8 {
     }
 }
 
+#[cfg(feature = "compact-test-support")]
 fn unresolved_kind_from_tag(tag: u8) -> Option<UnresolvedRefKind> {
     Some(match tag {
         0 => UnresolvedRefKind::Import,
@@ -1128,6 +1134,24 @@ impl CompactGraphStore {
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
     ) -> Result<Self, CompactIrError> {
+        Self::from_legacy_graph_ir_impl(ir, gov)
+    }
+
+    /// Temporary internal construction boundary authorized only for the S2D
+    /// ephemeral dirty-overlay adapter. This is not a general production
+    /// conversion API and is not exported outside the crate. S3 must retire it
+    /// when language builders emit compact records directly.
+    pub(crate) fn from_legacy_dirty_overlay_subset_for_overlay(
+        ir: &GraphIr,
+        gov: &mut ResourceGovernor,
+    ) -> Result<Self, CompactIrError> {
+        Self::from_legacy_graph_ir_impl(ir, gov)
+    }
+
+    fn from_legacy_graph_ir_impl(
+        ir: &GraphIr,
+        gov: &mut ResourceGovernor,
+    ) -> Result<Self, CompactIrError> {
         let mut interner = CompactInternIndex::new(gov)?;
         let blobs = TextBlobArena::new(gov)?;
         let mut files = gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-ir", "files")?;
@@ -1406,9 +1430,10 @@ impl CompactGraphStore {
             .values()
             .map(|v| v.len())
             .sum();
-        // The compatibility adapter is test support, not a production construction path. Its
-        // unavoidable ordinary Vec temporaries are explicitly input-bounded and separately
-        // pre-admitted as transient capacity rather than described as fully managed allocation.
+        // The conversion adapter's unavoidable ordinary Vec temporaries are explicitly
+        // input-bounded and separately pre-admitted as transient capacity rather than
+        // described as fully managed allocation. Crate-internal production use is limited
+        // to the temporary S2D dirty-overlay adapter; public availability remains test-only.
         let conservative_temp_bytes = adapter_temporary_policy(
             fwd_pair_count,
             rev_pair_count,

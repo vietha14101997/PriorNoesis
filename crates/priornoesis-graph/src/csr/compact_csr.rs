@@ -11,7 +11,7 @@ use super::{
     u8_to_confidence, u8_to_relation,
 };
 use crate::compact_ir::{CompactGraphStore, NODE_FLAG_MODULE, NODE_FLAG_PARSE_ERROR};
-use crate::leiden::{CompactCommunityAssignment, CompactLeidenHandoff};
+use crate::leiden::{CompactCommunityAssignment, CompactLeidenHandoff, OverlayZeroCommunityAssignment};
 
 fn invalid_input(msg: impl Into<String>) -> CsrBuildError {
     CsrBuildError::InvalidCompactInput(msg.into())
@@ -19,6 +19,12 @@ fn invalid_input(msg: impl Into<String>) -> CsrBuildError {
 
 fn compact_err() -> CsrBuildError {
     CsrBuildError::InvalidCompactInput("invalid compact reference".to_string())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommunityCompilationMode {
+    Production,
+    OverlayZeroCommunity,
 }
 
 fn controlled_vec_with_capacity<T>(
@@ -806,7 +812,10 @@ fn build_community_members(
 /// final output ownership transfer are complete.
 pub struct CompactCsrCompilation {
     snapshot: CsrGraphSnapshot,
-    _output_reservation: crate::resource::AdmissionGuard,
+    retained_output_bytes: u64,
+    output_upper_bytes: u64,
+    construction_scratch_upper_bytes: u64,
+    output_reservation: crate::resource::AdmissionGuard,
 }
 
 impl std::fmt::Debug for CompactCsrCompilation {
@@ -820,6 +829,22 @@ impl std::fmt::Debug for CompactCsrCompilation {
 impl CompactCsrCompilation {
     pub fn snapshot(&self) -> &CsrGraphSnapshot {
         &self.snapshot
+    }
+
+    /// Transfer the retained snapshot and its output reservation to the caller.
+    /// The byte count is the exact governed retained capacity reconciled by the
+    /// compiler; callers that transfer the reservation to another retained
+    /// object must reconcile the target size before release or attachment.
+    pub(crate) fn into_snapshot_and_reservation(
+        self,
+    ) -> (CsrGraphSnapshot, u64, u64, u64, crate::resource::AdmissionGuard) {
+        (
+            self.snapshot,
+            self.retained_output_bytes,
+            self.output_upper_bytes,
+            self.construction_scratch_upper_bytes,
+            self.output_reservation,
+        )
     }
 }
 
@@ -1092,6 +1117,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     handoff: &CompactLeidenHandoff,
     gov: &mut crate::resource::ResourceGovernor,
     index_limits: IndexBuildLimits,
+    mode: CommunityCompilationMode,
 ) -> Result<CompactCsrCompilation, CsrBuildError> {
     store
         .validate_invariants_direct(gov)
@@ -1124,6 +1150,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         });
     }
 
+    let zero_community_mode = mode == CommunityCompilationMode::OverlayZeroCommunity;
     let expected_comm_count = assignment.community_count();
     if assignment.community_names().len() != expected_comm_count as usize {
         return Err(invalid_input(format!(
@@ -1132,12 +1159,17 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             expected_comm_count
         )));
     }
+    if zero_community_mode && expected_comm_count != 0 {
+        return Err(invalid_input(
+            "overlay zero-community mode requires community_count == 0",
+        ));
+    }
     if store.nodes.is_empty() && expected_comm_count != 0 {
         return Err(invalid_input(
             "empty compact store cannot declare non-zero community_count",
         ));
     }
-    if !store.nodes.is_empty() && expected_comm_count == 0 {
+    if !zero_community_mode && !store.nodes.is_empty() && expected_comm_count == 0 {
         return Err(invalid_input(
             "non-empty compact store cannot have community_count == 0",
         ));
@@ -1351,26 +1383,39 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 .get(store_idx as usize)
                 .copied()
                 .ok_or_else(|| invalid_input("missing compact node community"))?;
-            if cid == 0 || cid > expected_comm_count {
-                return Err(invalid_input(format!(
-                    "node '{}' community_id {} out of 1..={}",
-                    store
-                        .canonical_key_for(store_idx)
-                        .unwrap_or_else(|| "<invalid>".to_string()),
-                    cid,
-                    expected_comm_count
-                )));
-            }
-            comm_member_counts[(cid - 1) as usize] += 1;
-            lowered_node_cids.push(cid);
-            if is_module {
-                vote_module_cid = Some(cid);
-            } else {
-                let slot = (cid - 1) as usize;
-                if vote_tally[slot] == 0 {
-                    vote_touched.push(cid);
+            if zero_community_mode {
+                if cid != 0 {
+                    return Err(invalid_input(format!(
+                        "node '{}' community_id {} violates overlay zero-community mode",
+                        store
+                            .canonical_key_for(store_idx)
+                            .unwrap_or_else(|| "<invalid>".to_string()),
+                        cid
+                    )));
                 }
-                vote_tally[slot] += 1;
+                lowered_node_cids.push(0);
+            } else {
+                if cid == 0 || cid > expected_comm_count {
+                    return Err(invalid_input(format!(
+                        "node '{}' community_id {} out of 1..={}",
+                        store
+                            .canonical_key_for(store_idx)
+                            .unwrap_or_else(|| "<invalid>".to_string()),
+                        cid,
+                        expected_comm_count
+                    )));
+                }
+                comm_member_counts[(cid - 1) as usize] += 1;
+                lowered_node_cids.push(cid);
+                if is_module {
+                    vote_module_cid = Some(cid);
+                } else {
+                    let slot = (cid - 1) as usize;
+                    if vote_tally[slot] == 0 {
+                        vote_touched.push(cid);
+                    }
+                    vote_tally[slot] += 1;
+                }
             }
             nodes.push(NodeRecord {
                 file_id: file_idx as u32,
@@ -1397,7 +1442,15 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             .get(file_idx)
             .copied()
             .ok_or_else(|| invalid_input("missing compact file community"))?;
-        let file_cid = if start_node == end_node {
+        let file_cid = if zero_community_mode {
+            if assigned_file_cid != 0 {
+                return Err(invalid_input(format!(
+                    "file '{}' community_id {} violates overlay zero-community mode",
+                    rel_path, assigned_file_cid
+                )));
+            }
+            0
+        } else if start_node == end_node {
             if assigned_file_cid != 0 {
                 return Err(invalid_input(format!(
                     "empty file '{}' community_id {} != expected majority-vote 0",
@@ -1480,7 +1533,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     let reverse_edges = controlled_clone_slice(&lowered_edges, "reverse_edge_scratch")?;
     let (in_offsets, in_edges) = build_flat_adjacency(reverse_edges, node_count, false)?;
 
-    if node_count != 0 {
+    if node_count != 0 && !zero_community_mode {
         let mut connectivity_pairs = controlled_vec_with_capacity(
             handoff.struct_pairs().len() + lowered_edges.len(),
             "connectivity_pairs",
@@ -1592,7 +1645,10 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     output_reservation.release_part(envelopes.output_upper_bytes - output_bytes);
     Ok(CompactCsrCompilation {
         snapshot,
-        _output_reservation: output_reservation,
+        retained_output_bytes: output_bytes,
+        output_upper_bytes: envelopes.output_upper_bytes,
+        construction_scratch_upper_bytes: envelopes.scratch_upper_bytes,
+        output_reservation,
     })
 }
 
@@ -1611,6 +1667,28 @@ pub fn compile_compact_store_to_csr_with_handoff(
         handoff,
         gov,
         super::current_index_build_limits(),
+        CommunityCompilationMode::Production,
+    )
+}
+
+/// Overlay-only compilation using an explicit zero-community assignment.
+/// This entrypoint is crate-private: callers outside the dirty-overlay
+/// boundary cannot opt out of the production non-empty-community invariant.
+pub(crate) fn compile_compact_store_to_csr_overlay_zero_community(
+    store: &CompactGraphStore,
+    meta: CsrHeaderMetadata,
+    assignment: &OverlayZeroCommunityAssignment,
+    handoff: &CompactLeidenHandoff,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<CompactCsrCompilation, CsrBuildError> {
+    compile_compact_store_to_csr_with_handoff_impl(
+        store,
+        meta,
+        assignment.assignment(),
+        handoff,
+        gov,
+        super::current_index_build_limits(),
+        CommunityCompilationMode::OverlayZeroCommunity,
     )
 }
 
@@ -1632,5 +1710,13 @@ pub fn compile_compact_store_to_csr_with_handoff_and_index_limits_for_test(
         max_postings: index_limits.3,
         max_index_build_bytes: index_limits.4,
     };
-    compile_compact_store_to_csr_with_handoff_impl(store, meta, assignment, handoff, gov, limits)
+    compile_compact_store_to_csr_with_handoff_impl(
+        store,
+        meta,
+        assignment,
+        handoff,
+        gov,
+        limits,
+        CommunityCompilationMode::Production,
+    )
 }

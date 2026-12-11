@@ -472,6 +472,8 @@ impl AdmissionGuard {
     }
 
     pub(crate) fn disarm(&mut self) { self.armed = false; }
+    #[cfg(feature = "compact-test-support")]
+    pub(crate) fn bytes(&self) -> u64 { self.bytes }
     pub(crate) fn absorb(&mut self, mut other: AdmissionGuard) {
         self.add_owned_bytes(other.bytes);
         other.disarm();

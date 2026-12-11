@@ -1758,6 +1758,73 @@ impl CompactCommunityAssignment {
     }
 }
 
+/// Explicit zero-community assignment used only by the overlay-only
+/// compilation entrypoint. Constructing this type does not synthesize a
+/// community: every node and file community remains exactly zero, matching
+/// the legacy no-community overlay output. The type is crate-private so the
+/// production non-empty-community compiler path cannot receive it by accident.
+pub(crate) struct OverlayZeroCommunityAssignment {
+    inner: CompactCommunityAssignment,
+}
+
+impl OverlayZeroCommunityAssignment {
+    pub(crate) fn new(
+        store: &CompactGraphStore,
+        gov: &mut ResourceGovernor,
+    ) -> Result<Self, CompactLeidenError> {
+        let generation_digest = compact_generation_digest(store)?;
+        let node_len = store.nodes.len();
+        let file_len = store.files.len();
+        let node_count = u32::try_from(node_len).map_err(|_| {
+            CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "overlay-zero-node-count",
+            })
+        })?;
+        let node_communities =
+            compact_budgeted_vec_u32(gov, node_len, "overlay-zero-node-communities")?;
+        let file_communities =
+            compact_budgeted_vec_u32(gov, file_len, "overlay-zero-file-communities")?;
+        Ok(Self {
+            inner: CompactCommunityAssignment {
+                generation_digest,
+                generation_binding: store.dependencies.generation_binding(),
+                node_count,
+                community_count: 0,
+                community_names: Vec::new(),
+                node_communities,
+                file_communities,
+                _names_guard: gov.try_admit_guard(
+                    CapacityClass::TransientWorking,
+                    "compact-leiden",
+                    "overlay-zero-community-names",
+                    0,
+                )?,
+            },
+        })
+    }
+
+    pub(crate) fn assignment(&self) -> &CompactCommunityAssignment {
+        &self.inner
+    }
+
+    #[cfg(feature = "compact-test-support")]
+    pub(crate) fn into_inner(self) -> CompactCommunityAssignment {
+        self.inner
+    }
+}
+
+/// Test-support exposure used only to prove that the ordinary production
+/// compiler rejects a zero-community assignment. It does not expose the
+/// overlay-only compilation entrypoint.
+#[cfg(feature = "compact-test-support")]
+pub fn overlay_zero_community_assignment_for_test(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+) -> Result<CompactCommunityAssignment, CompactLeidenError> {
+    Ok(OverlayZeroCommunityAssignment::new(store, gov)?.into_inner())
+}
+
 /// Decision returned by `decide_or_recompute_compact`, mirroring the legacy
 /// hysteresis decision while carrying the compact-native assignment. The
 /// cache state keeps the exact legacy persisted format/semantics.
@@ -1924,6 +1991,46 @@ impl CompactLeidenHandoff {
             .as_slice()
             .iter()
             .map(|&p| ((p >> 32) as usize, (p & 0xffff_ffff) as usize))
+    }
+
+    /// Canonical-order-only handoff for the overlay-only zero-community mode.
+    /// No Leiden projection, artificial structural community edge, or semantic
+    /// community inference is synthesized. Structural pair retention is empty;
+    /// generation and exact canonical ordering remain fully bound.
+    pub(crate) fn overlay_zero_community_handoff(
+        store: &CompactGraphStore,
+        gov: &mut ResourceGovernor,
+    ) -> Result<Self, CompactLeidenError> {
+        let generation_digest = compact_generation_digest(store)?;
+        let canonical_order = compact_canonical_order(store, gov)?;
+        let struct_pairs = gov.budgeted_vec_with_capacity(
+            0,
+            CapacityClass::TransientWorking,
+            "compact-leiden",
+            "overlay-zero-struct-pairs",
+        )?;
+        let empty_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let node_count = u32::try_from(store.nodes.len()).map_err(|_| {
+            CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "overlay-zero-node-count",
+            })
+        })?;
+        let file_count = u32::try_from(store.files.len()).map_err(|_| {
+            CompactLeidenError::Resource(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "compact-leiden",
+                resource: "overlay-zero-file-count",
+            })
+        })?;
+        Ok(Self {
+            generation_digest,
+            generation_binding: store.dependencies.generation_binding(),
+            canonical_order,
+            struct_pairs,
+            struct_edges_blake3: compute_struct_edges_blake3(&empty_pairs),
+            node_count,
+            file_count,
+        })
     }
 
     pub fn verify_generation(

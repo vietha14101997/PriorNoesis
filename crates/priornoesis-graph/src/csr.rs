@@ -4655,6 +4655,7 @@ pub struct OwnedCsrView {
     header: IndexHeader,
     generation_id: String,
     source_revision: Option<String>,
+    retained_reservation: Option<crate::resource::AdmissionGuard>,
 }
 
 const _: () = {
@@ -4695,7 +4696,27 @@ impl OwnedCsrView {
             header,
             generation_id,
             source_revision,
+            retained_reservation: None,
         })
+    }
+
+    /// Attach governor ownership for this retained aligned buffer. The guard is
+    /// crate-private and does not change public view semantics; it ensures a
+    /// measurement ledger cannot report zero managed residue while the returned
+    /// view still owns its retained capacity.
+    pub(crate) fn attach_retained_reservation(
+        &mut self,
+        reservation: crate::resource::AdmissionGuard,
+    ) {
+        match &mut self.retained_reservation {
+            Some(existing) => existing.absorb(reservation),
+            None => self.retained_reservation = Some(reservation),
+        }
+    }
+
+    #[cfg(feature = "compact-test-support")]
+    pub fn retained_reservation_bytes_for_test(&self) -> u64 {
+        self.retained_reservation.as_ref().map_or(0, |g| g.bytes())
     }
 
     pub fn header(&self) -> &IndexHeader {
