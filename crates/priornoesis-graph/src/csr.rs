@@ -2158,6 +2158,62 @@ pub fn serialize_framed_snapshot_parts(
     })
 }
 
+/// Serialize with an explicitly owned, per-invocation rkyv arena and a
+/// preallocated payload buffer (S2D-REMEDIATION-03 R3-A/R3-B).
+///
+/// Unlike `serialize_framed_snapshot_parts`, which uses rkyv's thread-local
+/// reusable arena (retained after the call on the producing thread), this
+/// entry point constructs one `Arena` with the caller-supplied capacity,
+/// serializes into an `AlignedVec` preallocated to the caller-supplied
+/// payload capacity, and drops the arena before returning. Physical arena
+/// ownership therefore lives exactly inside the call, matching the
+/// caller's governor reservation lifetime on every thread. Serialized
+/// bytes are identical to the thread-local path: allocator and buffer
+/// capacity do not affect rkyv output bytes (verified by exact-parity
+/// controls on the overlay path that uses this entry point).
+#[allow(dead_code)]
+pub(crate) fn serialize_framed_snapshot_parts_with_owned_arena(
+    snapshot: &CsrGraphSnapshot,
+    payload_capacity_upper: usize,
+    arena_capacity: usize,
+) -> Result<FramedSnapshotParts, CsrBuildError> {
+    let canonical_placeholders = snapshot.header.header_checksum == [0u8; 8]
+        && snapshot.header.payload_blake3 == [0u8; 32];
+    let mut normalized_owned;
+    let payload_snap = if canonical_placeholders {
+        snapshot
+    } else {
+        normalized_owned = snapshot.clone();
+        normalized_owned.header.header_checksum = [0u8; 8];
+        normalized_owned.header.payload_blake3 = [0u8; 32];
+        &normalized_owned
+    };
+
+    let mut arena = rkyv::ser::allocator::Arena::with_capacity(arena_capacity);
+    let writer = rkyv::util::AlignedVec::with_capacity(payload_capacity_upper);
+    let payload_bytes = rkyv::api::high::to_bytes_in_with_alloc::<_, _, rancor::Error>(
+        payload_snap,
+        writer,
+        arena.acquire(),
+    )
+    .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
+    // Physical arena blocks are freed here, before any caller-side frame
+    // copy or reservation release.
+    drop(arena);
+    let payload_blake3 = *blake3::hash(payload_bytes.as_slice()).as_bytes();
+    let (preamble, pre_hdr) = frame_header_for_payload(
+        payload_snap.header,
+        payload_bytes.len() as u64,
+        payload_blake3,
+    )?;
+
+    Ok(FramedSnapshotParts {
+        preamble,
+        payload_bytes,
+        header: pre_hdr,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum FramedSnapshotWriteError {
     Build(CsrBuildError),

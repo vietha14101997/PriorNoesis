@@ -1626,11 +1626,15 @@ fn s2d_remediation02_d_r3_tiny_snapshots_include_first_use_arena() {
     .unwrap();
     drop(view);
     assert_eq!(frame_len, 504);
+    // Owned arena block for the empty snapshot is 64 bytes (request 0);
+    // exact scratch envelope for the compiled empty snapshot is 2048
+    // (capacity + realloc + 2*frame_upper + arena + validation terms).
     assert!(
-        trace.serialization_scratch_upper_bytes >= 1856 + 2048,
-        "empty scratch {} must cover historical 1856 plus first-use arena 2048",
+        trace.serialization_scratch_upper_bytes >= 64 + 512 + 504,
+        "empty scratch {} must cover owned arena+capacity+frame",
         trace.serialization_scratch_upper_bytes
     );
+    assert_eq!(trace.serialization_scratch_upper_bytes, 2048);
 
     // One-function snapshot: historical scratch upper 3,206, arena adds 2,048.
     let one = DirtyChangeSet::from_changes(
@@ -1655,22 +1659,100 @@ fn s2d_remediation02_d_r3_tiny_snapshots_include_first_use_arena() {
     .unwrap();
     assert_eq!(view.node_count(), 2);
     drop(view);
-    // Independent measured peak for the historical one-function fixture was
-    // 3,872 bytes (scratch without arena 3,206 + first-use arena deficit).
-    // The new scratch must cover that measured peak and decompose into
-    // arena (2,048) + payload capacity + frame terms.
+    // Owned arena: edges here are 0, so the arena block is 64 bytes.
+    // Scratch must decompose into arena + payload capacity + frame +
+    // view frame (the second frame term) with validation workspace held.
     let one_payload = one_frame_len - 128;
     assert!(
-        trace.serialization_scratch_upper_bytes >= 3872,
-        "one-function scratch {} must cover measured peak 3872",
         trace.serialization_scratch_upper_bytes
-    );
-    assert!(
-        trace.serialization_scratch_upper_bytes
-            >= 2048 + one_payload.next_power_of_two() + one_frame_len,
-        "one-function scratch {} must cover arena+capacity+frame {}",
+            >= 64 + one_payload.next_power_of_two() + 2 * one_frame_len,
+        "one-function scratch {} must cover arena+capacity+frame+view {}",
         trace.serialization_scratch_upper_bytes,
-        2048 + one_payload.next_power_of_two() + one_frame_len
+        64 + one_payload.next_power_of_two() + 2 * one_frame_len
+    );
+    assert_ledger_zero(&gov);
+}
+
+// ---------------------------------------------------------------------------
+// S2D-REMEDIATION-03 regression controls (R2 usability, R3-C validation).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn s2d_remediation03_plain_python_admitted_under_default_budget() {
+    // Practical usability criterion from REMEDIATION-03: a plain
+    // non-wildcard Python file must not be rejected under the default
+    // 128 MiB working-buffer governor solely due to envelope inflation.
+    // 32 compact function definitions, zero wildcard stars, zero edges.
+    let mut source = String::new();
+    for i in 0..32 {
+        source.push_str(&format!("def f{i}():\n    return {i}\n"));
+    }
+    assert!(!source.contains('*'));
+    let budgets = OverlayBudgets::default();
+    let dirty = DirtyChangeSet::from_changes(
+        vec![DirtyFileChange::Added {
+            rel_path: "plain.py".to_string(),
+            new_bytes: source.into_bytes(),
+        }],
+        &budgets,
+    )
+    .unwrap();
+    let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let view = compile_with_trace_and_trace(&dirty, &BTreeMap::new(), &budgets, &mut gov, &mut trace)
+        .unwrap();
+    assert_eq!(view.node_count(), 33);
+    assert_eq!(view.edge_count(), 0);
+    drop(view);
+    assert!(
+        trace.legacy_ir_envelope_bytes < 134_217_728,
+        "plain-file legacy envelope {} must stay under the default 128 MiB budget",
+        trace.legacy_ir_envelope_bytes
+    );
+    assert_ledger_zero(&gov);
+}
+
+#[test]
+fn s2d_remediation03_validation_maps_covered_in_scratch_cyclic_edges() {
+    // R3-C: scratch must cover Stage-6 out/in tuple BTreeMaps (both live
+    // simultaneously) on top of frame + view copies. Cyclic fixture has
+    // 120 edges; the map bound is the test-side block formula at E=120.
+    let budgets = OverlayBudgets::default();
+    let mut changes = Vec::new();
+    for i in 0..24usize {
+        let mut text = String::new();
+        for d in 1..=4 {
+            text.push_str(&format!("import m{:02}\n", (i + d) % 24));
+        }
+        let target = (i + 1) % 24;
+        text.push_str(&format!("def f{i}():\n return m{target:02}.f{target}()\n"));
+        changes.push(DirtyFileChange::Added {
+            rel_path: format!("m{i:02}.py"),
+            new_bytes: text.into_bytes(),
+        });
+    }
+    let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+    let mut gov = ResourceGovernor::new(unlimited_config());
+    let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    let mut frame_len = 0u64;
+    let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+        &dirty,
+        &BTreeMap::new(),
+        &budgets,
+        &mut gov,
+        &mut trace,
+        |bytes| frame_len = bytes.len() as u64,
+    )
+    .unwrap();
+    assert_eq!(view.edge_count(), 120);
+    drop(view);
+    let maps_bound = 2 * btree_block_formula_in_test(120, 24);
+    assert!(
+        trace.serialization_scratch_upper_bytes >= 2 * frame_len + maps_bound,
+        "scratch {} must cover frame+view ({}) + validation maps ({})",
+        trace.serialization_scratch_upper_bytes,
+        2 * frame_len,
+        maps_bound
     );
     assert_ledger_zero(&gov);
 }
