@@ -15,7 +15,70 @@ use priornoesis_graph::{
     compile_graph_ir_to_csr, serialize_framed_snapshot, CsrGraphSnapshot, CsrHeaderMetadata,
     DeltaViewError, DirtyChangeSet, DirtyFileChange, GraphIndexView, OverlayBudgets,
 };
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::collections::BTreeMap;
+
+// Capture requested bytes only during the target-thread validation interval.
+// The aligned copy's exact size and alignment distinguish it from the ordinary
+// frame Vec. The observer stops measurement before the frame is dropped.
+#[derive(Clone, Copy)]
+struct ValidationAllocations {
+    frame_len: usize,
+    entered: bool,
+    live: isize,
+    peak: isize,
+}
+
+thread_local! {
+    static VALIDATION_ALLOCATIONS: Cell<Option<ValidationAllocations>> = const { Cell::new(None) };
+}
+
+fn record_validation_allocation(layout: Layout, previous: usize, requested: usize) {
+    let _ = VALIDATION_ALLOCATIONS.try_with(|capture| {
+        if let Some(mut sample) = capture.get() {
+            if !sample.entered && previous == 0 && requested == sample.frame_len && layout.align() == 16 {
+                sample.entered = true;
+            }
+            if sample.entered {
+                sample.live += requested as isize - previous as isize;
+                sample.peak = sample.peak.max(sample.live);
+            }
+            capture.set(Some(sample));
+        }
+    });
+}
+
+struct ValidationMeasuringAllocator;
+
+unsafe impl GlobalAlloc for ValidationMeasuringAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: use exactly the caller's GlobalAlloc layout.
+        let ptr = unsafe { System.alloc(layout) };
+        if !ptr.is_null() {
+            record_validation_allocation(layout, 0, layout.size());
+        }
+        ptr
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: forward the allocator caller's original pointer and sizes.
+        let ptr = unsafe { System.realloc(ptr, layout, size) };
+        if !ptr.is_null() {
+            record_validation_allocation(layout, layout.size(), size);
+        }
+        ptr
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: forward the allocator caller's original pointer and layout.
+        unsafe { System.dealloc(ptr, layout) };
+        record_validation_allocation(layout, layout.size(), 0);
+    }
+}
+
+#[global_allocator]
+static VALIDATION_MEASURING_ALLOCATOR: ValidationMeasuringAllocator = ValidationMeasuringAllocator;
 
 fn meta() -> CsrHeaderMetadata {
     CsrHeaderMetadata {
@@ -359,7 +422,7 @@ fn s2d_serialization_envelope_checked_arithmetic_covers_actual_double_buffer() {
             actual_double_buffer
         );
         assert!(trace.csr_output_upper_bytes >= trace.csr_retained_output_bytes);
-        assert!(trace.retained_view_bytes == frame_len);
+        assert_eq!(trace.retained_view_bytes, frame_len.next_multiple_of(16) + 24);
     }
 }
 
@@ -485,10 +548,10 @@ fn s2d_returned_view_retains_governed_capacity_until_drop() {
     let during = gov.ledger_snapshot();
     assert_eq!(
         view.retained_reservation_bytes_for_test(),
-        serialized_len as u64
+        serialized_len.next_multiple_of(16) as u64 + 24
     );
-    assert_eq!(during.persistent_graph_bytes, serialized_len as u64);
-    assert!(during.managed_total_bytes >= serialized_len as u64);
+    assert_eq!(during.persistent_graph_bytes, serialized_len.next_multiple_of(16) as u64 + 24);
+    assert!(during.managed_total_bytes >= serialized_len.next_multiple_of(16) as u64 + 24);
     drop(view);
     let after_view = gov.ledger_snapshot();
     assert_eq!(after_view.persistent_graph_bytes, 0);
@@ -1609,8 +1672,7 @@ fn s2d_remediation02_d_r2_wildcard_product_envelope_and_rejection() {
 #[test]
 fn s2d_remediation02_d_r3_tiny_snapshots_include_first_use_arena() {
     let budgets = OverlayBudgets::default();
-    // Empty snapshot (empty changeset): scratch must include the 2,048-byte
-    // first-use arena block on top of capacity/frame/view terms.
+    // The empty snapshot still allocates the first owned arena block.
     let empty = DirtyChangeSet::from_changes(Vec::new(), &budgets).unwrap();
     let mut gov = ResourceGovernor::new(unlimited_config());
     let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
@@ -1627,14 +1689,14 @@ fn s2d_remediation02_d_r3_tiny_snapshots_include_first_use_arena() {
     drop(view);
     assert_eq!(frame_len, 504);
     // Owned arena block for the empty snapshot is 64 bytes (request 0);
-    // exact scratch envelope for the compiled empty snapshot is 2048
+    // exact scratch envelope for the compiled empty snapshot is 1944
     // (capacity + realloc + 2*frame_upper + arena + validation terms).
     assert!(
         trace.serialization_scratch_upper_bytes >= 64 + 512 + 504,
         "empty scratch {} must cover owned arena+capacity+frame",
         trace.serialization_scratch_upper_bytes
     );
-    assert_eq!(trace.serialization_scratch_upper_bytes, 2048);
+    assert_eq!(trace.serialization_scratch_upper_bytes, 1944);
 
     // One-function snapshot: historical scratch upper 3,206, arena adds 2,048.
     let one = DirtyChangeSet::from_changes(
@@ -1713,10 +1775,10 @@ fn s2d_remediation03_plain_python_admitted_under_default_budget() {
 }
 
 #[test]
-fn s2d_remediation03_validation_maps_covered_in_scratch_cyclic_edges() {
-    // R3-C: scratch must cover Stage-6 out/in tuple BTreeMaps (both live
-    // simultaneously) on top of frame + view copies. Cyclic fixture has
-    // 120 edges; the map bound is the test-side block formula at E=120.
+fn s2d_validation_workspace_covered_in_scratch_cyclic_edges() {
+    // The same named cyclic fixture exercises 120 edges. Adjacency validation
+    // now searches the checked lists in place. Both frame copies, module flags,
+    // and retained metadata must remain covered through validation.
     let budgets = OverlayBudgets::default();
     let mut changes = Vec::new();
     for i in 0..24usize {
@@ -1746,13 +1808,138 @@ fn s2d_remediation03_validation_maps_covered_in_scratch_cyclic_edges() {
     .unwrap();
     assert_eq!(view.edge_count(), 120);
     drop(view);
-    let maps_bound = 2 * btree_block_formula_in_test(120, 24);
-    assert!(
-        trace.serialization_scratch_upper_bytes >= 2 * frame_len + maps_bound,
-        "scratch {} must cover frame+view ({}) + validation maps ({})",
-        trace.serialization_scratch_upper_bytes,
-        2 * frame_len,
-        maps_bound
-    );
+    assert!(trace.validation_held_transient_bytes >= 2 * frame_len + 24 + 24);
+    assert!(trace.serialization_scratch_upper_bytes >= trace.validation_held_transient_bytes);
+    assert_ledger_zero(&gov);
+}
+
+#[test]
+fn s2d_validation_long_and_unicode_paths_preserve_frames_and_reservations() {
+    for (path_bytes, unicode, calls) in [(250, false, false), (1500, false, false),
+        (1500, false, true), (1500, true, false)]
+    {
+        let prefix = if unicode { "é".repeat((path_bytes - 4) / 2) }
+            else { "x".repeat(path_bytes - 4) };
+        let a = format!("{prefix}a.py");
+        let b = format!("{prefix}b.py");
+        assert_eq!(a.len(), path_bytes);
+        let source = if calls { b"def f():\n    pass\ndef g():\n    f()\n    f()\n    f()\n".to_vec() }
+            else { b"pass\n".to_vec() };
+        let budgets = OverlayBudgets::default();
+        let dirty = DirtyChangeSet::from_changes(vec![
+            DirtyFileChange::Added { rel_path: a, new_bytes: source },
+            DirtyFileChange::Added { rel_path: b, new_bytes: b"pass\n".to_vec() },
+        ], &budgets).unwrap();
+        let manifests = BTreeMap::new();
+        let legacy = compile_legacy_bytes_independent(&dirty, &manifests, &budgets);
+        let mut gov = ResourceGovernor::new(unlimited_config());
+        let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+        assert!(!legacy.len().next_multiple_of(16).is_power_of_two());
+        VALIDATION_ALLOCATIONS.with(|state| state.set(Some(ValidationAllocations {
+            frame_len: legacy.len().next_multiple_of(16), entered: false, live: 0, peak: 0,
+        })));
+        let mut allocations = None;
+        let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_and_trace_for_test(
+            &dirty, &manifests, &budgets, &mut gov, &mut trace,
+            |bytes| {
+                allocations = VALIDATION_ALLOCATIONS.with(Cell::take);
+                assert_eq!(bytes, legacy);
+            },
+        ).unwrap();
+        let allocations = allocations.unwrap();
+        assert!(allocations.entered);
+        assert_eq!(allocations.live, legacy.len().next_multiple_of(16) as isize + 24);
+        let integrated_peak = legacy.len() as u64 + u64::try_from(allocations.peak).unwrap();
+        assert_eq!(view.edge_count(), if calls { 3 } else { 0 });
+        assert!(trace.validation_held_transient_bytes >= 2 * legacy.len() as u64 + 26);
+        assert!(trace.validation_held_transient_bytes >= integrated_peak);
+        assert_eq!(gov.ledger_snapshot().persistent_graph_bytes, legacy.len().next_multiple_of(16) as u64 + 24);
+        println!("validation path_bytes={path_bytes} unicode={unicode} calls={calls} frame={} held={} retained={} requested_interval_peak={integrated_peak}",
+            legacy.len(), trace.validation_held_transient_bytes, trace.retained_view_bytes);
+        drop(view);
+        assert_ledger_zero(&gov);
+    }
+}
+
+#[test]
+fn s2d_validation_dense_adjacency_symmetry_and_precedence() {
+    use priornoesis_graph::csr::SnapshotValidationError;
+
+    let budgets = OverlayBudgets::default();
+    let dirty = DirtyChangeSet::from_changes(vec![DirtyFileChange::Added {
+        rel_path: "calls.py".to_string(),
+        new_bytes: b"def f():\n    pass\ndef g():\n    f()\n".to_vec(),
+    }], &budgets).unwrap();
+    let mut snapshot = compile_legacy_snapshot_independent(&dirty, &BTreeMap::new(), &budgets).unwrap();
+    assert_eq!(snapshot.out_edges.len(), 1);
+    let outgoing = snapshot.out_edges[0];
+    let incoming = snapshot.in_edges[0];
+    let source = incoming.target_node as usize;
+    let destination = outgoing.target_node as usize;
+    for count in [12, 260, 2525, 133030, 251000] {
+        snapshot.out_edges = (0..count).map(|source_line| {
+            priornoesis_graph::csr::CompactEdge { source_line, ..outgoing }
+        }).collect();
+        snapshot.in_edges = (0..count).map(|source_line| {
+            priornoesis_graph::csr::CompactEdge { source_line, ..incoming }
+        }).collect();
+        for (index, offset) in snapshot.out_offsets.iter_mut().enumerate() {
+            *offset = if index <= source { 0 } else { count };
+        }
+        for (index, offset) in snapshot.in_offsets.iter_mut().enumerate() {
+            *offset = if index <= destination { 0 } else { count };
+        }
+        let (bytes, _) = serialize_framed_snapshot(&snapshot).unwrap();
+        let view = priornoesis_graph::OwnedCsrView::from_bytes(&bytes).unwrap();
+        assert_eq!(view.edge_count(), count as usize);
+        println!("validation dense edges={count} aligned_frame={}", bytes.len());
+    }
+
+    snapshot.out_edges.last_mut().unwrap().source_line += 1;
+    let (bytes, _) = serialize_framed_snapshot(&snapshot).unwrap();
+    assert!(matches!(priornoesis_graph::OwnedCsrView::from_bytes(&bytes),
+        Err(SnapshotValidationError::EdgeMultisetMismatch)));
+
+    snapshot.in_edges[1] = snapshot.in_edges[0];
+    let (bytes, _) = serialize_framed_snapshot(&snapshot).unwrap();
+    assert_eq!(priornoesis_graph::OwnedCsrView::from_bytes(&bytes).err(),
+        Some(SnapshotValidationError::InvalidEdge {
+            array: "in_edges", index: 1, reason: "unsorted or duplicate edge 5-tuple".to_owned(),
+        }));
+}
+
+#[test]
+fn s2d_validation_synchronized_views_hold_distinct_reservations() {
+    use std::sync::{Barrier, atomic::{AtomicU64, Ordering}};
+
+    let budgets = OverlayBudgets::default();
+    let manifests = BTreeMap::new();
+    let gov = ResourceGovernor::new(unlimited_config());
+    let ready = Barrier::new(2);
+    let observed = [AtomicU64::new(0), AtomicU64::new(0)];
+    std::thread::scope(|scope| {
+        for (size, changes) in [small_python(), dense_index()].into_iter().enumerate() {
+            let mut thread_gov = gov.clone();
+            let manifests = &manifests;
+            let ready = &ready;
+            let observed = &observed;
+            scope.spawn(move || {
+                let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+                let legacy = compile_legacy_bytes_independent(&dirty, manifests, &budgets);
+                let view = priornoesis_graph::delta_view::compile_dirty_overlay_with_frame_observer_for_test(
+                    &dirty, manifests, &budgets, &mut thread_gov,
+                    |bytes| assert_eq!(bytes, legacy),
+                ).unwrap();
+                observed[size].store(view.retained_reservation_bytes_for_test(), Ordering::Relaxed);
+                ready.wait();
+                let held = thread_gov.ledger_snapshot();
+                let retained = observed.iter().map(|value| value.load(Ordering::Relaxed)).sum::<u64>();
+                assert_eq!(held.persistent_graph_bytes, retained);
+                assert_eq!(held.transient_working_bytes, 0);
+                ready.wait();
+                drop(view);
+            });
+        }
+    });
     assert_ledger_zero(&gov);
 }

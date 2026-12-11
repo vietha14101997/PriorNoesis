@@ -12,6 +12,10 @@ use thiserror::Error;
 thread_local! {
     static TEST_REPORTED_EXTRA_CAPACITY_ELEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_FORCE_RESERVATION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TEST_EXACT_ALLOCATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+    static TEST_DENY_SITE: std::cell::Cell<Option<(&'static str, &'static str, usize)>> = const { std::cell::Cell::new(None) };
+    static TEST_FAIL_EXACT_SITE: std::cell::Cell<Option<(&'static str, &'static str)>> = const { std::cell::Cell::new(None) };
     static TEST_FORCE_WATCHDOG_SAMPLE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -206,11 +210,59 @@ fn checked_capacity_bytes(
         .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })
 }
 
+/// Allocate an exact vector layout after the caller has admitted that layout.
+/// The allocation remains length zero until the owner initializes the elements.
+pub(crate) fn allocate_admitted_vec<T>(
+    capacity: usize,
+    phase: &'static str,
+    resource: &'static str,
+) -> Result<Vec<T>, ResourceBudgetError> {
+    let layout = std::alloc::Layout::array::<T>(capacity)
+        .map_err(|_| ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
+    if layout.size() == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(test)]
+    if TEST_FAIL_EXACT_SITE.with(|site| site.get() == Some((phase, resource))) {
+        return Err(ResourceBudgetError::AllocatorReserveFailed {
+            phase, resource, requested_bytes: layout.size() as u64,
+        });
+    }
+    // SAFETY: a nonempty checked layout supplies sufficient size and alignment.
+    let ptr = unsafe { std::alloc::alloc(layout).cast::<T>() };
+    if ptr.is_null() {
+        return Err(ResourceBudgetError::AllocatorReserveFailed {
+            phase, resource, requested_bytes: layout.size() as u64,
+        });
+    }
+    // SAFETY: the global allocator supplied the exact array layout for this
+    // capacity, no other owner exists, and zero elements have been initialized.
+    Ok(unsafe { Vec::from_raw_parts(ptr, 0, capacity) })
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_exact_allocation_failure<T>(
+    phase: &'static str,
+    resource: &'static str,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FAIL_EXACT_SITE.with(|site| site.set(None));
+        }
+    }
+    TEST_FAIL_EXACT_SITE.with(|site| assert!(site.replace(Some((phase, resource))).is_none()));
+    let _reset = Reset;
+    run()
+}
+
 #[derive(Debug, Clone)]
 pub struct ResourceGovernor {
     config: ResourceBudgetConfig,
     ledger: Arc<Mutex<LedgerInner>>,
     baseline_footprint_bytes: u64,
+    exact_vec_layouts: bool,
 }
 
 impl ResourceGovernor {
@@ -219,7 +271,19 @@ impl ResourceGovernor {
             config,
             ledger: Arc::new(Mutex::new(LedgerInner::default())),
             baseline_footprint_bytes: 0,
+            exact_vec_layouts: false,
         }
+    }
+
+    /// Use explicitly sized vector allocations for an overlay's managed storage.
+    /// The caller and returned governor share all live reservations.
+    #[allow(dead_code)] // The overlay compile entry point is language-feature gated.
+    pub(crate) fn for_dirty_overlay(&self) -> Self {
+        Self { exact_vec_layouts: true, ..self.clone() }
+    }
+
+    pub(crate) fn uses_exact_vec_layouts(&self) -> bool {
+        self.exact_vec_layouts
     }
 
     pub fn config(&self) -> ResourceBudgetConfig {
@@ -268,6 +332,13 @@ impl ResourceGovernor {
             .managed_total_bytes
             .checked_add(bytes)
             .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
+        #[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+        if test_deny_site(phase, resource) {
+            return Err(ResourceBudgetError::ManagedBudgetExceeded {
+                phase, resource, requested_bytes: bytes,
+                accounted_bytes: inner.managed_total_bytes, limit_bytes: new_total - 1,
+            });
+        }
         if new_total > config.max_managed_allocation_bytes {
             return Err(ResourceBudgetError::ManagedBudgetExceeded {
                 phase,
@@ -420,7 +491,7 @@ impl ResourceGovernor {
         phase: &'static str,
         resource: &'static str,
     ) -> Result<BudgetedVec<T>, ResourceBudgetError> {
-        BudgetedVec::try_new(self.ledger.clone(), self.config, class, phase, resource)
+        BudgetedVec::try_new(self, class, phase, resource)
     }
 
     pub fn budgeted_vec_with_capacity<T>(
@@ -430,23 +501,49 @@ impl ResourceGovernor {
         phase: &'static str,
         resource: &'static str,
     ) -> Result<BudgetedVec<T>, ResourceBudgetError> {
-        BudgetedVec::with_capacity(
-            capacity,
-            self.ledger.clone(),
-            self.config,
-            class,
-            phase,
-            resource,
-        )
+        let mut buffer = self.budgeted_vec(class, phase, resource)?;
+        buffer.try_reserve_exact(capacity)?;
+        Ok(buffer)
     }
 }
 
-/// A `Vec` whose heap capacity and small collection metadata are ledgered. Growth pre-admits the
-/// requested new allocation while the old allocation is still live, then reconciles the allocator's
-/// observed `Vec::capacity()` after `try_reserve_exact`. If an allocator ever grants more than the
-/// requested exact capacity, the excess is reconciled immediately before use; platforms/allocators
-/// that make such over-granting visible are therefore never silently treated as proof of the
-/// requested reservation size.
+#[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+fn test_deny_site(phase: &'static str, resource: &'static str) -> bool {
+    TEST_DENY_SITE.with(|site| match site.get() {
+        Some((expected_phase, expected_resource, skip))
+            if phase == expected_phase && resource == expected_resource =>
+        {
+            if skip == 0 {
+                site.set(None);
+                true
+            } else {
+                site.set(Some((expected_phase, expected_resource, skip - 1)));
+                false
+            }
+        }
+        _ => false,
+    })
+}
+
+#[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+pub(crate) fn with_test_denial<T>(
+    phase: &'static str,
+    resource: &'static str,
+    skip: usize,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_DENY_SITE.with(|site| site.set(None));
+        }
+    }
+    TEST_DENY_SITE.with(|site| assert!(site.replace(Some((phase, resource, skip))).is_none()));
+    let _reset = Reset;
+    run()
+}
+
+/// Owns a charge on a ledger until it is dropped or transferred to another owner.
 pub(crate) struct AdmissionGuard {
     ledger: Arc<Mutex<LedgerInner>>,
     class: CapacityClass,
@@ -475,6 +572,8 @@ impl AdmissionGuard {
     #[cfg(feature = "compact-test-support")]
     pub(crate) fn bytes(&self) -> u64 { self.bytes }
     pub(crate) fn absorb(&mut self, mut other: AdmissionGuard) {
+        assert!(self.armed && other.armed);
+        assert!(Arc::ptr_eq(&self.ledger, &other.ledger) && self.class == other.class);
         self.add_owned_bytes(other.bytes);
         other.disarm();
     }
@@ -485,11 +584,13 @@ impl AdmissionGuard {
             .expect("reservation guard ownership arithmetic overflow");
     }
     pub(crate) fn release_part(&mut self, bytes: u64) {
-        BudgetedVec::<u8>::release_delta(&self.ledger, self.class, bytes);
-        self.bytes = self
+        assert!(self.armed);
+        let remaining = self
             .bytes
             .checked_sub(bytes)
             .expect("reservation guard release exceeds owned bytes");
+        BudgetedVec::<u8>::release_delta(&self.ledger, self.class, bytes);
+        self.bytes = remaining;
     }
 }
 
@@ -501,15 +602,17 @@ impl Drop for AdmissionGuard {
     }
 }
 
+/// Accounts for vector storage. Any allocations owned by elements need their own reservations.
+/// Replacement growth holds both charges until the original allocation is freed.
 pub struct BudgetedVec<T> {
     vec: Vec<T>,
     accounted_heap_bytes: u64,
-    metadata_accounted: bool,
     ledger: Arc<Mutex<LedgerInner>>,
     config: ResourceBudgetConfig,
     class: CapacityClass,
     phase: &'static str,
     resource: &'static str,
+    exact_layout: bool,
 }
 
 impl<T> std::fmt::Debug for BudgetedVec<T> {
@@ -525,25 +628,6 @@ impl<T> std::fmt::Debug for BudgetedVec<T> {
 }
 
 impl<T> BudgetedVec<T> {
-    fn new(
-        ledger: Arc<Mutex<LedgerInner>>,
-        config: ResourceBudgetConfig,
-        class: CapacityClass,
-        phase: &'static str,
-        resource: &'static str,
-    ) -> Self {
-        Self {
-            vec: Vec::new(),
-            accounted_heap_bytes: 0,
-            metadata_accounted: false,
-            ledger,
-            config,
-            class,
-            phase,
-            resource,
-        }
-    }
-
     fn metadata_bytes() -> u64 {
         std::mem::size_of::<Vec<T>>() as u64
     }
@@ -594,35 +678,23 @@ impl<T> BudgetedVec<T> {
     }
 
     fn try_new(
-        ledger: Arc<Mutex<LedgerInner>>,
-        config: ResourceBudgetConfig,
+        governor: &ResourceGovernor,
         class: CapacityClass,
         phase: &'static str,
         resource: &'static str,
     ) -> Result<Self, ResourceBudgetError> {
-        let mut out = Self::new(ledger, config, class, phase, resource);
         let metadata = Self::metadata_bytes();
-        Self::admit_delta(&out.ledger, &out.config, class, phase, resource, metadata)?;
-        out.metadata_accounted = true;
-        Ok(out)
-    }
-
-    pub(crate) fn with_capacity(
-        capacity: usize,
-        ledger: Arc<Mutex<LedgerInner>>,
-        config: ResourceBudgetConfig,
-        class: CapacityClass,
-        phase: &'static str,
-        resource: &'static str,
-    ) -> Result<Self, ResourceBudgetError> {
-        let mut out = Self::try_new(ledger, config, class, phase, resource)?;
-        if capacity != 0 {
-            if let Err(e) = out.try_reserve_exact(capacity) {
-                drop(out);
-                return Err(e);
-            }
-        }
-        Ok(out)
+        Self::admit_delta(&governor.ledger, &governor.config, class, phase, resource, metadata)?;
+        Ok(Self {
+            vec: Vec::new(),
+            accounted_heap_bytes: 0,
+            ledger: Arc::clone(&governor.ledger),
+            config: governor.config,
+            class,
+            phase,
+            resource,
+            exact_layout: governor.exact_vec_layouts,
+        })
     }
 
     pub fn len(&self) -> usize {
@@ -670,6 +742,12 @@ impl<T> BudgetedVec<T> {
         if required_cap <= self.vec.capacity() {
             return Ok(());
         }
+        std::alloc::Layout::array::<T>(required_cap).map_err(|_| {
+            ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: self.phase,
+                resource: self.resource,
+            }
+        })?;
         let requested_cap_bytes = self.heap_bytes_for_capacity(required_cap)?;
         let old_accounted_bytes = self.accounted_heap_bytes;
 
@@ -691,46 +769,57 @@ impl<T> BudgetedVec<T> {
             self.class,
             requested_cap_bytes,
         );
-        let mut replacement: Vec<T> = Vec::new();
-        #[cfg(test)]
-        let forced_failure = TEST_FORCE_RESERVATION_FAILURE.with(|v| v.get());
-        #[cfg(not(test))]
-        let forced_failure = false;
-        if forced_failure || replacement.try_reserve_exact(required_cap).is_err() {
-            return Err(ResourceBudgetError::AllocatorReserveFailed {
-                phase: self.phase,
-                resource: self.resource,
-                requested_bytes: requested_cap_bytes,
-            });
-        }
-        let actual_new_bytes = self.observed_heap_bytes_for_vec(&replacement)?;
+        let mut replacement = self.allocate_replacement(required_cap, requested_cap_bytes)?;
+        let actual_new_bytes = if self.exact_layout {
+            requested_cap_bytes
+        } else {
+            self.observed_heap_bytes_for_vec(&replacement)?
+        };
         if actual_new_bytes > requested_cap_bytes {
             let excess = actual_new_bytes - requested_cap_bytes;
-            if let Err(e) = Self::admit_delta(
-                &self.ledger,
-                &self.config,
-                self.class,
-                self.phase,
-                self.resource,
-                excess,
-            ) {
-                drop(replacement);
-                return Err(e);
-            }
+            Self::admit_delta(
+                &self.ledger, &self.config, self.class, self.phase, self.resource, excess,
+            )?;
             admission_guard.add_owned_bytes(excess);
         } else if requested_cap_bytes > actual_new_bytes {
             admission_guard.release_part(requested_cap_bytes - actual_new_bytes);
         }
 
-        // At this point the ledger owns exactly actual_new_bytes for replacement. Moving into
-        // replacement cannot allocate because its capacity is at least required_cap.
-        replacement.extend(self.vec.drain(..));
+        // Moving into replacement cannot allocate because its capacity is at least required_cap.
+        replacement.append(&mut self.vec);
         let old = std::mem::replace(&mut self.vec, replacement);
         drop(old);
         Self::release_delta(&self.ledger, self.class, old_accounted_bytes);
         self.accounted_heap_bytes = actual_new_bytes;
         admission_guard.disarm();
         Ok(())
+    }
+
+    fn allocate_replacement(
+        &self,
+        capacity: usize,
+        requested_bytes: u64,
+    ) -> Result<Vec<T>, ResourceBudgetError> {
+        let failed = ResourceBudgetError::AllocatorReserveFailed {
+            phase: self.phase,
+            resource: self.resource,
+            requested_bytes,
+        };
+        #[cfg(test)]
+        if self.exact_layout {
+            TEST_EXACT_ALLOCATION_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
+        }
+        #[cfg(test)]
+        if TEST_FORCE_RESERVATION_FAILURE.with(|v| v.get()) {
+            return Err(failed);
+        }
+        if !self.exact_layout {
+            let mut replacement = Vec::new();
+            replacement.try_reserve_exact(capacity).map_err(|_| failed)?;
+            return Ok(replacement);
+        }
+
+        allocate_admitted_vec(capacity, self.phase, self.resource)
     }
 
     pub fn try_push(&mut self, value: T) -> Result<(), ResourceBudgetError> {
@@ -754,6 +843,11 @@ impl<T> BudgetedVec<T> {
 
     pub fn pop(&mut self) -> Option<T> {
         self.vec.pop()
+    }
+
+    #[cfg(feature = "lang-python")]
+    pub(crate) fn swap_remove(&mut self, index: usize) -> T {
+        self.vec.swap_remove(index)
     }
 
     pub fn try_insert(&mut self, index: usize, value: T) -> Result<(), ResourceBudgetError> {
@@ -782,10 +876,7 @@ impl<T> BudgetedVec<T> {
         if values.is_empty() {
             return Ok(());
         }
-        let spare = self.vec.capacity().saturating_sub(self.vec.len());
-        if spare < values.len() {
-            self.try_reserve_exact(values.len() - spare)?;
-        }
+        self.try_reserve_exact(values.len())?;
         self.vec.extend_from_slice(values);
         Ok(())
     }
@@ -795,11 +886,7 @@ impl<T> BudgetedVec<T> {
         T: Clone,
     {
         if new_len > self.vec.len() {
-            let additional = new_len - self.vec.len();
-            let spare = self.vec.capacity().saturating_sub(self.vec.len());
-            if spare < additional {
-                self.try_reserve_exact(additional - spare)?;
-            }
+            self.try_reserve_exact(new_len - self.vec.len())?;
         }
         self.vec.resize(new_len, value);
         Ok(())
@@ -819,14 +906,19 @@ impl<T> BudgetedVec<T> {
     {
         self.vec.sort_unstable_by(compare);
     }
+
+    #[cfg(feature = "lang-go")]
+    pub(crate) fn dedup_by(&mut self, same: impl FnMut(&mut T, &mut T) -> bool) {
+        self.vec.dedup_by(same);
+    }
 }
 
 impl<T> Drop for BudgetedVec<T> {
     fn drop(&mut self) {
-        Self::release_delta(&self.ledger, self.class, self.accounted_heap_bytes);
-        if self.metadata_accounted {
-            Self::release_delta(&self.ledger, self.class, Self::metadata_bytes());
-        }
+        let _reservation = AdmissionGuard::new(
+            Arc::clone(&self.ledger), self.class, self.accounted_heap_bytes + Self::metadata_bytes(),
+        );
+        drop(std::mem::take(&mut self.vec));
     }
 }
 
@@ -1213,6 +1305,108 @@ mod tests {
             err,
             ResourceBudgetError::CapacityArithmeticOverflow { .. }
         ));
+    }
+
+    #[test]
+    fn overlay_growth_denial_precedes_allocation_and_failure_rolls_back() {
+        let metadata = std::mem::size_of::<Vec<u64>>() as u64;
+        for spare in [23, 24] {
+            let gov = ResourceGovernor::new(test_config(metadata + spare)).for_dirty_overlay();
+            let mut v = gov.budgeted_vec::<u64>(CapacityClass::TransientWorking, "test", "exact").unwrap();
+            v.try_push(11).unwrap();
+            let attempts = TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get());
+
+            TEST_FORCE_RESERVATION_FAILURE.with(|v| v.set(true));
+            let error = v.try_push(12).unwrap_err();
+            TEST_FORCE_RESERVATION_FAILURE.with(|v| v.set(false));
+            if spare == 23 {
+                assert_eq!(error, ResourceBudgetError::WorkingBudgetExceeded {
+                    phase: "test", resource: "exact", requested_bytes: 16,
+                    accounted_bytes: metadata + 8, limit_bytes: metadata + 23,
+                });
+                assert_eq!(TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get()), attempts);
+            } else {
+                assert_eq!(error, ResourceBudgetError::AllocatorReserveFailed {
+                    phase: "test", resource: "exact", requested_bytes: 16,
+                });
+                assert_eq!(TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get()), attempts + 1);
+            }
+            assert_eq!(v.as_slice(), &[11]);
+            assert_eq!(v.capacity(), 1);
+            assert_eq!(gov.ledger_snapshot().managed_total_bytes, metadata + 8);
+            if spare == 24 {
+                v.try_push(12).unwrap();
+                assert_eq!(v.as_slice(), &[11, 12]);
+                assert_eq!(gov.ledger_snapshot().peak_managed_total_bytes, metadata + 24);
+                assert_eq!(gov.ledger_snapshot().managed_total_bytes, metadata + 16);
+            }
+            drop(v);
+            assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn overlay_extend_and_resize_admit_growth_with_spare_capacity() {
+        let metadata = std::mem::size_of::<Vec<u8>>() as u64;
+        let gov = ResourceGovernor::new(test_config(metadata + 13)).for_dirty_overlay();
+        for resize in [false, true] {
+            let mut v = gov.budgeted_vec_with_capacity::<u8>(6, CapacityClass::TransientWorking, "test", "spare").unwrap();
+            v.try_extend_from_slice(&[1, 2, 3, 4]).unwrap();
+            let attempts = TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get());
+            let error = if resize { v.try_resize(8, 0) } else { v.try_extend_from_slice(&[0; 4]) };
+            assert!(matches!(error, Err(ResourceBudgetError::WorkingBudgetExceeded { requested_bytes: 8, .. })));
+            assert_eq!(TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get()), attempts);
+            assert_eq!(v.capacity(), 6);
+            assert_eq!(v.as_slice(), &[1, 2, 3, 4]);
+            assert_eq!(gov.ledger_snapshot().managed_total_bytes, metadata + 6);
+        }
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn overlay_layout_overflow_does_not_enter_allocator() {
+        let gov = ResourceGovernor::new(test_config(u64::MAX)).for_dirty_overlay();
+        let mut v = gov.budgeted_vec::<u8>(CapacityClass::TransientWorking, "test", "layout").unwrap();
+        let attempts = TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get());
+        assert_eq!(v.try_reserve_exact(usize::MAX), Err(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "test", resource: "layout",
+        }));
+        assert_eq!(TEST_EXACT_ALLOCATION_ATTEMPTS.with(|v| v.get()), attempts);
+        assert!(v.is_empty());
+    }
+
+    #[test]
+    fn overlay_drop_retains_charge_during_element_drop() {
+        struct ObservedDrop(ResourceGovernor, u64);
+
+        impl Drop for ObservedDrop {
+            fn drop(&mut self) {
+                assert_eq!(self.0.ledger_snapshot().managed_total_bytes, self.1);
+            }
+        }
+
+        let gov = ResourceGovernor::new(test_config(4096)).for_dirty_overlay();
+        let mut v = gov.budgeted_vec_with_capacity(1, CapacityClass::TransientWorking, "test", "drop").unwrap();
+        v.try_push(ObservedDrop(gov.clone(), gov.ledger_snapshot().managed_total_bytes)).unwrap();
+        drop(v);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn overlay_reservations_share_ledger_and_transfer_without_release() {
+        let mut gov = ResourceGovernor::new(test_config(17)).for_dirty_overlay();
+        let mut owner = gov.try_admit_guard(CapacityClass::TransientWorking, "test", "owner", 8).unwrap();
+        let mut other = gov.clone();
+        let charge = std::thread::spawn(move || {
+            let charge = other.try_admit_guard(CapacityClass::TransientWorking, "test", "concurrent", 9).unwrap();
+            assert_eq!(other.ledger_snapshot().managed_total_bytes, 17);
+            charge
+        }).join().unwrap();
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 17);
+        owner.absorb(charge);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 17);
+        drop(owner);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
     }
 
     #[cfg(target_os = "macos")]

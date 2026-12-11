@@ -1051,7 +1051,8 @@ fn build_partition_from_sources_with_inventories(
     cpp_rejected_header_paths: &BTreeSet<String>,
     kotlin_inventory: &KotlinPhysicalInventory,
     swift_inventory: &SwiftPhysicalInventory,
-) -> Result<Option<PartitionInstance>, IrInvariantError> {
+    #[allow(unused_variables)] dirty_overlay: bool,
+) -> Result<Option<PartitionInstance>, DirtyWorkspaceError> {
     if sources.is_empty() {
         return Ok(None);
     }
@@ -1075,7 +1076,11 @@ fn build_partition_from_sources_with_inventories(
                 if !has_enabled {
                     return Ok(None);
                 }
-                let ts_manifests = project_ts_js_manifests(all_manifests);
+                let ts_manifests = if dirty_overlay {
+                    copy_overlay_manifest_projection(all_manifests, is_ts_js_manifest)?
+                } else {
+                    project_ts_js_manifests(all_manifests)
+                };
                 Ok(Some(PartitionInstance::TsJs(
                     TsJsGraphBuilder::build_full_from_map_with_manifests(sources, &ts_manifests)?,
                 )))
@@ -1089,7 +1094,11 @@ fn build_partition_from_sources_with_inventories(
         PartitionKind::Rust => {
             #[cfg(feature = "lang-rust")]
             {
-                let rs_manifests = project_rust_manifests(all_manifests);
+                let rs_manifests = if dirty_overlay {
+                    copy_overlay_manifest_projection(all_manifests, is_rust_manifest)?
+                } else {
+                    project_rust_manifests(all_manifests)
+                };
                 Ok(Some(PartitionInstance::Rust(
                     RustGraphBuilder::build_full_from_map_with_manifests(sources, &rs_manifests)?,
                 )))
@@ -1103,7 +1112,11 @@ fn build_partition_from_sources_with_inventories(
         PartitionKind::Go => {
             #[cfg(feature = "lang-go")]
             {
-                let go_manifests = project_go_manifests(all_manifests);
+                let go_manifests = if dirty_overlay {
+                    copy_overlay_manifest_projection(all_manifests, is_go_manifest_file)?
+                } else {
+                    project_go_manifests(all_manifests)
+                };
                 Ok(Some(PartitionInstance::Go(Box::new(
                     GoGraphBuilder::build_full_from_map_with_manifests(sources, &go_manifests)?,
                 ))))
@@ -2314,6 +2327,68 @@ where
     Ok(())
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum DirtyWorkspaceError {
+    #[error(transparent)]
+    Invariant(#[from] IrInvariantError),
+    #[error(transparent)]
+    Resource(#[from] crate::resource::ResourceBudgetError),
+}
+
+struct OverlayBuild<'a> {
+    #[cfg(feature = "lang-python")]
+    python_output: Option<crate::resource::AdmissionGuard>,
+    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+    governor: &'a crate::resource::ResourceGovernor,
+    #[cfg(not(any(feature = "lang-go", feature = "lang-python")))]
+    _governor: &'a crate::resource::ResourceGovernor,
+    #[cfg(feature = "lang-go")]
+    go_waiters: Option<crate::go_ir::GoPartitionWaiters>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct DirtyWorkspace {
+    pub(crate) ir: GraphIr,
+    #[cfg(feature = "lang-python")]
+    pub(crate) python_output: Option<crate::resource::AdmissionGuard>,
+    #[cfg(feature = "lang-go")]
+    pub(crate) go_waiters: Option<crate::go_ir::GoWorkspaceWaiters>,
+}
+
+#[allow(dead_code)] // Only TS/JS, Rust and Go project workspace manifests here.
+fn copy_overlay_manifest_projection(
+    manifests: &BTreeMap<String, Vec<u8>>,
+    includes: fn(&str) -> bool,
+) -> Result<BTreeMap<String, Vec<u8>>, crate::resource::ResourceBudgetError> {
+    let mut selected = BTreeMap::new();
+    for (path, content) in manifests {
+        if includes(path) {
+            let (path, content) = copy_overlay_workspace_input(
+                path, content, "manifest-projection-path", "manifest-projection-content",
+            )?;
+            selected.insert(path, content);
+        }
+    }
+    Ok(selected)
+}
+
+/// Exact path and content copies in the overlay's pre-admitted routing
+/// stage. The map blocks are still covered by the legacy builder plan.
+fn copy_overlay_workspace_input(
+    path: &str, bytes: &[u8], key_site: &'static str, bytes_site: &'static str,
+) -> Result<(String, Vec<u8>), crate::resource::ResourceBudgetError> {
+    use crate::resource::allocate_admitted_vec;
+    const PHASE: &str = "dirty-overlay";
+    let mut key = allocate_admitted_vec(path.len(), PHASE, key_site)?;
+    key.extend(path.bytes().map(|byte| if byte == b'\\' { b'/' } else { byte }));
+    let mut key = String::from_utf8(key).expect("ASCII separator normalization preserves UTF-8");
+    let leading = key.len() - key.trim_start_matches("./").len();
+    key.drain(..leading);
+    let mut value = allocate_admitted_vec(bytes.len(), PHASE, bytes_site)?;
+    value.extend_from_slice(bytes);
+    Ok((key, value))
+}
+
 impl WorkspaceGraphBuilder {
     pub fn graph(&self) -> &GraphIr {
         &self.graph
@@ -2602,16 +2677,92 @@ impl WorkspaceGraphBuilder {
         kotlin_inventory: &KotlinPhysicalInventory,
         swift_inventory: &SwiftPhysicalInventory,
     ) -> Result<Self, IrInvariantError> {
+        let result = Self::build_workspace(
+            sources,
+            manifests,
+            c_rejected_header_paths,
+            cpp_rejected_header_paths,
+            kotlin_inventory,
+            swift_inventory,
+            None,
+        );
+        result.map_err(|error| match error {
+            DirtyWorkspaceError::Invariant(error) => error,
+            DirtyWorkspaceError::Resource(_) => unreachable!("ordinary workspace has no overlay admission"),
+        })
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn build_dirty_workspace(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        governor: &crate::resource::ResourceGovernor,
+    ) -> Result<DirtyWorkspace, DirtyWorkspaceError> {
+        let mut overlay = OverlayBuild {
+            #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+            governor,
+            #[cfg(not(any(feature = "lang-go", feature = "lang-python")))]
+            _governor: governor,
+            #[cfg(feature = "lang-python")]
+            python_output: None,
+            #[cfg(feature = "lang-go")]
+            go_waiters: None,
+        };
+        let ir = Self::build_workspace(
+            sources,
+            manifests,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            &KotlinPhysicalInventory::default(),
+            &SwiftPhysicalInventory::default(),
+            Some(&mut overlay),
+        )?.into_graph();
+        #[cfg(feature = "lang-go")]
+        let go_waiters = overlay.go_waiters.map(|rows| rows.into_workspace(&ir, governor)).transpose()?;
+        Ok(DirtyWorkspace {
+            ir,
+            #[cfg(feature = "lang-python")]
+            python_output: overlay.python_output,
+            #[cfg(feature = "lang-go")]
+            go_waiters,
+        })
+    }
+
+    fn build_workspace(
+        sources: &BTreeMap<String, Vec<u8>>,
+        manifests: &BTreeMap<String, Vec<u8>>,
+        c_rejected_header_paths: &BTreeSet<String>,
+        cpp_rejected_header_paths: &BTreeSet<String>,
+        kotlin_inventory: &KotlinPhysicalInventory,
+        swift_inventory: &SwiftPhysicalInventory,
+        #[allow(unused_mut)] mut overlay: Option<&mut OverlayBuild<'_>>,
+    ) -> Result<Self, DirtyWorkspaceError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
-            norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
+            let (path, content) = if overlay.is_some() {
+                copy_overlay_workspace_input(rel, bytes, "manifest-path", "manifest-content")?
+            } else {
+                (normalize_ws_rel_path(rel), bytes.clone())
+            };
+            norm_manifests.insert(path, content);
         }
 
         let mut per_part_sources: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
         for (raw_rel, bytes) in sources {
-            let rel = normalize_ws_rel_path(raw_rel);
-            if let Some(kind) = PartitionKind::for_source(&rel) {
-                per_part_sources[kind.slot_idx()].insert(rel, bytes.clone());
+            if overlay.is_some() {
+                // Dirty changes already carry normalized paths. Classify
+                // before copying so unsupported input does not allocate.
+                if let Some(kind) = PartitionKind::for_source(raw_rel) {
+                    let (path, content) = copy_overlay_workspace_input(
+                        raw_rel, bytes, "routed-source-path", "routed-source-content",
+                    )?;
+                    per_part_sources[kind.slot_idx()].insert(path, content);
+                }
+            } else {
+                let rel = normalize_ws_rel_path(raw_rel);
+                if let Some(kind) = PartitionKind::for_source(&rel) {
+                    per_part_sources[kind.slot_idx()].insert(rel, bytes.clone());
+                }
             }
         }
 
@@ -2729,6 +2880,35 @@ impl WorkspaceGraphBuilder {
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
+            #[cfg(feature = "lang-go")]
+            if let Some(overlay) = overlay.as_deref_mut()
+                .filter(|_| kind == PartitionKind::Go && !per_part_sources[idx].is_empty())
+            {
+                let manifests = copy_overlay_manifest_projection(&norm_manifests, is_go_manifest_file)?;
+                let (builder, waiters) = GoGraphBuilder::build_dirty_partition(
+                    &per_part_sources[idx], &manifests, overlay.governor,
+                ).map_err(|error| match error {
+                    crate::go_ir::GoOverlayBuildError::Invariant(error) => DirtyWorkspaceError::Invariant(error),
+                    crate::go_ir::GoOverlayBuildError::Resource(error) => DirtyWorkspaceError::Resource(error),
+                })?;
+                slots[idx] = Some(PartitionInstance::Go(Box::new(builder)));
+                overlay.go_waiters = Some(waiters);
+                continue;
+            }
+            #[cfg(feature = "lang-python")]
+            if let Some(overlay) = overlay.as_deref_mut()
+                .filter(|_| kind == PartitionKind::Python && !per_part_sources[idx].is_empty())
+            {
+                let (builder, python_output) = PythonGraphBuilder::build_dirty_partition(
+                    &per_part_sources[idx], overlay.governor,
+                ).map_err(|error| match error {
+                    crate::python_ir::PythonOverlayBuildError::Invariant(error) => DirtyWorkspaceError::Invariant(error),
+                    crate::python_ir::PythonOverlayBuildError::Resource(error) => DirtyWorkspaceError::Resource(error),
+                })?;
+                slots[idx] = Some(PartitionInstance::Python(builder));
+                overlay.python_output = python_output;
+                continue;
+            }
             slots[idx] = build_partition_from_sources_with_inventories(
                 kind,
                 &per_part_sources[idx],
@@ -2737,6 +2917,7 @@ impl WorkspaceGraphBuilder {
                 &norm_cpp_rejected,
                 &norm_kotlin_inventory,
                 &norm_swift_inventory,
+                overlay.is_some(),
             )?;
         }
 
@@ -3636,7 +3817,11 @@ impl WorkspaceGraphBuilder {
                         &next_cpp_rej,
                         &next_kt_inv,
                         &next_swift_inv,
-                    )? {
+                        false,
+                    ).map_err(|error| match error {
+                        DirtyWorkspaceError::Invariant(error) => error,
+                        DirtyWorkspaceError::Resource(_) => unreachable!("incremental workspace has no overlay admission"),
+                    })? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
                         combined.resolved_file_count += n;

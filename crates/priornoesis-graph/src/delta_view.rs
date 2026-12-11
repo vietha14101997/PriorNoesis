@@ -336,6 +336,27 @@ impl DirtyChangeSet {
         out
     }
 
+    /// The overlay admits lengths and map blocks before materialization.
+    /// Copy the entry payloads with the same exact-layout allocator used by
+    /// its later stages.
+    #[allow(dead_code)]
+    fn fallible_upserted_sources(&self) -> Result<BTreeMap<String, Vec<u8>>, crate::resource::ResourceBudgetError> {
+        use crate::resource::allocate_admitted_vec;
+        const PHASE: &str = "dirty-overlay";
+        let mut out = BTreeMap::new();
+        for (rel, op) in &self.ops {
+            if let NormalizedOp::Upsert(bytes) = op {
+                let mut path = allocate_admitted_vec(rel.len(), PHASE, "dirty-source-path")?;
+                path.extend_from_slice(rel.as_bytes());
+                let path = String::from_utf8(path).expect("copied UTF-8 path");
+                let mut content = allocate_admitted_vec(bytes.len(), PHASE, "dirty-source-content")?;
+                content.extend_from_slice(bytes);
+                out.insert(path, content);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn tombstone_paths(&self) -> BTreeSet<String> {
         self.ops
             .iter()
@@ -410,15 +431,56 @@ pub enum DeltaViewError {
     ResourceBudget(String),
 }
 
-impl From<crate::resource::ResourceBudgetError> for DeltaViewError {
-    fn from(e: crate::resource::ResourceBudgetError) -> Self {
-        Self::ResourceBudget(e.to_string())
-    }
-}
-
 impl From<CsrBuildError> for DeltaViewError {
     fn from(e: CsrBuildError) -> Self {
         Self::CsrBuild(e.to_string())
+    }
+}
+
+impl From<crate::resource::ResourceBudgetError> for DeltaViewError {
+    fn from(error: crate::resource::ResourceBudgetError) -> Self {
+        Self::ResourceBudget(error.to_string())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[allow(dead_code)] // The public overlay entry point is language-feature gated.
+enum DirtyOverlayFailure {
+    #[error(transparent)]
+    Legacy(#[from] DeltaViewError),
+    #[error(transparent)]
+    Resource(#[from] crate::resource::ResourceBudgetError),
+}
+
+impl DirtyOverlayFailure {
+    #[allow(dead_code)] // The public overlay entry point is language-feature gated.
+    fn into_public_error(self) -> DeltaViewError {
+        match self {
+            Self::Legacy(error) => error,
+            Self::Resource(error) => error.into(),
+        }
+    }
+}
+
+impl From<CsrBuildError> for DirtyOverlayFailure {
+    fn from(error: CsrBuildError) -> Self {
+        Self::Legacy(error.into())
+    }
+}
+
+impl From<crate::csr::compact_csr::CompactCsrFailure> for DirtyOverlayFailure {
+    fn from(error: crate::csr::compact_csr::CompactCsrFailure) -> Self {
+        use crate::csr::compact_csr::CompactCsrFailure;
+        match error {
+            CompactCsrFailure::Build(error) => error.into(),
+            CompactCsrFailure::Resource(error) => error.into(),
+        }
+    }
+}
+
+impl From<SnapshotValidationError> for DirtyOverlayFailure {
+    fn from(error: SnapshotValidationError) -> Self {
+        Self::Legacy(error.into())
     }
 }
 
@@ -2234,8 +2296,46 @@ pub struct DirtyOverlayResourceTrace {
     pub csr_retained_output_bytes: u64,
     pub serialization_scratch_upper_bytes: u64,
     pub serialization_frame_bytes: u64,
+    pub validation_held_transient_bytes: u64,
     pub retained_view_bytes: u64,
+    #[cfg(all(test, feature = "lang-go"))]
+    test_waiters: WaiterControl,
+
 }
+
+#[cfg(all(test, feature = "lang-go"))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct WaiterControl {
+    digest: [u8; 32],
+    go_keys: usize,
+    go_bytes: usize,
+    go_memberships: usize,
+}
+
+#[cfg(all(test, feature = "lang-go"))]
+fn waiter_control<'a>(
+    groups: impl Iterator<Item = (&'a str, impl ExactSizeIterator<Item = &'a str>)>,
+) -> WaiterControl {
+    let mut facts = WaiterControl::default();
+    let mut hash = blake3::Hasher::new();
+    for (key, members) in groups {
+        hash.update(&(key.len() as u64).to_le_bytes());
+        hash.update(key.as_bytes());
+        hash.update(&(members.len() as u64).to_le_bytes());
+        if let Some(raw) = key.strip_prefix("go:") {
+            facts.go_keys += 1;
+            facts.go_bytes += raw.len();
+            facts.go_memberships += members.len();
+        }
+        for file in members {
+            hash.update(&(file.len() as u64).to_le_bytes());
+            hash.update(file.as_bytes());
+        }
+    }
+    facts.digest = *hash.finalize().as_bytes();
+    facts
+}
+
 
 fn overlay_unbounded_production_resource_config() -> crate::resource::ResourceBudgetConfig {
     let mut config = crate::resource::ResourceBudgetConfig::default();
@@ -3069,83 +3169,11 @@ fn archived_payload_upper(
         .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))
 }
 
-/// Native snapshot-clone upper bound, used only when the serializer's
-/// normalization clone would actually trigger (non-canonical checksum/hash
-/// placeholders). The compact overlay compiler always emits canonical zero
-/// placeholders, so this is zero on the overlay path; it is included so the
-/// envelope remains sound for any snapshot shape that reaches this code.
-/// A `Vec` clone allocates at most its current capacity, so capacities (not
-/// lengths) are charged, plus the snapshot struct object itself.
-#[allow(dead_code)]
-fn snapshot_normalization_clone_upper(
-    snap: &crate::csr::CsrGraphSnapshot,
-) -> Result<u64, crate::resource::ResourceBudgetError> {
-    const RESOURCE: &str = "serialization-double-buffer-envelope";
-    let canonical_placeholders = snap.header.header_checksum == [0u8; 8]
-        && snap.header.payload_blake3 == [0u8; 32];
-    if canonical_placeholders {
-        return Ok(0);
-    }
-    fn vec_capacity_bytes<T>(
-        v: &Vec<T>,
-    ) -> Result<u64, crate::resource::ResourceBudgetError> {
-        let cap = u64::try_from(v.capacity())
-            .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
-        cap.checked_mul(std::mem::size_of::<T>() as u64)
-            .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))
-    }
-    let mut total = std::mem::size_of::<crate::csr::CsrGraphSnapshot>() as u64;
-    macro_rules! add_cap {
-        ($field:ident) => {
-            total = total
-                .checked_add(vec_capacity_bytes(&snap.$field)?)
-                .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
-        };
-    }
-    add_cap!(string_arena);
-    add_cap!(files);
-    add_cap!(file_capabilities);
-    add_cap!(nodes);
-    add_cap!(out_offsets);
-    add_cap!(out_edges);
-    add_cap!(in_offsets);
-    add_cap!(in_edges);
-    add_cap!(terms);
-    add_cap!(term_idf_q16);
-    add_cap!(posting_offsets);
-    add_cap!(posting_file_ids);
-    add_cap!(posting_scores_q16);
-    add_cap!(community_names);
-    Ok(total)
-}
-
-/// Explicit owned-arena envelope for one serialization
-/// (S2D-REMEDIATION-03 R3-A/R3-B), derived from the actual rkyv 0.8.18
-/// arena contract (`ser/allocator/alloc.rs`, `util/alloc/arena.rs`):
-///
-/// The overlay path no longer uses rkyv's thread-local reusable arena.
-/// `serialize_framed_snapshot_parts_with_owned_arena` constructs one
-/// `Arena::with_capacity(capacity)` per invocation, serializes into it,
-/// and drops it before returning, so physical block ownership ends
-/// before the caller's reservation is released — on every thread, with
-/// no retained tail. Arena memory is requested only by `SerVec` resolver
-/// buffers for non-copy-optimized slices (zero-size resolver layouts
-/// allocate nothing; measured resolver sizes are zero for every snapshot
-/// element type except `CompactEdge` at 2 bytes, and the snapshot has no
-/// shared-pointer fields for the `Share` map). Requests are popped after
-/// each slice, so peak request is the largest single slice request
-/// `max_request = max_i(len_i * size_of::<Resolver_i>())`, computed here
-/// from the actual associated types. Sizing the owned arena capacity to
-/// `max_request + 48` makes its single block
-/// `next_pow2(capacity + 16) >= max_request + 64`, which always fits the
-/// largest request (16-byte block header + at most 1 alignment pad +
-/// request, resolver alignment at most 2 because its size is 2), so no
-/// growth block is ever allocated during the call and the peak is
-/// exactly that one block. Repeated-growth and cross-call retention
-/// cases (large -> empty -> larger on one thread) therefore allocate
-/// only the sized block per call, freed at return.
-///
-/// Returns `(block_bytes, arena_capacity_param)`.
+/// The overlay serializer uses a fallible, invocation-owned arena. Only
+/// non-copy-optimized slices request resolver storage, then pop it before
+/// the next slice. The largest resolver layout plus alignment padding fits
+/// within the admitted fixed arena capacity. Keep the historical rounded
+/// allowance while the rest of the serialization envelope is in use.
 #[allow(dead_code)]
 fn arena_envelope(
     snap: &crate::csr::CsrGraphSnapshot,
@@ -3192,41 +3220,17 @@ fn arena_envelope(
     Ok((block, capacity_usize))
 }
 
-/// Workspace allocated by `OwnedCsrView::from_bytes` validation
-/// (S2D-REMEDIATION-03 R3-C): Stage 6 of `validate_framed_snapshot`
-/// (`csr.rs`) builds `out_tuples` and `in_tuples`
-/// `BTreeMap<(u32, u32, u8, u8, u32), usize>` simultaneously over all
-/// edges, plus `file_paths: Vec<&str>` (exact capacity = file count) and
-/// `file_has_module_node: Vec<bool>` (exact capacity = file count), all
-/// live while the frame and the new aligned view buffer are live. Entry
-/// slot = tuple key + `usize` value, both from `size_of`. The fixed
-/// 128-byte term itemizes the two small strings `from_aligned_bytes`
-/// allocates after validation (generation id and optional source
-/// revision hex).
+/// Successful validation borrows canonical paths and keys and checks adjacency
+/// symmetry against the validated slices. The remaining temporary heap vector
+/// flags files with a module node for posting validation.
 #[allow(dead_code)]
 fn validation_workspace_upper(
     snap: &crate::csr::CsrGraphSnapshot,
 ) -> Result<u64, crate::resource::ResourceBudgetError> {
     const RESOURCE: &str = "serialization-double-buffer-envelope";
-    let edges = (snap.out_edges.len().max(snap.in_edges.len())) as u64;
-    let entry = checked_add_u64(
-        std::mem::size_of::<(u32, u32, u8, u8, u32)>() as u64,
-        std::mem::size_of::<usize>() as u64,
-        RESOURCE,
-    )?;
-    let maps = checked_mul_u64(
-        2,
-        btree_container_upper(edges, entry, RESOURCE)?,
-        RESOURCE,
-    )?;
-    let files = snap.files.len() as u64;
-    let per_file_vecs = checked_add_u64(
-        std::mem::size_of::<&str>() as u64,
-        std::mem::size_of::<bool>() as u64,
-        RESOURCE,
-    )?;
-    let vecs = checked_mul_u64(files, per_file_vecs, RESOURCE)?;
-    checked_add_u64(checked_add_u64(maps, vecs, RESOURCE)?, 128, RESOURCE)
+    let file_count = u64::try_from(snap.files.len())
+        .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
+    checked_mul_u64(file_count, std::mem::size_of::<bool>() as u64, RESOURCE)
 }
 
 /// All precomputed serialization envelope components for one snapshot.
@@ -3237,6 +3241,7 @@ struct SerializationEnvelope {
     payload_capacity_upper_u64: u64,
     arena_capacity: usize,
     frame_upper: u64,
+    aligned_frame_upper: u64,
     validation_upper: u64,
 }
 
@@ -3246,31 +3251,20 @@ struct SerializationEnvelope {
 /// from the actual rkyv 0.8.18 configuration
 /// (`little_endian`, `pointer_width_64`, high-level API):
 ///
-/// - Payload buffer capacity: `rkyv::to_bytes` writes into an `AlignedVec`
-///   whose growth (`grow_capacity_to`) rounds the required capacity up to
-///   the next power of two. Measured capacity equals
-///   `next_power_of_two(payload_len)` in all probe cases, so capacity is
-///   bounded by `next_power_of_two(payload_upper)`. During a growth
-///   `realloc`, the previous power-of-two buffer can coexist with the new
-///   one, adding at most `capacity/2` more.
-/// - Normalization clone: the native snapshot clone described above
-///   (zero when placeholders are canonical, as on this path).
-/// - Frame buffer: `Vec::with_capacity(PREAMBLE + payload_len)` in
-///   `serialize_framed_snapshot`, bounded by `payload_upper + 128`, alive
-///   simultaneously with the payload buffer during the copy.
-/// - Retained-view copy: `OwnedCsrView::from_bytes` copies the frame into
-///   an aligned buffer of exactly frame length, bounded by the same frame
-///   upper bound, alive simultaneously with the frame buffer during the
-///   ownership transfer.
+/// - Payload buffer capacity: `next_power_of_two(payload_upper)`. The fixed
+///   writer cannot grow. The historical envelope still includes `capacity/2`.
+///   The overlay serializer requires zero checksum placeholders.
+/// - Frame buffer: an admitted exact-layout vector bounded by
+///   `payload_upper + 128`, alive with the payload buffer during the copy.
+/// - Retained-view copy: the overlay view copies the frame into an exact
+///   number of 16-byte aligned blocks, alive with the input frame during validation.
 /// - Explicit owned arena: `arena_envelope` above (one sized block, no
 ///   growth by construction, dropped inside the serializer call).
-/// - Validation workspace: Stage-6 tuple maps and validation vectors
-///   from `OwnedCsrView::from_bytes` (`validation_workspace_upper`),
-///   live while frame and view copy are live; the reservation is held
-///   until validation finishes inside `from_bytes`.
+/// - Validation workspace: the Stage-6 module flag vector and retained
+///   view metadata, allocated while the input frame and aligned copy are live.
 ///
-/// Sum: `capacity + capacity/2 + 2*frame_upper + normalization_clone +
-/// arena_block + validation_upper`.
+/// Sum: `capacity + capacity/2 + frame_upper + aligned_frame_upper + arena_block +
+/// validation_upper`.
 /// This is admitted before any serializer allocation. The
 /// post-serialization comparison in the caller remains a secondary
 /// invariant only. This is a logical admission envelope, not a claim of
@@ -3286,24 +3280,27 @@ fn serialization_envelope(
         .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
     let payload_capacity_upper = usize::try_from(payload_capacity_upper_u64)
         .map_err(|_| overlay_capacity_overflow_for(RESOURCE))?;
-    // Realloc overlap term retained as growth safety: the payload writer
-    // is preallocated to capacity, so no growth is expected, but if the
-    // payload ever exceeded the upper bound the simultaneous old+new
-    // buffers (previous power of two) remain admitted.
+    // Preserve the established overlay envelope while replacing its allocators.
     let realloc_overlap_upper = payload_capacity_upper_u64 / 2;
     let frame_upper = payload_upper
         .checked_add(crate::csr::PREAMBLE_SIZE as u64)
         .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
-    let normalization_clone_upper = snapshot_normalization_clone_upper(snap)?;
+    let aligned_frame_upper = crate::csr::overlay_aligned_frame_capacity(frame_upper)
+        .ok_or_else(|| overlay_capacity_overflow_for(RESOURCE))?;
     let (arena_block, arena_capacity) = arena_envelope(snap)?;
-    let validation_upper = validation_workspace_upper(snap)?;
+    let retained_metadata_bytes = crate::csr::OWNED_GENERATION_ID_CAPACITY as u64
+        + u64::from(snap.header.git_oid_len) * 2;
+    let validation_upper = checked_add_u64(
+        validation_workspace_upper(snap)?,
+        retained_metadata_bytes,
+        RESOURCE,
+    )?;
     let mut scratch_upper = 0u64;
     for term in [
         payload_capacity_upper_u64,
         realloc_overlap_upper,
         frame_upper,
-        frame_upper,
-        normalization_clone_upper,
+        aligned_frame_upper,
         arena_block,
         validation_upper,
     ] {
@@ -3317,6 +3314,7 @@ fn serialization_envelope(
         payload_capacity_upper_u64,
         arena_capacity,
         frame_upper,
+        aligned_frame_upper,
         validation_upper,
     })
 }
@@ -3356,6 +3354,7 @@ pub fn compile_dirty_overlay(
         overlay_unbounded_production_resource_config(),
     );
     compile_dirty_overlay_with_frame_observer(changes, manifests, budgets, &mut gov, None, |_| {})
+        .map_err(DirtyOverlayFailure::into_public_error)
 }
 
 #[cfg(any(
@@ -3379,14 +3378,15 @@ fn compile_dirty_overlay_with_frame_observer<F>(
     changes: &DirtyChangeSet,
     manifests: &BTreeMap<String, Vec<u8>>,
     budgets: &OverlayBudgets,
-    mut gov: &mut crate::resource::ResourceGovernor,
+    gov: &mut crate::resource::ResourceGovernor,
     mut trace: Option<&mut DirtyOverlayResourceTrace>,
     mut observe_frame: F,
-) -> Result<OwnedCsrView, DeltaViewError>
+) -> Result<OwnedCsrView, DirtyOverlayFailure>
 where
     F: FnMut(&[u8]),
 {
     budgets.validate()?;
+    let mut gov = gov.for_dirty_overlay();
     let mut total_manifest_bytes = 0usize;
     for bytes in manifests.values() {
         if bytes.len() > budgets.max_single_manifest_bytes {
@@ -3394,7 +3394,7 @@ where
                 resource: "max_single_manifest_bytes",
                 actual: bytes.len(),
                 limit: budgets.max_single_manifest_bytes,
-            });
+            }.into());
         }
         total_manifest_bytes = total_manifest_bytes.saturating_add(bytes.len());
         if total_manifest_bytes > budgets.max_total_manifest_bytes {
@@ -3402,7 +3402,7 @@ where
                 resource: "max_total_manifest_bytes",
                 actual: total_manifest_bytes,
                 limit: budgets.max_total_manifest_bytes,
-            });
+            }.into());
         }
     }
 
@@ -3422,7 +3422,7 @@ where
         "dirty-source-clone",
         clone_bytes,
     )?;
-    let sources = changes.upserted_sources();
+    let sources = changes.fallible_upserted_sources()?;
 
     // R2: pre-construction envelope from source-derived bounds only. The
     // post-build max_delta_nodes/max_delta_edges budgets are not consulted
@@ -3437,24 +3437,32 @@ where
         "legacy-dirty-ir-envelope",
         legacy_ir_bytes,
     )?;
-    let builder = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, manifests)
-        .map_err(|e| DeltaViewError::CsrBuild(e.to_string()))?;
+    let built = crate::WorkspaceGraphBuilder::build_dirty_workspace(
+        &sources, manifests, &gov,
+    ).map_err(|error| match error {
+        crate::workspace_ir::DirtyWorkspaceError::Invariant(error) => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(error.to_string())),
+        crate::workspace_ir::DirtyWorkspaceError::Resource(error) => error.into(),
+    })?;
+    #[cfg(feature = "lang-go")]
+    let go_waiters = built.go_waiters;
+    #[cfg(feature = "lang-python")]
+    let python_output = built.python_output;
+    let ir = built.ir;
     drop(sources);
     drop(source_clone_reservation);
-    let ir = builder.into_graph();
     if ir.nodes.len() > budgets.max_delta_nodes {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_nodes",
             actual: ir.nodes.len(),
             limit: budgets.max_delta_nodes,
-        });
+        }.into());
     }
     if ir.edges.len() > budgets.max_delta_edges {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_edges",
             actual: ir.edges.len(),
             limit: budgets.max_delta_edges,
-        });
+        }.into());
     }
 
     // Temporary S2D vertical adapter: the legacy dirty subset exists only inside
@@ -3464,12 +3472,35 @@ where
     let store = crate::compact_ir::CompactGraphStore::from_legacy_dirty_overlay_subset_for_overlay(
         &ir,
         &mut gov,
+        #[cfg(feature = "lang-go")]
+        go_waiters.as_ref(),
     )
-    .map_err(|e| DeltaViewError::CsrBuild(format!("compact dirty-overlay conversion failed: {e}")))?;
+    .map_err(|e| match e {
+        crate::compact_ir::CompactIrError::Resource(error) => error.into(),
+        other => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(format!("compact dirty-overlay conversion failed: {other}"))),
+    })?;
     if let Some(t) = trace.as_mut() {
         t.persistent_after_compact_conversion_bytes = gov.ledger_snapshot().persistent_graph_bytes;
+        #[cfg(all(test, feature = "lang-go"))]
+        {
+            let deps = &store.dependencies;
+            t.test_waiters = waiter_control(deps.waiter_keys.as_slice().iter().enumerate().map(|(index, key)| {
+                let begin = deps.waiter_offsets.as_slice()[index] as usize;
+                let end = deps.waiter_offsets.as_slice()[index + 1] as usize;
+                (
+                    store.interner_str(*key).expect("compact waiter key"),
+                    deps.waiting_files.as_slice()[begin..end].iter()
+                        .map(|file| store.file_path(file.0).expect("compact waiter member")),
+                )
+            }));
+        }
+
     }
+    #[cfg(feature = "lang-go")]
+    drop(go_waiters);
     drop(ir);
+    #[cfg(feature = "lang-python")]
+    drop(python_output);
     drop(legacy_ir_reservation);
     if let Some(t) = trace.as_mut() {
         t.transient_after_legacy_release_bytes = gov.ledger_snapshot().transient_working_bytes;
@@ -3479,9 +3510,15 @@ where
         &store,
         &mut gov,
     )
-    .map_err(|e| DeltaViewError::CsrBuild(format!("overlay zero-community handoff failed: {e}")))?;
+    .map_err(|e| match e {
+        crate::leiden::CompactLeidenError::Resource(error) => error.into(),
+        other => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(format!("overlay zero-community handoff failed: {other}"))),
+    })?;
     let zero_assignment = crate::leiden::OverlayZeroCommunityAssignment::new(&store, &mut gov)
-        .map_err(|e| DeltaViewError::CsrBuild(format!("overlay zero-community assignment failed: {e}")))?;
+        .map_err(|e| match e {
+            crate::leiden::CompactLeidenError::Resource(error) => error.into(),
+            other => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(format!("overlay zero-community assignment failed: {other}"))),
+        })?;
     if let Some(t) = trace.as_mut() {
         let ledger = gov.ledger_snapshot();
         t.persistent_before_csr_compile_bytes = ledger.persistent_graph_bytes;
@@ -3505,7 +3542,7 @@ where
         retained_snapshot_bytes,
         csr_output_upper_bytes,
         csr_construction_scratch_upper_bytes,
-        mut output_reservation,
+        output_reservation,
     ) = compilation.into_snapshot_and_reservation();
     if let Some(t) = trace.as_mut() {
         t.csr_output_upper_bytes = csr_output_upper_bytes;
@@ -3517,14 +3554,14 @@ where
             resource: "max_delta_string_arena_bytes",
             actual: snap.string_arena.len(),
             limit: budgets.max_delta_string_arena_bytes as usize,
-        });
+        }.into());
     }
     if (snap.posting_file_ids.len() as u64) > budgets.max_delta_postings {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_postings",
             actual: snap.posting_file_ids.len(),
             limit: budgets.max_delta_postings as usize,
-        });
+        }.into());
     }
     let envelope = serialization_envelope(&snap)?;
     let scratch_upper = envelope.scratch_upper;
@@ -3543,14 +3580,32 @@ where
         &snap,
         envelope.payload_capacity_upper,
         envelope.arena_capacity,
+    ).map_err(|error| match error {
+        crate::csr::OverlaySerializationError::Build(error) => DirtyOverlayFailure::from(error),
+        crate::csr::OverlaySerializationError::Resource(error) => DirtyOverlayFailure::from(error),
+        crate::csr::OverlaySerializationError::NonCanonicalChecksums => DirtyOverlayFailure::from(
+            DeltaViewError::CsrBuild("overlay snapshot checksum placeholders must be zero".to_owned()),
+        ),
+        crate::csr::OverlaySerializationError::ExceededBuffer => DirtyOverlayFailure::from(
+            DeltaViewError::CsrBuild("serialization exceeded its admitted fixed buffers".to_owned()),
+        ),
+    })?;
+    let frame_len = crate::csr::PREAMBLE_SIZE.checked_add(parts.payload_bytes.len())
+        .ok_or_else(overlay_capacity_overflow)?;
+    if frame_len as u64 > envelope.frame_upper {
+        return Err(crate::resource::ResourceBudgetError::CapacityExhausted {
+            kind: "serialization-frame-upper", actual: frame_len as u64, max: envelope.frame_upper,
+        }.into());
+    }
+    let mut bytes = crate::resource::allocate_admitted_vec(
+        frame_len, "dirty-overlay", "serialization-frame-copy",
     )?;
-    let mut bytes = Vec::with_capacity(
-        crate::csr::PREAMBLE_SIZE + parts.payload_bytes.len(),
-    );
     bytes.extend_from_slice(&parts.preamble);
     bytes.extend_from_slice(parts.payload_bytes.as_slice());
     drop(parts);
+    let file_count = snap.files.len();
     drop(snap);
+    drop(output_reservation);
     let serialized_len = u64::try_from(bytes.len())
         .map_err(|_| overlay_capacity_overflow())?;
     // Secondary invariant only (never a substitute for the pre-admission
@@ -3564,45 +3619,40 @@ where
     if simultaneous_payload_and_frame > scratch_upper {
         return Err(DeltaViewError::CsrBuild(
             "serialization scratch envelope proof incomplete".to_string(),
-        ));
+        ).into());
     }
-    // Release all envelope slack except what the ownership transfer still
-    // needs live: the frame `Vec` (actual length), the aligned retained
-    // copy allowance (frame upper bound), and the Stage-6 validation
-    // workspace inside `from_bytes` below. The reservation is held until
-    // validation finishes; it is never shrunk before validation without
-    // this retained coverage. The transient remainder is released after
-    // the copy completes; the persistent reservation attached to the view
-    // is adjusted separately to exactly the frame length.
+    // Keep the input frame, aligned copy allowance, and validation workspace
+    // covered through validation. The view separately reserves and owns its
+    // retained aligned blocks and generation metadata.
     let keep_transient = serialized_len
-        .checked_add(envelope.frame_upper)
+        .checked_add(envelope.aligned_frame_upper)
         .and_then(|v| v.checked_add(envelope.validation_upper))
         .ok_or_else(overlay_capacity_overflow)?;
     if keep_transient > scratch_upper {
         return Err(DeltaViewError::CsrBuild(
             "serialization scratch envelope proof incomplete".to_string(),
-        ));
+        ).into());
     }
     serialization_reservation.release_part(scratch_upper - keep_transient);
-    let retained_view_bytes = serialized_len;
+    // Dirty overlays use a fixed generation ID and have no source revision.
+    let retained_view_bytes = crate::csr::overlay_aligned_frame_capacity(serialized_len)
+        .and_then(|frame| frame.checked_add(crate::csr::OWNED_GENERATION_ID_CAPACITY as u64))
+        .ok_or_else(overlay_capacity_overflow)?;
     if let Some(t) = trace.as_mut() {
         t.serialization_frame_bytes = serialized_len;
+        t.validation_held_transient_bytes = keep_transient;
         t.retained_view_bytes = retained_view_bytes;
     }
-    if retained_view_bytes <= retained_snapshot_bytes {
-        output_reservation.release_part(retained_snapshot_bytes - retained_view_bytes);
-    } else {
-        let additional = retained_view_bytes - retained_snapshot_bytes;
-        let extra = gov.try_admit_guard(
-            crate::resource::CapacityClass::PersistentGraph,
-            "dirty-overlay",
-            "retained-owned-view-delta",
-            additional,
-        )?;
-        output_reservation.absorb(extra);
-    }
-    let mut view = OwnedCsrView::from_bytes(&bytes)?;
-    view.attach_retained_reservation(output_reservation);
+    let diagnostics_governor = gov.clone();
+    let diagnostics = crate::csr::ValidationDiagnostics::new(&diagnostics_governor);
+    let view = match OwnedCsrView::from_dirty_overlay_bytes(&bytes, file_count, &mut gov, &diagnostics) {
+        Ok(view) => view,
+        Err(crate::csr::OverlayOwnedViewError::Validation(error)) => {
+            let message = diagnostics.text(format_args!("{error}"))?;
+            return Err(DeltaViewError::SnapshotValidation(message).into());
+        }
+        Err(crate::csr::OverlayOwnedViewError::Resource(error)) => return Err(error.into()),
+    };
     observe_frame(&bytes);
     drop(bytes);
     drop(serialization_reservation);
@@ -3643,6 +3693,7 @@ where
     F: FnMut(&[u8]),
 {
     compile_dirty_overlay_with_frame_observer(changes, manifests, budgets, gov, None, observe_frame)
+        .map_err(DirtyOverlayFailure::into_public_error)
 }
 
 /// Trace-emitting variant used by the development measurement harness. The
@@ -3685,7 +3736,7 @@ where
         gov,
         Some(trace),
         observe_frame,
-    )
+    ).map_err(DirtyOverlayFailure::into_public_error)
 }
 
 #[cfg(test)]
@@ -3941,10 +3992,10 @@ mod remediation_tests {
             scratch >= 64 + 512 + 504,
             "empty scratch {scratch} must cover arena+capacity+frame"
         );
-        // Validation workspace: E=12 edges -> two maps upper(12,24)=1216 each
-        // (3 leaves * 280 + 1 internal * 376), plus 128 fixed small term.
+        // Adjacency symmetry reads validated CSR slices, so adding edges
+        // does not add heap workspace. The only validation vector is per-file.
         let snap = snapshot_with_lens([0, 0, 0, 0, 13, 12, 13, 12, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(validation_workspace_upper(&snap).unwrap(), 2 * 1216 + 128);
+        assert_eq!(validation_workspace_upper(&snap).unwrap(), 0);
     }
 
     #[test]
@@ -3970,4 +4021,265 @@ mod remediation_tests {
         );
     }
 
+}
+
+#[cfg(all(test, feature = "lang-go"))]
+mod governed_go_overlay_tests {
+    use super::*;
+    use crate::resource::{ResourceBudgetError, ResourceGovernor};
+
+    fn verify(mixed: bool) {
+        let (mut sources, manifests) = crate::go_ir::go_waiter_fanout_fixture();
+        if mixed {
+            let source = sources["consumer00/main.go"].clone();
+            let mut repeated = source;
+            repeated.truncate(repeated.len() - 2);
+            repeated.extend_from_slice(b"miss0()\n}\n");
+            sources.insert("consumer00/second.go".into(), repeated);
+            #[cfg(feature = "lang-python")]
+            sources.insert("aaa.py".into(), b"import missing_module\n".to_vec());
+        }
+        let budgets = OverlayBudgets { max_overlay_files: 123, ..OverlayBudgets::default() };
+        let legacy = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+            &sources, &manifests,
+        ).unwrap().into_graph();
+        let expected = waiter_control(
+            legacy.dependencies.unresolved_module_waiters.iter()
+                .map(|(key, members)| (key.as_str(), members.iter().map(String::as_str))),
+        );
+        assert_eq!(expected.go_keys, 24_200);
+        assert_eq!(expected.go_bytes, 449_890);
+        assert_eq!(expected.go_memberships, if mixed { 48_400 } else { 24_200 });
+        let legacy_snapshot = crate::csr::compile_graph_ir_to_csr(&legacy, crate::csr::CsrHeaderMetadata {
+            generation_id: 0, git_oid_len: 0, git_head_oid: [0; 32],
+            dirty_sig: [0; 16], built_at_unix: 0,
+        }).unwrap();
+        let frame = crate::csr::serialize_framed_snapshot(&legacy_snapshot).unwrap().0;
+        drop(legacy_snapshot);
+        drop(legacy);
+        let dirty = DirtyChangeSet::from_changes(
+            sources.into_iter().map(|(rel_path, new_bytes)| DirtyFileChange::Added { rel_path, new_bytes }).collect(),
+            &budgets,
+        ).unwrap();
+
+        let mut gov = ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let mut trace = DirtyOverlayResourceTrace::default();
+        let view = compile_dirty_overlay_with_frame_observer(
+            &dirty, &manifests, &budgets, &mut gov, Some(&mut trace),
+            |bytes| assert_eq!(bytes, frame),
+        ).unwrap();
+        assert_eq!(trace.test_waiters, expected);
+        assert_eq!(trace.transient_after_legacy_release_bytes, 0);
+        drop(view);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+        println!("mixed={mixed} keys={} raw_key_bytes={} memberships={} digest={}",
+            expected.go_keys, expected.go_bytes, expected.go_memberships, hex::encode(expected.digest));
+
+        if mixed {
+            return;
+        }
+        for (phase, resource, skip) in [
+            ("go-resolution", "waiter-key-bytes", 12),
+            ("go-partition", "waiter-memberships", 1),
+            ("workspace-merge", "go-waiter-file-ids", 1),
+            ("dependency-store", "waiter-keys-replacement", 1),
+        ] {
+            let mut called = false;
+            let result = crate::resource::with_test_denial(phase, resource, skip, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &dirty, &manifests, &budgets, &mut gov, None, |_| called = true,
+                )
+            });
+            assert!(!called);
+            assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                ResourceBudgetError::ManagedBudgetExceeded {
+                    phase: actual_phase, resource: actual_resource, requested_bytes, accounted_bytes, limit_bytes,
+                },
+            )) if actual_phase == phase && actual_resource == resource
+                && requested_bytes + accounted_bytes == limit_bytes + 1));
+            assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+            println!("denied phase={phase} resource={resource} after_prior_admissions={skip} managed_residue=0");
+        }
+    }
+
+    #[test]
+    fn governed_go_overlay_preserves_waiters_through_compact_conversion() {
+        verify(false);
+    }
+
+    #[test]
+    fn governed_go_overlay_preserves_duplicate_members_and_mixed_namespaces() {
+        verify(true);
+    }
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+mod governed_python_named_tests {
+    use super::*;
+    use std::fmt::Write;
+
+    fn module(index: usize, path_bytes: usize) -> String {
+        format!("module_{index:02}{}", "x".repeat(path_bytes - 12))
+    }
+
+    fn fixture(branching: bool) -> BTreeMap<String, Vec<u8>> {
+        let mut sources = BTreeMap::new();
+        if branching {
+            let head = module(0, 174);
+            let leaf = module(26, 171);
+            let mut joins = format!("from {leaf} import chosen\n");
+            for index in 1..=25 {
+                let branch = module(index, 171);
+                writeln!(joins, "if condition_{index}:\n    from {branch} import chosen").unwrap();
+                sources.insert(format!("{branch}.py"), format!("from {leaf} import chosen\n").into_bytes());
+            }
+            sources.insert(format!("{leaf}.py"), b"def chosen():\n    pass\n".to_vec());
+            sources.insert(format!("{head}.py"), joins.into_bytes());
+            sources.insert("consumer.py".into(), format!("from {head} import chosen\n").into_bytes());
+        } else {
+            for index in 0..16 {
+                let name = module(index, 115);
+                let source = if index == 15 {
+                    b"def chosen():\n    pass\n".to_vec()
+                } else {
+                    format!("from {} import chosen\n", module(index + 1, 115)).into_bytes()
+                };
+                sources.insert(format!("{name}.py"), source);
+            }
+            sources.insert("consumer.py".into(), format!("from {} import chosen\n", module(0, 115)).into_bytes());
+        }
+        sources
+    }
+
+    #[test]
+    fn named_evidence_recursive_owners_in_overlay() {
+        for (branching, count, bytes) in [(false, 16, 1840), (true, 27, 4620)] {
+            let sources = fixture(branching);
+            let manifests = BTreeMap::new();
+            let legacy = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
+                .unwrap().into_graph();
+            let edge = legacy.edges.iter().find(|edge| {
+                edge.provenance.site_file == "consumer.py"
+                    && edge.provenance.kind == crate::ir::EdgeProvenanceKind::ReExportChainImport
+            }).expect("transitive named import edge");
+            assert_eq!(edge.provenance.evidence.len(), count);
+            assert_eq!(edge.provenance.evidence.iter().map(String::len).sum::<usize>(), bytes);
+            let snapshot = crate::csr::compile_graph_ir_to_csr(&legacy, crate::csr::CsrHeaderMetadata {
+                generation_id: 0, git_oid_len: 0, git_head_oid: [0; 32],
+                dirty_sig: [0; 16], built_at_unix: 0,
+            }).unwrap();
+            let frame = crate::csr::serialize_framed_snapshot(&snapshot).unwrap().0;
+            let budgets = OverlayBudgets::default();
+            let dirty = DirtyChangeSet::from_changes(
+                sources.into_iter().map(|(rel_path, new_bytes)| DirtyFileChange::Added { rel_path, new_bytes }).collect(),
+                &budgets,
+            ).unwrap();
+            let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+            let view = compile_dirty_overlay_with_frame_observer(
+                &dirty, &manifests, &budgets, &mut governor, None, |actual| assert_eq!(actual, frame),
+            ).unwrap();
+            drop(view);
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+            for resource in ["serializer-arena", "serializer-payload", "serialization-frame-copy"] {
+                let result = crate::resource::with_test_exact_allocation_failure("dirty-overlay", resource, || {
+                    compile_dirty_overlay_with_frame_observer(
+                        &dirty, &manifests, &budgets, &mut governor, None,
+                        |_| panic!("the observer ran after a serializer allocation failure"),
+                    )
+                });
+                assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                    crate::resource::ResourceBudgetError::AllocatorReserveFailed {
+                        phase: "dirty-overlay", resource: failed_resource, ..
+                    },
+                )) if failed_resource == resource));
+                assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+            }
+
+            let mut observed = false;
+            let result = crate::resource::with_test_denial("python-named-export", "evidence-paths", 12, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &dirty, &manifests, &budgets, &mut governor, None, |_| observed = true,
+                )
+            });
+            assert!(!observed);
+            assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::ManagedBudgetExceeded {
+                    phase: "python-named-export", resource: "evidence-paths", ..
+                },
+            ))));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+            println!("branching={branching} evidence_paths={count} key_bytes={bytes} recursive_denial_residue=0");
+        }
+    }
+
+    #[test]
+    fn named_candidates_survive_partition_and_workspace_merge() {
+        let sources = BTreeMap::from([
+            ("a.py".into(), b"def selected():\n    pass\n".to_vec()),
+            ("b.py".into(), b"def selected():\n    pass\n".to_vec()),
+            ("chooser.py".into(), b"if flag:\n    from a import selected\nelse:\n    from b import selected\n".to_vec()),
+            ("consumer.py".into(), b"from chooser import selected\nimport chooser\nselected()\nchooser.selected()\n".to_vec()),
+        ]);
+        let manifests = BTreeMap::new();
+        let legacy = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
+            .unwrap().into_graph();
+        let ambiguous = legacy.unresolved_references.iter().filter(|reference| {
+            reference.file == "consumer.py"
+                && matches!(&reference.reason, crate::ir::UnresolvedRefReason::AmbiguousTarget { candidates }
+                    if candidates.len() == 2 && candidates[0].starts_with("a.py::") && candidates[1].starts_with("b.py::"))
+        }).count();
+        assert!(ambiguous >= 2, "expected named import and qualified-call candidates");
+
+        let governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let workspace = crate::WorkspaceGraphBuilder::build_dirty_workspace(&sources, &manifests, &governor).unwrap();
+        assert_eq!(workspace.ir.unresolved_references, legacy.unresolved_references);
+        assert_eq!(workspace.ir.edges, legacy.edges);
+        assert!(governor.ledger_snapshot().transient_working_bytes > 0);
+        drop(workspace);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+        let result = crate::resource::with_test_exact_allocation_failure("python-overlay-output", "candidate-copy", || {
+            crate::WorkspaceGraphBuilder::build_dirty_workspace(&sources, &manifests, &governor)
+        });
+        assert!(matches!(result, Err(crate::workspace_ir::DirtyWorkspaceError::Resource(
+            crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: "candidate-copy", .. },
+        ))));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn overlay_input_payload_failures_leave_no_reservation() {
+        let budgets = OverlayBudgets::default();
+        #[allow(unused_mut)]
+        let mut changes = vec![DirtyFileChange::Added {
+            rel_path: "src/module.py".into(), new_bytes: b"def target():\n    pass\n".to_vec(),
+        }];
+        #[cfg(feature = "lang-rust")]
+        changes.push(DirtyFileChange::Added {
+            rel_path: "src/lib.rs".into(), new_bytes: b"pub fn target() {}\n".to_vec(),
+        });
+        let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+        let manifests = BTreeMap::from([(".\\Cargo.toml".into(), b"[package]\nname = 'overlay'\n".to_vec())]);
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        for site in [
+            "dirty-source-path", "dirty-source-content", "manifest-path", "manifest-content",
+            "routed-source-path", "routed-source-content",
+            #[cfg(feature = "lang-rust")]
+            "manifest-projection-path",
+            #[cfg(feature = "lang-rust")]
+            "manifest-projection-content",
+        ] {
+            let result = crate::resource::with_test_exact_allocation_failure("dirty-overlay", site, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &dirty, &manifests, &budgets, &mut governor, None,
+                    |_| panic!("the frame observer ran after an input allocation failure"),
+                )
+            });
+            assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource, .. },
+            )) if resource == site));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
+    }
 }

@@ -1110,6 +1110,23 @@ fn construction_envelopes(
 /// The handoff and assignment must belong to the exact store generation. Node
 /// emission order is the handoff's canonical CSR order (file grouped, canonical
 /// byte order inside each file), never compact insertion or numeric record order.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CompactCsrFailure {
+    #[error(transparent)]
+    Build(#[from] CsrBuildError),
+    #[error(transparent)]
+    Resource(#[from] crate::resource::ResourceBudgetError),
+}
+
+impl CompactCsrFailure {
+    fn into_public_error(self) -> CsrBuildError {
+        match self {
+            Self::Build(error) => error,
+            Self::Resource(_) => unreachable!("production CSR uses the original build error contract"),
+        }
+    }
+}
+
 fn compile_compact_store_to_csr_with_handoff_impl(
     store: &CompactGraphStore,
     meta: CsrHeaderMetadata,
@@ -1118,10 +1135,16 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     gov: &mut crate::resource::ResourceGovernor,
     index_limits: IndexBuildLimits,
     mode: CommunityCompilationMode,
-) -> Result<CompactCsrCompilation, CsrBuildError> {
+) -> Result<CompactCsrCompilation, CompactCsrFailure> {
+    let zero_community_mode = mode == CommunityCompilationMode::OverlayZeroCommunity;
     store
         .validate_invariants_direct(gov)
-        .map_err(|e| invalid_input(format!("compact direct validation failed: {e}")))?;
+        .map_err(|e| match e {
+            crate::compact_ir::CompactValidationError::Resource(error) if zero_community_mode => {
+                CompactCsrFailure::Resource(error)
+            }
+            other => invalid_input(format!("compact direct validation failed: {other}")).into(),
+        })?;
     handoff
         .verify_generation(store)
         .map_err(|e| invalid_input(format!("handoff generation verification failed: {e}")))?;
@@ -1131,13 +1154,13 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     if handoff.node_count() as usize != store.nodes.len()
         || handoff.file_count() as usize != store.files.len()
     {
-        return Err(invalid_input("handoff node/file count mismatch"));
+        return Err(invalid_input("handoff node/file count mismatch").into());
     }
     if assignment.node_count() as usize != store.nodes.len()
         || assignment.node_communities().len() != store.nodes.len()
         || assignment.file_communities().len() != store.files.len()
     {
-        return Err(invalid_input("assignment cardinality mismatch"));
+        return Err(invalid_input("assignment cardinality mismatch").into());
     }
     if !matches!(meta.git_oid_len, 0 | 20 | 32)
         || meta.git_head_oid[meta.git_oid_len as usize..]
@@ -1147,32 +1170,31 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         return Err(CsrBuildError::UnsupportedCapabilityValue {
             field: "git_oid_len",
             value: meta.git_oid_len.to_string(),
-        });
+        }.into());
     }
 
-    let zero_community_mode = mode == CommunityCompilationMode::OverlayZeroCommunity;
     let expected_comm_count = assignment.community_count();
     if assignment.community_names().len() != expected_comm_count as usize {
         return Err(invalid_input(format!(
             "community_names len {} != community_count {}",
             assignment.community_names().len(),
             expected_comm_count
-        )));
+        )).into());
     }
     if zero_community_mode && expected_comm_count != 0 {
         return Err(invalid_input(
             "overlay zero-community mode requires community_count == 0",
-        ));
+        ).into());
     }
     if store.nodes.is_empty() && expected_comm_count != 0 {
         return Err(invalid_input(
             "empty compact store cannot declare non-zero community_count",
-        ));
+        ).into());
     }
     if !zero_community_mode && !store.nodes.is_empty() && expected_comm_count == 0 {
         return Err(invalid_input(
             "non-empty compact store cannot have community_count == 0",
-        ));
+        ).into());
     }
     let input_bounds = compile_input_bounds(store, assignment)?;
     let envelopes = construction_envelopes(store, handoff, assignment, &input_bounds)?;
@@ -1184,9 +1206,12 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             envelopes.output_upper_bytes,
         )
         .map_err(|e| {
+            if zero_community_mode {
+                return CompactCsrFailure::Resource(e);
+            }
             invalid_input(format!(
                 "CSR retained-output admission failed before allocation: {e}"
-            ))
+            )).into()
         })?;
     let construction_reservation = gov
         .try_admit_guard(
@@ -1196,9 +1221,12 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             envelopes.scratch_upper_bytes,
         )
         .map_err(|e| {
+            if zero_community_mode {
+                return CompactCsrFailure::Resource(e);
+            }
             invalid_input(format!(
                 "CSR scratch admission failed before allocation: {e}"
-            ))
+            )).into()
         })?;
     let fixed_arena_usize = usize::try_from(input_bounds.fixed_arena_bytes).map_err(|_| {
         limit_err(
@@ -1214,7 +1242,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         if cname.is_empty() {
             return Err(invalid_input(format!(
                 "empty community name at index {idx}"
-            )));
+            )).into());
         }
         community_names.push(append_string_bounded(
             &mut string_arena,
@@ -1226,7 +1254,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     let node_count = store.nodes.len();
     let file_count = store.files.len();
     if handoff.canonical_order().len() != node_count {
-        return Err(invalid_input("handoff canonical order length mismatch"));
+        return Err(invalid_input("handoff canonical order length mismatch").into());
     }
     let mut inverse = controlled_vec_with_capacity(node_count, "canonical_inverse")?;
     inverse.resize(node_count, u32::MAX);
@@ -1242,18 +1270,18 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         if store_idx as usize >= node_count {
             return Err(invalid_input(
                 "handoff canonical order contains out-of-range node",
-            ));
+            ).into());
         }
         if inverse[store_idx as usize] != u32::MAX {
             return Err(invalid_input(
                 "handoff canonical order contains duplicate node",
-            ));
+            ).into());
         }
         inverse[store_idx as usize] = pos as u32;
         let rec = &store.nodes.as_slice()[store_idx as usize];
         if let Some(prev_fid) = previous_file {
             if rec.file_id < prev_fid {
-                return Err(invalid_input("handoff canonical order interleaves files"));
+                return Err(invalid_input("handoff canonical order interleaves files").into());
             }
         }
         if previous_file == Some(rec.file_id) {
@@ -1263,7 +1291,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                     _ => {
                         return Err(invalid_input(
                             "handoff canonical order is not canonical within file",
-                        ));
+                        ).into());
                     }
                 }
             }
@@ -1273,7 +1301,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         positions_by_file[rec.file_id as usize].push((pos as u32, store_idx));
     }
     if inverse.iter().any(|&v| v == u32::MAX) {
-        return Err(invalid_input("handoff canonical order omits a store node"));
+        return Err(invalid_input("handoff canonical order omits a store node").into());
     }
 
     let mut files: Vec<FileRecord> = controlled_vec_with_capacity(file_count, "files")?;
@@ -1327,7 +1355,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             if canonical_pos as usize != nodes.len() {
                 return Err(invalid_input(
                     "handoff canonical positions are not contiguous CSR order",
-                ));
+                ).into());
             }
             let rec = &store.nodes.as_slice()[store_idx as usize];
             let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
@@ -1355,7 +1383,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                     "string_arena",
                     projected_ck_end as u64,
                     string_arena.capacity() as u64,
-                ));
+                ).into());
             }
             let (ck_off, ck_len) =
                 append_canonical_key_checked(&mut string_arena, store, store_idx)?;
@@ -1391,7 +1419,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                             .canonical_key_for(store_idx)
                             .unwrap_or_else(|| "<invalid>".to_string()),
                         cid
-                    )));
+                    )).into());
                 }
                 lowered_node_cids.push(0);
             } else {
@@ -1403,7 +1431,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                             .unwrap_or_else(|| "<invalid>".to_string()),
                         cid,
                         expected_comm_count
-                    )));
+                    )).into());
                 }
                 comm_member_counts[(cid - 1) as usize] += 1;
                 lowered_node_cids.push(cid);
@@ -1432,7 +1460,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 is_file_node: is_module,
             });
             if nid != canonical_pos {
-                return Err(invalid_input("internal CSR node position mismatch"));
+                return Err(invalid_input("internal CSR node position mismatch").into());
             }
         }
         index_rows.push((rel_path, index_nodes));
@@ -1447,7 +1475,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 return Err(invalid_input(format!(
                     "file '{}' community_id {} violates overlay zero-community mode",
                     rel_path, assigned_file_cid
-                )));
+                )).into());
             }
             0
         } else if start_node == end_node {
@@ -1455,7 +1483,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 return Err(invalid_input(format!(
                     "empty file '{}' community_id {} != expected majority-vote 0",
                     rel_path, assigned_file_cid
-                )));
+                )).into());
             }
             0
         } else {
@@ -1463,7 +1491,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 return Err(invalid_input(format!(
                     "file '{}' community_id {} out of 1..={}",
                     rel_path, assigned_file_cid, expected_comm_count
-                )));
+                )).into());
             }
             let expected_cid = if vote_touched.is_empty() {
                 vote_module_cid.unwrap_or(0)
@@ -1493,7 +1521,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 return Err(invalid_input(format!(
                     "file '{}' community_id {} != expected majority-vote {}",
                     rel_path, assigned_file_cid, expected_cid
-                )));
+                )).into());
             }
             assigned_file_cid
         };
@@ -1511,14 +1539,14 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             return Err(invalid_input(format!(
                 "declared community {} has zero assigned nodes",
                 idx + 1
-            )));
+            )).into());
         }
     }
 
     let mut lowered_edges = controlled_vec_with_capacity(store.edges.len(), "lowered_edges")?;
     for rec in store.edges.as_slice() {
         if rec.src as usize >= node_count || rec.dst as usize >= node_count {
-            return Err(compact_err());
+            return Err(compact_err().into());
         }
         lowered_edges.push(LoweredEdge {
             src: inverse[rec.src as usize],
@@ -1585,7 +1613,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             if seen != end - start {
                 return Err(invalid_input(
                     "community assignment contains a disconnected community",
-                ));
+                ).into());
             }
         }
     }
@@ -1639,7 +1667,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         return Err(invalid_input(format!(
             "CSR retained-output envelope {} was smaller than actual retained capacity {}; envelope proof is incomplete",
             envelopes.output_upper_bytes, output_bytes
-        )));
+        )).into());
     }
     drop(construction_reservation);
     output_reservation.release_part(envelopes.output_upper_bytes - output_bytes);
@@ -1668,7 +1696,7 @@ pub fn compile_compact_store_to_csr_with_handoff(
         gov,
         super::current_index_build_limits(),
         CommunityCompilationMode::Production,
-    )
+    ).map_err(CompactCsrFailure::into_public_error)
 }
 
 /// Overlay-only compilation using an explicit zero-community assignment.
@@ -1680,7 +1708,7 @@ pub(crate) fn compile_compact_store_to_csr_overlay_zero_community(
     assignment: &OverlayZeroCommunityAssignment,
     handoff: &CompactLeidenHandoff,
     gov: &mut crate::resource::ResourceGovernor,
-) -> Result<CompactCsrCompilation, CsrBuildError> {
+) -> Result<CompactCsrCompilation, CompactCsrFailure> {
     compile_compact_store_to_csr_with_handoff_impl(
         store,
         meta,
@@ -1718,5 +1746,5 @@ pub fn compile_compact_store_to_csr_with_handoff_and_index_limits_for_test(
         gov,
         limits,
         CommunityCompilationMode::Production,
-    )
+    ).map_err(CompactCsrFailure::into_public_error)
 }

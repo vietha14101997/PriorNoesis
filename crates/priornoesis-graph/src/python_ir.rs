@@ -1,3 +1,5 @@
+use crate::resource::{allocate_admitted_vec, AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
+use std::cell::RefCell;
 use crate::ast_v2::{
     classify_python_ast_node, has_parse_error_in_subtree_or_scope, is_allowlisted_python_pragma,
     AstTokenClass,
@@ -1361,9 +1363,86 @@ struct FileIrCacheEntry {
     resolved: ResolvedFileIr,
 }
 
-#[derive(Debug, Clone)]
 struct ModuleIndex {
     by_module: BTreeMap<String, String>,
+    output_admission: Option<PythonOutputAdmission>,
+}
+
+/// Compatibility records still carry Vec<String>. The overlay cannot attach
+/// a field to those public records, so their exact allocation requests are
+/// charged to a conservative owner kept through partition and workspace use.
+struct PythonOutputAdmission {
+    governor: ResourceGovernor,
+    hold: RefCell<Option<AdmissionGuard>>,
+}
+
+impl PythonOutputAdmission {
+    fn new(governor: &ResourceGovernor) -> Self {
+        Self { governor: governor.clone(), hold: RefCell::new(None) }
+    }
+
+    fn reserve(&self, resource: &'static str, bytes: usize) -> Result<AdmissionGuard, ResourceBudgetError> {
+        self.governor.clone().try_admit_guard(
+            CapacityClass::TransientWorking, "python-overlay-output", resource, bytes as u64,
+        )
+    }
+
+    fn keep(&self, guard: AdmissionGuard) {
+        let mut held = self.hold.borrow_mut();
+        match &mut *held {
+            Some(existing) => existing.absorb(guard),
+            None => *held = Some(guard),
+        }
+    }
+
+    fn copy_text(&self, text: &str, resource: &'static str) -> Result<String, ResourceBudgetError> {
+        let guard = self.reserve(resource, text.len())?;
+        let out = copy_admitted_text(text, resource)?;
+        self.keep(guard);
+        Ok(out)
+    }
+
+    fn grow_evidence(&self, list: &mut Vec<String>) -> Result<(), ResourceBudgetError> {
+        const RESOURCE: &str = "provenance-growth";
+        if list.len() == list.capacity() {
+            let capacity = list.capacity().max(2).checked_mul(2)
+                .ok_or_else(|| python_text_overflow("python-overlay-output", RESOURCE))?;
+            let bytes = capacity.checked_mul(std::mem::size_of::<String>())
+                .ok_or_else(|| python_text_overflow("python-overlay-output", RESOURCE))?;
+            let guard = self.reserve(RESOURCE, bytes)?;
+            let mut next = allocate_admitted_vec(capacity, "python-overlay-output", RESOURCE)?;
+            next.append(list);
+            *list = next;
+            self.keep(guard);
+        }
+        Ok(())
+    }
+
+    fn copy_list<'a>(
+        &self, texts: impl ExactSizeIterator<Item = &'a str> + Clone, resource: &'static str,
+    ) -> Result<Vec<String>, ResourceBudgetError> {
+        let slots = texts.len().checked_mul(std::mem::size_of::<String>())
+            .ok_or_else(|| python_text_overflow("python-overlay-output", resource))?;
+        let bytes = texts.clone().try_fold(slots, |total, text| total.checked_add(text.len()))
+            .ok_or_else(|| python_text_overflow("python-overlay-output", resource))?;
+        let guard = self.reserve(resource, bytes)?;
+        let mut out = allocate_admitted_vec(texts.len(), "python-overlay-output", resource)?;
+        for text in texts {
+            out.push(copy_admitted_text(text, resource)?);
+        }
+        self.keep(guard);
+        Ok(out)
+    }
+}
+
+fn python_text_overflow(phase: &'static str, resource: &'static str) -> ResourceBudgetError {
+    ResourceBudgetError::CapacityArithmeticOverflow { phase, resource }
+}
+
+fn copy_admitted_text(text: &str, resource: &'static str) -> Result<String, ResourceBudgetError> {
+    let mut bytes = allocate_admitted_vec(text.len(), "python-overlay-output", resource)?;
+    bytes.extend_from_slice(text.as_bytes());
+    Ok(String::from_utf8(bytes).expect("copied UTF-8 text"))
 }
 
 fn python_module_path_rank(norm: &str) -> u8 {
@@ -1381,6 +1460,29 @@ fn python_module_path_rank(norm: &str) -> u8 {
 }
 
 impl ModuleIndex {
+    fn append_evidence(&self, list: &mut Vec<String>, owned: String) -> Result<(), ResourceBudgetError> {
+        if let Some(admission) = self.output_admission.as_ref() {
+            admission.grow_evidence(list)?;
+        }
+        list.push(owned);
+        Ok(())
+    }
+
+    fn copy_evidence(&self, existing: &[String]) -> Result<Vec<String>, ResourceBudgetError> {
+        copy_export_list(existing.iter().map(String::as_str), self.output_admission.as_ref(), "provenance-copy")
+    }
+
+    fn singleton_evidence(&self, path: &str) -> Result<Vec<String>, ResourceBudgetError> {
+        copy_export_list(std::iter::once(path), self.output_admission.as_ref(), "provenance-copy")
+    }
+
+    fn copy_evidence_path(&self, path: &str) -> Result<String, ResourceBudgetError> {
+        match self.output_admission.as_ref() {
+            Some(admission) => admission.copy_text(path, "provenance-copy"),
+            None => Ok(path.to_owned()),
+        }
+    }
+
     fn from_files(files: &BTreeMap<String, FileIrCacheEntry>) -> Self {
         let mut by_module: BTreeMap<String, String> = BTreeMap::new();
         let mut src_fallbacks: BTreeMap<String, String> = BTreeMap::new();
@@ -1416,7 +1518,7 @@ impl ModuleIndex {
         for (m, p) in src_fallbacks {
             by_module.entry(m).or_insert(p);
         }
-        Self { by_module }
+        Self { by_module, output_admission: None }
     }
 
     fn resolve_module(&self, mod_name: &str) -> Option<&str> {
@@ -1425,33 +1527,234 @@ impl ModuleIndex {
 }
 
 #[derive(Debug, Clone)]
-enum ExportLookup {
+enum ExportLookup<Evidence = Vec<String>, Text = String, Candidates = Vec<String>> {
     Symbol {
-        canonical_key: String,
-        kind: String,
+        canonical_key: Text,
+        kind: Text,
         via_reexport: bool,
         via_wildcard: bool,
         via_overload_impl: bool,
-        evidence_files: Vec<String>,
+        evidence_files: Evidence,
     },
     Module {
-        rel_path: String,
+        rel_path: Text,
         via_reexport: bool,
         via_wildcard: bool,
-        evidence_files: Vec<String>,
+        evidence_files: Evidence,
     },
     OrdinalTarget {
-        candidates: Vec<String>,
+        candidates: Candidates,
     },
     Ambiguous {
-        candidates: Vec<String>,
-        evidence_files: Vec<String>,
+        candidates: Candidates,
+        evidence_files: Evidence,
     },
     UnknownWildcard {
-        evidence_files: Vec<String>,
+        evidence_files: Evidence,
     },
     Cycle,
     NotFound,
+}
+
+enum ExportVec<T> {
+    Ordinary(Vec<T>),
+    Governed(BudgetedVec<T>),
+}
+
+impl<T> ExportVec<T> {
+    fn new(governor: Option<&ResourceGovernor>, resource: &'static str) -> Result<Self, ResourceBudgetError> {
+        match governor {
+            Some(governor) => Ok(Self::Governed(governor.budgeted_vec(
+                CapacityClass::TransientWorking, "python-named-export", resource,
+            )?)),
+            None => Ok(Self::Ordinary(Vec::new())),
+        }
+    }
+
+    fn try_insert(&mut self, index: usize, value: T) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(items) => { items.insert(index, value); Ok(()) }
+            Self::Governed(items) => items.try_insert(index, value),
+        }
+    }
+
+    fn try_push(&mut self, value: T) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(items) => { items.push(value); Ok(()) }
+            Self::Governed(items) => items.try_push(value),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Self::Ordinary(items) => items.clear(),
+            Self::Governed(items) => items.clear(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(items) => items.as_mut_slice(),
+            Self::Governed(items) => items.as_mut_slice(),
+        }
+    }
+
+    fn swap_remove(&mut self, index: usize) -> T {
+        match self {
+            Self::Ordinary(items) => items.swap_remove(index),
+            Self::Governed(items) => items.swap_remove(index),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for ExportVec<T> {
+    type Target = [T];
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Ordinary(items) => items.as_slice(),
+            Self::Governed(items) => items.as_slice(),
+        }
+    }
+}
+
+impl<T: Ord> ExportVec<T> {
+    fn try_add_sorted(&mut self, item: T) -> Result<(), ResourceBudgetError> {
+        if let Err(index) = self.binary_search(&item) {
+            self.try_insert(index, item)?;
+        }
+        Ok(())
+    }
+}
+
+enum ExportText {
+    Ordinary(String),
+    Governed(BudgetedVec<u8>),
+}
+
+impl ExportText {
+    fn new(governor: Option<&ResourceGovernor>, parts: &[&str]) -> Result<Self, ResourceBudgetError> {
+        let Some(governor) = governor else { return Ok(Self::Ordinary(parts.concat())); };
+        const PHASE: &str = "python-named-export";
+        const RESOURCE: &str = "candidate-text";
+        let bytes = parts.iter().try_fold(0usize, |sum, part| sum.checked_add(part.len()))
+            .ok_or_else(|| python_text_overflow(PHASE, RESOURCE))?;
+        let mut buffer = governor.budgeted_vec_with_capacity(
+            bytes, CapacityClass::TransientWorking, PHASE, RESOURCE,
+        )?;
+        for part in parts {
+            buffer.try_extend_from_slice(part.as_bytes())?;
+        }
+        Ok(Self::Governed(buffer))
+    }
+
+    fn formatted(
+        governor: Option<&ResourceGovernor>, args: std::fmt::Arguments<'_>,
+    ) -> Result<Self, ResourceBudgetError> {
+        use std::fmt::{self, Write};
+
+        let Some(governor) = governor else { return Ok(Self::Ordinary(fmt::format(args))); };
+
+        struct Writer<'a> {
+            buf: &'a mut BudgetedVec<u8>,
+            error: Option<ResourceBudgetError>,
+        }
+
+        impl Write for Writer<'_> {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.buf.try_extend_from_slice(text.as_bytes()).map_err(|error| {
+                    self.error = Some(error);
+                    fmt::Error
+                })
+            }
+        }
+
+        let mut buffer = governor.budgeted_vec(
+            CapacityClass::TransientWorking, "python-named-export", "candidate-text",
+        )?;
+        let mut writer = Writer { buf: &mut buffer, error: None };
+        if writer.write_fmt(args).is_err() {
+            return Err(writer.error.expect("formatters for names and line numbers only report write failure"));
+        }
+        Ok(Self::Governed(buffer))
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Ordinary(text) => text,
+            Self::Governed(bytes) => std::str::from_utf8(bytes.as_slice()).expect("UTF-8 fragments"),
+        }
+    }
+
+    fn into_owned(self, admission: Option<&PythonOutputAdmission>) -> Result<String, ResourceBudgetError> {
+        match self {
+            Self::Ordinary(text) => Ok(text),
+            Self::Governed(bytes) => {
+                let Some(admission) = admission else { unreachable!("governed text has an output owner"); };
+                let text = std::str::from_utf8(bytes.as_slice()).expect("UTF-8 fragments");
+                admission.copy_text(text, "identity-copy")
+            }
+        }
+    }
+}
+
+fn copy_export_list<'a>(
+    items: impl ExactSizeIterator<Item = &'a str> + Clone,
+    admission: Option<&PythonOutputAdmission>,
+    resource: &'static str,
+) -> Result<Vec<String>, ResourceBudgetError> {
+    match admission {
+        Some(admission) => admission.copy_list(items, resource),
+        None => Ok(items.map(str::to_owned).collect()),
+    }
+}
+
+type BorrowedExport<'a> = ExportLookup<ExportVec<&'a str>, ExportText, ExportVec<ExportText>>;
+
+fn export_paths<'a>(
+    governor: Option<&ResourceGovernor>,
+    paths: &[&'a str],
+) -> Result<ExportVec<&'a str>, ResourceBudgetError> {
+    let mut list = ExportVec::new(governor, "evidence-paths")?;
+    for path in paths {
+        list.try_push(*path)?;
+    }
+    Ok(list)
+}
+
+impl BorrowedExport<'_> {
+    fn own_evidence(self, admission: Option<&PythonOutputAdmission>) -> Result<ExportLookup, ResourceBudgetError> {
+        let own = |evidence: ExportVec<&str>| {
+            copy_export_list(evidence.iter().copied(), admission, "provenance-copy")
+        };
+        let own_candidates = |candidates: ExportVec<ExportText>| {
+            copy_export_list(candidates.iter().map(ExportText::as_str), admission, "candidate-copy")
+        };
+        Ok(match self {
+            Self::Symbol { canonical_key, kind, via_reexport, via_wildcard, via_overload_impl, evidence_files } =>
+                ExportLookup::Symbol {
+                    canonical_key: canonical_key.into_owned(admission)?,
+                    kind: kind.into_owned(admission)?,
+                    via_reexport, via_wildcard, via_overload_impl,
+                    evidence_files: own(evidence_files)?,
+                },
+            Self::Module { rel_path, via_reexport, via_wildcard, evidence_files } =>
+                ExportLookup::Module {
+                    rel_path: rel_path.into_owned(admission)?, via_reexport, via_wildcard,
+                    evidence_files: own(evidence_files)?,
+                },
+            Self::OrdinalTarget { candidates } =>
+                ExportLookup::OrdinalTarget { candidates: own_candidates(candidates)? },
+            Self::Ambiguous { candidates, evidence_files } =>
+                ExportLookup::Ambiguous {
+                    candidates: own_candidates(candidates)?,
+                    evidence_files: own(evidence_files)?,
+                },
+            Self::UnknownWildcard { evidence_files } =>
+                ExportLookup::UnknownWildcard { evidence_files: own(evidence_files)? },
+            Self::Cycle => ExportLookup::Cycle,
+            Self::NotFound => ExportLookup::NotFound,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1485,6 +1788,50 @@ enum LocalNameTarget {
     Unbound,
 }
 
+impl LocalNameTarget {
+    fn copy_with_admission(
+        &self, admission: Option<&PythonOutputAdmission>,
+    ) -> Result<Self, ResourceBudgetError> {
+        let Some(admission) = admission else { return Ok(self.clone()); };
+        let text = |value: &str| admission.copy_text(value, "identity-copy");
+        let evidence = |values: &[String]| {
+            admission.copy_list(values.iter().map(String::as_str), "provenance-copy")
+        };
+        let candidates = |values: &[String]| {
+            admission.copy_list(values.iter().map(String::as_str), "candidate-copy")
+        };
+        Ok(match self {
+            Self::Symbol { canonical_key, kind, from_import, provenance_override, evidence_files } => Self::Symbol {
+                canonical_key: text(canonical_key)?,
+                kind: text(kind)?,
+                from_import: *from_import,
+                provenance_override: *provenance_override,
+                evidence_files: evidence(evidence_files)?,
+            },
+            Self::Module { rel_path, evidence_files } => Self::Module {
+                rel_path: text(rel_path)?,
+                evidence_files: evidence(evidence_files)?,
+            },
+            Self::NamespacePackage { prefix, evidence_files } => Self::NamespacePackage {
+                prefix: text(prefix)?,
+                evidence_files: evidence(evidence_files)?,
+            },
+            Self::ExternalStdlib { module, symbol } => Self::ExternalStdlib {
+                module: text(module)?,
+                symbol: symbol.as_deref().map(text).transpose()?,
+            },
+            Self::OrdinalTarget { candidates: values } => Self::OrdinalTarget {
+                candidates: candidates(values)?,
+            },
+            Self::Ambiguous { candidates: values } => Self::Ambiguous {
+                candidates: candidates(values)?,
+            },
+            Self::LocalValueBinding => Self::LocalValueBinding,
+            Self::Unbound => Self::Unbound,
+        })
+    }
+}
+
 fn find_symbol_in_file<'a>(
     parsed: &'a ParsedPythonFileIr,
     canonical_key: &str,
@@ -1493,7 +1840,10 @@ fn find_symbol_in_file<'a>(
         .extraction
         .symbols
         .iter()
-        .find(|s| s.key.to_canonical_string() == canonical_key)
+        .find(|symbol| {
+            symbol.key.canonical_parts().into_iter()
+                .try_fold(canonical_key, |rest, part| rest.strip_prefix(part)) == Some("")
+        })
         .map(|s| (parsed, s))
 }
 
@@ -1506,122 +1856,141 @@ fn find_symbol_in_workspace<'a>(
     find_symbol_in_file(&entry.parsed, canonical_key)
 }
 
+/// Each recursive frame borrows its ancestor's identity. A branch returns
+/// without changing that ancestry, matching the old clone-and-remove behavior.
+struct ExportVisit<'a> {
+    file: &'a str,
+    name: &'a str,
+    parent: Option<&'a ExportVisit<'a>>,
+}
+
+impl ExportVisit<'_> {
+    fn contains(&self, file: &str, name: &str) -> bool {
+        let mut frame = Some(self);
+        while let Some(visit) = frame {
+            if visit.file == file && visit.name == name {
+                return true;
+            }
+            frame = visit.parent;
+        }
+        false
+    }
+}
+
 fn resolve_module_export(
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
     target_rel_path: &str,
     export_name: &str,
+) -> Result<ExportLookup, ResourceBudgetError> {
+    let admission = mod_index.output_admission.as_ref();
+    let governor = admission.map(|owner| &owner.governor);
+    resolve_borrowed_export(files, mod_index, target_rel_path, export_name, 0, None, governor)?
+        .own_evidence(admission)
+}
+
+fn resolve_borrowed_export<'a>(
+    files: &'a BTreeMap<String, FileIrCacheEntry>,
+    mod_index: &'a ModuleIndex,
+    target_rel_path: &str,
+    export_name: &str,
     depth: usize,
-    visited: &mut BTreeSet<(String, String)>,
-) -> ExportLookup {
-    resolve_module_export_at(
-        files,
-        mod_index,
-        target_rel_path,
-        export_name,
-        depth,
-        visited,
-        None,
+    visited: Option<&ExportVisit<'_>>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<BorrowedExport<'a>, ResourceBudgetError> {
+    resolve_borrowed_export_at(files, mod_index, target_rel_path, export_name, depth, visited, None, governor)
+}
+
+fn resolve_borrowed_export_at<'a>(
+    files: &'a BTreeMap<String, FileIrCacheEntry>,
+    mod_index: &'a ModuleIndex,
+    target_rel_path: &str,
+    export_name: &str,
+    depth: usize,
+    visited: Option<&ExportVisit<'_>>,
+    max_byte: Option<usize>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<BorrowedExport<'a>, ResourceBudgetError> {
+    if depth > MAX_EXPORT_DEPTH {
+        return Ok(ExportLookup::Cycle);
+    }
+    let frame = ExportVisit { file: target_rel_path, name: export_name, parent: visited };
+    let visited = if max_byte.is_none() {
+        if visited.is_some_and(|current| current.contains(target_rel_path, export_name)) {
+            return Ok(ExportLookup::Cycle);
+        }
+        Some(&frame)
+    } else {
+        // A byte-limited alias lookup does not insert or remove its own key.
+        visited
+    };
+    resolve_module_export_inner(
+        files, mod_index, target_rel_path, export_name, depth, visited, max_byte, governor,
     )
 }
 
-fn resolve_module_export_at(
-    files: &BTreeMap<String, FileIrCacheEntry>,
-    mod_index: &ModuleIndex,
-    target_rel_path: &str,
-    export_name: &str,
-    depth: usize,
-    visited: &mut BTreeSet<(String, String)>,
-    max_byte: Option<usize>,
-) -> ExportLookup {
-    let visit_key = (target_rel_path.to_string(), export_name.to_string());
-    if depth > MAX_EXPORT_DEPTH {
-        return ExportLookup::Cycle;
-    }
-    if max_byte.is_none() && !visited.insert(visit_key.clone()) {
-        return ExportLookup::Cycle;
-    }
-    let out = resolve_module_export_inner(
-        files,
-        mod_index,
-        target_rel_path,
-        export_name,
-        depth,
-        visited,
-        max_byte,
-    );
-    if max_byte.is_none() {
-        visited.remove(&visit_key);
-    }
-    out
-}
-
-fn resolve_symbol_group(target_rel_path: &str, syms: &[&PythonSymbol]) -> ExportLookup {
-    if syms
-        .iter()
-        .any(|s| s.identity_stability == crate::python::IdentityStability::SnapshotOrdinalOnly)
-    {
-        return ExportLookup::OrdinalTarget {
-            candidates: syms.iter().map(|s| s.key.to_canonical_string()).collect(),
-        };
-    }
-    if syms.len() == 1 {
-        return ExportLookup::Symbol {
-            canonical_key: syms[0].key.to_canonical_string(),
-            kind: syms[0].kind.clone(),
-            via_reexport: false,
-            via_wildcard: false,
-            via_overload_impl: false,
-            evidence_files: vec![target_rel_path.to_string()],
-        };
-    }
-    let non_overloads: Vec<&PythonSymbol> = syms
-        .iter()
-        .copied()
-        .filter(|s| {
-            !s.decorators
-                .iter()
-                .any(|d| d == "overload" || d.ends_with(".overload"))
-        })
-        .collect();
-    if non_overloads.len() == 1 {
-        return ExportLookup::Symbol {
-            canonical_key: non_overloads[0].key.to_canonical_string(),
-            kind: non_overloads[0].kind.clone(),
-            via_reexport: false,
-            via_wildcard: false,
-            via_overload_impl: true,
-            evidence_files: vec![target_rel_path.to_string()],
-        };
-    }
-    ExportLookup::Ambiguous {
-        candidates: syms.iter().map(|s| s.key.to_canonical_string()).collect(),
-        evidence_files: vec![target_rel_path.to_string()],
-    }
-}
-
-fn resolve_module_export_inner(
-    files: &BTreeMap<String, FileIrCacheEntry>,
-    mod_index: &ModuleIndex,
-    target_rel_path: &str,
-    export_name: &str,
-    depth: usize,
-    visited: &mut BTreeSet<(String, String)>,
-    max_byte: Option<usize>,
-) -> ExportLookup {
-    let Some(entry) = files.get(target_rel_path) else {
-        return ExportLookup::NotFound;
+fn resolve_symbol_group<'a>(
+    target_rel_path: &'a str,
+    syms: &[&PythonSymbol],
+    governor: Option<&ResourceGovernor>,
+) -> Result<BorrowedExport<'a>, ResourceBudgetError> {
+    let symbols = || -> Result<_, ResourceBudgetError> {
+        let mut candidates = ExportVec::new(governor, "candidate-keys")?;
+        for symbol in syms {
+            candidates.try_push(ExportText::new(governor, &symbol.key.canonical_parts())?)?;
+        }
+        Ok(candidates)
     };
+    if syms.iter().any(|s| s.identity_stability == crate::python::IdentityStability::SnapshotOrdinalOnly) {
+        return Ok(ExportLookup::OrdinalTarget { candidates: symbols()? });
+    }
+    let mut non_overloads = syms.iter().copied().filter(|s| {
+        !s.decorators.iter().any(|d| d == "overload" || d.ends_with(".overload"))
+    });
+    let concrete = if syms.len() == 1 {
+        Some((syms[0], false))
+    } else {
+        non_overloads.next().filter(|_| non_overloads.next().is_none()).map(|s| (s, true))
+    };
+    if let Some((symbol, via_overload_impl)) = concrete {
+        return Ok(ExportLookup::Symbol {
+            canonical_key: ExportText::new(governor, &symbol.key.canonical_parts())?,
+            kind: ExportText::new(governor, &[&symbol.kind])?,
+            via_reexport: false,
+            via_wildcard: false,
+            via_overload_impl,
+            evidence_files: export_paths(governor, &[target_rel_path])?,
+        });
+    }
+    Ok(ExportLookup::Ambiguous {
+        candidates: symbols()?,
+        evidence_files: export_paths(governor, &[target_rel_path])?,
+    })
+}
+
+fn resolve_module_export_inner<'a>(
+    files: &'a BTreeMap<String, FileIrCacheEntry>,
+    mod_index: &'a ModuleIndex,
+    target_rel_path: &str,
+    export_name: &str,
+    depth: usize,
+    visited: Option<&ExportVisit<'_>>,
+    max_byte: Option<usize>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<BorrowedExport<'a>, ResourceBudgetError> {
+    let Some((target_rel_path, entry)) = files.get_key_value(target_rel_path) else {
+        return Ok(ExportLookup::NotFound);
+    };
+    let target_rel_path = target_rel_path.as_str();
     let parsed = &entry.parsed;
     let byte_limit = max_byte.unwrap_or(usize::MAX);
 
-    let mut active_candidates: Vec<ExportLookup> = Vec::new();
+    let mut active_candidates = ExportVec::new(governor, "branch-candidates")?;
     let mut has_unconditional_binding = false;
     let mut has_unresolved_wildcard_since_uncond = false;
-    let mut dep_evidence_files: BTreeSet<String> = BTreeSet::from([target_rel_path.to_string()]);
+    let mut dep_evidence_files = export_paths(governor, &[target_rel_path])?;
 
-    let resolve_explicit_in_imp = |imp: &RawScopedImport, orig: &str, has_alias: bool| -> ExportLookup {
-        let mut branch_visited = visited.clone();
+    let resolve_explicit_in_imp = |imp: &RawScopedImport, orig: &str, has_alias: bool| -> Result<BorrowedExport<'a>, ResourceBudgetError> {
         if imp.module.is_none() && imp.relative_level == 0 {
             let lookup_mod = if has_alias {
                 orig
@@ -1629,40 +1998,41 @@ fn resolve_module_export_inner(
                 orig.split('.').next().unwrap_or(orig)
             };
             if let Some(mfile) = mod_index.resolve_module(lookup_mod) {
-                return ExportLookup::Module {
-                    rel_path: mfile.to_string(),
+                return Ok(ExportLookup::Module {
+                    rel_path: ExportText::new(governor, &[mfile])?,
                     via_reexport: true,
                     via_wildcard: false,
-                    evidence_files: vec![target_rel_path.to_string(), mfile.to_string()],
-                };
+                    evidence_files: export_paths(governor, &[target_rel_path, mfile])?,
+                });
             }
-            return ExportLookup::NotFound;
+            return Ok(ExportLookup::NotFound);
         }
         let Some(base_mod) =
             resolve_import_module(target_rel_path, imp.relative_level, imp.module.as_deref())
         else {
-            return ExportLookup::NotFound;
+            return Ok(ExportLookup::NotFound);
         };
         let submod = format!("{base_mod}.{orig}");
         if let Some(sub_file) = mod_index.resolve_module(&submod) {
-            return ExportLookup::Module {
-                rel_path: sub_file.to_string(),
+            return Ok(ExportLookup::Module {
+                rel_path: ExportText::new(governor, &[sub_file])?,
                 via_reexport: true,
                 via_wildcard: false,
-                evidence_files: vec![target_rel_path.to_string(), sub_file.to_string()],
-            };
+                evidence_files: export_paths(governor, &[target_rel_path, sub_file])?,
+            });
         }
         let Some(src_file) = mod_index.resolve_module(&base_mod) else {
-            return ExportLookup::NotFound;
+            return Ok(ExportLookup::NotFound);
         };
-        match resolve_module_export(
+        Ok(match resolve_borrowed_export(
             files,
             mod_index,
             src_file,
             orig,
             depth + 1,
-            &mut branch_visited,
-        ) {
+            visited,
+            governor,
+        )? {
             ExportLookup::Symbol {
                 canonical_key,
                 kind,
@@ -1671,8 +2041,8 @@ fn resolve_module_export_inner(
                 mut evidence_files,
                 ..
             } => {
-                if !evidence_files.contains(&target_rel_path.to_string()) {
-                    evidence_files.insert(0, target_rel_path.to_string());
+                if !evidence_files.contains(&target_rel_path) {
+                    evidence_files.try_insert(0, target_rel_path)?;
                 }
                 ExportLookup::Symbol {
                     canonical_key,
@@ -1689,8 +2059,8 @@ fn resolve_module_export_inner(
                 mut evidence_files,
                 ..
             } => {
-                if !evidence_files.contains(&target_rel_path.to_string()) {
-                    evidence_files.insert(0, target_rel_path.to_string());
+                if !evidence_files.contains(&target_rel_path) {
+                    evidence_files.try_insert(0, target_rel_path)?;
                 }
                 ExportLookup::Module {
                     rel_path,
@@ -1703,8 +2073,8 @@ fn resolve_module_export_inner(
                 candidates,
                 mut evidence_files,
             } => {
-                if !evidence_files.contains(&target_rel_path.to_string()) {
-                    evidence_files.insert(0, target_rel_path.to_string());
+                if !evidence_files.contains(&target_rel_path) {
+                    evidence_files.try_insert(0, target_rel_path)?;
                 }
                 ExportLookup::Ambiguous {
                     candidates,
@@ -1712,13 +2082,13 @@ fn resolve_module_export_inner(
                 }
             }
             ExportLookup::UnknownWildcard { mut evidence_files } => {
-                if !evidence_files.contains(&target_rel_path.to_string()) {
-                    evidence_files.insert(0, target_rel_path.to_string());
+                if !evidence_files.contains(&target_rel_path) {
+                    evidence_files.try_insert(0, target_rel_path)?;
                 }
                 ExportLookup::UnknownWildcard { evidence_files }
             }
             other => other,
-        }
+        })
     };
 
     enum ModBindEvent<'a> {
@@ -1732,18 +2102,18 @@ fn resolve_module_export_inner(
         WildcardImport(&'a RawScopedImport),
     }
 
-    let mut events: Vec<(usize, usize, ModBindEvent<'_>)> = Vec::new();
+    let mut events = ExportVec::new(governor, "binding-events")?;
     let mut seq = 0usize;
     for sym in &parsed.extraction.symbols {
         if sym.container.is_none() && sym.name == export_name && sym.start_byte < byte_limit {
-            events.push((sym.start_byte, seq, ModBindEvent::Symbol(sym)));
+            events.try_push((sym.start_byte, seq, ModBindEvent::Symbol(sym)))?;
             seq += 1;
         }
     }
     if let Some(defs) = parsed.module_aliases.get(export_name) {
         for def in defs {
             if def.byte_offset < byte_limit {
-                events.push((def.byte_offset, seq, ModBindEvent::Alias(def)));
+                events.try_push((def.byte_offset, seq, ModBindEvent::Alias(def)))?;
                 seq += 1;
             }
         }
@@ -1758,7 +2128,7 @@ fn resolve_module_export_inner(
                     .as_deref()
                     .unwrap_or_else(|| orig.split('.').next().unwrap_or(orig));
                 if bound == export_name {
-                    events.push((
+                    events.try_push((
                         imp.byte_offset,
                         seq,
                         ModBindEvent::ExplicitImport {
@@ -1766,19 +2136,19 @@ fn resolve_module_export_inner(
                             orig: orig.as_str(),
                             has_alias: alias.is_some(),
                         },
-                    ));
+                    ))?;
                     seq += 1;
                 }
             }
         } else {
             for (orig, alias) in &imp.names {
                 if orig == "*" {
-                    events.push((imp.byte_offset, seq, ModBindEvent::WildcardImport(imp)));
+                    events.try_push((imp.byte_offset, seq, ModBindEvent::WildcardImport(imp)))?;
                     seq += 1;
                 } else {
                     let bound = alias.as_deref().unwrap_or(orig.as_str());
                     if bound == export_name {
-                        events.push((
+                        events.try_push((
                             imp.byte_offset,
                             seq,
                             ModBindEvent::ExplicitImport {
@@ -1786,57 +2156,58 @@ fn resolve_module_export_inner(
                                 orig: orig.as_str(),
                                 has_alias: alias.is_some(),
                             },
-                        ));
+                        ))?;
                         seq += 1;
                     }
                 }
             }
         }
     }
-    events.sort_by_key(|(b, s, _)| (*b, *s));
+    events.as_mut_slice().sort_unstable_by_key(|(b, s, _)| (*b, *s));
 
     let mut idx = 0usize;
     while idx < events.len() {
         match &events[idx].2 {
             ModBindEvent::Symbol(_) => {
-                let mut sym_group = Vec::new();
+                let mut sym_group = ExportVec::new(governor, "symbol-group")?;
                 while idx < events.len() {
                     if let ModBindEvent::Symbol(s) = &events[idx].2 {
-                        sym_group.push(*s);
+                        sym_group.try_push(*s)?;
                         idx += 1;
                     } else {
                         break;
                     }
                 }
-                let lookup = resolve_symbol_group(target_rel_path, &sym_group);
+                let lookup = resolve_symbol_group(target_rel_path, &sym_group, governor)?;
                 active_candidates.clear();
                 has_unresolved_wildcard_since_uncond = false;
                 has_unconditional_binding = true;
-                active_candidates.push(lookup);
+                active_candidates.try_push(lookup)?;
             }
             ModBindEvent::Alias(def) => {
                 let lookup = match &def.target {
                     RawNameExpr::Simple(target_name) => {
-                        let mut branch_visited = visited.clone();
                         if target_name == export_name {
-                            resolve_module_export_at(
+                            resolve_borrowed_export_at(
                                 files,
                                 mod_index,
                                 target_rel_path,
                                 target_name,
                                 depth + 1,
-                                &mut branch_visited,
+                                visited,
                                 Some(def.byte_offset),
-                            )
+                                governor,
+                            )?
                         } else {
-                            resolve_module_export(
+                            resolve_borrowed_export(
                                 files,
                                 mod_index,
                                 target_rel_path,
                                 target_name,
                                 depth + 1,
-                                &mut branch_visited,
-                            )
+                                visited,
+                                governor,
+                            )?
                         }
                     }
                     RawNameExpr::Attribute {
@@ -1845,33 +2216,33 @@ fn resolve_module_export_inner(
                     } => {
                         let mut res = ExportLookup::NotFound;
                         if let Some(first) = receiver_chain.first() {
-                            let mut branch_visited = visited.clone();
                             if let ExportLookup::Module {
                                 rel_path: sub_file,
                                 mut evidence_files,
                                 ..
-                            } = resolve_module_export_at(
+                            } = resolve_borrowed_export_at(
                                 files,
                                 mod_index,
                                 target_rel_path,
                                 first,
                                 depth + 1,
-                                &mut branch_visited,
+                                visited,
                                 Some(def.byte_offset),
-                            ) {
+                                governor,
+                            )? {
                                 let mut cur_file = sub_file;
                                 let mut chain_ok = true;
                                 for seg in receiver_chain.iter().skip(1) {
-                                    let mut seg_visited = visited.clone();
                                     if let ExportLookup::Module { rel_path, .. } =
-                                        resolve_module_export(
+                                        resolve_borrowed_export(
                                             files,
                                             mod_index,
-                                            &cur_file,
+                                            cur_file.as_str(),
                                             seg,
                                             depth + 1,
-                                            &mut seg_visited,
-                                        )
+                                            visited,
+                                            governor,
+                                        )?
                                     {
                                         cur_file = rel_path;
                                     } else {
@@ -1880,15 +2251,15 @@ fn resolve_module_export_inner(
                                     }
                                 }
                                 if chain_ok {
-                                    let mut leaf_visited = visited.clone();
-                                    res = resolve_module_export(
+                                    res = resolve_borrowed_export(
                                         files,
                                         mod_index,
-                                        &cur_file,
+                                        cur_file.as_str(),
                                         attr,
                                         depth + 1,
-                                        &mut leaf_visited,
-                                    );
+                                        visited,
+                                        governor,
+                                    )?;
                                     if let ExportLookup::Symbol {
                                         evidence_files: ref mut sub_ev,
                                         via_reexport,
@@ -1898,7 +2269,7 @@ fn resolve_module_export_inner(
                                         *via_reexport = true;
                                         for ef in sub_ev.iter() {
                                             if !evidence_files.contains(ef) {
-                                                evidence_files.push(ef.clone());
+                                                evidence_files.try_push(ef)?;
                                             }
                                         }
                                         *sub_ev = evidence_files;
@@ -1919,8 +2290,8 @@ fn resolve_module_export_inner(
                         mut evidence_files,
                         ..
                     } => {
-                        if !evidence_files.contains(&target_rel_path.to_string()) {
-                            evidence_files.insert(0, target_rel_path.to_string());
+                        if !evidence_files.contains(&target_rel_path) {
+                            evidence_files.try_insert(0, target_rel_path)?;
                         }
                         ExportLookup::Symbol {
                             canonical_key,
@@ -1938,14 +2309,16 @@ fn resolve_module_export_inner(
                 | ExportLookup::Ambiguous { evidence_files, .. }
                 | ExportLookup::UnknownWildcard { evidence_files } = &lookup
                 {
-                    dep_evidence_files.extend(evidence_files.iter().cloned());
+                    for path in evidence_files.iter().copied() {
+                        dep_evidence_files.try_add_sorted(path)?;
+                    }
                 }
                 if !def.is_conditional {
                     active_candidates.clear();
                     has_unresolved_wildcard_since_uncond = false;
                     has_unconditional_binding = true;
                 }
-                active_candidates.push(lookup);
+                active_candidates.try_push(lookup)?;
                 idx += 1;
             }
             ModBindEvent::ExplicitImport {
@@ -1953,13 +2326,15 @@ fn resolve_module_export_inner(
                 orig,
                 has_alias,
             } => {
-                let lookup = resolve_explicit_in_imp(imp, orig, *has_alias);
+                let lookup = resolve_explicit_in_imp(imp, orig, *has_alias)?;
                 match &lookup {
                     ExportLookup::Symbol { evidence_files, .. }
                     | ExportLookup::Module { evidence_files, .. }
                     | ExportLookup::Ambiguous { evidence_files, .. }
                     | ExportLookup::UnknownWildcard { evidence_files } => {
-                        dep_evidence_files.extend(evidence_files.iter().cloned());
+                        for path in evidence_files.iter().copied() {
+                            dep_evidence_files.try_add_sorted(path)?;
+                        }
                     }
                     _ => {}
                 }
@@ -1968,7 +2343,7 @@ fn resolve_module_export_inner(
                     has_unresolved_wildcard_since_uncond = false;
                     has_unconditional_binding = true;
                 }
-                active_candidates.push(lookup);
+                active_candidates.try_push(lookup)?;
                 idx += 1;
             }
             ModBindEvent::WildcardImport(imp) => {
@@ -1981,28 +2356,30 @@ fn resolve_module_export_inner(
                 .and_then(|sf| files.get(sf).map(|se| (sf, se)));
 
                 if let Some((src_file, src_entry)) = src_opt {
-                    dep_evidence_files.insert(src_file.to_string());
+                    dep_evidence_files.try_add_sorted(src_file)?;
                     let allowed = match &src_entry.parsed.static_all_exports {
                         Some(all) => all.contains(export_name),
                         None => !export_name.starts_with('_'),
                     };
                     if allowed {
-                        let mut branch_visited = visited.clone();
-                        let mut lookup = resolve_module_export(
+                        let mut lookup = resolve_borrowed_export(
                             files,
                             mod_index,
                             src_file,
                             export_name,
                             depth + 1,
-                            &mut branch_visited,
-                        );
+                            visited,
+                            governor,
+                        )?;
                         match &mut lookup {
                             ExportLookup::NotFound => {
                                 idx += 1;
                                 continue;
                             }
                             ExportLookup::UnknownWildcard { evidence_files } => {
-                                dep_evidence_files.extend(evidence_files.iter().cloned());
+                                for path in evidence_files.iter().copied() {
+                                    dep_evidence_files.try_add_sorted(path)?;
+                                }
                                 has_unresolved_wildcard_since_uncond = true;
                                 idx += 1;
                                 continue;
@@ -2015,10 +2392,12 @@ fn resolve_module_export_inner(
                             } => {
                                 *via_reexport = true;
                                 *via_wildcard = true;
-                                if !evidence_files.contains(&target_rel_path.to_string()) {
-                                    evidence_files.insert(0, target_rel_path.to_string());
+                                if !evidence_files.contains(&target_rel_path) {
+                                    evidence_files.try_insert(0, target_rel_path)?;
                                 }
-                                dep_evidence_files.extend(evidence_files.iter().cloned());
+                                for path in evidence_files.iter().copied() {
+                                    dep_evidence_files.try_add_sorted(path)?;
+                                }
                             }
                             ExportLookup::Module {
                                 via_reexport,
@@ -2028,16 +2407,20 @@ fn resolve_module_export_inner(
                             } => {
                                 *via_reexport = true;
                                 *via_wildcard = true;
-                                if !evidence_files.contains(&target_rel_path.to_string()) {
-                                    evidence_files.insert(0, target_rel_path.to_string());
+                                if !evidence_files.contains(&target_rel_path) {
+                                    evidence_files.try_insert(0, target_rel_path)?;
                                 }
-                                dep_evidence_files.extend(evidence_files.iter().cloned());
+                                for path in evidence_files.iter().copied() {
+                                    dep_evidence_files.try_add_sorted(path)?;
+                                }
                             }
                             ExportLookup::Ambiguous { evidence_files, .. } => {
-                                if !evidence_files.contains(&target_rel_path.to_string()) {
-                                    evidence_files.insert(0, target_rel_path.to_string());
+                                if !evidence_files.contains(&target_rel_path) {
+                                    evidence_files.try_insert(0, target_rel_path)?;
                                 }
-                                dep_evidence_files.extend(evidence_files.iter().cloned());
+                                for path in evidence_files.iter().copied() {
+                                    dep_evidence_files.try_add_sorted(path)?;
+                                }
                             }
                             _ => {}
                         }
@@ -2051,7 +2434,7 @@ fn resolve_module_export_inner(
                             has_unresolved_wildcard_since_uncond = false;
                             has_unconditional_binding = true;
                         }
-                        active_candidates.push(lookup);
+                        active_candidates.try_push(lookup)?;
                     }
                 } else {
                     has_unresolved_wildcard_since_uncond = true;
@@ -2071,98 +2454,96 @@ fn resolve_module_export_inner(
                 .iter()
                 .any(|c| matches!(c, ExportLookup::UnknownWildcard { .. }))
         {
-            return ExportLookup::UnknownWildcard {
-                evidence_files: dep_evidence_files.into_iter().collect(),
-            };
+            return Ok(ExportLookup::UnknownWildcard {
+                evidence_files: dep_evidence_files,
+            });
         }
-        return ExportLookup::NotFound;
+        return Ok(ExportLookup::NotFound);
     }
 
-    let mut distinct_keys = BTreeSet::new();
-    let mut ordinal_cands = Vec::new();
+    let (cycle, missing, wildcard);
+    let mut distinct_keys = ExportVec::new(governor, "distinct-candidates")?;
+    let mut has_ordinal = false;
     let mut has_ambiguous = false;
     let mut has_cycle = false;
-    let mut concrete_example: Option<ExportLookup> = None;
+    let mut has_missing = false;
+    let mut has_unknown_wildcard = has_unresolved_wildcard_since_uncond;
+    let mut concrete_example = None;
 
-    for cand in &active_candidates {
+    for (index, cand) in active_candidates.iter().enumerate() {
         match cand {
-            ExportLookup::Symbol { canonical_key, .. } => {
-                distinct_keys.insert(canonical_key.clone());
-                if concrete_example.is_none() {
-                    concrete_example = Some(cand.clone());
-                }
-            }
-            ExportLookup::Module { rel_path, .. } => {
-                distinct_keys.insert(rel_path.clone());
-                if concrete_example.is_none() {
-                    concrete_example = Some(cand.clone());
-                }
+            ExportLookup::Symbol { canonical_key, .. } |
+            ExportLookup::Module { rel_path: canonical_key, .. } => {
+                distinct_keys.try_add_sorted(canonical_key.as_str())?;
+                concrete_example.get_or_insert(index);
             }
             ExportLookup::OrdinalTarget { candidates } => {
-                ordinal_cands.extend(candidates.iter().cloned());
-                distinct_keys.extend(candidates.iter().cloned());
+                has_ordinal |= !candidates.is_empty();
+                for key in candidates.iter() {
+                    distinct_keys.try_add_sorted(key.as_str())?;
+                }
             }
             ExportLookup::Ambiguous { candidates, .. } => {
                 has_ambiguous = true;
-                distinct_keys.extend(candidates.iter().cloned());
+                for key in candidates.iter() {
+                    distinct_keys.try_add_sorted(key.as_str())?;
+                }
             }
-            ExportLookup::Cycle => {
-                has_cycle = true;
-                distinct_keys.insert(format!("<cycle:{export_name}>"));
-            }
-            ExportLookup::NotFound => {
-                distinct_keys.insert(format!("<unresolved:{export_name}>"));
-            }
-            ExportLookup::UnknownWildcard { .. } => {
-                distinct_keys.insert(format!("<unresolved_wildcard:{export_name}>"));
-            }
+            ExportLookup::Cycle => has_cycle = true,
+            ExportLookup::NotFound => has_missing = true,
+            ExportLookup::UnknownWildcard { .. } => has_unknown_wildcard = true,
         }
-    }
-    if has_unresolved_wildcard_since_uncond {
-        distinct_keys.insert(format!("<unresolved_wildcard:{export_name}>"));
     }
 
     if has_cycle && active_candidates.len() == 1 && !has_unresolved_wildcard_since_uncond {
-        return ExportLookup::Cycle;
+        return Ok(ExportLookup::Cycle);
     }
-    if !ordinal_cands.is_empty()
+    if has_ordinal
         && !has_ambiguous
         && !has_cycle
         && active_candidates.len() == 1
         && !has_unresolved_wildcard_since_uncond
     {
-        return ExportLookup::OrdinalTarget {
-            candidates: ordinal_cands,
-        };
+        drop(distinct_keys);
+        return Ok(active_candidates.swap_remove(0));
     }
+    cycle = has_cycle.then(|| ExportText::new(governor, &["<cycle:", export_name, ">"])).transpose()?;
+    missing = has_missing.then(|| ExportText::new(governor, &["<unresolved:", export_name, ">"])).transpose()?;
+    wildcard = has_unknown_wildcard.then(|| ExportText::new(governor, &["<unresolved_wildcard:", export_name, ">"])).transpose()?;
+    for synthetic in [&cycle, &missing, &wildcard].into_iter().flatten() {
+        distinct_keys.try_add_sorted(synthetic.as_str())?;
+    }
+
     if has_unconditional_binding
         && !has_unresolved_wildcard_since_uncond
         && !has_cycle
-        && ordinal_cands.is_empty()
+        && !has_ordinal
         && !has_ambiguous
         && distinct_keys.len() == 1
     {
-        if let Some(mut res) = concrete_example {
-            let extra_ev: Vec<String> = dep_evidence_files.into_iter().collect();
+        if let Some(index) = concrete_example {
+            drop(distinct_keys);
+            let mut res = active_candidates.swap_remove(index);
             match &mut res {
                 ExportLookup::Symbol { evidence_files, .. }
                 | ExportLookup::Module { evidence_files, .. } => {
-                    for ef in extra_ev {
+                    for ef in dep_evidence_files.iter().copied() {
                         if !evidence_files.contains(&ef) {
-                            evidence_files.push(ef);
+                            evidence_files.try_push(ef)?;
                         }
                     }
                 }
                 _ => {}
             }
-            return res;
+            return Ok(res);
         }
     }
 
-    ExportLookup::Ambiguous {
-        candidates: distinct_keys.into_iter().collect(),
-        evidence_files: dep_evidence_files.into_iter().collect(),
+    let mut candidates = ExportVec::new(governor, "candidate-keys")?;
+    for key in distinct_keys.iter() {
+        candidates.try_push(ExportText::new(governor, &[key])?)?;
     }
+    Ok(ExportLookup::Ambiguous { candidates, evidence_files: dep_evidence_files })
 }
 
 struct CollectedPublicExports {
@@ -2258,7 +2639,7 @@ fn collect_public_exports(
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
     target_rel_path: &str,
-) -> CollectedPublicExports {
+) -> Result<CollectedPublicExports, ResourceBudgetError> {
     let mut candidate_names = BTreeSet::new();
     let mut visited_files = BTreeSet::new();
     let mut dependency_files = BTreeSet::new();
@@ -2274,17 +2655,16 @@ fn collect_public_exports(
 
     let mut exports = BTreeMap::new();
     for name in candidate_names {
-        let mut visited = BTreeSet::new();
-        let res = resolve_module_export(files, mod_index, target_rel_path, &name, 0, &mut visited);
+        let res = resolve_module_export(files, mod_index, target_rel_path, &name)?;
         if !matches!(res, ExportLookup::NotFound) {
             exports.insert(name, res);
         }
     }
-    CollectedPublicExports {
+    Ok(CollectedPublicExports {
         exports,
         has_unknown_wildcard_surface,
         dependency_files,
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -2312,7 +2692,7 @@ fn resolve_import_env(
     unresolved: &mut BTreeSet<UnresolvedReference>,
     forward_file_deps: &mut BTreeSet<String>,
     unresolved_module_deps: &mut BTreeSet<String>,
-) -> ScopedImportEnv {
+) -> Result<ScopedImportEnv, ResourceBudgetError> {
     let mut env = ScopedImportEnv::default();
 
     for imp in &parsed.scoped_imports {
@@ -2343,7 +2723,7 @@ fn resolve_import_env(
                             bkey,
                             LocalNameTarget::Module {
                                 rel_path: target_file.to_string(),
-                                evidence_files: vec![target_file.to_string()],
+                                evidence_files: mod_index.singleton_evidence(target_file)?,
                             },
                         );
                     } else {
@@ -2422,7 +2802,7 @@ fn resolve_import_env(
                             bkey,
                             LocalNameTarget::Module {
                                 rel_path: pkg_file.to_string(),
-                                evidence_files: vec![pkg_file.to_string()],
+                                evidence_files: mod_index.singleton_evidence(pkg_file)?,
                             },
                         );
                     } else if let Some(sub_file) = sub_target {
@@ -2430,7 +2810,7 @@ fn resolve_import_env(
                             bkey,
                             LocalNameTarget::NamespacePackage {
                                 prefix: root_pkg.to_string(),
-                                evidence_files: vec![sub_file.to_string()],
+                                evidence_files: mod_index.singleton_evidence(sub_file)?,
                             },
                         );
                     } else {
@@ -2503,7 +2883,7 @@ fn resolve_import_env(
         for (orig, alias) in &imp.names {
             if orig == "*" {
                 if let Some(base_file) = base_file_opt {
-                    let collected = collect_public_exports(files, mod_index, base_file);
+                    let collected = collect_public_exports(files, mod_index, base_file)?;
                     for df in &collected.dependency_files {
                         if df != &parsed.rel_path {
                             forward_file_deps.insert(df.clone());
@@ -2536,11 +2916,13 @@ fn resolve_import_env(
                                     EdgeProvenanceKind::WildcardImportResolution,
                                     &parsed.rel_path,
                                     imp.line,
-                                    evidence_files.clone(),
+                                    mod_index.copy_evidence(&evidence_files)?,
                                 ));
                                 if imp.scope_id == 0 {
-                                    if !evidence_files.contains(&base_file.to_string()) {
-                                        evidence_files.insert(0, base_file.to_string());
+                                    if !evidence_files.iter().any(|path| path == base_file) {
+                                        let tail = evidence_files.len();
+                                        mod_index.append_evidence(&mut evidence_files, mod_index.copy_evidence_path(base_file)?)?;
+                                        evidence_files[..=tail].rotate_right(1);
                                     }
                                     env.module_wildcards
                                         .entry(exp_name)
@@ -2653,7 +3035,7 @@ fn resolve_import_env(
                     bkey,
                     LocalNameTarget::Module {
                         rel_path: sub_file.to_string(),
-                        evidence_files: vec![sub_file.to_string()],
+                        evidence_files: mod_index.singleton_evidence(sub_file)?,
                     },
                 );
                 continue;
@@ -2684,8 +3066,8 @@ fn resolve_import_env(
                 continue;
             };
 
-            let mut visited = BTreeSet::new();
-            match resolve_module_export(files, mod_index, base_file, orig, 0, &mut visited) {
+            let lookup = resolve_module_export(files, mod_index, base_file, orig)?;
+            match lookup {
                 ExportLookup::Symbol {
                     canonical_key,
                     kind,
@@ -2713,7 +3095,7 @@ fn resolve_import_env(
                         edge_prov,
                         &parsed.rel_path,
                         imp.line,
-                        evidence_files.clone(),
+                        copy_export_list(evidence_files.iter().map(String::as_str), mod_index.output_admission.as_ref(), "provenance-copy")?,
                     ));
                     let prov_override = if via_wildcard {
                         Some(EdgeProvenanceKind::WildcardImportResolution)
@@ -2760,7 +3142,7 @@ fn resolve_import_env(
                         edge_prov,
                         &parsed.rel_path,
                         imp.line,
-                        evidence_files.clone(),
+                        copy_export_list(evidence_files.iter().map(String::as_str), mod_index.output_admission.as_ref(), "provenance-copy")?,
                     ));
                     env.by_binding_key.insert(
                         bkey,
@@ -2778,7 +3160,7 @@ fn resolve_import_env(
                         kind: UnresolvedRefKind::Import,
                         raw_target: submod,
                         reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                            candidates: candidates.clone(),
+                            candidates: copy_export_list(candidates.iter().map(String::as_str), mod_index.output_admission.as_ref(), "candidate-copy")?,
                         },
                     });
                     env.by_binding_key
@@ -2800,7 +3182,7 @@ fn resolve_import_env(
                         kind: UnresolvedRefKind::Import,
                         raw_target: submod,
                         reason: UnresolvedRefReason::AmbiguousTarget {
-                            candidates: candidates.clone(),
+                            candidates: copy_export_list(candidates.iter().map(String::as_str), mod_index.output_admission.as_ref(), "candidate-copy")?,
                         },
                     });
                     env.by_binding_key
@@ -2850,27 +3232,29 @@ fn resolve_import_env(
         }
     }
 
-    env
+    Ok(env)
 }
 
 fn resolve_single_binding(
     parsed: &ParsedPythonFileIr,
     env: &ScopedImportEnv,
     binding: &crate::python::LocalBinding,
-) -> LocalNameTarget {
+    admission: Option<&PythonOutputAdmission>,
+) -> Result<LocalNameTarget, ResourceBudgetError> {
     if binding.kind == BindingKind::Import {
         return env
             .by_binding_key
             .get(&(binding.defined_byte, binding.name.clone()))
-            .cloned()
-            .unwrap_or(LocalNameTarget::Unbound);
+            .map(|target| target.copy_with_admission(admission))
+            .transpose()
+            .map(|target| target.unwrap_or(LocalNameTarget::Unbound));
     }
     if let Some(ref sk) = binding.symbol_key {
         if let Some((_, sym)) = find_symbol_in_file(parsed, sk) {
             if sym.identity_stability == crate::python::IdentityStability::SnapshotOrdinalOnly {
-                return LocalNameTarget::OrdinalTarget {
-                    candidates: vec![sk.clone()],
-                };
+                return Ok(LocalNameTarget::OrdinalTarget {
+                    candidates: copy_export_list(std::iter::once(sk.as_str()), admission, "candidate-copy")?,
+                });
             }
             let has_overloads = parsed.extraction.symbols.iter().any(|other| {
                 other.container == sym.container
@@ -2881,17 +3265,17 @@ fn resolve_single_binding(
                         .iter()
                         .any(|d| d == "overload" || d.ends_with(".overload"))
             });
-            return LocalNameTarget::Symbol {
+            return Ok(LocalNameTarget::Symbol {
                 canonical_key: sk.clone(),
                 kind: sym.kind.clone(),
                 from_import: false,
                 provenance_override: has_overloads
                     .then_some(EdgeProvenanceKind::OverloadImplementationDispatch),
-                evidence_files: vec![parsed.rel_path.clone()],
-            };
+                evidence_files: copy_export_list(std::iter::once(parsed.rel_path.as_str()), admission, "provenance-copy")?,
+            });
         }
     }
-    LocalNameTarget::LocalValueBinding
+    Ok(LocalNameTarget::LocalValueBinding)
 }
 
 fn resolve_module_wildcard_name(
@@ -2899,65 +3283,67 @@ fn resolve_module_wildcard_name(
     scope_id: usize,
     name: &str,
     byte_offset: usize,
-) -> LocalNameTarget {
+    admission: Option<&PythonOutputAdmission>,
+) -> Result<LocalNameTarget, ResourceBudgetError> {
     let Some(entries) = env.module_wildcards.get(name) else {
-        return LocalNameTarget::Unbound;
+        return Ok(LocalNameTarget::Unbound);
     };
-    let active: Vec<&ModuleWildcardEntry> = entries
-        .iter()
-        .filter(|e| scope_id != 0 || e.byte_offset <= byte_offset)
-        .collect();
-    if active.is_empty() {
-        return LocalNameTarget::Unbound;
-    }
+    let active = entries.iter().filter(|e| scope_id != 0 || e.byte_offset <= byte_offset);
+    let mut matches = active.clone();
+    let Some(first) = matches.next() else { return Ok(LocalNameTarget::Unbound); };
 
     // Check if an unresolved wildcard import could also provide/shadow this name
-    let min_active_byte = active.iter().map(|e| e.byte_offset).min().unwrap_or(0);
+    let min_active_byte = active.clone().map(|e| e.byte_offset).min().unwrap_or(0);
     let has_later_unresolved_wildcard = env.unresolved_wildcards.iter().any(|(bo, is_cond, _)| {
         (scope_id != 0 || *bo <= byte_offset) && (*is_cond || *bo >= min_active_byte)
     });
     if has_later_unresolved_wildcard {
-        return LocalNameTarget::Ambiguous {
-            candidates: vec![name.to_string()],
-        };
+        return Ok(LocalNameTarget::Ambiguous {
+            candidates: copy_export_list(std::iter::once(name), admission, "candidate-copy")?,
+        });
     }
 
-    if active.len() == 1 {
-        if active[0].is_conditional {
-            return LocalNameTarget::Ambiguous {
-                candidates: vec![name.to_string()],
-            };
+    if matches.next().is_none() {
+        if first.is_conditional {
+            return Ok(LocalNameTarget::Ambiguous {
+                candidates: copy_export_list(std::iter::once(name), admission, "candidate-copy")?,
+            });
         }
-        return active[0].target.clone();
+        return first.target.copy_with_admission(admission);
     }
 
-    let mut distinct_keys = BTreeSet::new();
-    for a in &active {
+    let governor = admission.map(|owner| &owner.governor);
+    let sentinel = active.clone().any(|entry| {
+        !matches!(entry.target, LocalNameTarget::Symbol { .. }
+            | LocalNameTarget::OrdinalTarget { .. } | LocalNameTarget::Ambiguous { .. })
+    }).then(|| ExportText::new(governor, &["<unresolved:", name, ">"])).transpose()?;
+    let mut distinct_keys = ExportVec::new(governor, "distinct-candidates")?;
+    for a in active.clone() {
         match &a.target {
             LocalNameTarget::Symbol { canonical_key, .. } => {
-                distinct_keys.insert(canonical_key.clone());
+                distinct_keys.try_add_sorted(canonical_key.as_str())?;
             }
             LocalNameTarget::OrdinalTarget { candidates } => {
-                return LocalNameTarget::OrdinalTarget {
-                    candidates: candidates.clone(),
-                };
+                return Ok(LocalNameTarget::OrdinalTarget {
+                    candidates: copy_export_list(candidates.iter().map(String::as_str), admission, "candidate-copy")?,
+                });
             }
             LocalNameTarget::Ambiguous { candidates } => {
-                return LocalNameTarget::Ambiguous {
-                    candidates: candidates.clone(),
-                };
+                return Ok(LocalNameTarget::Ambiguous {
+                    candidates: copy_export_list(candidates.iter().map(String::as_str), admission, "candidate-copy")?,
+                });
             }
             _ => {
-                distinct_keys.insert(format!("<unresolved:{name}>"));
+                distinct_keys.try_add_sorted(sentinel.as_ref().expect("unresolved wildcard entry").as_str())?;
             }
         }
     }
-    if distinct_keys.len() == 1 && active.iter().any(|a| !a.is_conditional) {
-        active[0].target.clone()
+    if distinct_keys.len() == 1 && active.clone().any(|a| !a.is_conditional) {
+        first.target.copy_with_admission(admission)
     } else {
-        LocalNameTarget::Ambiguous {
-            candidates: distinct_keys.into_iter().collect(),
-        }
+        Ok(LocalNameTarget::Ambiguous {
+            candidates: copy_export_list(distinct_keys.iter().copied(), admission, "candidate-copy")?,
+        })
     }
 }
 
@@ -2967,125 +3353,125 @@ fn resolve_local_or_imported_name(
     scope_id: usize,
     name: &str,
     byte_offset: usize,
-) -> LocalNameTarget {
+    admission: Option<&PythonOutputAdmission>,
+) -> Result<LocalNameTarget, ResourceBudgetError> {
     match parsed
         .extraction
         .resolve_local_name_at_byte(scope_id, name, byte_offset)
     {
-        NameResolution::Resolved(binding) => resolve_single_binding(parsed, env, binding),
+        NameResolution::Resolved(binding) => resolve_single_binding(parsed, env, binding, admission),
         NameResolution::Ambiguous(bindings) => {
-            // Check @overload stubs + 1 concrete implementation in same container/kind
-            let sym_targets: Vec<(&crate::python::LocalBinding, Option<&PythonSymbol>)> = bindings
-                .iter()
-                .map(|b| {
-                    let sym = b
-                        .symbol_key
-                        .as_deref()
-                        .and_then(|sk| find_symbol_in_file(parsed, sk).map(|(_, s)| s));
-                    (*b, sym)
-                })
-                .collect();
+            let governor = admission.map(|owner| &owner.governor);
+            // Check overload stubs and a single implementation in the same container.
+            let mut sym_targets = ExportVec::new(governor, "local-binding-targets")?;
+            for binding in &bindings {
+                let symbol = binding.symbol_key.as_deref()
+                    .and_then(|key| find_symbol_in_file(parsed, key).map(|(_, symbol)| symbol));
+                sym_targets.try_push((*binding, symbol))?;
+            }
             if sym_targets
                 .iter()
                 .all(|(b, s)| b.kind != BindingKind::Import && s.is_some())
             {
-                let impls: Vec<&PythonSymbol> = sym_targets
+                let mut impls = sym_targets
                     .iter()
                     .filter_map(|(_, s)| *s)
                     .filter(|s| {
                         !s.decorators
                             .iter()
                             .any(|d| d == "overload" || d.ends_with(".overload"))
-                    })
-                    .collect();
-                if impls.len() == 1
-                    && sym_targets
-                        .iter()
-                        .filter_map(|(_, s)| *s)
-                        .all(|s| s.container == impls[0].container && s.name == impls[0].name)
-                {
-                    if impls[0].identity_stability
+                    });
+                let implementation = impls.next().filter(|implementation| {
+                    impls.next().is_none()
+                        && sym_targets.iter().filter_map(|(_, symbol)| *symbol).all(|symbol| {
+                            symbol.container == implementation.container && symbol.name == implementation.name
+                        })
+                });
+                if let Some(implementation) = implementation {
+                    if implementation.identity_stability
                         == crate::python::IdentityStability::SnapshotOrdinalOnly
                     {
-                        return LocalNameTarget::OrdinalTarget {
-                            candidates: vec![impls[0].key.to_canonical_string()],
-                        };
+                        let canonical = ExportText::new(governor, &implementation.key.canonical_parts())?;
+                        return Ok(LocalNameTarget::OrdinalTarget {
+                            candidates: copy_export_list(std::iter::once(canonical.as_str()), admission, "candidate-copy")?,
+                        });
                     }
-                    return LocalNameTarget::Symbol {
-                        canonical_key: impls[0].key.to_canonical_string(),
-                        kind: impls[0].kind.clone(),
+                    return Ok(LocalNameTarget::Symbol {
+                        canonical_key: implementation.key.to_canonical_string(),
+                        kind: implementation.kind.clone(),
                         from_import: false,
                         provenance_override: Some(
                             EdgeProvenanceKind::OverloadImplementationDispatch,
                         ),
-                        evidence_files: vec![parsed.rel_path.clone()],
-                    };
+                        evidence_files: copy_export_list(std::iter::once(parsed.rel_path.as_str()), admission, "provenance-copy")?,
+                    });
                 }
             }
 
-            // Fail-closed: resolve EVERY branch; if ANY is unresolved or >=2 distinct targets, return Ambiguous!
-            let mut resolved_targets = Vec::new();
-            let mut distinct_keys = BTreeSet::new();
-            let mut candidates_out = Vec::new();
-            for b in &bindings {
-                let t = resolve_single_binding(parsed, env, b);
-                match &t {
-                    LocalNameTarget::OrdinalTarget { candidates } => {
-                        return LocalNameTarget::OrdinalTarget {
-                            candidates: candidates.clone(),
-                        };
-                    }
-                    LocalNameTarget::Ambiguous { candidates } => {
-                        candidates_out.extend(candidates.iter().cloned());
-                        distinct_keys.insert(format!("<ambiguous:{}>", b.defined_byte));
+            // Every branch must resolve to the same target. Keep the first
+            // matching target, and stage the candidate strings in branch order.
+            let mut resolved = None::<(LocalNameTarget, ExportText)>;
+            let mut all_match = true;
+            let mut candidates = ExportVec::new(governor, "local-binding-candidates")?;
+            for binding in &bindings {
+                let target = resolve_single_binding(parsed, env, binding, admission)?;
+                let identity = match &target {
+                    LocalNameTarget::OrdinalTarget { .. } => return Ok(target),
+                    LocalNameTarget::Ambiguous { candidates: names } => {
+                        all_match = false;
+                        for name in names {
+                            candidates.try_push(ExportText::new(governor, &[name])?)?;
+                        }
+                        continue;
                     }
                     LocalNameTarget::Symbol { canonical_key, .. } => {
-                        candidates_out.push(canonical_key.clone());
-                        distinct_keys.insert(canonical_key.clone());
-                        resolved_targets.push(t);
+                        candidates.try_push(ExportText::new(governor, &[canonical_key])?)?;
+                        ExportText::new(governor, &[canonical_key])?
                     }
                     LocalNameTarget::Module { rel_path, .. } => {
-                        candidates_out.push(rel_path.clone());
-                        distinct_keys.insert(rel_path.clone());
-                        resolved_targets.push(t);
+                        candidates.try_push(ExportText::new(governor, &[rel_path])?)?;
+                        ExportText::new(governor, &[rel_path])?
                     }
                     LocalNameTarget::NamespacePackage { prefix, .. } => {
-                        let k = format!("ns:{prefix}");
-                        candidates_out.push(prefix.clone());
-                        distinct_keys.insert(k);
-                        resolved_targets.push(t);
+                        candidates.try_push(ExportText::new(governor, &[prefix])?)?;
+                        ExportText::new(governor, &["ns:", prefix])?
                     }
                     LocalNameTarget::ExternalStdlib { module, symbol } => {
-                        let k = format!("stdlib:{module}:{symbol:?}");
-                        candidates_out.push(k.clone());
-                        distinct_keys.insert(k);
-                        resolved_targets.push(t);
+                        let label = format_args!("stdlib:{module}:{symbol:?}");
+                        candidates.try_push(ExportText::formatted(governor, label)?)?;
+                        ExportText::formatted(governor, label)?
                     }
                     LocalNameTarget::LocalValueBinding | LocalNameTarget::Unbound => {
-                        candidates_out.push(format!("{}:L{}", b.name, b.defined_line));
-                        distinct_keys.insert(format!("<unresolved:{}:{}>", b.name, b.defined_byte));
+                        all_match = false;
+                        candidates.try_push(ExportText::formatted(
+                            governor, format_args!("{}:L{}", binding.name, binding.defined_line),
+                        )?)?;
+                        continue;
                     }
+                };
+                match &resolved {
+                    Some((_, first)) => all_match &= first.as_str() == identity.as_str(),
+                    None => resolved = Some((target, identity)),
                 }
             }
-            if distinct_keys.len() == 1 && resolved_targets.len() == bindings.len() {
-                resolved_targets.into_iter().next().unwrap()
-            } else {
-                LocalNameTarget::Ambiguous {
-                    candidates: if candidates_out.is_empty() {
-                        vec![name.to_string()]
-                    } else {
-                        candidates_out
-                    },
+            if all_match {
+                if let Some((target, _)) = resolved {
+                    return Ok(target);
                 }
             }
+            if candidates.is_empty() {
+                candidates.try_push(ExportText::new(governor, &[name])?)?;
+            }
+            let candidates = copy_export_list(candidates.iter().map(ExportText::as_str), admission, "candidate-copy")?;
+            Ok(LocalNameTarget::Ambiguous { candidates })
         }
         NameResolution::Unresolved(reason) => {
             if reason != crate::python::UnresolvedReason::NotFound {
                 // UnboundBeforeDefinition / DeclaredGlobalNotFound / DeclaredNonlocalNotFound:
                 // MUST NEVER fall back to module wildcards or top-level symbols!
-                return LocalNameTarget::Unbound;
+                return Ok(LocalNameTarget::Unbound);
             }
-            resolve_module_wildcard_name(env, scope_id, name, byte_offset)
+            resolve_module_wildcard_name(env, scope_id, name, byte_offset, admission)
         }
     }
 }
@@ -3098,20 +3484,20 @@ fn resolve_name_expr_to_target(
     scope_id: usize,
     expr: &RawNameExpr,
     byte_offset: usize,
-) -> LocalNameTarget {
-    match expr {
+) -> Result<LocalNameTarget, ResourceBudgetError> {
+    Ok(match expr {
         RawNameExpr::Simple(name) => {
-            resolve_local_or_imported_name(parsed, env, scope_id, name, byte_offset)
+            resolve_local_or_imported_name(parsed, env, scope_id, name, byte_offset, mod_index.output_admission.as_ref())?
         }
         RawNameExpr::Attribute {
             receiver_chain,
             attr,
         } => {
             let Some(head) = receiver_chain.first() else {
-                return LocalNameTarget::Unbound;
+                return Ok(LocalNameTarget::Unbound);
             };
             let mut cur =
-                resolve_local_or_imported_name(parsed, env, scope_id, head, byte_offset);
+                resolve_local_or_imported_name(parsed, env, scope_id, head, byte_offset, mod_index.output_admission.as_ref())?;
             for seg in receiver_chain.iter().skip(1) {
                 match cur {
                     LocalNameTarget::NamespacePackage {
@@ -3121,7 +3507,7 @@ fn resolve_name_expr_to_target(
                         let next_mod = format!("{prefix}.{seg}");
                         if let Some(sub_rel) = env.imported_dotted_modules.get(&next_mod) {
                             if !evidence_files.contains(sub_rel) {
-                                evidence_files.push(sub_rel.clone());
+                                mod_index.append_evidence(&mut evidence_files, mod_index.copy_evidence_path(sub_rel)?)?;
                             }
                             cur = LocalNameTarget::Module {
                                 rel_path: sub_rel.clone(),
@@ -3137,17 +3523,16 @@ fn resolve_name_expr_to_target(
                                 evidence_files,
                             };
                         } else {
-                            return LocalNameTarget::Unbound;
+                            return Ok(LocalNameTarget::Unbound);
                         }
                     }
                     LocalNameTarget::Module {
                         rel_path,
                         mut evidence_files,
                     } => {
-                        let mut visited = BTreeSet::new();
                         cur = match resolve_module_export(
-                            files, mod_index, &rel_path, seg, 0, &mut visited,
-                        ) {
+                            files, mod_index, &rel_path, seg,
+                        )? {
                             ExportLookup::Module {
                                 rel_path,
                                 evidence_files: sub_ev,
@@ -3155,7 +3540,7 @@ fn resolve_name_expr_to_target(
                             } => {
                                 for ef in sub_ev {
                                     if !evidence_files.contains(&ef) {
-                                        evidence_files.push(ef);
+                                        mod_index.append_evidence(&mut evidence_files, ef)?;
                                     }
                                 }
                                 LocalNameTarget::Module {
@@ -3173,7 +3558,7 @@ fn resolve_name_expr_to_target(
                             } => {
                                 for ef in sub_ev {
                                     if !evidence_files.contains(&ef) {
-                                        evidence_files.push(ef);
+                                        mod_index.append_evidence(&mut evidence_files, ef)?;
                                     }
                                 }
                                 LocalNameTarget::Symbol {
@@ -3207,7 +3592,7 @@ fn resolve_name_expr_to_target(
                                 };
                                 if let Some(sub_rel) = env.imported_dotted_modules.get(&candidate) {
                                     if !evidence_files.contains(sub_rel) {
-                                        evidence_files.push(sub_rel.clone());
+                                        mod_index.append_evidence(&mut evidence_files, mod_index.copy_evidence_path(sub_rel)?)?;
                                     }
                                     LocalNameTarget::Module {
                                         rel_path: sub_rel.clone(),
@@ -3229,7 +3614,7 @@ fn resolve_name_expr_to_target(
                             _ => LocalNameTarget::Unbound,
                         };
                     }
-                    _ => return LocalNameTarget::Unbound,
+                    _ => return Ok(LocalNameTarget::Unbound),
                 }
             }
             match cur {
@@ -3246,7 +3631,7 @@ fn resolve_name_expr_to_target(
                     let next_mod = format!("{prefix}.{attr}");
                     if let Some(sub_rel) = env.imported_dotted_modules.get(&next_mod) {
                         if !evidence_files.contains(sub_rel) {
-                            evidence_files.push(sub_rel.clone());
+                            mod_index.append_evidence(&mut evidence_files, mod_index.copy_evidence_path(sub_rel)?)?;
                         }
                         LocalNameTarget::Module {
                             rel_path: sub_rel.clone(),
@@ -3269,8 +3654,7 @@ fn resolve_name_expr_to_target(
                     rel_path,
                     mut evidence_files,
                 } => {
-                    let mut visited = BTreeSet::new();
-                    match resolve_module_export(files, mod_index, &rel_path, attr, 0, &mut visited)
+                    match resolve_module_export(files, mod_index, &rel_path, attr)?
                     {
                         ExportLookup::Symbol {
                             canonical_key,
@@ -3282,7 +3666,7 @@ fn resolve_name_expr_to_target(
                         } => {
                             for ef in sub_ev {
                                 if !evidence_files.contains(&ef) {
-                                    evidence_files.push(ef);
+                                    mod_index.append_evidence(&mut evidence_files, ef)?;
                                 }
                             }
                             LocalNameTarget::Symbol {
@@ -3308,7 +3692,7 @@ fn resolve_name_expr_to_target(
                         } => {
                             for ef in sub_ev {
                                 if !evidence_files.contains(&ef) {
-                                    evidence_files.push(ef);
+                                    mod_index.append_evidence(&mut evidence_files, ef)?;
                                 }
                             }
                             LocalNameTarget::Module {
@@ -3331,7 +3715,7 @@ fn resolve_name_expr_to_target(
                             };
                             if let Some(sub_rel) = env.imported_dotted_modules.get(&candidate) {
                                 if !evidence_files.contains(sub_rel) {
-                                    evidence_files.push(sub_rel.clone());
+                                    mod_index.append_evidence(&mut evidence_files, mod_index.copy_evidence_path(sub_rel)?)?;
                                 }
                                 LocalNameTarget::Module {
                                     rel_path: sub_rel.clone(),
@@ -3348,7 +3732,7 @@ fn resolve_name_expr_to_target(
             }
         }
         RawNameExpr::Dynamic(_) => LocalNameTarget::Unbound,
-    }
+    })
 }
 
 // Internal-only C3 sentinel identities (never Graph IR nodes, edges, or SymbolKeys).
@@ -3432,12 +3816,12 @@ fn resolve_direct_bases_for_class(
     class_key: &str,
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
-) -> Vec<DirectBaseKind> {
+) -> Result<Vec<DirectBaseKind>, ResourceBudgetError> {
     let Some((file_part, _)) = class_key.split_once("::") else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let Some(entry) = files.get(file_part) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let parsed = &entry.parsed;
     let module_node_key = format!("{}::<module>#module", parsed.rel_path);
@@ -3454,13 +3838,13 @@ fn resolve_direct_bases_for_class(
         &mut dummy_unres,
         &mut dummy_deps,
         &mut dummy_waiters,
-    );
+    )?;
 
     let mut out = Vec::new();
     for base in parsed.base_sites.iter().filter(|b| b.class_key == class_key) {
         if base.has_parse_error {
             out.push(DirectBaseKind::Unresolved {
-                evidence_files: vec![parsed.rel_path.clone()],
+                evidence_files: mod_index.singleton_evidence(&parsed.rel_path)?,
             });
             continue;
         }
@@ -3472,7 +3856,7 @@ fn resolve_direct_bases_for_class(
             base.enclosing_scope_id,
             &base.base_expr,
             base.byte_offset,
-        );
+        )?;
         match &target {
             LocalNameTarget::Symbol {
                 canonical_key,
@@ -3493,13 +3877,13 @@ fn resolve_direct_bases_for_class(
                     out.push(DirectBaseKind::SentinelBase(sentinel));
                 } else {
                     out.push(DirectBaseKind::Unresolved {
-                        evidence_files: vec![parsed.rel_path.clone()],
+                        evidence_files: mod_index.singleton_evidence(&parsed.rel_path)?,
                     });
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -3563,18 +3947,18 @@ fn compute_c3_mro(
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
     stack: &mut BTreeSet<String>,
-) -> MroResolution {
+) -> Result<MroResolution, ResourceBudgetError> {
     let mut dep_files = BTreeSet::new();
     if let Some((f, _)) = class_key.split_once("::") {
         dep_files.insert(f.to_string());
     }
     if !stack.insert(class_key.to_string()) {
-        return MroResolution::Cyclic {
+        return Ok(MroResolution::Cyclic {
             dependency_files: dep_files,
-        };
+        });
     }
 
-    let direct_bases = resolve_direct_bases_for_class(class_key, files, mod_index);
+    let direct_bases = resolve_direct_bases_for_class(class_key, files, mod_index)?;
     let mut base_keys = Vec::new();
     let mut seen_direct = BTreeSet::new();
     let mut has_duplicate = false;
@@ -3609,24 +3993,24 @@ fn compute_c3_mro(
 
     if has_unresolved {
         stack.remove(class_key);
-        return MroResolution::UnresolvedBase {
+        return Ok(MroResolution::UnresolvedBase {
             dependency_files: dep_files,
-        };
+        });
     }
 
     if has_duplicate {
         stack.remove(class_key);
-        return MroResolution::Inconsistent {
+        return Ok(MroResolution::Inconsistent {
             dependency_files: dep_files,
-        };
+        });
     }
 
     if base_keys.is_empty() {
         stack.remove(class_key);
-        return MroResolution::Complete {
+        return Ok(MroResolution::Complete {
             mro: vec![class_key.to_string(), SENTINEL_OBJECT.to_string()],
             dependency_files: dep_files,
-        };
+        });
     }
 
     let mut sequences: Vec<VecDeque<String>> = Vec::with_capacity(base_keys.len() + 1);
@@ -3635,7 +4019,7 @@ fn compute_c3_mro(
             sequences.push(VecDeque::from(sentinel_mro(bk)));
             continue;
         }
-        match compute_c3_mro(bk, files, mod_index, stack) {
+        match compute_c3_mro(bk, files, mod_index, stack)? {
             MroResolution::Complete {
                 mro,
                 dependency_files,
@@ -3646,30 +4030,30 @@ fn compute_c3_mro(
             MroResolution::UnresolvedBase { dependency_files } => {
                 dep_files.extend(dependency_files);
                 stack.remove(class_key);
-                return MroResolution::UnresolvedBase {
+                return Ok(MroResolution::UnresolvedBase {
                     dependency_files: dep_files,
-                };
+                });
             }
             MroResolution::Cyclic { dependency_files } => {
                 dep_files.extend(dependency_files);
                 stack.remove(class_key);
-                return MroResolution::Cyclic {
+                return Ok(MroResolution::Cyclic {
                     dependency_files: dep_files,
-                };
+                });
             }
             MroResolution::Inconsistent { dependency_files } => {
                 dep_files.extend(dependency_files);
                 stack.remove(class_key);
-                return MroResolution::Inconsistent {
+                return Ok(MroResolution::Inconsistent {
                     dependency_files: dep_files,
-                };
+                });
             }
         }
     }
     sequences.push(VecDeque::from(base_keys));
     stack.remove(class_key);
 
-    match c3_merge(sequences) {
+    Ok(match c3_merge(sequences) {
         Some(tail) => {
             let mut mro = Vec::with_capacity(1 + tail.len());
             mro.push(class_key.to_string());
@@ -3682,7 +4066,7 @@ fn compute_c3_mro(
         None => MroResolution::Inconsistent {
             dependency_files: dep_files,
         },
-    }
+    })
 }
 
 enum MethodLookup {
@@ -3709,53 +4093,46 @@ fn find_direct_method_on_class(
     cls_key: &str,
     method_name: &str,
     files: &BTreeMap<String, FileIrCacheEntry>,
-) -> Option<Result<String, (bool, Vec<String>)>> {
-    let (cls_parsed, cls_sym) = find_symbol_in_workspace(files, cls_key)?;
-    let expected_container = match &cls_sym.container {
-        Some(c) => format!("{c}.{}", cls_sym.name),
-        None => cls_sym.name.clone(),
+    mod_index: &ModuleIndex,
+) -> Result<Option<Result<String, (bool, Vec<String>)>>, ResourceBudgetError> {
+    let Some((cls_parsed, cls_sym)) = find_symbol_in_workspace(files, cls_key) else {
+        return Ok(None);
     };
-    let methods: Vec<&PythonSymbol> = cls_parsed
-        .extraction
-        .symbols
-        .iter()
-        .filter(|s| {
-            s.kind == "method"
-                && s.container.as_deref() == Some(expected_container.as_str())
-                && s.name == method_name
-        })
-        .collect();
-    if methods.is_empty() {
-        return None;
+    let methods = cls_parsed.extraction.symbols.iter().filter(|symbol| {
+        let Some(container) = symbol.container.as_deref() else { return false; };
+        let is_in_class = match &cls_sym.container {
+            Some(parent) => container.strip_prefix(parent).and_then(|tail| tail.strip_prefix('.')) == Some(cls_sym.name.as_str()),
+            None => container == cls_sym.name,
+        };
+        symbol.kind == "method" && is_in_class && symbol.name == method_name
+    });
+    let mut first_methods = methods.clone();
+    let Some(first) = first_methods.next() else { return Ok(None); };
+    let ordinal = methods.clone().any(|symbol| {
+        symbol.identity_stability == crate::python::IdentityStability::SnapshotOrdinalOnly
+    });
+    let admission = mod_index.output_admission.as_ref();
+    let governor = admission.map(|owner| &owner.governor);
+    if !ordinal {
+        let selected = if first_methods.next().is_none() {
+            Some(first)
+        } else {
+            let mut implementations = methods.clone().filter(|symbol| {
+                !symbol.decorators.iter().any(|decorator| decorator == "overload" || decorator.ends_with(".overload"))
+            });
+            implementations.next().filter(|_| implementations.next().is_none())
+        };
+        if let Some(selected) = selected {
+            let key = ExportText::new(governor, &selected.key.canonical_parts())?.into_owned(admission)?;
+            return Ok(Some(Ok(key)));
+        }
     }
-    if methods
-        .iter()
-        .any(|s| s.identity_stability == crate::python::IdentityStability::SnapshotOrdinalOnly)
-    {
-        return Some(Err((
-            true,
-            methods.iter().map(|s| s.key.to_canonical_string()).collect(),
-        )));
+    let mut candidates = ExportVec::new(governor, "method-candidates")?;
+    for method in methods {
+        candidates.try_push(ExportText::new(governor, &method.key.canonical_parts())?)?;
     }
-    let impls: Vec<&PythonSymbol> = methods
-        .iter()
-        .copied()
-        .filter(|s| {
-            !s.decorators
-                .iter()
-                .any(|d| d == "overload" || d.ends_with(".overload"))
-        })
-        .collect();
-    if methods.len() == 1 {
-        return Some(Ok(methods[0].key.to_canonical_string()));
-    }
-    if impls.len() == 1 {
-        return Some(Ok(impls[0].key.to_canonical_string()));
-    }
-    Some(Err((
-        false,
-        methods.iter().map(|s| s.key.to_canonical_string()).collect(),
-    )))
+    let candidates = copy_export_list(candidates.iter().map(ExportText::as_str), admission, "candidate-copy")?;
+    Ok(Some(Err((ordinal, candidates))))
 }
 
 fn lookup_method_in_mro_slice(
@@ -3764,27 +4141,28 @@ fn lookup_method_in_mro_slice(
     method_name: &str,
     files: &BTreeMap<String, FileIrCacheEntry>,
     dependency_files: BTreeSet<String>,
-) -> MethodLookup {
+    mod_index: &ModuleIndex,
+) -> Result<MethodLookup, ResourceBudgetError> {
     for cls_key in mro_tail {
         if is_sentinel_base(cls_key) {
             // `object` terminates MRO; underscore/dunder lookups encountering a preceding
             // sentinel fail closed rather than assuming a partial dunder list.
             if cls_key == SENTINEL_OBJECT || method_name.starts_with('_') {
-                return MethodLookup::NotFound { dependency_files };
+                return Ok(MethodLookup::NotFound { dependency_files });
             }
             continue;
         }
-        if let Some(res) = find_direct_method_on_class(cls_key, method_name, files) {
+        if let Some(res) = find_direct_method_on_class(cls_key, method_name, files, mod_index)? {
             let cls_file = cls_key
                 .split_once("::")
-                .map(|(f, _)| f.to_string())
+                .map(|(f, _)| f)
                 .unwrap_or_default();
             let ev_files = if cls_file.is_empty() {
                 Vec::new()
             } else {
-                vec![cls_file]
+                mod_index.singleton_evidence(cls_file)?
             };
-            return match res {
+            return Ok(match res {
                 Ok(method_key) => MethodLookup::Found {
                     method_key,
                     inherited,
@@ -3799,10 +4177,10 @@ fn lookup_method_in_mro_slice(
                     candidates,
                     dependency_files,
                 },
-            };
+            });
         }
     }
-    MethodLookup::NotFound { dependency_files }
+    Ok(MethodLookup::NotFound { dependency_files })
 }
 
 fn lookup_class_method(
@@ -3810,15 +4188,15 @@ fn lookup_class_method(
     method_name: &str,
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
-) -> MethodLookup {
+) -> Result<MethodLookup, ResourceBudgetError> {
     let mut own_deps = BTreeSet::new();
     if let Some((f, _)) = class_key.split_once("::") {
         own_deps.insert(f.to_string());
     }
     // 1. Direct method on `class_key` itself (exact even if a base is unresolved)
-    if let Some(res) = find_direct_method_on_class(class_key, method_name, files) {
-        let ev_files = own_deps.iter().cloned().collect();
-        return match res {
+    if let Some(res) = find_direct_method_on_class(class_key, method_name, files, mod_index)? {
+        let ev_files = copy_export_list(own_deps.iter().map(String::as_str), mod_index.output_admission.as_ref(), "provenance-copy")?;
+        return Ok(match res {
             Ok(method_key) => MethodLookup::Found {
                 method_key,
                 inherited: false,
@@ -3833,22 +4211,22 @@ fn lookup_class_method(
                 candidates,
                 dependency_files: own_deps,
             },
-        };
+        });
     }
 
     // 2. Python C3 Linearization over ancestor hierarchy (fail-closed on Unresolved/Cyclic/Inconsistent)
     let mut stack = BTreeSet::new();
-    match compute_c3_mro(class_key, files, mod_index, &mut stack) {
+    Ok(match compute_c3_mro(class_key, files, mod_index, &mut stack)? {
         MroResolution::Complete {
             mro,
             dependency_files,
-        } => lookup_method_in_mro_slice(&mro[1..], true, method_name, files, dependency_files),
+        } => lookup_method_in_mro_slice(&mro[1..], true, method_name, files, dependency_files, mod_index)?,
         MroResolution::UnresolvedBase { dependency_files }
         | MroResolution::Cyclic { dependency_files }
         | MroResolution::Inconsistent { dependency_files } => {
             MethodLookup::NotFound { dependency_files }
         }
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -3871,7 +4249,7 @@ fn infer_annotation_class(
     env: &ScopedImportEnv,
     scope_id: usize,
     byte_offset: usize,
-) -> InferredClass {
+) -> Result<InferredClass, ResourceBudgetError> {
     let trimmed = ann_str.trim();
     let (expr, builtin_candidate) = if let Some((head, _)) = trimmed.split_once('[') {
         let h = head.trim();
@@ -3901,7 +4279,7 @@ fn infer_annotation_class(
             is_builtin_python_name(trimmed),
         )
     };
-    match resolve_name_expr_to_target(parsed, files, mod_index, env, scope_id, &expr, byte_offset) {
+    Ok(match resolve_name_expr_to_target(parsed, files, mod_index, env, scope_id, &expr, byte_offset)? {
         LocalNameTarget::Symbol {
             canonical_key,
             kind,
@@ -3915,7 +4293,7 @@ fn infer_annotation_class(
         LocalNameTarget::Ambiguous { candidates } => InferredClass::Ambiguous(candidates),
         LocalNameTarget::Unbound if builtin_candidate => InferredClass::Builtin,
         _ => InferredClass::Unknown,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3925,20 +4303,20 @@ fn infer_callee_return_class(
     mod_index: &ModuleIndex,
     depth: usize,
     visited: &mut BTreeSet<String>,
-) -> InferredClass {
+) -> Result<InferredClass, ResourceBudgetError> {
     if depth > MAX_INFER_DEPTH || !visited.insert(callee_target_key.to_string()) {
-        return InferredClass::Unknown;
+        return Ok(InferredClass::Unknown);
     }
     let Some((target_parsed, target_sym)) = find_symbol_in_workspace(files, callee_target_key)
     else {
-        return InferredClass::Unknown;
+        return Ok(InferredClass::Unknown);
     };
     if target_sym.kind == "class" {
-        return InferredClass::Class {
+        return Ok(InferredClass::Class {
             class_key: callee_target_key.to_string(),
             provenance: EdgeProvenanceKind::ConstructorBindingMethodDispatch,
-            evidence_files: vec![target_parsed.rel_path.clone()],
-        };
+            evidence_files: mod_index.singleton_evidence(&target_parsed.rel_path)?,
+        });
     }
 
     let mod_key = format!("{}::<module>#module", target_parsed.rel_path);
@@ -3955,7 +4333,7 @@ fn infer_callee_return_class(
         &mut dummy_unres,
         &mut dummy_deps,
         &mut dummy_waiters,
-    );
+    )?;
     let fn_scope_id = target_parsed
         .extraction
         .scopes
@@ -3989,15 +4367,15 @@ fn infer_callee_return_class(
             &env,
             fn_scope_id,
             target_sym.start_byte,
-        ) {
+        )? {
             if !evidence_files.contains(&target_parsed.rel_path) {
                 evidence_files.insert(0, target_parsed.rel_path.clone());
             }
-            return InferredClass::Class {
+            return Ok(InferredClass::Class {
                 class_key,
                 provenance: EdgeProvenanceKind::ReturnTypeMethodDispatch,
                 evidence_files,
-            };
+            });
         }
     }
 
@@ -4023,7 +4401,7 @@ fn infer_callee_return_class(
                         target_sym.end_byte,
                         depth + 1,
                         visited,
-                    ) {
+                    )? {
                         classes.insert(class_key);
                         for ef in evidence_files {
                             if !ev_files.contains(&ef) {
@@ -4049,7 +4427,7 @@ fn infer_callee_return_class(
                         target_sym.end_byte,
                         depth + 1,
                         visited,
-                    ) {
+                    )? {
                         classes.insert(class_key);
                         for ef in evidence_files {
                             if !ev_files.contains(&ef) {
@@ -4067,16 +4445,16 @@ fn infer_callee_return_class(
         }
     }
     if classes.len() > 1 {
-        return InferredClass::Ambiguous(classes.into_iter().collect());
+        return Ok(InferredClass::Ambiguous(classes.into_iter().collect()));
     }
     if !has_non_class_return && classes.len() == 1 {
-        return InferredClass::Class {
+        return Ok(InferredClass::Class {
             class_key: classes.into_iter().next().unwrap(),
             provenance: EdgeProvenanceKind::InferredReturnCalleeMethodDispatch,
             evidence_files: ev_files,
-        };
+        });
     }
-    InferredClass::Unknown
+    Ok(InferredClass::Unknown)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4090,15 +4468,15 @@ fn infer_call_expr_return_class(
     byte_offset: usize,
     depth: usize,
     visited: &mut BTreeSet<String>,
-) -> Option<InferredClass> {
-    match callee {
+) -> Result<Option<InferredClass>, ResourceBudgetError> {
+    Ok(match callee {
         RawCalleeExpr::Simple(name) => {
             let expr = RawNameExpr::Simple(name.clone());
             match resolve_name_expr_to_target(
                 parsed, files, mod_index, env, scope_id, &expr, byte_offset,
-            ) {
+            )? {
                 LocalNameTarget::Symbol { canonical_key, .. } => Some(
-                    infer_callee_return_class(&canonical_key, files, mod_index, depth + 1, visited),
+                    infer_callee_return_class(&canonical_key, files, mod_index, depth + 1, visited)?,
                 ),
                 LocalNameTarget::Ambiguous { candidates } => {
                     Some(InferredClass::Ambiguous(candidates))
@@ -4119,19 +4497,19 @@ fn infer_call_expr_return_class(
             };
             if let LocalNameTarget::Symbol { canonical_key, .. } = resolve_name_expr_to_target(
                 parsed, files, mod_index, env, scope_id, &expr, byte_offset,
-            ) {
-                return Some(infer_callee_return_class(
+            )? {
+                return Ok(Some(infer_callee_return_class(
                     &canonical_key,
                     files,
                     mod_index,
                     depth + 1,
                     visited,
-                ));
+                )?));
             }
             None
         }
         RawCalleeExpr::SuperAttribute { .. } | RawCalleeExpr::Dynamic(_) => None,
-    }
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4145,17 +4523,17 @@ fn infer_local_var_class(
     byte_offset: usize,
     depth: usize,
     visited: &mut BTreeSet<String>,
-) -> InferredClass {
+) -> Result<InferredClass, ResourceBudgetError> {
     if depth > MAX_INFER_DEPTH {
-        return InferredClass::Unknown;
+        return Ok(InferredClass::Unknown);
     }
-    match parsed
+    Ok(match parsed
         .extraction
         .resolve_local_name_at_byte(scope_id, var_name, byte_offset)
     {
         NameResolution::Resolved(b) => {
             if let Some(ref th) = b.type_hint {
-                return infer_annotation_class(
+                return Ok(infer_annotation_class(
                     th,
                     parsed,
                     files,
@@ -4163,7 +4541,7 @@ fn infer_local_var_class(
                     env,
                     scope_id,
                     b.defined_byte,
-                );
+                )?);
             }
             if let Some(ref ic) = b.inferred_call {
                 let c_expr = if ic.contains('.') {
@@ -4189,8 +4567,8 @@ fn infer_local_var_class(
                     b.defined_byte,
                     depth + 1,
                     visited,
-                ) {
-                    return res;
+                )? {
+                    return Ok(res);
                 }
             }
             InferredClass::Unknown
@@ -4201,7 +4579,7 @@ fn infer_local_var_class(
                 .collect(),
         ),
         NameResolution::Unresolved(_) => InferredClass::Unknown,
-    }
+    })
 }
 
 fn find_enclosing_class_key(parsed: &ParsedPythonFileIr, enclosing_sym_key: &str) -> Option<String> {
@@ -4223,6 +4601,15 @@ fn resolve_file(
     files: &BTreeMap<String, FileIrCacheEntry>,
     mod_index: &ModuleIndex,
 ) -> ResolvedFileIr {
+    resolve_file_with_admission(parsed, files, mod_index)
+        .expect("ordinary Python resolution has no resource governor")
+}
+
+fn resolve_file_with_admission(
+    parsed: &ParsedPythonFileIr,
+    files: &BTreeMap<String, FileIrCacheEntry>,
+    mod_index: &ModuleIndex,
+) -> Result<ResolvedFileIr, ResourceBudgetError> {
     let mut nodes = Vec::new();
     let mut edges = BTreeSet::new();
     let mut unresolved = BTreeSet::new();
@@ -4293,7 +4680,7 @@ fn resolve_file(
         &mut unresolved,
         &mut forward_file_deps,
         &mut unresolved_module_deps,
-    );
+    )?;
 
     // 2. Inheritance (`Inherits` + generic arg `References`)
     for base in &parsed.base_sites {
@@ -4317,7 +4704,7 @@ fn resolve_file(
             base.enclosing_scope_id,
             &base.base_expr,
             base.byte_offset,
-        );
+        )?;
         if classify_sentinel_base(parsed, &env, base, &base_target).is_some() {
             for garg in &base.generic_arg_exprs {
                 if let LocalNameTarget::Symbol {
@@ -4332,7 +4719,7 @@ fn resolve_file(
                     base.enclosing_scope_id,
                     garg,
                     base.byte_offset,
-                ) {
+                )? {
                     for ef in &evidence_files {
                         if ef != &parsed.rel_path {
                             forward_file_deps.insert(ef.clone());
@@ -4436,7 +4823,7 @@ fn resolve_file(
                 base.enclosing_scope_id,
                 garg,
                 base.byte_offset,
-            ) {
+            )? {
                 for ef in &evidence_files {
                     if ef != &parsed.rel_path {
                         forward_file_deps.insert(ef.clone());
@@ -4478,7 +4865,7 @@ fn resolve_file(
             rsite.scope_id,
             &rsite.target,
             rsite.byte_offset,
-        );
+        )?;
         if let LocalNameTarget::Unbound = &target {
             if let RawNameExpr::Simple(ref s) = rsite.target {
                 if is_builtin_python_name(s) {
@@ -4580,7 +4967,7 @@ fn resolve_file(
                     csite.scope_id,
                     &expr,
                     csite.byte_offset,
-                ) {
+                )? {
                     LocalNameTarget::Symbol {
                         canonical_key,
                         from_import,
@@ -4661,7 +5048,7 @@ fn resolve_file(
                                     csite.scope_id,
                                     &alias_site.target,
                                     alias_site.byte_offset,
-                                ) {
+                                )? {
                                     for ef in &evidence_files {
                                         if ef != &parsed.rel_path {
                                             forward_file_deps.insert(ef.clone());
@@ -4708,7 +5095,7 @@ fn resolve_file(
                     continue;
                 };
                 let mut stack = BTreeSet::new();
-                let mro_res = compute_c3_mro(&cls_key, files, mod_index, &mut stack);
+                let mro_res = compute_c3_mro(&cls_key, files, mod_index, &mut stack)?;
                 for df in mro_res.dependency_files() {
                     if df != &parsed.rel_path {
                         forward_file_deps.insert(df.clone());
@@ -4718,7 +5105,7 @@ fn resolve_file(
                     MroResolution::Complete {
                         mro,
                         dependency_files,
-                    } => lookup_method_in_mro_slice(&mro[1..], true, attr, files, dependency_files),
+                    } => lookup_method_in_mro_slice(&mro[1..], true, attr, files, dependency_files, mod_index)?,
                     MroResolution::UnresolvedBase { dependency_files }
                     | MroResolution::Cyclic { dependency_files }
                     | MroResolution::Inconsistent { dependency_files } => {
@@ -4796,7 +5183,7 @@ fn resolve_file(
                     csite.scope_id,
                     &expr,
                     csite.byte_offset,
-                ) {
+                )? {
                     LocalNameTarget::Symbol {
                         canonical_key,
                         provenance_override,
@@ -4851,7 +5238,7 @@ fn resolve_file(
                     if let Some(cls_key) = find_enclosing_class_key(parsed, &csite.enclosing_symbol)
                     {
                         if receiver_chain.len() == 1 {
-                            match lookup_class_method(&cls_key, attr, files, mod_index) {
+                            match lookup_class_method(&cls_key, attr, files, mod_index)? {
                                 MethodLookup::Found {
                                     method_key,
                                     inherited,
@@ -4980,7 +5367,7 @@ fn resolve_file(
                                             sb.scope_id,
                                             th,
                                             sb.byte_offset,
-                                        ) {
+                                        )? {
                                             if kind == "class" {
                                                 inferred = InferredClass::Class {
                                                     class_key: canonical_key,
@@ -5001,7 +5388,7 @@ fn resolve_file(
                                             sb.byte_offset,
                                             0,
                                             &mut visited,
-                                        ) {
+                                        )? {
                                             inferred = ic_res;
                                         }
                                     } else if let Some(ref iname) = sb.inferred_name {
@@ -5015,7 +5402,7 @@ fn resolve_file(
                                             sb.byte_offset,
                                             0,
                                             &mut visited,
-                                        );
+                                        )?;
                                     }
                                     if let InferredClass::Class {
                                         class_key,
@@ -5023,7 +5410,7 @@ fn resolve_file(
                                         mut evidence_files,
                                     } = inferred
                                     {
-                                        match lookup_class_method(&class_key, attr, files, mod_index) {
+                                        match lookup_class_method(&class_key, attr, files, mod_index)? {
                                             MethodLookup::Found {
                                                 method_key,
                                                 evidence_files: m_ev,
@@ -5037,7 +5424,7 @@ fn resolve_file(
                                                 }
                                                 for ef in m_ev {
                                                     if !evidence_files.contains(&ef) {
-                                                        evidence_files.push(ef);
+                                                        mod_index.append_evidence(&mut evidence_files, ef)?;
                                                     }
                                                 }
                                                 for ef in &evidence_files {
@@ -5087,13 +5474,13 @@ fn resolve_file(
                         csite.byte_offset,
                         0,
                         &mut visited,
-                    ) {
+                    )? {
                         InferredClass::Builtin => continue,
                         InferredClass::Class {
                             class_key,
                             provenance,
                             mut evidence_files,
-                        } => match lookup_class_method(&class_key, attr, files, mod_index) {
+                        } => match lookup_class_method(&class_key, attr, files, mod_index)? {
                             MethodLookup::Found {
                                 method_key,
                                 inherited,
@@ -5107,7 +5494,7 @@ fn resolve_file(
                                 }
                                 for ef in m_ev {
                                     if !evidence_files.contains(&ef) {
-                                        evidence_files.push(ef);
+                                        mod_index.append_evidence(&mut evidence_files, ef)?;
                                     }
                                 }
                                 for ef in &evidence_files {
@@ -5246,7 +5633,7 @@ fn resolve_file(
         });
     }
 
-    ResolvedFileIr {
+    Ok(ResolvedFileIr {
         summary,
         nodes,
         edges,
@@ -5254,7 +5641,7 @@ fn resolve_file(
         forward_file_deps,
         unresolved_module_deps,
         probed_targets,
-    }
+    })
 }
 
 fn evaluate_reverse_invalidation(
@@ -5282,44 +5669,54 @@ fn evaluate_reverse_invalidation(
     reasons
 }
 
+fn append_resolved_metadata(
+    ir: &mut GraphIr, deps: &mut ReverseDependencyIndex, rel_path: &String, resolved: &ResolvedFileIr,
+) {
+    ir.files
+        .insert(rel_path.clone(), resolved.summary.clone());
+    for node in &resolved.nodes {
+        ir.nodes
+            .insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
+    }
+    if !resolved.forward_file_deps.is_empty() {
+        deps.forward_deps
+            .insert(rel_path.clone(), resolved.forward_file_deps.clone());
+    }
+    for missing_mod in &resolved.unresolved_module_deps {
+        deps.unresolved_module_waiters
+            .entry(missing_mod.clone())
+            .or_default()
+            .insert(rel_path.clone());
+    }
+}
+
 fn assemble_graph_ir(files: &BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
     let mut ir = GraphIr::default();
     let mut deps = ReverseDependencyIndex::default();
-
-    for (rel_path, entry) in files {
-        ir.files
-            .insert(rel_path.clone(), entry.resolved.summary.clone());
-        for node in &entry.resolved.nodes {
-            ir.nodes
-                .insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
-        }
-        ir.edges.extend(
-            entry.resolved
-                .edges
-                .iter()
-                .cloned()
-                .map(std::sync::Arc::new),
-        );
-        ir.unresolved_references.extend(
-            entry.resolved
-                .unresolved_references
-                .iter()
-                .cloned()
-                .map(std::sync::Arc::new),
-        );
-
-        if !entry.resolved.forward_file_deps.is_empty() {
-            deps.forward_deps
-                .insert(rel_path.clone(), entry.resolved.forward_file_deps.clone());
-        }
-        for missing_mod in &entry.resolved.unresolved_module_deps {
-            deps.unresolved_module_waiters
-                .entry(missing_mod.clone())
-                .or_default()
-                .insert(rel_path.clone());
-        }
+    for (path, entry) in files {
+        let resolved = &entry.resolved;
+        append_resolved_metadata(&mut ir, &mut deps, path, resolved);
+        ir.edges.extend(resolved.edges.iter().cloned().map(std::sync::Arc::new));
+        ir.unresolved_references.extend(resolved.unresolved_references.iter().cloned().map(std::sync::Arc::new));
     }
+    deps.rebuild_from_forward();
+    ir.dependencies = deps;
+    ir
+}
 
+fn assemble_dirty_graph_ir(files: &mut BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
+    let mut ir = GraphIr::default();
+    let mut deps = ReverseDependencyIndex::default();
+    for (path, entry) in files {
+        let resolved = &mut entry.resolved;
+        append_resolved_metadata(&mut ir, &mut deps, path, resolved);
+        // A dirty partition is consumed immediately by the workspace adapter.
+        // Move ownership of the evidence and candidates instead of cloning them.
+        ir.edges.extend(std::mem::take(&mut resolved.edges).into_iter().map(std::sync::Arc::new));
+        ir.unresolved_references.extend(
+            std::mem::take(&mut resolved.unresolved_references).into_iter().map(std::sync::Arc::new),
+        );
+    }
     deps.rebuild_from_forward();
     ir.dependencies = deps;
     ir
@@ -5329,6 +5726,14 @@ fn assemble_graph_ir(files: &BTreeMap<String, FileIrCacheEntry>) -> GraphIr {
 pub struct PythonGraphBuilder {
     files: BTreeMap<String, FileIrCacheEntry>,
     graph: GraphIr,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PythonOverlayBuildError {
+    #[error(transparent)]
+    Resource(#[from] ResourceBudgetError),
+    #[error(transparent)]
+    Invariant(#[from] IrInvariantError),
 }
 
 impl PythonGraphBuilder {
@@ -5347,6 +5752,23 @@ impl PythonGraphBuilder {
     pub fn build_full_from_map(
         sources: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, IrInvariantError> {
+        Self::build_with_admission(sources, None).map(|(builder, _)| builder).map_err(|error| match error {
+            PythonOverlayBuildError::Invariant(error) => error,
+            PythonOverlayBuildError::Resource(_) => unreachable!("ordinary Python builds have no admission mode"),
+        })
+    }
+
+    pub(crate) fn build_dirty_partition(
+        sources: &BTreeMap<String, Vec<u8>>,
+        governor: &ResourceGovernor,
+    ) -> Result<(Self, Option<AdmissionGuard>), PythonOverlayBuildError> {
+        Self::build_with_admission(sources, Some(governor))
+    }
+
+    fn build_with_admission(
+        sources: &BTreeMap<String, Vec<u8>>,
+        governor: Option<&ResourceGovernor>,
+    ) -> Result<(Self, Option<AdmissionGuard>), PythonOverlayBuildError> {
         let mut parsed_map = BTreeMap::new();
         let mut py_parser: Option<Parser> = None;
         for (raw_path, bytes) in sources {
@@ -5381,10 +5803,11 @@ impl PythonGraphBuilder {
             );
         }
 
-        let mod_index = ModuleIndex::from_files(&parsed_map);
+        let mut mod_index = ModuleIndex::from_files(&parsed_map);
+        mod_index.output_admission = governor.map(PythonOutputAdmission::new);
         let mut resolved_map = BTreeMap::new();
         for (path, entry) in &parsed_map {
-            let resolved = resolve_file(&entry.parsed, &parsed_map, &mod_index);
+            let resolved = resolve_file_with_admission(&entry.parsed, &parsed_map, &mod_index)?;
             resolved_map.insert(
                 path.clone(),
                 FileIrCacheEntry {
@@ -5394,12 +5817,14 @@ impl PythonGraphBuilder {
             );
         }
 
-        let graph = assemble_graph_ir(&resolved_map);
+        let graph = if governor.is_some() {
+            assemble_dirty_graph_ir(&mut resolved_map)
+        } else {
+            assemble_graph_ir(&resolved_map)
+        };
         graph.validate_invariants()?;
-        Ok(Self {
-            files: resolved_map,
-            graph,
-        })
+        let output_hold = mod_index.output_admission.and_then(|admission| admission.hold.into_inner());
+        Ok((Self { files: resolved_map, graph }, output_hold))
     }
 
     pub fn build_full_from_dir(root: &Path) -> Result<Self, IrInvariantError> {
@@ -6809,7 +7234,7 @@ mod tests {
             &builder.files,
             &mod_index,
             &mut cyc_stack,
-        );
+        ).unwrap();
         assert!(matches!(cyc_res, MroResolution::Cyclic { .. }));
 
         let mut inc_stack = BTreeSet::new();
@@ -6818,7 +7243,7 @@ mod tests {
             &builder.files,
             &mod_index,
             &mut inc_stack,
-        );
+        ).unwrap();
         assert!(matches!(inc_res, MroResolution::Inconsistent { .. }));
     }
 }

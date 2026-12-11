@@ -15,7 +15,7 @@ use crate::{
     RationaleProvenanceKind, RelationKind, ScopedSearchHitItem, SearchHit,
     TwoWayPartitionAllocInput, UnresolvedItemsUnavailableReason,
 };
-use priornoesis_symbol::{Fingerprint, NodeId, SymbolKey};
+use priornoesis_symbol::{Fingerprint, NodeId, SymbolKey, SymbolKeyRef};
 use rkyv::rancor;
 use rkyv::util::AlignedVec;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque};
@@ -338,6 +338,18 @@ impl CompactFileCapability {
     }
 
     pub fn to_file_capability(&self) -> Result<FileCapability, SnapshotValidationError> {
+        let [language, parse_status, symbol_resolution, call_graph] = self.capability_names()?;
+        Ok(FileCapability {
+            language: language.to_string(),
+            analysis_tier: self.analysis_tier,
+            parse_status: parse_status.to_string(),
+            symbol_resolution: symbol_resolution.to_string(),
+            call_graph: call_graph.to_string(),
+            unresolved_references: self.unresolved_references,
+        })
+    }
+
+    fn capability_names(&self) -> Result<[&'static str; 4], SnapshotValidationError> {
         let language = match self.language {
             0 => "unknown",
             1 => "python",
@@ -408,14 +420,7 @@ impl CompactFileCapability {
                 })
             }
         };
-        Ok(FileCapability {
-            language: language.to_string(),
-            analysis_tier: self.analysis_tier,
-            parse_status: parse_status.to_string(),
-            symbol_resolution: symbol_resolution.to_string(),
-            call_graph: call_graph.to_string(),
-            unresolved_references: self.unresolved_references,
-        })
+        Ok([language, parse_status, symbol_resolution, call_graph])
     }
 }
 
@@ -2158,60 +2163,76 @@ pub fn serialize_framed_snapshot_parts(
     })
 }
 
-/// Serialize with an explicitly owned, per-invocation rkyv arena and a
-/// preallocated payload buffer (S2D-REMEDIATION-03 R3-A/R3-B).
-///
-/// Unlike `serialize_framed_snapshot_parts`, which uses rkyv's thread-local
-/// reusable arena (retained after the call on the producing thread), this
-/// entry point constructs one `Arena` with the caller-supplied capacity,
-/// serializes into an `AlignedVec` preallocated to the caller-supplied
-/// payload capacity, and drops the arena before returning. Physical arena
-/// ownership therefore lives exactly inside the call, matching the
-/// caller's governor reservation lifetime on every thread. Serialized
-/// bytes are identical to the thread-local path: allocator and buffer
-/// capacity do not affect rkyv output bytes (verified by exact-parity
-/// controls on the overlay path that uses this entry point).
-#[allow(dead_code)]
+#[derive(Debug)]
+pub(crate) enum OverlaySerializationError {
+    Build(CsrBuildError),
+    Resource(crate::resource::ResourceBudgetError),
+    NonCanonicalChecksums,
+    ExceededBuffer,
+}
+
+pub(crate) struct OverlayFramedSnapshotParts {
+    pub(crate) preamble: [u8; PREAMBLE_SIZE],
+    pub(crate) payload_bytes: Vec<u8>,
+}
+
+struct OverlayPayloadWriter(Vec<u8>);
+
+impl rkyv::ser::Positional for OverlayPayloadWriter {
+    fn pos(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl rkyv::ser::Writer<rancor::Failure> for OverlayPayloadWriter {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), rancor::Failure> {
+        if bytes.len() > self.0.capacity() - self.0.len() {
+            return Err(rancor::Failure);
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+/// Serialize into two fallibly allocated, fixed-capacity buffers covered by
+/// the caller's admission. The per-invocation resolver arena drops before
+/// the caller creates the frame copy.
 pub(crate) fn serialize_framed_snapshot_parts_with_owned_arena(
     snapshot: &CsrGraphSnapshot,
     payload_capacity_upper: usize,
     arena_capacity: usize,
-) -> Result<FramedSnapshotParts, CsrBuildError> {
-    let canonical_placeholders = snapshot.header.header_checksum == [0u8; 8]
-        && snapshot.header.payload_blake3 == [0u8; 32];
-    let mut normalized_owned;
-    let payload_snap = if canonical_placeholders {
-        snapshot
-    } else {
-        normalized_owned = snapshot.clone();
-        normalized_owned.header.header_checksum = [0u8; 8];
-        normalized_owned.header.payload_blake3 = [0u8; 32];
-        &normalized_owned
-    };
+) -> Result<OverlayFramedSnapshotParts, OverlaySerializationError> {
+    use crate::resource::allocate_admitted_vec;
+    use rkyv::ser::allocator::SubAllocator;
 
-    let mut arena = rkyv::ser::allocator::Arena::with_capacity(arena_capacity);
-    let writer = rkyv::util::AlignedVec::with_capacity(payload_capacity_upper);
-    let payload_bytes = rkyv::api::high::to_bytes_in_with_alloc::<_, _, rancor::Error>(
-        payload_snap,
-        writer,
-        arena.acquire(),
-    )
-    .map_err(|e| CsrBuildError::SerializationFailed(e.to_string()))?;
-    // Physical arena blocks are freed here, before any caller-side frame
-    // copy or reservation release.
+    if snapshot.header.header_checksum != [0; 8] || snapshot.header.payload_blake3 != [0; 32] {
+        return Err(OverlaySerializationError::NonCanonicalChecksums);
+    }
+
+    let mut arena = allocate_admitted_vec(arena_capacity, "dirty-overlay", "serializer-arena")
+        .map_err(OverlaySerializationError::Resource)?;
+    arena.resize_with(arena_capacity, std::mem::MaybeUninit::uninit);
+    let writer = OverlayPayloadWriter(
+        allocate_admitted_vec(payload_capacity_upper, "dirty-overlay", "serializer-payload")
+            .map_err(OverlaySerializationError::Resource)?,
+    );
+    let OverlayPayloadWriter(payload_bytes) =
+        rkyv::api::high::to_bytes_in_with_alloc::<_, _, rancor::Failure>(
+            snapshot,
+            writer,
+            SubAllocator::new(&mut arena),
+        )
+        .map_err(|_| OverlaySerializationError::ExceededBuffer)?;
     drop(arena);
     let payload_blake3 = *blake3::hash(payload_bytes.as_slice()).as_bytes();
-    let (preamble, pre_hdr) = frame_header_for_payload(
-        payload_snap.header,
+    let (preamble, _) = frame_header_for_payload(
+        snapshot.header,
         payload_bytes.len() as u64,
         payload_blake3,
-    )?;
+    )
+    .map_err(OverlaySerializationError::Build)?;
 
-    Ok(FramedSnapshotParts {
-        preamble,
-        payload_bytes,
-        header: pre_hdr,
-    })
+    Ok(OverlayFramedSnapshotParts { preamble, payload_bytes })
 }
 
 #[derive(Debug)]
@@ -2444,7 +2465,163 @@ fn read_arena_str(arena: &[u8], off: u32, len: u16) -> Result<&str, SnapshotVali
         .map_err(|_| SnapshotValidationError::InvalidUtf8 { off, len })
 }
 
-fn validate_normalized_rel_path(p: &str) -> Result<(), SnapshotValidationError> {
+/// Validation constructs at most one diagnostic. Its intermediate text and
+/// the final compatibility string coexist until the public error takes over.
+pub(crate) struct ValidationDiagnostics<'a> {
+    governor: Option<&'a crate::resource::ResourceGovernor>,
+    intermediate: std::cell::RefCell<Option<crate::resource::AdmissionGuard>>,
+}
+
+impl<'a> ValidationDiagnostics<'a> {
+    pub(crate) fn new(governor: &'a crate::resource::ResourceGovernor) -> Self {
+        Self { governor: Some(governor), intermediate: Default::default() }
+    }
+
+    fn legacy() -> Self {
+        Self { governor: None, intermediate: Default::default() }
+    }
+
+    pub(crate) fn text(&self, args: std::fmt::Arguments<'_>) -> Result<String, crate::resource::ResourceBudgetError> {
+        use crate::resource::{allocate_admitted_vec, CapacityClass, ResourceBudgetError};
+        use std::fmt::{self, Write};
+
+        let Some(governor) = self.governor else { return Ok(fmt::format(args)); };
+        const PHASE: &str = "dirty-overlay";
+        const RESOURCE: &str = "validation-diagnostic";
+
+        struct TextLength(usize);
+
+        impl Write for TextLength {
+            fn write_str(&mut self, text: &str) -> fmt::Result {
+                self.0 = self.0.checked_add(text.len()).ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+
+        let mut len = TextLength(0);
+        let overflow = || ResourceBudgetError::CapacityArithmeticOverflow { phase: PHASE, resource: RESOURCE };
+        len.write_fmt(args).map_err(|_| overflow())?;
+        let guard = governor.clone().try_admit_guard(
+            CapacityClass::TransientWorking, PHASE, RESOURCE, len.0 as u64,
+        )?;
+        let bytes = allocate_admitted_vec(len.0, PHASE, RESOURCE)?;
+        let mut text = String::from_utf8(bytes).expect("empty diagnostic buffer");
+        text.write_fmt(args).expect("repeatable diagnostic formatting");
+        debug_assert_eq!(text.len(), len.0);
+        let mut intermediate = self.intermediate.borrow_mut();
+        match &mut *intermediate {
+            Some(held) => held.absorb(guard),
+            None => *intermediate = Some(guard),
+        }
+        Ok(text)
+    }
+
+    fn check_payload<'b>(
+        &self, payload: &'b [u8],
+    ) -> Result<&'b ArchivedCsrGraphSnapshot, OverlayOwnedViewError> {
+        if self.governor.is_none() {
+            return rkyv::access::<ArchivedCsrGraphSnapshot, rancor::Error>(payload)
+                .map_err(|error| SnapshotValidationError::RkyvBytecheck(error.to_string()).into());
+        }
+        // The archived schema contains no shared pointers. rkyv validation
+        // otherwise needs only archive ranges and its finite error values.
+        match rkyv::access::<ArchivedCsrGraphSnapshot, OverlayBytecheckError>(payload) {
+            Ok(archived) => Ok(archived),
+            Err(error) => {
+                let message = error.message()?;
+                Err(SnapshotValidationError::RkyvBytecheck(self.text(format_args!("{message}"))?).into())
+            }
+        }
+    }
+}
+
+// rancor::Error boxes sources and traces in debug builds. The pinned
+// rkyv/bytecheck sources for this schema format literals and numeric fields;
+// non-alternate Display omits the trace. Capture that Display on the stack.
+#[derive(Debug)]
+struct OverlayBytecheckError {
+    #[cfg(debug_assertions)]
+    bytes: [u8; 512],
+    #[cfg(debug_assertions)]
+    len: usize,
+    #[cfg(debug_assertions)]
+    exceeded: bool,
+}
+
+impl OverlayBytecheckError {
+    fn message(&self) -> Result<&str, crate::resource::ResourceBudgetError> {
+        #[cfg(debug_assertions)]
+        {
+            if self.exceeded {
+                return Err(crate::resource::ResourceBudgetError::CapacityExhausted {
+                    kind: "validation-bytecheck-diagnostic", actual: 513, max: 512,
+                });
+            }
+            Ok(std::str::from_utf8(&self.bytes[..self.len]).expect("formatted UTF-8"))
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Ok("failed without error information; enable debug assertions and the \
+                `alloc` feature in rancor for error information")
+        }
+    }
+}
+
+impl std::fmt::Display for OverlayBytecheckError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.message() {
+            Ok(message) => out.write_str(message),
+            Err(error) => std::fmt::Display::fmt(&error, out),
+        }
+    }
+}
+
+impl std::error::Error for OverlayBytecheckError {}
+
+#[cfg(debug_assertions)]
+impl std::fmt::Write for OverlayBytecheckError {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        if text.len() > self.bytes.len() - self.len {
+            return Err(std::fmt::Error);
+        }
+        let end = self.len + text.len();
+        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+impl rancor::Trace for OverlayBytecheckError {
+    fn trace<T: std::fmt::Debug + std::fmt::Display + Send + Sync + 'static>(self, _: T) -> Self {
+        self
+    }
+}
+
+impl rancor::Source for OverlayBytecheckError {
+    fn new<T: std::error::Error + Send + Sync + 'static>(_error: T) -> Self {
+        #[cfg(debug_assertions)]
+        {
+            use std::fmt::Write;
+            let mut message = Self { bytes: [0; 512], len: 0, exceeded: false };
+            message.exceeded = write!(&mut message, "{_error}").is_err();
+            message
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            Self {}
+        }
+    }
+}
+
+macro_rules! invalid {
+    ($error:expr) => {
+        Err(OverlayOwnedViewError::Validation($error))
+    };
+}
+
+fn validate_normalized_rel_path(
+    p: &str, diagnostics: &ValidationDiagnostics<'_>,
+) -> Result<(), OverlayOwnedViewError> {
     if p.is_empty()
         || p.starts_with('/')
         || p.ends_with('/')
@@ -2452,10 +2629,10 @@ fn validate_normalized_rel_path(p: &str) -> Result<(), SnapshotValidationError> 
         || p.contains("//")
         || p.chars().any(|c| c.is_control())
     {
-        return Err(SnapshotValidationError::InvalidFilePath(p.to_string()));
+        return invalid!(SnapshotValidationError::InvalidFilePath(diagnostics.text(format_args!("{}", p))?));
     }
     if p.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
-        return Err(SnapshotValidationError::InvalidFilePath(p.to_string()));
+        return invalid!(SnapshotValidationError::InvalidFilePath(diagnostics.text(format_args!("{}", p))?));
     }
     Ok(())
 }
@@ -2465,34 +2642,35 @@ fn validate_archived_offsets(
     offsets: &[rkyv::rend::u32_le],
     expected_len: usize,
     edge_count: usize,
-) -> Result<(), SnapshotValidationError> {
+    diagnostics: &ValidationDiagnostics<'_>,
+) -> Result<(), OverlayOwnedViewError> {
     if offsets.len() != expected_len {
-        return Err(SnapshotValidationError::InvalidOffsets {
+        return invalid!(SnapshotValidationError::InvalidOffsets {
             array,
-            reason: format!("len {} != expected {}", offsets.len(), expected_len),
+            reason: diagnostics.text(format_args!("len {} != expected {}", offsets.len(), expected_len))?,
         });
     }
     if offsets[0].to_native() != 0 {
-        return Err(SnapshotValidationError::InvalidOffsets {
+        return invalid!(SnapshotValidationError::InvalidOffsets {
             array,
-            reason: format!("start offset {} != 0", offsets[0].to_native()),
+            reason: diagnostics.text(format_args!("start offset {} != 0", offsets[0].to_native()))?,
         });
     }
     for i in 0..offsets.len() - 1 {
         let cur = offsets[i].to_native();
         let nxt = offsets[i + 1].to_native();
         if cur > nxt {
-            return Err(SnapshotValidationError::InvalidOffsets {
+            return invalid!(SnapshotValidationError::InvalidOffsets {
                 array,
-                reason: format!("non-monotonic at {i}: {cur} > {nxt}"),
+                reason: diagnostics.text(format_args!("non-monotonic at {i}: {cur} > {nxt}"))?,
             });
         }
     }
     let last = offsets[offsets.len() - 1].to_native();
     if (last as usize) != edge_count {
-        return Err(SnapshotValidationError::InvalidOffsets {
+        return invalid!(SnapshotValidationError::InvalidOffsets {
             array,
-            reason: format!("final offset {last} != target len {edge_count}"),
+            reason: diagnostics.text(format_args!("final offset {last} != target len {edge_count}"))?,
         });
     }
     Ok(())
@@ -2503,37 +2681,50 @@ pub fn validate_framed_snapshot<'a>(
     bytes: &'a [u8],
     manifest: Option<&ManifestExpectation>,
 ) -> Result<(IndexHeader, &'a ArchivedCsrGraphSnapshot), SnapshotValidationError> {
+    match validate_framed_snapshot_with_flags(bytes, manifest, None, &ValidationDiagnostics::legacy()) {
+        Ok(result) => Ok(result),
+        Err(OverlayOwnedViewError::Validation(error)) => Err(error),
+        Err(OverlayOwnedViewError::Resource(_)) => unreachable!("legacy validation has no admission"),
+    }
+}
+
+fn validate_framed_snapshot_with_flags<'a>(
+    bytes: &'a [u8],
+    manifest: Option<&ManifestExpectation>,
+    overlay_file_flags: Option<Vec<bool>>,
+    diagnostics: &ValidationDiagnostics<'_>,
+) -> Result<(IndexHeader, &'a ArchivedCsrGraphSnapshot), OverlayOwnedViewError> {
     // Stage 1: Preamble & Header (O(1))
     let hdr = decode_preamble(bytes)?;
 
     // Stage 2: Manifest-vs-Preamble (O(1))
     if let Some(m) = manifest {
         if hdr.generation_id != m.generation_id {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("generation_id"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("generation_id"));
         }
         if hdr.format_version != m.format_version {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("format_version"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("format_version"));
         }
         if hdr.abi_flags != m.abi_flags {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("abi_flags"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("abi_flags"));
         }
         if hdr.payload_blake3 != m.payload_blake3 {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("payload_blake3"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("payload_blake3"));
         }
         if hdr.git_oid_len != m.git_oid_len {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("git_oid_len"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("git_oid_len"));
         }
         if hdr.git_head_oid != m.git_head_oid {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("git_head_oid"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("git_head_oid"));
         }
         if hdr.dirty_sig != m.dirty_sig {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("dirty_sig"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("dirty_sig"));
         }
         if hdr.built_at_unix != m.built_at_unix {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("built_at_unix"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("built_at_unix"));
         }
         if hdr.ast_coverage_bps != m.ast_coverage_bps {
-            return Err(SnapshotValidationError::ManifestPreambleMismatch("ast_coverage_bps"));
+            return invalid!(SnapshotValidationError::ManifestPreambleMismatch("ast_coverage_bps"));
         }
     }
 
@@ -2541,54 +2732,53 @@ pub fn validate_framed_snapshot<'a>(
     let payload = &bytes[PREAMBLE_SIZE..];
     let actual_blake3 = blake3::hash(payload);
     if actual_blake3.as_bytes() != &hdr.payload_blake3 {
-        return Err(SnapshotValidationError::PayloadBlake3Mismatch);
+        return invalid!(SnapshotValidationError::PayloadBlake3Mismatch);
     }
 
     // Stage 4: rkyv 0.8 bytecheck + non-circular archived header check (P0-FMT-2A4-01)
-    let archived = rkyv::access::<ArchivedCsrGraphSnapshot, rancor::Error>(payload)
-        .map_err(|e| SnapshotValidationError::RkyvBytecheck(e.to_string()))?;
+    let archived = diagnostics.check_payload(payload)?;
 
     if archived.header.header_checksum != [0u8; 8] || archived.header.payload_blake3 != [0u8; 32] {
-        return Err(SnapshotValidationError::ArchivedChecksumsNonZero);
+        return invalid!(SnapshotValidationError::ArchivedChecksumsNonZero);
     }
     if archived.header.magic != hdr.magic {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("magic"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("magic"));
     }
     if archived.header.format_version.to_native() != hdr.format_version {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("format_version"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("format_version"));
     }
     if archived.header.abi_flags.to_native() != hdr.abi_flags {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("abi_flags"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("abi_flags"));
     }
     if archived.header.generation_id.to_native() != hdr.generation_id {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("generation_id"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("generation_id"));
     }
     if archived.header.git_oid_len != hdr.git_oid_len {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("git_oid_len"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("git_oid_len"));
     }
     if archived.header.git_head_oid != hdr.git_head_oid {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("git_head_oid"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("git_head_oid"));
     }
     if archived.header.dirty_sig != hdr.dirty_sig {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("dirty_sig"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("dirty_sig"));
     }
     if archived.header.built_at_unix.to_native() != hdr.built_at_unix {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("built_at_unix"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("built_at_unix"));
     }
     if archived.header.ast_coverage_bps.to_native() != hdr.ast_coverage_bps {
-        return Err(SnapshotValidationError::ArchivedHeaderMismatch("ast_coverage_bps"));
+        return invalid!(SnapshotValidationError::ArchivedHeaderMismatch("ast_coverage_bps"));
     }
 
     // Stage 5: Manifest-vs-Validated-Root (O(1))
     if let Some(m) = manifest {
         if archived.files.len() != m.file_count as usize {
-            return Err(SnapshotValidationError::ManifestRootCountMismatch("file_count"));
+            return invalid!(SnapshotValidationError::ManifestRootCountMismatch("file_count"));
         }
         if archived.nodes.len() != m.node_count as usize {
-            return Err(SnapshotValidationError::ManifestRootCountMismatch("node_count"));
+            return invalid!(SnapshotValidationError::ManifestRootCountMismatch("node_count"));
         }
         if archived.out_edges.len() != m.edge_count as usize {
-            return Err(SnapshotValidationError::ManifestRootCountMismatch("edge_count"));
+            return invalid!(SnapshotValidationError::ManifestRootCountMismatch("edge_count"));
         }
     }
 
@@ -2600,22 +2790,22 @@ pub fn validate_framed_snapshot<'a>(
     let community_count = archived.community_names.len();
 
     if archived.file_capabilities.len() != file_count {
-        return Err(SnapshotValidationError::CapabilityLengthMismatch {
+        return invalid!(SnapshotValidationError::CapabilityLengthMismatch {
             actual: archived.file_capabilities.len(),
             expected: file_count,
         });
     }
     if archived.in_edges.len() != edge_count {
-        return Err(SnapshotValidationError::EdgeMultisetMismatch);
+        return invalid!(SnapshotValidationError::EdgeMultisetMismatch);
     }
-    validate_archived_offsets("out_offsets", &archived.out_offsets, node_count + 1, edge_count)?;
-    validate_archived_offsets("in_offsets", &archived.in_offsets, node_count + 1, edge_count)?;
+    validate_archived_offsets("out_offsets", &archived.out_offsets, node_count + 1, edge_count, diagnostics)?;
+    validate_archived_offsets("in_offsets", &archived.in_offsets, node_count + 1, edge_count, diagnostics)?;
 
     for cname in archived.community_names.iter() {
         let s = read_arena_str(arena, cname.0.to_native(), cname.1.to_native())?;
         if s.is_empty() {
-            return Err(SnapshotValidationError::InvalidPostings(
-                "empty community name".to_string(),
+            return invalid!(SnapshotValidationError::InvalidPostings(
+                diagnostics.text(format_args!("{}", "empty community name"))?,
             ));
         }
     }
@@ -2623,20 +2813,18 @@ pub fn validate_framed_snapshot<'a>(
     // Validate files, capabilities, paths, and contiguous partition of 0..node_count
     let mut prev_path: Option<&str> = None;
     let mut expected_node_start: u32 = 0;
-    let mut file_paths: Vec<&str> = Vec::with_capacity(file_count);
     for (fid, f) in archived.files.iter().enumerate() {
         let path_str = read_arena_str(arena, f.path_off.to_native(), f.path_len.to_native())?;
-        validate_normalized_rel_path(path_str)?;
+        validate_normalized_rel_path(path_str, diagnostics)?;
         if let Some(prev) = prev_path {
             if path_str <= prev {
-                return Err(SnapshotValidationError::UnsortedOrDuplicateFile(fid));
+                return invalid!(SnapshotValidationError::UnsortedOrDuplicateFile(fid));
             }
         }
         prev_path = Some(path_str);
-        file_paths.push(path_str);
 
         if f.kind > 18 {
-            return Err(SnapshotValidationError::InvalidFileKind(f.kind));
+            return invalid!(SnapshotValidationError::InvalidFileKind(f.kind));
         }
         let cid = f.community_id.to_native();
         let has_nodes = f.node_range.0.to_native() < f.node_range.1.to_native();
@@ -2645,7 +2833,7 @@ pub fn validate_framed_snapshot<'a>(
                 && ((has_nodes && (cid == 0 || (cid as usize) > community_count))
                     || (!has_nodes && (cid as usize) > community_count)))
         {
-            return Err(SnapshotValidationError::CommunityIdOutOfBounds {
+            return invalid!(SnapshotValidationError::CommunityIdOutOfBounds {
                 community_id: cid,
                 community_count,
             });
@@ -2660,7 +2848,7 @@ pub fn validate_framed_snapshot<'a>(
             call_graph: cap.call_graph,
             unresolved_references: cap.unresolved_references.to_native(),
         };
-        let _ = owned_cap.to_file_capability()?;
+        owned_cap.capability_names()?;
         let expected_kind_enum = FileKind::from_rel_path(path_str);
         let expected_kind = expected_kind_enum as u8;
         let expected_language = expected_kind_enum.expected_language_code();
@@ -2668,9 +2856,9 @@ pub fn validate_framed_snapshot<'a>(
             || owned_cap.language != expected_language
             || !expected_kind_enum.is_call_graph_code_allowed(owned_cap.call_graph)
         {
-            return Err(SnapshotValidationError::FileKindCapabilityMismatch {
+            return invalid!(SnapshotValidationError::FileKindCapabilityMismatch {
                 file_id: fid,
-                path: path_str.to_string(),
+                path: diagnostics.text(format_args!("{}", path_str))?,
                 file_kind: f.kind,
                 expected_kind,
                 capability_language: owned_cap.language,
@@ -2681,37 +2869,40 @@ pub fn validate_framed_snapshot<'a>(
         let ns = f.node_range.0.to_native();
         let ne = f.node_range.1.to_native();
         if ns != expected_node_start || ns > ne || (ne as usize) > node_count {
-            return Err(SnapshotValidationError::InvalidFileNodeRange {
+            return invalid!(SnapshotValidationError::InvalidFileNodeRange {
                 file_id: fid,
-                reason: format!("range ({ns}, {ne}) invalid for expected_start={expected_node_start}, node_count={node_count}"),
+                reason: diagnostics.text(format_args!("range ({ns}, {ne}) invalid for expected_start={expected_node_start}, node_count={node_count}"))?,
             });
         }
         expected_node_start = ne;
     }
     if expected_node_start as usize != node_count {
-        return Err(SnapshotValidationError::InvalidFileNodeRange {
+        return invalid!(SnapshotValidationError::InvalidFileNodeRange {
             file_id: file_count.saturating_sub(1),
-            reason: format!("final node_range end {expected_node_start} != node_count {node_count}"),
+            reason: diagnostics.text(format_args!("final node_range end {expected_node_start} != node_count {node_count}"))?,
         });
     }
 
     // Validate nodes inside each file's partition
-    let mut file_has_module_node = vec![false; file_count];
+    let mut file_has_module_node = match overlay_file_flags {
+        Some(flags) if flags.len() == file_count => flags,
+        Some(_) => return invalid!(SnapshotValidationError::ManifestRootCountMismatch("file_count")),
+        None => vec![false; file_count],
+    };
     for (fid, f) in archived.files.iter().enumerate() {
         let ns = f.node_range.0.to_native() as usize;
         let ne = f.node_range.1.to_native() as usize;
-        let fpath = file_paths[fid];
+        let fpath = read_arena_str(arena, f.path_off.to_native(), f.path_len.to_native())?;
         let is_tier1a_file = FileKind::from_rel_path(fpath).is_tier1a_code();
-        let expected_module_ck = format!("{fpath}::<module>#module");
         let mut prev_ck: Option<&str> = None;
         let mut file_node_count = 0usize;
 
         for (nid, n) in archived.nodes[ns..ne].iter().enumerate() {
             let global_nid = ns + nid;
             if n.file_id.to_native() as usize != fid {
-                return Err(SnapshotValidationError::InvalidNode {
+                return invalid!(SnapshotValidationError::InvalidNode {
                     node: global_nid,
-                    reason: format!("file_id {} != partition fid {fid}", n.file_id.to_native()),
+                    reason: diagnostics.text(format_args!("file_id {} != partition fid {fid}", n.file_id.to_native()))?,
                 });
             }
             let ck = read_arena_str(
@@ -2719,19 +2910,22 @@ pub fn validate_framed_snapshot<'a>(
                 n.canonical_key_off.to_native(),
                 n.canonical_key_len.to_native(),
             )?;
-            let sym_key = SymbolKey::from_canonical_string(ck)
-                .ok_or_else(|| SnapshotValidationError::InvalidCanonicalKey(ck.to_string()))?;
+            let Some(sym_key) = SymbolKeyRef::from_canonical_string(ck) else {
+                return invalid!(SnapshotValidationError::InvalidCanonicalKey(
+                    diagnostics.text(format_args!("{ck}"))?,
+                ));
+            };
             if sym_key.rel_path != fpath {
-                return Err(SnapshotValidationError::InvalidNode {
+                return invalid!(SnapshotValidationError::InvalidNode {
                     node: global_nid,
-                    reason: format!("canonical_key rel_path '{}' != file '{}'", sym_key.rel_path, fpath),
+                    reason: diagnostics.text(format_args!("canonical_key rel_path '{}' != file '{}'", sym_key.rel_path, fpath))?,
                 });
             }
             if let Some(prev) = prev_ck {
                 if ck <= prev {
-                    return Err(SnapshotValidationError::InvalidNode {
+                    return invalid!(SnapshotValidationError::InvalidNode {
                         node: global_nid,
-                        reason: format!("unsorted or duplicate canonical_key '{ck}'"),
+                        reason: diagnostics.text(format_args!("unsorted or duplicate canonical_key '{ck}'"))?,
                     });
                 }
             }
@@ -2739,9 +2933,9 @@ pub fn validate_framed_snapshot<'a>(
 
             let lbl = read_arena_str(arena, n.label_off.to_native(), n.label_len.to_native())?;
             if lbl.is_empty() {
-                return Err(SnapshotValidationError::InvalidNode {
+                return invalid!(SnapshotValidationError::InvalidNode {
                     node: global_nid,
-                    reason: "empty label".to_string(),
+                    reason: diagnostics.text(format_args!("{}", "empty label"))?,
                 });
             }
             let _ = read_arena_str(
@@ -2751,20 +2945,20 @@ pub fn validate_framed_snapshot<'a>(
             )?;
 
             if n.start_line.to_native() > n.end_line.to_native() {
-                return Err(SnapshotValidationError::InvalidNode {
+                return invalid!(SnapshotValidationError::InvalidNode {
                     node: global_nid,
-                    reason: format!(
+                    reason: diagnostics.text(format_args!(
                         "start_line {} > end_line {}",
                         n.start_line.to_native(),
                         n.end_line.to_native()
-                    ),
+                    ))?,
                 });
             }
             let ncid = n.community_id.to_native();
             if (community_count == 0 && ncid != 0)
                 || (community_count > 0 && (ncid == 0 || (ncid as usize) > community_count))
             {
-                return Err(SnapshotValidationError::CommunityIdOutOfBounds {
+                return invalid!(SnapshotValidationError::CommunityIdOutOfBounds {
                     community_id: ncid,
                     community_count,
                 });
@@ -2772,53 +2966,52 @@ pub fn validate_framed_snapshot<'a>(
             if (sym_key.kind == "module" || sym_key.name == "<module>" || lbl == "<module>")
                 && !n.is_file_node
             {
-                return Err(SnapshotValidationError::InvalidModuleNode {
+                return invalid!(SnapshotValidationError::InvalidModuleNode {
                     node: global_nid,
-                    reason: format!("spoofed module node '{ck}' with is_file_node=false"),
+                    reason: diagnostics.text(format_args!("spoofed module node '{ck}' with is_file_node=false"))?,
                 });
             }
             if n.is_file_node {
                 file_node_count += 1;
                 if file_node_count > 1 {
-                    return Err(SnapshotValidationError::InvalidModuleNode {
+                    return invalid!(SnapshotValidationError::InvalidModuleNode {
                         node: global_nid,
-                        reason: format!("multiple is_file_node entries in file '{fpath}'"),
+                        reason: diagnostics.text(format_args!("multiple is_file_node entries in file '{fpath}'"))?,
                     });
                 }
                 if sym_key.kind != "module"
                     || sym_key.name != "<module>"
                     || lbl != "<module>"
-                    || ck != expected_module_ck
+                    || ck.strip_prefix(fpath) != Some("::<module>#module")
                 {
-                    return Err(SnapshotValidationError::InvalidModuleNode {
+                    return invalid!(SnapshotValidationError::InvalidModuleNode {
                         node: global_nid,
-                        reason: format!(
-                            "module node '{ck}' has unexpected kind/name/label (expected '{expected_module_ck}')"
-                        ),
+                        reason: diagnostics.text(format_args!(
+                            "module node '{ck}' has unexpected kind/name/label (expected '{fpath}::<module>#module')"
+                        ))?,
                     });
                 }
                 if n.ast_fp != [0u8; 8] {
-                    return Err(SnapshotValidationError::InvalidModuleNode {
+                    return invalid!(SnapshotValidationError::InvalidModuleNode {
                         node: global_nid,
-                        reason: "module node must have ast_fp = [0; 8]".to_string(),
+                        reason: diagnostics.text(format_args!("{}", "module node must have ast_fp = [0; 8]"))?,
                     });
                 }
             }
         }
 
         if is_tier1a_file && file_node_count != 1 {
-            return Err(SnapshotValidationError::InvalidModuleNode {
+            return invalid!(SnapshotValidationError::InvalidModuleNode {
                 node: ns,
-                reason: format!(
+                reason: diagnostics.text(format_args!(
                     "Tier 1A file '{fpath}' has {file_node_count} module nodes (expected exactly 1)"
-                ),
+                ))?,
             });
         }
         file_has_module_node[fid] = file_node_count == 1;
     }
 
     // Validate out_edges & in_edges per-node strict sorting + full 5-tuple multiset symmetry
-    let mut out_tuples: BTreeMap<(u32, u32, u8, u8, u32), usize> = BTreeMap::new();
     for src in 0..node_count {
         let s = archived.out_offsets[src].to_native() as usize;
         let e = archived.out_offsets[src + 1].to_native() as usize;
@@ -2826,10 +3019,10 @@ pub fn validate_framed_snapshot<'a>(
         for (idx, edge) in archived.out_edges[s..e].iter().enumerate() {
             let dst = edge.target_node.to_native();
             if (dst as usize) >= node_count {
-                return Err(SnapshotValidationError::InvalidEdge {
+                return invalid!(SnapshotValidationError::InvalidEdge {
                     array: "out_edges",
                     index: s + idx,
-                    reason: format!("target_node {dst} >= node_count {node_count}"),
+                    reason: diagnostics.text(format_args!("target_node {dst} >= node_count {node_count}"))?,
                 });
             }
             let tup = (
@@ -2840,21 +3033,17 @@ pub fn validate_framed_snapshot<'a>(
             );
             if let Some(p) = prev {
                 if tup <= p {
-                    return Err(SnapshotValidationError::InvalidEdge {
+                    return invalid!(SnapshotValidationError::InvalidEdge {
                         array: "out_edges",
                         index: s + idx,
-                        reason: "unsorted or duplicate edge 5-tuple".to_string(),
+                        reason: diagnostics.text(format_args!("{}", "unsorted or duplicate edge 5-tuple"))?,
                     });
                 }
             }
             prev = Some(tup);
-            *out_tuples
-                .entry((src as u32, dst, tup.1, tup.2, tup.3))
-                .or_insert(0) += 1;
         }
     }
 
-    let mut in_tuples: BTreeMap<(u32, u32, u8, u8, u32), usize> = BTreeMap::new();
     for dst in 0..node_count {
         let s = archived.in_offsets[dst].to_native() as usize;
         let e = archived.in_offsets[dst + 1].to_native() as usize;
@@ -2862,10 +3051,10 @@ pub fn validate_framed_snapshot<'a>(
         for (idx, edge) in archived.in_edges[s..e].iter().enumerate() {
             let src = edge.target_node.to_native();
             if (src as usize) >= node_count {
-                return Err(SnapshotValidationError::InvalidEdge {
+                return invalid!(SnapshotValidationError::InvalidEdge {
                     array: "in_edges",
                     index: s + idx,
-                    reason: format!("source_node {src} >= node_count {node_count}"),
+                    reason: diagnostics.text(format_args!("source_node {src} >= node_count {node_count}"))?,
                 });
             }
             let tup = (
@@ -2876,98 +3065,112 @@ pub fn validate_framed_snapshot<'a>(
             );
             if let Some(p) = prev {
                 if tup <= p {
-                    return Err(SnapshotValidationError::InvalidEdge {
+                    return invalid!(SnapshotValidationError::InvalidEdge {
                         array: "in_edges",
                         index: s + idx,
-                        reason: "unsorted or duplicate edge 5-tuple".to_string(),
+                        reason: diagnostics.text(format_args!("{}", "unsorted or duplicate edge 5-tuple"))?,
                     });
                 }
             }
             prev = Some(tup);
-            *in_tuples
-                .entry((src, dst as u32, tup.1, tup.2, tup.3))
-                .or_insert(0) += 1;
         }
     }
-    if out_tuples != in_tuples {
-        return Err(SnapshotValidationError::EdgeMultisetMismatch);
+    // The two arrays have equal lengths. The full passes above checked that each
+    // direction contains unique tuples. Checking every outgoing tuple in the
+    // sorted incoming slices now proves equality without building either map.
+    for src in 0..node_count {
+        let start = archived.out_offsets[src].to_native() as usize;
+        let end = archived.out_offsets[src + 1].to_native() as usize;
+        for edge in &archived.out_edges[start..end] {
+            let dst = edge.target_node.to_native() as usize;
+            let start = archived.in_offsets[dst].to_native() as usize;
+            let end = archived.in_offsets[dst + 1].to_native() as usize;
+            let sought = (src as u32, edge.relation as u8, edge.confidence as u8, edge.source_line.to_native());
+            if archived.in_edges[start..end].binary_search_by_key(&sought, |incoming| {
+                (incoming.target_node.to_native(), incoming.relation as u8,
+                    incoming.confidence as u8, incoming.source_line.to_native())
+            }).is_err() {
+                return invalid!(SnapshotValidationError::EdgeMultisetMismatch);
+            }
+        }
     }
 
     // Validate inverted index & posting lists
     let term_count = archived.terms.len();
     if archived.term_idf_q16.len() != term_count {
-        return Err(SnapshotValidationError::InvalidPostings(format!(
+        return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
             "term_idf_q16 len {} != terms len {term_count}",
             archived.term_idf_q16.len()
-        )));
+        ))?));
     }
     if archived.posting_file_ids.len() != archived.posting_scores_q16.len() {
-        return Err(SnapshotValidationError::InvalidPostings(format!(
+        return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
             "posting_file_ids len {} != posting_scores_q16 len {}",
             archived.posting_file_ids.len(),
             archived.posting_scores_q16.len()
-        )));
+        ))?));
     }
     validate_archived_offsets(
         "posting_offsets",
         &archived.posting_offsets,
         term_count + 1,
         archived.posting_file_ids.len(),
+        diagnostics,
     )?;
 
     let mut prev_term: Option<&str> = None;
     for (t_idx, term_pair) in archived.terms.iter().enumerate() {
         let term = read_arena_str(arena, term_pair.0.to_native(), term_pair.1.to_native())?;
         if term.is_empty() {
-            return Err(SnapshotValidationError::InvalidPostings(
-                "empty term".to_string(),
+            return invalid!(SnapshotValidationError::InvalidPostings(
+                diagnostics.text(format_args!("{}", "empty term"))?,
             ));
         }
         if !(MIN_INDEX_TERM_BYTES..=MAX_INDEX_TERM_BYTES).contains(&term.len()) {
-            return Err(SnapshotValidationError::InvalidPostings(format!(
+            return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                 "term '{term}' byte length {} outside [{MIN_INDEX_TERM_BYTES}, {MAX_INDEX_TERM_BYTES}]",
                 term.len()
-            )));
+            ))?));
         }
         if let Some(pt) = prev_term {
             if term <= pt {
-                return Err(SnapshotValidationError::InvalidPostings(format!(
+                return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                     "unsorted or duplicate term '{term}' at {t_idx}"
-                )));
+                ))?));
             }
         }
         prev_term = Some(term);
 
         let idf_q16 = archived.term_idf_q16[t_idx].to_native();
         if idf_q16 > MAX_TERM_IDF_Q16 {
-            return Err(SnapshotValidationError::InvalidPostings(format!(
+            return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                 "term_idf_q16[{t_idx}]={idf_q16} > {MAX_TERM_IDF_Q16}"
-            )));
+            ))?));
         }
 
         let ps = archived.posting_offsets[t_idx].to_native() as usize;
         let pe = archived.posting_offsets[t_idx + 1].to_native() as usize;
         if ps == pe {
-            return Err(SnapshotValidationError::InvalidPostings(format!(
+            return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                 "term '{term}' at index {t_idx} has zero postings"
-            )));
+            ))?));
         }
         let mut prev_fid: Option<u32> = None;
         for pidx in ps..pe {
             let fid = archived.posting_file_ids[pidx].to_native();
             if (fid as usize) >= file_count {
-                return Err(SnapshotValidationError::InvalidPostings(format!(
+                return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                     "posting file_id {fid} >= file_count {file_count}"
-                )));
+                ))?));
             }
             if !file_has_module_node[fid as usize] {
-                return Err(SnapshotValidationError::InvalidPostings(format!(
+                return invalid!(SnapshotValidationError::InvalidPostings(diagnostics.text(format_args!(
                     "posting file_id {fid} has no valid module node"
-                )));
+                ))?));
             }
             if let Some(pf) = prev_fid {
                 if fid <= pf {
-                    return Err(SnapshotValidationError::DuplicatePostingFileId {
+                    return invalid!(SnapshotValidationError::DuplicatePostingFileId {
                         term_idx: t_idx,
                         file_id: fid,
                     });
@@ -2976,7 +3179,7 @@ pub fn validate_framed_snapshot<'a>(
             prev_fid = Some(fid);
             let score = archived.posting_scores_q16[pidx].to_native();
             if score > MAX_POSTING_SCORE_Q16 {
-                return Err(SnapshotValidationError::PostingScoreOutOfRange { index: pidx, score });
+                return invalid!(SnapshotValidationError::PostingScoreOutOfRange { index: pidx, score });
             }
         }
     }
@@ -2985,6 +3188,8 @@ pub fn validate_framed_snapshot<'a>(
 }
 
 /// Shared query helpers over a validated `&ArchivedCsrGraphSnapshot` (reused by `OwnedCsrView` and `MmapCsrView`).
+pub(crate) const OWNED_GENERATION_ID_CAPACITY: usize = 24;
+
 pub(crate) fn archived_source_revision(hdr: &IndexHeader) -> Option<String> {
     if hdr.git_oid_len == 0 {
         None
@@ -4705,13 +4910,52 @@ pub(crate) fn archived_unresolved_items_in_file(
     }
 }
 
+#[repr(C, align(16))]
+#[derive(Clone)]
+struct OverlayFrameBlock([u8; 16]);
+
+const _: () = {
+    assert!(std::mem::size_of::<OverlayFrameBlock>() == 16);
+    assert!(std::mem::align_of::<OverlayFrameBlock>() == 16);
+};
+
+enum OwnedCsrBuffer {
+    Legacy(AlignedVec<16>),
+    Overlay { blocks: Vec<OverlayFrameBlock>, len: usize },
+}
+
+impl OwnedCsrBuffer {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Legacy(bytes) => bytes.as_slice(),
+            Self::Overlay { blocks, len } => {
+                // SAFETY: these repr(C) blocks contain exactly 16 initialized
+                // bytes each. The initialized prefix is at most blocks.len()*16.
+                unsafe { std::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), *len) }
+            }
+        }
+    }
+}
+
+pub(crate) fn overlay_aligned_frame_capacity(len: u64) -> Option<u64> {
+    len.checked_next_multiple_of(16)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum OverlayOwnedViewError {
+    #[error(transparent)]
+    Validation(#[from] SnapshotValidationError),
+    #[error(transparent)]
+    Resource(#[from] crate::resource::ResourceBudgetError),
+}
+
 /// Safe, non-`mmap`, aligned byte-buffer view for unit/corruption testing and offline inspection.
 pub struct OwnedCsrView {
-    buf: AlignedVec<16>,
+    buf: OwnedCsrBuffer,
     header: IndexHeader,
     generation_id: String,
     source_revision: Option<String>,
-    retained_reservation: Option<crate::resource::AdmissionGuard>,
+    _retained_reservation: Option<crate::resource::AdmissionGuard>,
 }
 
 const _: () = {
@@ -4745,34 +4989,74 @@ impl OwnedCsrView {
         expectation: Option<&ManifestExpectation>,
     ) -> Result<Self, SnapshotValidationError> {
         let (header, _) = validate_framed_snapshot(&aligned, expectation)?;
-        let generation_id = format!("gen-{:06}", header.generation_id);
+        let generation_id = Self::generation_string(
+            header.generation_id, String::with_capacity(OWNED_GENERATION_ID_CAPACITY),
+        );
         let source_revision = archived_source_revision(&header);
         Ok(Self {
-            buf: aligned,
+            buf: OwnedCsrBuffer::Legacy(aligned),
             header,
             generation_id,
             source_revision,
-            retained_reservation: None,
+            _retained_reservation: None,
         })
     }
 
-    /// Attach governor ownership for this retained aligned buffer. The guard is
-    /// crate-private and does not change public view semantics; it ensures a
-    /// measurement ledger cannot report zero managed residue while the returned
-    /// view still owns its retained capacity.
-    pub(crate) fn attach_retained_reservation(
-        &mut self,
-        reservation: crate::resource::AdmissionGuard,
-    ) {
-        match &mut self.retained_reservation {
-            Some(existing) => existing.absorb(reservation),
-            None => self.retained_reservation = Some(reservation),
+    #[allow(dead_code)] // The dirty-overlay entry point requires a language feature.
+    pub(crate) fn from_dirty_overlay_bytes(
+        bytes: &[u8],
+        file_count: usize,
+        governor: &mut crate::resource::ResourceGovernor,
+        diagnostics: &ValidationDiagnostics<'_>,
+    ) -> Result<Self, OverlayOwnedViewError> {
+        use crate::resource::{allocate_admitted_vec, CapacityClass, ResourceBudgetError};
+        const PHASE: &str = "dirty-overlay";
+        const RESOURCE: &str = "retained-aligned-view";
+        if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+            return Err(SnapshotValidationError::InvalidFileSize {
+                actual: bytes.len() as u64,
+                min: PREAMBLE_SIZE as u64,
+                max: MAX_SNAPSHOT_BYTES,
+            }.into());
         }
+        let retained = overlay_aligned_frame_capacity(bytes.len() as u64)
+            .and_then(|frame| frame.checked_add(OWNED_GENERATION_ID_CAPACITY as u64))
+            .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: PHASE, resource: RESOURCE,
+            })?;
+        let reservation = governor.try_admit_guard(
+            CapacityClass::PersistentGraph, PHASE, RESOURCE, retained,
+        )?;
+        let block_count = bytes.len().div_ceil(16);
+        let mut blocks = allocate_admitted_vec(block_count, PHASE, RESOURCE)?;
+        blocks.resize(block_count, OverlayFrameBlock([0; 16]));
+        for (block, source) in blocks.iter_mut().zip(bytes.chunks(16)) {
+            block.0[..source.len()].copy_from_slice(source);
+        }
+        let buf = OwnedCsrBuffer::Overlay { blocks, len: bytes.len() };
+        let mut flags = allocate_admitted_vec(file_count, PHASE, "validation-module-flags")?;
+        flags.resize(file_count, false);
+        let (header, _) = validate_framed_snapshot_with_flags(buf.as_slice(), None, Some(flags), diagnostics)?;
+        // The overlay compiler supplies the fixed zero-revision header.
+        if header.git_oid_len != 0 {
+            return Err(SnapshotValidationError::ManifestPreambleMismatch("overlay_git_oid_len").into());
+        }
+        let metadata = allocate_admitted_vec(OWNED_GENERATION_ID_CAPACITY, PHASE, "retained-generation-id")?;
+        let empty = String::from_utf8(metadata).expect("empty generation buffer");
+        let generation_id = Self::generation_string(header.generation_id, empty);
+        Ok(Self { buf, header, generation_id, source_revision: None, _retained_reservation: Some(reservation) })
+    }
+
+    fn generation_string(generation: u64, mut out: String) -> String {
+        use std::fmt::Write as _;
+        // Four prefix bytes and at most twenty decimal digits for any u64.
+        write!(out, "gen-{generation:06}").expect("writing to String cannot fail");
+        out
     }
 
     #[cfg(feature = "compact-test-support")]
     pub fn retained_reservation_bytes_for_test(&self) -> u64 {
-        self.retained_reservation.as_ref().map_or(0, |g| g.bytes())
+        self._retained_reservation.as_ref().map_or(0, |g| g.bytes())
     }
 
     pub fn header(&self) -> &IndexHeader {
@@ -4780,10 +5064,9 @@ impl OwnedCsrView {
     }
 
     pub(crate) fn archived(&self) -> &ArchivedCsrGraphSnapshot {
-        // SAFETY: `self.buf` is 16-byte aligned (`AlignedVec<16>`), `PREAMBLE_SIZE` (128)
-        // is a multiple of 16, and `&self.buf[PREAMBLE_SIZE..]` was validated via
-        // `validate_framed_snapshot` (`rkyv::access` + BLAKE3 + 6 stages) in `from_bytes`.
-        unsafe { rkyv::access_unchecked::<ArchivedCsrGraphSnapshot>(&self.buf[PREAMBLE_SIZE..]) }
+        // SAFETY: both owners yield slices aligned to 16 bytes, the preamble
+        // is a multiple of 16, and construction validated this immutable payload.
+        unsafe { rkyv::access_unchecked::<ArchivedCsrGraphSnapshot>(&self.buf.as_slice()[PREAMBLE_SIZE..]) }
     }
 
     pub fn outgoing_compact_edges(&self, node: NodeId) -> Vec<CompactEdge> {
@@ -4986,6 +5269,113 @@ impl GraphIndexView for OwnedCsrView {
 mod tests {
     use super::*;
     use crate::ir::{FileIrSummary, IrIdentityStability, IrNode, IrResolutionCompleteness};
+
+    #[test]
+    fn admitted_aligned_view_cleans_up_corruption_and_allocation_failure() {
+        use crate::resource::{CapacityClass, ResourceBudgetConfig, ResourceBudgetError, ResourceGovernor};
+        let snapshot = compile_graph_ir_to_csr(&GraphIr::default(), sample_unit_meta(0)).unwrap();
+        let (mut frame, _) = serialize_framed_snapshot(&snapshot).unwrap();
+        let whole = overlay_aligned_frame_capacity(frame.len() as u64).unwrap()
+            + OWNED_GENERATION_ID_CAPACITY as u64;
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig {
+            max_managed_allocation_bytes: whole,
+            ..ResourceBudgetConfig::default()
+        });
+
+        let diagnostics_governor = governor.clone();
+        let diagnostics = ValidationDiagnostics::new(&diagnostics_governor);
+        let view = OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics).unwrap();
+        assert_eq!(governor.ledger_snapshot().persistent_graph_bytes, whole);
+        assert_eq!(view.node_count(), 0);
+        drop(view);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+        for site in ["retained-aligned-view", "retained-generation-id"] {
+            let result = crate::resource::with_test_exact_allocation_failure("dirty-overlay", site, || {
+                OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics)
+            });
+            assert!(matches!(result, Err(OverlayOwnedViewError::Resource(
+                ResourceBudgetError::AllocatorReserveFailed { resource, .. },
+            )) if resource == site));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
+
+        let blocker = governor.try_admit_guard(
+            CapacityClass::TransientWorking, "test", "retain-short-by-one", 1,
+        ).unwrap();
+        assert!(matches!(OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics),
+            Err(OverlayOwnedViewError::Resource(ResourceBudgetError::ManagedBudgetExceeded {
+                resource: "retained-aligned-view", ..
+            }))));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 1);
+        drop(blocker);
+
+        frame[PREAMBLE_SIZE] ^= 1;
+        let ordinary = OwnedCsrView::from_bytes(&frame).err().unwrap();
+        assert_eq!(ordinary, SnapshotValidationError::PayloadBlake3Mismatch);
+        assert!(matches!(OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics),
+            Err(OverlayOwnedViewError::Validation(error)) if error == ordinary));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn overlay_validation_diagnostics_preserve_errors_and_release_on_denial() {
+        use crate::resource::{ResourceBudgetConfig, ResourceBudgetError, ResourceGovernor};
+
+        let mut snapshot = compile_graph_ir_to_csr(&GraphIr::default(), sample_unit_meta(0)).unwrap();
+        snapshot.out_offsets.clear();
+        let malformed_structure = serialize_framed_snapshot(&snapshot).unwrap().0;
+        let mut malformed_archive = malformed_structure.clone();
+        let payload_len = malformed_archive.len() - PREAMBLE_SIZE;
+        let root = malformed_archive.len() - std::mem::size_of::<ArchivedCsrGraphSnapshot>();
+        let out_offsets = root + std::mem::offset_of!(ArchivedCsrGraphSnapshot, out_offsets);
+        // Force the archived Vec's relative pointer far outside the payload.
+        malformed_archive[out_offsets..out_offsets + 8].copy_from_slice(&(1i64 << 40).to_le_bytes());
+        let checksum = *blake3::hash(&malformed_archive[PREAMBLE_SIZE..]).as_bytes();
+        let (preamble, _) = frame_header_for_payload(snapshot.header, payload_len as u64, checksum).unwrap();
+        malformed_archive[..PREAMBLE_SIZE].copy_from_slice(&preamble);
+
+        for (frame, bytecheck) in [(malformed_structure, false), (malformed_archive, true)] {
+            let ordinary = OwnedCsrView::from_bytes(&frame).err().unwrap();
+            assert_eq!(matches!(ordinary, SnapshotValidationError::RkyvBytecheck(_)), bytecheck);
+            assert!(bytecheck || matches!(ordinary, SnapshotValidationError::InvalidOffsets { .. }));
+            let retained = overlay_aligned_frame_capacity(frame.len() as u64).unwrap()
+                + OWNED_GENERATION_ID_CAPACITY as u64;
+            let mut governor = ResourceGovernor::new(ResourceBudgetConfig {
+                max_managed_allocation_bytes: retained + 4096,
+                ..ResourceBudgetConfig::default()
+            });
+            let diagnostics_governor = governor.clone();
+            let diagnostics = ValidationDiagnostics::new(&diagnostics_governor);
+            let actual = OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics);
+            if bytecheck {
+                assert!(matches!(actual, Err(OverlayOwnedViewError::Validation(SnapshotValidationError::RkyvBytecheck(_)))));
+                let mut aligned = AlignedVec::<16>::new();
+                aligned.extend_from_slice(&frame);
+                let payload = &aligned[PREAMBLE_SIZE..];
+                let expected = rkyv::access::<ArchivedCsrGraphSnapshot, rancor::Error>(payload)
+                    .err().unwrap().to_string();
+                let measured = diagnostics.check_payload(payload).err().unwrap();
+                assert!(matches!(measured, OverlayOwnedViewError::Validation(SnapshotValidationError::RkyvBytecheck(error)) if error == expected));
+            } else {
+                assert!(matches!(actual, Err(OverlayOwnedViewError::Validation(error)) if error == ordinary));
+            }
+            assert!(governor.ledger_snapshot().transient_working_bytes > 0);
+            assert_eq!(governor.ledger_snapshot().persistent_graph_bytes, 0);
+            drop(diagnostics);
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+            let diagnostics = ValidationDiagnostics::new(&diagnostics_governor);
+            let observed = crate::resource::with_test_exact_allocation_failure(
+                "dirty-overlay", "validation-diagnostic",
+                || OwnedCsrView::from_dirty_overlay_bytes(&frame, 0, &mut governor, &diagnostics),
+            );
+            assert!(matches!(observed, Err(OverlayOwnedViewError::Resource(
+                ResourceBudgetError::AllocatorReserveFailed { resource: "validation-diagnostic", .. },
+            ))));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
+    }
 
     #[test]
     fn p2a4_t03_csr_no_default_features_roundtrip() {

@@ -71,17 +71,27 @@ fn allocate_zeroed_vec(
         resource,
         len_u64,
     )?;
-    let mut bytes = Vec::new();
     #[cfg(test)]
     let forced_failure = TEST_ARENA_FORCE_RESERVATION_FAILURE.with(|v| v.get());
     #[cfg(not(test))]
     let forced_failure = false;
+    if forced_failure {
+        return Err(ResourceBudgetError::AllocatorReserveFailed {
+            phase, resource, requested_bytes: len_u64,
+        });
+    }
+    if governor.uses_exact_vec_layouts() {
+        let mut bytes = crate::resource::allocate_admitted_vec(len, phase, resource)?;
+        bytes.resize(len, 0);
+        return Ok((bytes, reservation));
+    }
+    let mut bytes = Vec::new();
     #[cfg(test)]
     let artificial_extra = TEST_ARENA_EXTRA_CAPACITY.with(|v| v.get());
     #[cfg(not(test))]
     let artificial_extra = 0usize;
     let reserve_len = len.checked_add(artificial_extra).ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
-    if forced_failure || bytes.try_reserve_exact(reserve_len).is_err() {
+    if bytes.try_reserve_exact(reserve_len).is_err() {
         return Err(ResourceBudgetError::AllocatorReserveFailed {
             phase,
             resource,

@@ -318,6 +318,31 @@ impl GenerationFileReconciliation {
     }
 }
 
+pub(crate) struct WaiterWriter {
+    keys: BudgetedVec<StringId>,
+    offsets: BudgetedVec<u32>,
+    members: BudgetedVec<CompactFileId>,
+}
+
+fn waiter_capacity_overflow() -> ResourceBudgetError {
+    ResourceBudgetError::CapacityArithmeticOverflow {
+        phase: "dependency-store",
+        resource: "waiter-replacement",
+    }
+}
+
+impl WaiterWriter {
+    pub(crate) fn begin(&mut self, key: StringId) -> Result<(), ResourceBudgetError> {
+        let offset = u32::try_from(self.members.len()).map_err(|_| waiter_capacity_overflow())?;
+        self.keys.try_push(key)?;
+        self.offsets.try_push(offset)
+    }
+
+    pub(crate) fn push(&mut self, file: CompactFileId) -> Result<(), ResourceBudgetError> {
+        self.members.try_push(file)
+    }
+}
+
 pub struct DependencyStore {
     pub file_count: u32,
     pub java_groups: BudgetedVec<JavaPkgGroupRec>,
@@ -705,37 +730,54 @@ impl DependencyStore {
                 });
             }
         }
-        let mut keys = self.governor.budgeted_vec_with_capacity(
-            waiters.len(),
-            CapacityClass::PersistentGraph,
-            "dependency-store",
-            "waiter-keys-replacement",
-        )?;
-        let mut offsets = self.governor.budgeted_vec_with_capacity(
-            waiters.len() + 1,
-            CapacityClass::PersistentGraph,
-            "dependency-store",
-            "waiter-offsets-replacement",
-        )?;
-        offsets.try_resize(waiters.len() + 1, 0u32)?;
-        let total_files: usize = waiters.iter().map(|(_, files)| files.len()).sum();
-        let mut waiting = self.governor.budgeted_vec_with_capacity(
-            total_files,
-            CapacityClass::PersistentGraph,
-            "dependency-store",
-            "waiting-files-replacement",
-        )?;
-        for (idx, (key, files)) in waiters.iter().enumerate() {
-            keys.try_push(*key)?;
-            offsets.as_mut_slice()[idx] = waiting.len() as u32;
-            for file in files {
-                waiting.try_push(*file)?;
+        let total_files = waiters.iter().try_fold(0usize, |count, (_, files)| {
+            count.checked_add(files.len()).ok_or(waiter_capacity_overflow())
+        })?;
+        self.replace_waiters_with(waiters.len(), total_files, |writer| {
+            for (key, files) in waiters {
+                writer.begin(*key)?;
+                for file in files {
+                    writer.push(*file)?;
+                }
             }
+            Ok(())
+        })
+    }
+
+    /// Reserve the replacement while the existing dependency table is still owned.
+    /// The writer receives already ordered memberships from the overlay adapter.
+    pub(crate) fn replace_waiters_with<E: From<ResourceBudgetError>>(
+        &mut self,
+        key_count: usize,
+        membership_count: usize,
+        write: impl FnOnce(&mut WaiterWriter) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let offset_count = key_count.checked_add(1).ok_or(waiter_capacity_overflow())?;
+        u32::try_from(membership_count).map_err(|_| waiter_capacity_overflow())?;
+        let governor = &self.governor;
+        let mut writer = WaiterWriter {
+            keys: governor.budgeted_vec_with_capacity(
+                key_count, CapacityClass::PersistentGraph, "dependency-store", "waiter-keys-replacement",
+            )?,
+            offsets: governor.budgeted_vec_with_capacity(
+                offset_count, CapacityClass::PersistentGraph, "dependency-store", "waiter-offsets-replacement",
+            )?,
+            members: governor.budgeted_vec_with_capacity(
+                membership_count, CapacityClass::PersistentGraph, "dependency-store", "waiting-files-replacement",
+            )?,
+        };
+        write(&mut writer)?;
+        if writer.keys.len() != key_count || writer.members.len() != membership_count {
+            return Err(ResourceBudgetError::CapacityExhausted {
+                kind: "waiter-replacement-cardinality",
+                actual: writer.members.len() as u64,
+                max: membership_count as u64,
+            }.into());
         }
-        offsets.as_mut_slice()[waiters.len()] = waiting.len() as u32;
-        std::mem::swap(&mut self.waiter_keys, &mut keys);
-        std::mem::swap(&mut self.waiter_offsets, &mut offsets);
-        std::mem::swap(&mut self.waiting_files, &mut waiting);
+        writer.offsets.try_push(membership_count as u32)?;
+        std::mem::swap(&mut self.waiter_keys, &mut writer.keys);
+        std::mem::swap(&mut self.waiter_offsets, &mut writer.offsets);
+        std::mem::swap(&mut self.waiting_files, &mut writer.members);
         Ok(())
     }
 

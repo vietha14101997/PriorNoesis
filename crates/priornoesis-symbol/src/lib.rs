@@ -20,23 +20,57 @@ pub struct SymbolKey {
     pub sig_hash: Option<String>,
 }
 
+/// A validated canonical key borrowed from an existing string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SymbolKeyRef<'a> {
+    pub rel_path: &'a str,
+    pub container: Option<&'a str>,
+    pub name: &'a str,
+    pub kind: &'a str,
+    pub sig_hash: Option<&'a str>,
+}
+
 impl SymbolKey {
     pub fn to_canonical_string(&self) -> String {
-        let sym_part = match &self.container {
-            Some(c) if !c.is_empty() => format!("{c}.{}", self.name),
-            _ => self.name.clone(),
-        };
-        let mut out = format!("{}::{}#{}", self.rel_path, sym_part, self.kind);
-        if let Some(sh) = &self.sig_hash {
-            if !sh.is_empty() {
-                out.push('#');
-                out.push_str(sh);
-            }
-        }
-        out
+        self.canonical_parts().concat()
+    }
+
+    /// Canonical spelling as borrowed fragments, including delimiter bytes.
+    pub fn canonical_parts(&self) -> [&str; 9] {
+        let container = self.container.as_deref().unwrap_or("");
+        let signature = self.sig_hash.as_deref().unwrap_or("");
+        [
+            self.rel_path.as_str(), "::", container,
+            if container.is_empty() { "" } else { "." },
+            self.name.as_str(), "#", self.kind.as_str(),
+            if signature.is_empty() { "" } else { "#" }, signature,
+        ]
     }
 
     pub fn from_canonical_string(raw: &str) -> Option<Self> {
+        let key = SymbolKeyRef::from_canonical_string(raw)?;
+        Some(Self {
+            rel_path: key.rel_path.to_owned(),
+            container: key.container.map(str::to_owned),
+            name: key.name.to_owned(),
+            kind: key.kind.to_owned(),
+            sig_hash: key.sig_hash.map(str::to_owned),
+        })
+    }
+
+    /// Returns `true` if `sig_hash` carries a snapshot-local ordinal suffix (`<hash>_<idx>`).
+    pub fn is_ordinal_sig_hash(sig_hash: &str) -> bool {
+        sig_hash.trim().contains('_')
+    }
+
+    /// Returns `true` if this key relies on a snapshot-local ordinal discriminator.
+    pub fn has_ordinal_discriminator(&self) -> bool {
+        self.sig_hash.as_deref().is_some_and(Self::is_ordinal_sig_hash)
+    }
+}
+
+impl<'a> SymbolKeyRef<'a> {
+    pub fn from_canonical_string(raw: &'a str) -> Option<Self> {
         let trimmed = raw.trim();
         let (rel_path, rest) = trimmed.split_once("::")?;
         if rel_path.is_empty()
@@ -67,29 +101,15 @@ impl SymbolKey {
         if !sym_part.split('.').all(|seg| !seg.is_empty()) {
             return None;
         }
-        let (container, name) = match sym_part.rsplit_once('.') {
-            Some((c, n)) => (Some(c.to_string()), n.to_string()),
-            None => (None, sym_part.to_string()),
-        };
+        let (container, name) = sym_part.rsplit_once('.')
+            .map_or((None, sym_part), |(container, name)| (Some(container), name));
         Some(Self {
-            rel_path: rel_path.to_string(),
+            rel_path,
             container,
             name,
-            kind: kind.to_string(),
-            sig_hash: sig_hash_opt.map(ToString::to_string),
+            kind,
+            sig_hash: sig_hash_opt,
         })
-    }
-
-    /// Returns `true` if `sig_hash` carries a snapshot-local ordinal suffix (`<hash>_<idx>`).
-    pub fn is_ordinal_sig_hash(sig_hash: &str) -> bool {
-        sig_hash.trim().contains('_')
-    }
-
-    /// Returns `true` if this key relies on a snapshot-local ordinal discriminator.
-    pub fn has_ordinal_discriminator(&self) -> bool {
-        self.sig_hash
-            .as_deref()
-            .is_some_and(Self::is_ordinal_sig_hash)
     }
 }
 

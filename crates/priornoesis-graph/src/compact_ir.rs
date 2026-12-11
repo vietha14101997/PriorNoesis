@@ -1134,7 +1134,11 @@ impl CompactGraphStore {
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
     ) -> Result<Self, CompactIrError> {
-        Self::from_legacy_graph_ir_impl(ir, gov)
+        Self::from_legacy_graph_ir_impl(
+            ir, gov,
+            #[cfg(feature = "lang-go")]
+            None,
+        )
     }
 
     /// Temporary internal construction boundary authorized only for the S2D
@@ -1144,13 +1148,38 @@ impl CompactGraphStore {
     pub(crate) fn from_legacy_dirty_overlay_subset_for_overlay(
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
+        #[cfg(feature = "lang-go")] go_waiters: Option<&crate::go_ir::GoWorkspaceWaiters>,
     ) -> Result<Self, CompactIrError> {
-        Self::from_legacy_graph_ir_impl(ir, gov)
+        Self::from_legacy_graph_ir_impl(
+            ir, gov,
+            #[cfg(feature = "lang-go")]
+            go_waiters,
+        )
+    }
+
+    fn copy_legacy_waiters(
+        ir: &GraphIr,
+        interner: &mut CompactInternIndex,
+        dependencies: &mut DependencyStore,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let mut waiter_rows = Vec::new();
+        for (key, fileset) in &ir.dependencies.unresolved_module_waiters {
+            let key_id = interner.intern_str(key, gov)?;
+            let mut ids = Vec::new();
+            for file in fileset {
+                let Some(id) = file_index_in_ir(ir, file) else { return Err(CompactIrError::MissingFile(file.clone())); };
+                ids.push(CompactFileId(id));
+            }
+            waiter_rows.push((key_id, ids));
+        }
+        Ok(dependencies.replace_waiters(&waiter_rows)?)
     }
 
     fn from_legacy_graph_ir_impl(
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
+        #[cfg(feature = "lang-go")] go_waiters: Option<&crate::go_ir::GoWorkspaceWaiters>,
     ) -> Result<Self, CompactIrError> {
         let mut interner = CompactInternIndex::new(gov)?;
         let blobs = TextBlobArena::new(gov)?;
@@ -1472,22 +1501,53 @@ impl CompactGraphStore {
             }
         }
         dependencies.replace_explicit(&fwd_pairs, &rev_pairs, &empty_fwd, &empty_rev)?;
-        let mut waiter_rows = Vec::new();
-        for (key, fileset) in &ir.dependencies.unresolved_module_waiters {
-            let key_id = interner.intern_str(key, gov)?;
-            let mut ids = Vec::new();
-            for file in fileset {
-                let Some(id) = file_index_in_ir(ir, file) else { return Err(CompactIrError::MissingFile(file.clone())); };
-                ids.push(CompactFileId(id));
-            }
-            waiter_rows.push((key_id, ids));
+        #[cfg(feature = "lang-go")]
+        if let Some(go_waiters) = go_waiters {
+            let checked_sum = |legacy: usize, go: usize| legacy.checked_add(go)
+                .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                    phase: "compact-ir", resource: "overlay-waiter-merge",
+                });
+            let mut go = go_waiters.groups().peekable();
+            let mut legacy = ir.dependencies.unresolved_module_waiters.iter().peekable();
+            dependencies.replace_waiters_with::<CompactIrError>(
+                checked_sum(waiter_key_count, go_waiters.groups().count())?,
+                checked_sum(waiter_file_count, go_waiters.len())?,
+                |writer| {
+                    while let Some((key, _)) = go.peek() {
+                        if legacy.peek().is_some_and(|(legacy_key, _)| legacy_key.as_str() <= *key) {
+                            let (key, files) = legacy.next().expect("peeked legacy waiter");
+                            writer.begin(interner.intern_str(key, gov)?)?;
+                            for file in files {
+                                let id = file_index_in_ir(ir, file).ok_or(CompactIrError::InvalidReference)?;
+                                writer.push(CompactFileId(id))?;
+                            }
+                        } else {
+                            let (key, members) = go.next().expect("peeked Go waiter");
+                            writer.begin(interner.intern_str(key, gov)?)?;
+                            for id in members {
+                                writer.push(id)?;
+                            }
+                        }
+                    }
+                    for (key, files) in legacy {
+                        writer.begin(interner.intern_str(key, gov)?)?;
+                        for file in files {
+                            let id = file_index_in_ir(ir, file).ok_or(CompactIrError::InvalidReference)?;
+                            writer.push(CompactFileId(id))?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+        } else {
+            Self::copy_legacy_waiters(ir, &mut interner, &mut dependencies, gov)?;
         }
-        dependencies.replace_waiters(&waiter_rows)?;
+        #[cfg(not(feature = "lang-go"))]
+        Self::copy_legacy_waiters(ir, &mut interner, &mut dependencies, gov)?;
         drop(fwd_pairs);
         drop(rev_pairs);
         drop(empty_fwd);
         drop(empty_rev);
-        drop(waiter_rows);
         drop(adapter_temp_reservation);
 
         Ok(Self {
