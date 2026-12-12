@@ -1589,7 +1589,11 @@ fn extract_go_file_impl(
             | "if_statement" | "for_statement" | "expression_switch_statement"
             | "type_switch_statement" | "communication_case" => 2 * event,
             "call_expression" | "index_expression" | "type_instantiation_expression" => 4 * event,
-            "identifier" | "field_identifier" | "selector_expression" => event + symbol,
+            // Expression identifiers and selectors emit one body event
+            // (ValueRef/TypeRef); selector field text is part of selector
+            // or call-site copied text, never a declaration record.
+            "identifier" | "selector_expression" => event,
+            "field_identifier" => 0,
             _ => 0,
         }, |kind| {
             kind.ends_with("_type") || matches!(kind, "selector_expression" | "type_arguments"

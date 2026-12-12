@@ -7609,21 +7609,64 @@ mod compact_driver {
             gov: &mut ResourceGovernor,
         ) -> Result<AdmissionGuard, ResourceBudgetError> {
             const RESOURCE: &str = "go-resolver-collections";
+            // A binding can own a package cohort copy only when its type
+            // text names a type (or a call whose return type is resolved):
+            // typeless locals take DynamicOrUnknown, which owns no cohort.
+            // extract_named_type_ref_allow_predeclared is the resolver's
+            // own first gate, so text it rejects cannot resolve either.
+            fn type_may_own_cohort(type_text: &str) -> bool {
+                let text = type_text.trim();
+                if let Some(callee) = text.strip_prefix("__call_ret__:") {
+                    return !callee.trim().is_empty();
+                }
+                extract_named_type_ref_allow_predeclared(text).is_some()
+            }
             let ext = &parsed.extraction;
             let mut locals = 0;
+            let mut cohort_copies = 0;
             for body in &ext.body_events {
-                let bindings = body.events.iter().filter(|event| {
-                    matches!(event, GoBodyEvent::LocalBind { .. })
-                }).count();
-                locals = locals.max(add_work(body.params.len(), bindings, RESOURCE)?);
+                let mut bindings = 0;
+                let mut copies = 0;
+                if body.receiver_var.is_some() && body.receiver_base_type.is_some() {
+                    bindings = add_work(bindings, 1, RESOURCE)?;
+                    copies = add_work(copies, 1, RESOURCE)?;
+                }
+                for (_, ptype) in &body.params {
+                    bindings = add_work(bindings, 1, RESOURCE)?;
+                    if type_may_own_cohort(ptype) {
+                        copies = add_work(copies, 1, RESOURCE)?;
+                    }
+                }
+                for event in &body.events {
+                    match event {
+                        GoBodyEvent::LocalBind { explicit_type, inferred_type, .. } => {
+                            bindings = add_work(bindings, 1, RESOURCE)?;
+                            let carries_type = explicit_type.as_deref().or(inferred_type.as_deref());
+                            if carries_type.is_some_and(type_may_own_cohort) {
+                                copies = add_work(copies, 1, RESOURCE)?;
+                            }
+                        }
+                        GoBodyEvent::LocalTypeBind { .. } => {
+                            bindings = add_work(bindings, 1, RESOURCE)?;
+                        }
+                        _ => {}
+                    }
+                }
+                locals = locals.max(bindings);
+                cohort_copies = cohort_copies.max(copies);
             }
-            // The lookup frontier and copied declarations are reusable query
-            // scratch. Each live alias or local can own one package cohort.
-            // Locals drop between callables, and retained output is charged
-            // from the edges and diagnostic payloads themselves.
+            // Borrowed package data is covered by the reusable envelope
+            // (retained same-package list plus transient lookup clones).
+            // Actual per-alias file-list storage keeps its cohort term.
+            // Genuine simultaneous cohort copies are charged only for
+            // bindings that may resolve to a named type; typeless locals
+            // and type shadows charge binding storage only. Locals drop
+            // between callables, and retained output is charged from the
+            // edges and diagnostic payloads themselves.
             admit_working_set(gov, RESOURCE, &[
                 (4, source_bytes), (2, self.declaration_bytes), (4, self.path_bytes),
-                (ext.imports.len(), cohort_bytes), (locals, cohort_bytes),
+                (ext.imports.len(), cohort_bytes), (locals, RESOLVER_ROW_WIDTH),
+                (cohort_copies, cohort_bytes), (4, cohort_bytes),
                 (ext.symbols.len(), RESOLVER_ROW_WIDTH),
             ])
         }
@@ -7726,6 +7769,53 @@ mod compact_driver {
             Ok(())
         }
     }
+
+    #[cfg(test)]
+    mod resolver_admission_tests {
+        use super::*;
+
+        fn dense_source(typed: bool) -> String {
+            let mut source = String::from("package p\ntype T struct{}\nfunc Dense(x int) int {\n");
+            for index in 0..800 {
+                if typed {
+                    source.push_str(&format!("  var v{index} T\n"));
+                } else {
+                    source.push_str(&format!("  v{index} := x + {index}\n"));
+                }
+            }
+            source.push_str("  return x\n}\n");
+            source
+        }
+
+        #[test]
+        fn typeless_locals_do_not_own_cohorts_but_typed_locals_do() {
+            // Cohort width of a 1,600-file package under largest_path_cohort.
+            const COHORT: usize = 180_000;
+            let driver = GoPartitionDriver::default();
+            let mut parser = new_go_parser();
+            for typed in [false, true] {
+                let source = dense_source(typed);
+                let parsed = build_go_parsed_file(
+                    "pkg/dense.go", source.as_bytes(), "", parser.as_mut(),
+                );
+                let mut governor = ResourceGovernor::new(
+                    crate::resource::ResourceBudgetConfig::default(),
+                );
+                let result = driver.admit_resolver(&parsed, source.len(), COHORT, &mut governor);
+                if typed {
+                    assert!(
+                        matches!(result, Err(ResourceBudgetError::WorkingBudgetExceeded {
+                            resource: "go-resolver-collections", ..
+                        })),
+                        "800 cohort-owning locals of a 1,600-file package must deny",
+                    );
+                } else {
+                    drop(result.expect("800 typeless locals must admit"));
+                }
+                assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+            }
+        }
+    }
 }
 
 pub(crate) use compact_driver::GoPartitionDriver;
@@ -7820,4 +7910,61 @@ fn s3b_grouped_projection_preserves_roles_waiters_and_fingerprints() {
     drop(next);
     drop(compact);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3b_go_dense_expression_files_admit_under_default_budget() {
+    use crate::scanner::{scan_workspace_inventory_with_options, ScanHooks, ScanOptions, LANG_MASK_GO};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+
+    fn build(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+        let inventory = scan_workspace_inventory_with_options(
+            root, &ScanHooks::default(),
+            ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..Default::default() },
+        )?;
+        let mut governor = ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+        let compact = WorkspaceGraphBuilder::build_compact_for_publish(
+            root, &inventory, LANG_MASK_GO, &mut governor,
+        )?;
+        drop(compact);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        Ok(())
+    }
+
+    // Selector-dense 158 KiB file: each call repeats selector syntax that
+    // emits body events, never declaration records.
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("go.mod", "module ex.com/sel\n\ngo 1.22\n"),
+        ("dep/d.go", "package dep\ntype Client struct{}\nfunc (Client) Call(a, b int) int { return a + b }\n"),
+    ] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    let mut selector = String::from(
+        "package main\nimport \"ex.com/sel/dep\"\nfunc run(c dep.Client) int {\n  t := 0\n",
+    );
+    let mut index = 0usize;
+    while selector.len() < 158 * 1024 {
+        selector.push_str(&format!("  t += c.Call(t, {index})\n"));
+        index += 1;
+    }
+    selector.push_str("  return t\n}\n");
+    std::fs::write(root.path().join("main.go"), &selector).unwrap();
+    build(root.path()).unwrap();
+
+    // Arithmetic-only 158 KiB file: identifier-dense, two declaration nodes.
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("go.mod"), "module ex.com/arith\n\ngo 1.22\n").unwrap();
+    let mut arithmetic = String::from(
+        "package main\nfunc run(a, b, c, d int) int {\n  sum := 0\n",
+    );
+    while arithmetic.len() < 158 * 1024 {
+        arithmetic.push_str("  sum = sum + a + b + c + d\n");
+    }
+    arithmetic.push_str("  return sum\n}\n");
+    std::fs::write(root.path().join("main.go"), &arithmetic).unwrap();
+    build(root.path()).unwrap();
 }
