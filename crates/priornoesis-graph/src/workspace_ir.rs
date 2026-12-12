@@ -5042,7 +5042,35 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-go"))]
         let mut go: Option<&mut dyn LanguagePartitionDriver> = None;
 
-        for driver in [&mut swift, &mut java, &mut kotlin, &mut go].into_iter().flatten() {
+        #[cfg(feature = "lang-bash")]
+        let mut bash_driver = crate::bash_ir::BashPartitionDriver::default();
+        #[cfg(feature = "lang-bash")]
+        let mut bash: Option<&mut dyn LanguagePartitionDriver> = Some(&mut bash_driver);
+        #[cfg(not(feature = "lang-bash"))]
+        let mut bash: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        #[cfg(feature = "lang-csharp")]
+        let mut csharp_driver = crate::csharp_ir::CSharpPartitionDriver::default();
+        #[cfg(feature = "lang-csharp")]
+        let mut csharp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut csharp_driver);
+        #[cfg(not(feature = "lang-csharp"))]
+        let mut csharp: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        #[cfg(feature = "lang-c")]
+        let mut c_driver = crate::c_ir::CPartitionDriver::default();
+        #[cfg(feature = "lang-c")]
+        let mut c: Option<&mut dyn LanguagePartitionDriver> = Some(&mut c_driver);
+        #[cfg(not(feature = "lang-c"))]
+        let mut c: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        #[cfg(feature = "lang-cpp")]
+        let mut cpp_driver = crate::cpp_ir::CppPartitionDriver::default();
+        #[cfg(feature = "lang-cpp")]
+        let mut cpp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut cpp_driver);
+        #[cfg(not(feature = "lang-cpp"))]
+        let mut cpp: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        for driver in [&mut swift, &mut java, &mut kotlin, &mut go, &mut bash, &mut csharp, &mut c, &mut cpp].into_iter().flatten() {
             driver.extract_partition(&batches, &mut sink, governor)?;
         }
         let mut manifests = BTreeMap::new();
@@ -5061,7 +5089,7 @@ impl WorkspaceGraphBuilder {
         }
         for kind in PartitionKind::ALL {
             if !kind.is_compiled()
-                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift | PartitionKind::Go)
+                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift | PartitionKind::Go | PartitionKind::Bash | PartitionKind::CSharp | PartitionKind::C | PartitionKind::Cpp)
                 || batches.entries(kind).next().is_none()
             {
                 continue;
@@ -5106,7 +5134,7 @@ impl WorkspaceGraphBuilder {
 
         sink.finalize_nodes(governor).map_err(compact_error)?;
         legacy.finalize(&sink, &mut deps)?;
-        for driver in [swift, java, kotlin, go].into_iter().flatten() {
+        for driver in [swift, java, kotlin, go, bash, csharp, c, cpp].into_iter().flatten() {
             driver.resolve_partition(&batches, &mut sink, &mut deps, governor)?;
         }
         let store = deps.finish(sink)?;

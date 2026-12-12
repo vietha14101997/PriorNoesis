@@ -41,7 +41,7 @@ pub mod go_ir;
 pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-go"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 mod export_index;
 #[cfg(feature = "lang-java")]
 pub mod java_ir;

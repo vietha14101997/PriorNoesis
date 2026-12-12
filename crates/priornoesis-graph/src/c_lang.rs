@@ -1636,6 +1636,20 @@ pub fn extract_c_file_with_parser(
     rel_path: &str,
     source_bytes: &[u8],
 ) -> CFileExtraction {
+    match extract_c_file_with_syntax(parser_opt, rel_path, source_bytes, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    }) {
+        Ok(extraction) => extraction,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn extract_c_file_with_syntax<E>(
+    parser_opt: Option<&mut Parser>,
+    rel_path: &str,
+    source_bytes: &[u8],
+    admit_syntax: impl FnOnce(&Tree) -> Result<(), E>,
+) -> Result<CFileExtraction, E> {
     let norm_path = normalize_cc_rel_path(rel_path);
     let module_name = c_module_name_from_path(&norm_path);
     let is_header = is_c_header_path(&norm_path);
@@ -1666,7 +1680,7 @@ pub fn extract_c_file_with_parser(
             resolution_fp: String::new(),
         };
         recompute_c_fps(&mut ext);
-        return ext;
+        return Ok(ext);
     }
 
     let has_unsupported_lexing = lex.is_none_or(|l| {
@@ -1696,10 +1710,11 @@ pub fn extract_c_file_with_parser(
             resolution_fp: String::new(),
         };
         recompute_c_fps(&mut ext);
-        return ext;
+        return Ok(ext);
     };
 
-    extract_c_file_from_tree_inner(
+    admit_syntax(&tree)?;
+    Ok(extract_c_file_from_tree_inner(
         &norm_path,
         &module_name,
         is_header,
@@ -1707,7 +1722,7 @@ pub fn extract_c_file_with_parser(
         source_bytes,
         &tree,
         body_fp,
-    )
+    ))
 }
 
 fn extract_c_file_from_tree_inner(

@@ -3066,6 +3066,20 @@ pub fn extract_cpp_file_with_parser(
     rel_path: &str,
     source_bytes: &[u8],
 ) -> CppFileExtraction {
+    match extract_cpp_file_with_syntax(parser_opt, rel_path, source_bytes, |_| {
+        Ok::<_, std::convert::Infallible>(())
+    }) {
+        Ok(extraction) => extraction,
+        Err(never) => match never {},
+    }
+}
+
+pub(crate) fn extract_cpp_file_with_syntax<E>(
+    parser_opt: Option<&mut Parser>,
+    rel_path: &str,
+    source_bytes: &[u8],
+    admit_syntax: impl FnOnce(&Tree) -> Result<(), E>,
+) -> Result<CppFileExtraction, E> {
     let norm_rel = normalize_cc_rel_path(rel_path);
     let module_name = cpp_module_name_from_path(&norm_rel);
     let is_header = is_cpp_header_path(&norm_rel);
@@ -3099,7 +3113,7 @@ pub fn extract_cpp_file_with_parser(
             symbols: Vec::new(),
         };
         recompute_cpp_fps(&mut ext);
-        return ext;
+        return Ok(ext);
     }
 
     let Some(tree) = parse_cpp_tree(parser_opt, source_bytes) else {
@@ -3129,9 +3143,10 @@ pub fn extract_cpp_file_with_parser(
             symbols: Vec::new(),
         };
         recompute_cpp_fps(&mut ext);
-        return ext;
+        return Ok(ext);
     };
 
+    admit_syntax(&tree)?;
     let root = tree.root_node();
     let parse_error_count = count_syntax_errors(root);
     let has_parse_errors = parse_error_count > 0 || root.has_error();
@@ -3285,7 +3300,7 @@ pub fn extract_cpp_file_with_parser(
         symbols,
     };
     recompute_cpp_fps(&mut ext);
-    ext
+    Ok(ext)
 }
 
 pub fn recompute_cpp_provider_fp(ext: &CppFileExtraction) -> String {

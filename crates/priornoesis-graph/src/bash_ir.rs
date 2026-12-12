@@ -447,65 +447,7 @@ impl BashGraphBuilder {
     }
 
     fn compute_source_cycle_files(&self) -> BTreeSet<String> {
-        let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (f, ext) in &self.extractions {
-            let entry = adj.entry(f.as_str()).or_default();
-            if local_blocks_source_admission(ext) {
-                continue;
-            }
-            let mut prior_tainted = false;
-            for ss in &ext.source_sites {
-                if prior_tainted {
-                    break;
-                }
-                match &ss.kind {
-                    BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
-                        if let Some(target_ext) = self.extractions.get(resolved_rel_path) {
-                            entry.insert(resolved_rel_path.as_str());
-                            if file_taints_caller_source_env(target_ext) {
-                                prior_tainted = true;
-                            }
-                        } else {
-                            prior_tainted = true;
-                        }
-                    }
-                    BashSourceKind::Unsupported { .. } => {
-                        prior_tainted = true;
-                    }
-                }
-            }
-        }
-        let mut cycling = BTreeSet::new();
-        for start in adj.keys().copied() {
-            let mut visited = BTreeSet::new();
-            let mut q = VecDeque::new();
-            if let Some(neighbors) = adj.get(start) {
-                for &n in neighbors {
-                    if n == start {
-                        cycling.insert(start.to_string());
-                        break;
-                    }
-                    if visited.insert(n) {
-                        q.push_back(n);
-                    }
-                }
-            }
-            while let Some(cur) = q.pop_front() {
-                if let Some(neighbors) = adj.get(cur) {
-                    for &n in neighbors {
-                        if n == start {
-                            cycling.insert(start.to_string());
-                            q.clear();
-                            break;
-                        }
-                        if visited.insert(n) {
-                            q.push_back(n);
-                        }
-                    }
-                }
-            }
-        }
-        cycling
+        compute_bash_cycles(&self.extractions, BashProvider::from_extraction)
     }
 
     fn rebuild_graph_ir(&mut self) {
@@ -714,16 +656,101 @@ fn parse_bash_file_with_parser(
     extract_bash_file_from_tree(rel_path, source_bytes, tree.as_ref())
 }
 
-fn resolve_single_bash_file(
-    ext: &BashFileExtraction,
-    all_exts: &BTreeMap<String, BashFileExtraction>,
-    cycle_files: &BTreeSet<String>,
-) -> PerFileResolution {
-    let mut res = PerFileResolution::default();
+struct BashProvider<'a> {
+    module_name: &'a str,
+    symbols: &'a [BashSymbol],
+    unset_names: &'a BTreeSet<String>,
+    source_sites: &'a [BashSourceSite],
+    provider_complete: bool,
+    blocks_sources: bool,
+    taints_caller: bool,
+}
+
+impl<'a> BashProvider<'a> {
+    fn from_extraction(ext: &'a BashFileExtraction) -> Self {
+        Self {
+            module_name: &ext.module_name,
+            symbols: &ext.symbols,
+            unset_names: &ext.unset_names,
+            source_sites: &ext.source_sites,
+            provider_complete: ext.provider_complete,
+            blocks_sources: local_blocks_source_admission(ext),
+            taints_caller: file_taints_caller_source_env(ext),
+        }
+    }
+}
+
+fn compute_bash_cycles<'a, T: 'a>(
+    files: &'a BTreeMap<String, T>,
+    provider: impl Fn(&'a T) -> BashProvider<'a>,
+) -> BTreeSet<String> {
+    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for (f, ext) in files {
+        let entry = adj.entry(f.as_str()).or_default();
+        let ext = provider(ext);
+        if ext.blocks_sources {
+            continue;
+        }
+        let mut prior_tainted = false;
+        for ss in ext.source_sites {
+            if prior_tainted {
+                break;
+            }
+            match &ss.kind {
+                BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
+                    if let Some(target_ext) = files.get(resolved_rel_path) {
+                        entry.insert(resolved_rel_path.as_str());
+                        if provider(target_ext).taints_caller {
+                            prior_tainted = true;
+                        }
+                    } else {
+                        prior_tainted = true;
+                    }
+                }
+                BashSourceKind::Unsupported { .. } => {
+                    prior_tainted = true;
+                }
+            }
+        }
+    }
+    let mut cycling = BTreeSet::new();
+    for start in adj.keys().copied() {
+        let mut visited = BTreeSet::new();
+        let mut q = VecDeque::new();
+        if let Some(neighbors) = adj.get(start) {
+            for &n in neighbors {
+                if n == start {
+                    cycling.insert(start.to_string());
+                    break;
+                }
+                if visited.insert(n) {
+                    q.push_back(n);
+                }
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            if let Some(neighbors) = adj.get(cur) {
+                for &n in neighbors {
+                    if n == start {
+                        cycling.insert(start.to_string());
+                        q.clear();
+                        break;
+                    }
+                    if visited.insert(n) {
+                        q.push_back(n);
+                    }
+                }
+            }
+        }
+    }
+    cycling
+}
+
+fn bash_declaration_nodes(ext: &BashFileExtraction) -> BTreeMap<String, IrNode> {
     let rel_path = &ext.rel_path;
     let mod_key = bash_module_canonical_key(rel_path, &ext.module_name);
-
-    res.nodes.insert(
+    let mut nodes = BTreeMap::new();
+    nodes.insert(
         mod_key.clone(),
         IrNode {
             canonical_key: mod_key.clone(),
@@ -746,7 +773,7 @@ fn resolve_single_bash_file(
 
     for sym in &ext.symbols {
         let ckey = sym.key.to_canonical_string();
-        res.nodes.insert(
+        nodes.insert(
             ckey.clone(),
             IrNode {
                 canonical_key: ckey,
@@ -768,7 +795,35 @@ fn resolve_single_bash_file(
         );
     }
 
+    nodes
+}
+
+fn resolve_single_bash_file(
+    ext: &BashFileExtraction,
+    all_exts: &BTreeMap<String, BashFileExtraction>,
+    cycle_files: &BTreeSet<String>,
+) -> PerFileResolution {
+    resolve_bash_file(ext, |path| all_exts.get(path).map(BashProvider::from_extraction), cycle_files, None)
+        .expect("unmetered Bash resolution")
+}
+
+fn resolve_bash_file<'a>(
+    ext: &BashFileExtraction,
+    provider: impl Fn(&str) -> Option<BashProvider<'a>>,
+    cycle_files: &BTreeSet<String>,
+    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
+) -> Result<PerFileResolution, crate::resource::ResourceBudgetError> {
+    use crate::partition_driver::ResolverOutputAdmission;
+    let mut res = PerFileResolution::default();
+    let rel_path = &ext.rel_path;
+    let mod_key = bash_module_canonical_key(rel_path, &ext.module_name);
+
+    if admission.is_none() {
+        res.nodes = bash_declaration_nodes(ext);
+    }
+
     for uf in &ext.unrepresentable_funcs {
+        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
         res.unresolved.push(UnresolvedReference {
             file: rel_path.clone(),
             enclosing_symbol: None,
@@ -793,6 +848,7 @@ fn resolve_single_bash_file(
     let mut prior_provider_tainted_source_env = false;
 
     for ss in &ext.source_sites {
+        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
         match &ss.kind {
             BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
                 if local_blocks_source_admission(ext) || prior_provider_tainted_source_env {
@@ -825,14 +881,14 @@ fn resolve_single_bash_file(
                     prior_provider_tainted_source_env = true;
                     continue;
                 }
-                if let Some(target_ext) = all_exts.get(resolved_rel_path) {
-                    if file_taints_caller_source_env(target_ext)
+                if let Some(target_ext) = provider(resolved_rel_path) {
+                    if target_ext.taints_caller
                         || cycle_files.contains(resolved_rel_path)
                     {
                         prior_provider_tainted_source_env = true;
                     }
                     let target_mod_key =
-                        bash_module_canonical_key(resolved_rel_path, &target_ext.module_name);
+                        bash_module_canonical_key(resolved_rel_path, target_ext.module_name);
                     res.edges.push(IrEdge::new(
                         mod_key.clone(),
                         target_mod_key,
@@ -906,11 +962,11 @@ fn resolve_single_bash_file(
     }
     let mut poisoned_names: BTreeSet<String> = ext.unset_names.clone();
     for (pfile, &src_end_b) in &direct_providers {
-        if let Some(pext) = all_exts.get(pfile) {
-            for u in &pext.unset_names {
+        if let Some(pext) = provider(pfile) {
+            for u in pext.unset_names {
                 poisoned_names.insert(u.clone());
             }
-            for s in &pext.symbols {
+            for s in pext.symbols {
                 candidates_by_name
                     .entry(s.name.clone())
                     .or_default()
@@ -949,6 +1005,7 @@ fn resolve_single_bash_file(
     };
 
     for call in &ext.call_sites {
+        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
         let enc_sym = call
             .enclosing_symbol_idx
             .and_then(|idx| ext.symbols.get(idx))
@@ -1113,6 +1170,7 @@ fn resolve_single_bash_file(
         }
     }
 
+    ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
     res.unresolved.sort();
     res.unresolved.dedup();
     let completeness = if ext.parse_error_count == 0
@@ -1144,7 +1202,7 @@ fn resolve_single_bash_file(
         },
     });
 
-    res
+    Ok(res)
 }
 
 // ============================================================================
@@ -1803,4 +1861,221 @@ mod d2_codec_tests {
             Err(IrCacheError::CapExceeded(_))
         ));
     }
+}
+
+struct BashExport {
+    module_name: String,
+    symbols: Vec<BashSymbol>,
+    unset_names: BTreeSet<String>,
+    source_sites: Vec<BashSourceSite>,
+    provider_complete: bool,
+    blocks_sources: bool,
+    taints_caller: bool,
+}
+
+impl BashExport {
+    fn from_extraction(ext: BashFileExtraction) -> Self {
+        Self {
+            blocks_sources: local_blocks_source_admission(&ext),
+            taints_caller: file_taints_caller_source_env(&ext),
+            module_name: ext.module_name,
+            symbols: ext.symbols,
+            unset_names: ext.unset_names,
+            source_sites: ext.source_sites,
+            provider_complete: ext.provider_complete,
+        }
+    }
+
+    fn view(&self) -> BashProvider<'_> {
+        BashProvider {
+            module_name: &self.module_name,
+            symbols: &self.symbols,
+            unset_names: &self.unset_names,
+            source_sites: &self.source_sites,
+            provider_complete: self.provider_complete,
+            blocks_sources: self.blocks_sources,
+            taints_caller: self.taints_caller,
+        }
+    }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::partition_driver::{
+        admit_working_set, compact_error, declaration_file,
+        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
+        SourceBatch, SourceBatches,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{ResourceBudgetError, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+    use std::mem::size_of;
+
+    pub(crate) struct BashPartitionDriver {
+        parser: Option<Parser>,
+        exports: ExportSummaryIndex<BashExport>,
+    }
+
+    impl Default for BashPartitionDriver {
+        fn default() -> Self {
+            Self { parser: new_bash_parser(), exports: ExportSummaryIndex::default() }
+        }
+    }
+
+    fn provider_capacity(provider: BashProvider<'_>) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        bytes.add(provider.module_name.len())?;
+        for symbol in provider.symbols {
+            bytes.add(size_of::<BashSymbol>())?;
+            bytes.key(&symbol.key)?;
+            bytes.texts([&symbol.name, &symbol.qualified_name, &symbol.kind])?;
+            bytes.fingerprint(&symbol.fingerprint)?;
+        }
+        for name in provider.unset_names {
+            bytes.add(size_of::<String>() + 64)?;
+            bytes.text(name)?;
+        }
+        Ok(bytes)
+    }
+
+    impl BashPartitionDriver {
+        fn parse(&mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch)
+            -> Result<BashFileExtraction, ResourceBudgetError>
+        {
+            let tree = parse_bash_tree(self.parser.as_mut(), batch.bytes());
+            if let Some(tree) = &tree {
+                scratch.admit_syntax(tree.root_node(), |node| match node.kind() {
+                    "function_definition" => size_of::<BashSymbol>() + size_of::<IrNode>()
+                        + size_of::<BashUnrepresentableFunc>() + 2 * size_of::<String>(),
+                    "command" | "declaration_command" | "unset_command" =>
+                        size_of::<BashCallSite>() + size_of::<BashSourceSite>() + size_of::<String>(),
+                    "subshell" | "pipeline" => size_of::<(usize, usize)>(),
+                    _ => 0,
+                }, |kind| matches!(kind, "command_name" | "concatenation" | "raw_string" | "string"
+                    | "command_substitution" | "expansion" | "simple_expansion"))?;
+            }
+            let ext = extract_bash_file_from_tree(&batch.entry.rel_path, batch.bytes(), tree.as_ref());
+            drop(tree);
+            if let Some(parser) = self.parser.as_mut() {
+                parser.reset();
+            }
+            Ok(ext)
+        }
+    }
+
+    impl LanguagePartitionDriver for BashPartitionDriver {
+        fn kind(&self) -> PartitionKind { PartitionKind::Bash }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            if !is_bash_source_admitted(&batch.entry.rel_path, batch.bytes()) {
+                return Ok(());
+            }
+            let mut scratch = batch.rust_scratch(gov)?;
+            let ext = self.parse(batch, &mut scratch)?;
+            let summary = declaration_file(&ext.rel_path, &ext.module_name, &ext.body_fp);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            for (key, node) in bash_declaration_nodes(&ext) {
+                sink.emit_node(file, &key, &node, gov).map_err(compact_error)?;
+            }
+            let path = ext.rel_path.clone();
+            let export = BashExport::from_extraction(ext);
+            let mut bytes = provider_capacity(export.view())?;
+            bytes.text(&export.module_name)?;
+            let symbol_slack = export.symbols.capacity() - export.symbols.len();
+            bytes.add(crate::partition_driver::mul_work(symbol_slack, size_of::<BashSymbol>(), "bash-symbol-slack")?)?;
+            bytes.rows(&export.source_sites)?;
+            for site in &export.source_sites {
+                bytes.text(&site.raw_target)?;
+                if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
+                    bytes.text(resolved_rel_path)?;
+                }
+            }
+            self.exports.insert(path, export, bytes, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let exports = std::mem::take(&mut self.exports);
+            let mut cycle_capacity = SummaryCapacity::default();
+            for (path, export) in exports.entries() {
+                cycle_capacity.add(path.len() + 2 * size_of::<String>() + 192)?;
+                cycle_capacity.add(crate::partition_driver::mul_work(export.source_sites.len(), 96, "bash-cycle")?)?;
+            }
+            let _cycle = admit_working_set(gov, "bash-source-cycle", &[(1, cycle_capacity.bytes())])?;
+            let cycles = compute_bash_cycles(exports.entries(), BashExport::view);
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                if !is_bash_source_admitted(&batch.entry.rel_path, batch.bytes()) {
+                    return Ok(());
+                }
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = self.parse(batch, &mut scratch)?;
+                let mut providers = provider_capacity(BashProvider::from_extraction(&ext))?;
+                for site in &ext.source_sites {
+                    if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
+                        if let Some(export) = exports.entries().get(resolved_rel_path) {
+                            providers.add(provider_capacity(export.view())?.bytes())?;
+                        }
+                    }
+                }
+                let _resolution = admit_working_set(gov, "bash-resolver", &[
+                    (4, providers.bytes()), (4, batch.bytes().len()),
+                    (ext.source_sites.len(), 2 * ext.rel_path.len() + 160),
+                ])?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let resolved = resolve_bash_file(&ext,
+                    |path| exports.entries().get(path).map(BashExport::view), &cycles, Some(&mut output))?;
+                let summary = resolved.file_summary.as_ref().expect("Bash resolution has a file summary");
+                sink.update_file(summary, gov).map_err(compact_error)?;
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in &resolved.unresolved {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, kind, &ext.rel_path, resolved.deps.iter().map(String::as_str),
+                    resolved.waiters.iter().map(String::as_str), false, gov)
+            })
+        }
+    }
+}
+
+pub(crate) use compact_driver::BashPartitionDriver;
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3c_bash_streaming_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let scripts = [
+        ("consumer.bash", "source \"$(dirname \"${BASH_SOURCE[0]}\")/provider.bash\"\nserved\n"),
+        ("provider.bash", "served() { echo ready; }\n"),
+        ("cycle_a.bash", "source \"$(dirname \"${BASH_SOURCE[0]}\")/cycle_b.bash\"\n"),
+        ("cycle_b.bash", "source \"$(dirname \"${BASH_SOURCE[0]}\")/cycle_a.bash\"\n"),
+    ];
+    let sources = scripts.into_iter().map(|(p, b)| (p.to_owned(), b.as_bytes().to_vec())).collect();
+    for (path, bytes) in &sources {
+        std::fs::write(root.path().join(path), bytes).unwrap();
+    }
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &BTreeMap::new(),
+    ).unwrap();
+    crate::bash_lang::reset_bash_thread_parse_stats();
+    let opts = crate::scanner::ScanOptions::default();
+    let scan = crate::scanner::scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = crate::resource::ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    assert_eq!(crate::bash_lang::bash_thread_parse_stats().file_parse_calls, 8);
+    assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

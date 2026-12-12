@@ -123,7 +123,7 @@ pub struct GraphPublisher;
 
 enum PublicationSources {
     Legacy(WorkspaceSourceSnapshot),
-    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
     Inventory(crate::scanner::WorktreeInventory),
 }
 
@@ -133,7 +133,7 @@ impl PublicationSources {
         scan_opts: ScanOptions,
         cache_policy: CachePolicy,
     ) -> Result<Self, SnapshotScanError> {
-        #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+        #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
         if cache_policy == CachePolicy::Bypass {
             return crate::scanner::scan_workspace_inventory_with_options(
                 root, &ScanHooks::default(), scan_opts,
@@ -146,7 +146,7 @@ impl PublicationSources {
     fn digest(&self) -> &WorktreeSnapshotDigest {
         match self {
             Self::Legacy(snapshot) => &snapshot.digest,
-            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
             Self::Inventory(inventory) => &inventory.digest,
         }
     }
@@ -154,7 +154,7 @@ impl PublicationSources {
 
 enum PublicationSnapshot {
     Legacy(CsrGraphSnapshot),
-    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
     Compact(crate::csr::compact_csr::CompactCsrCompilation),
 }
 
@@ -162,7 +162,7 @@ impl PublicationSnapshot {
     fn snapshot(&self) -> &CsrGraphSnapshot {
         match self {
             Self::Legacy(snapshot) => snapshot,
-            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
             Self::Compact(compilation) => compilation.snapshot(),
         }
     }
@@ -400,7 +400,7 @@ pub fn observe_compact_publication_for_test<T>(
     (result, trace)
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 fn sample_compact_publication(
     governor: &mut crate::resource::ResourceGovernor,
     phase: &'static str,
@@ -418,7 +418,7 @@ fn sample_compact_publication(
     Ok(())
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 fn compile_bounded_publication(
     root: &Path,
     inventory: crate::scanner::WorktreeInventory,
@@ -680,7 +680,7 @@ impl GraphPublisher {
                 };
                 let mut cache_stats = PublishCacheStats::default();
                 let (snapshot, cache_source) = match sources {
-                    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
+                    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
                     PublicationSources::Inventory(inventory) => {
                         let snapshot = match compile_bounded_publication(
                             worktree_root, inventory, scan_opts, meta, &mut cache_stats,

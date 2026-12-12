@@ -12,6 +12,7 @@ use std::path::Path;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::resource::ResourceBudgetError;
 use crate::csharp_lang::{
     CSharpFileExtraction, CsPassMode, CsSymbol, CsTypeDeclConflict, CsTypeKind, CsVisibility,
     extract_csharp_file_from_tree, new_csharp_parser, normalize_csharp_rel_path, parse_csharp_tree,
@@ -2949,7 +2950,8 @@ fn build_logical_types(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-) -> BTreeMap<String, CsLogicalType> {
+    mut admission: Option<&mut compact_driver::ModelAdmission>,
+) -> Result<BTreeMap<String, CsLogicalType>, ResourceBudgetError> {
     let mut grouped: BTreeMap<String, (CsTypeScope, String, Vec<CsDeclIndexEntry>)> = BTreeMap::new();
 
     for (file, (ext, _)) in extractions {
@@ -3090,6 +3092,7 @@ fn build_logical_types(
         );
     }
 
+    drop(grouped);
     // Second pass: resolve each logical type's base types & constructed type args in each part's own lexical context
     let keys: Vec<String> = logical_types.keys().cloned().collect();
     for lkey in &keys {
@@ -3225,14 +3228,18 @@ fn build_logical_types(
                 ) {
                     let cka = sym_canonical_key(sa);
                     let ckb = sym_canonical_key(sb);
-                    colliding_member_keys
-                        .entry(cka.clone())
-                        .or_default()
-                        .extend([cka.clone(), ckb.clone()]);
-                    colliding_member_keys
-                        .entry(ckb.clone())
-                        .or_default()
-                        .extend([cka, ckb]);
+                    for (owner, peer) in [(&cka, &ckb), (&ckb, &cka)] {
+                        if let Some(admission) = admission.as_mut() {
+                            admission.admit_collision(&colliding_member_keys, owner, peer)?;
+                        }
+                        let group = colliding_member_keys.entry(owner.clone()).or_default();
+                        if !group.contains(owner) {
+                            group.insert(owner.clone());
+                        }
+                        if !group.contains(peer) {
+                            group.insert(peer.clone());
+                        }
+                    }
                 }
             }
         }
@@ -3244,7 +3251,7 @@ fn build_logical_types(
         }
     }
 
-    logical_types
+    Ok(logical_types)
 }
 
 // ============================================================================
@@ -4060,6 +4067,1172 @@ struct CSharpResolvedFile {
     unresolved_waiters: BTreeSet<String>,
 }
 
+type CsExtractionMap = BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>;
+
+struct CsResolutionContext {
+    project_global_usings: BTreeMap<String, Vec<CsIrUsingEntry>>,
+    incomplete_type_projects: BTreeSet<String>,
+    incomplete_global_using_projects: BTreeSet<String>,
+    workspace_incomplete_types: bool,
+    logical_types: BTreeMap<String, CsLogicalType>,
+}
+
+impl CsResolutionContext {
+    fn build(
+        extractions: &CsExtractionMap, topology: &CsProjectTopology,
+        admission: Option<&mut compact_driver::ModelAdmission>,
+    ) -> Result<Self, ResourceBudgetError> {
+        // Collect project-scoped global usings ONLY for their own admitted project (CS-B-C02).
+        let mut project_global_usings: BTreeMap<String, Vec<CsIrUsingEntry>> = BTreeMap::new();
+        let mut incomplete_type_projects: BTreeSet<String> = BTreeSet::new();
+        let mut incomplete_global_using_projects: BTreeSet<String> = BTreeSet::new();
+        let mut workspace_incomplete_types = false;
+        for (f, (_, aux)) in extractions {
+            if aux.has_conditional_or_malformed_types {
+                workspace_incomplete_types = true;
+                if let Some(proj) = topology.file_to_project.get(f) {
+                    incomplete_type_projects.insert(proj.clone());
+                }
+            }
+            if aux.has_incomplete_global_using {
+                if let Some(proj) = topology.file_to_project.get(f) {
+                    incomplete_global_using_projects.insert(proj.clone());
+                }
+            }
+            if let Some(proj) = topology.file_to_project.get(f) {
+                for u in &aux.usings {
+                    if u.is_global {
+                        project_global_usings
+                            .entry(proj.clone())
+                            .or_default()
+                            .push(u.clone());
+                    }
+                }
+            }
+        }
+
+        let logical_types = build_logical_types(
+            extractions,
+            topology,
+            &project_global_usings,
+            &incomplete_type_projects,
+            &incomplete_global_using_projects,
+            admission,
+        )?;
+
+        Ok(Self {
+            project_global_usings, incomplete_type_projects,
+            incomplete_global_using_projects, workspace_incomplete_types, logical_types,
+        })
+    }
+}
+
+struct CsFileResolution {
+    summary: FileIrSummary,
+    nodes: BTreeMap<String, IrNode>,
+    edges: Vec<IrEdge>,
+    unresolved: Vec<UnresolvedReference>,
+    forward_file_deps: BTreeSet<String>,
+    unresolved_waiters: BTreeSet<String>,
+}
+
+fn csharp_declaration_nodes(
+    file: &String, ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction,
+    topology: &CsProjectTopology,
+) -> BTreeMap<String, IrNode> {
+    let caller_proj = topology.file_to_project.get(file).map(String::as_str);
+    let mut nodes = BTreeMap::new();
+    let file_mod_key = format!("{file}::<module>#module");
+    let mod_node = IrNode {
+        canonical_key: file_mod_key.clone(),
+        file_path: file.clone(),
+        module_name: caller_proj.unwrap_or("").to_string(),
+        container: None,
+        name: "<module>".to_string(),
+        qualified_name: file.clone(),
+        kind: "module".to_string(),
+        start_line: 1,
+        end_line: 1,
+        identity_kind: NodeIdentityKind::Module,
+        identity_stability: IrIdentityStability::DurableCanonical,
+        has_parse_error: ext.parse_error_count > 0,
+        ast_v2_fp: None, // csr.rs:1500 requires module node ast_fp = [0; 8]
+        resolution_fp: framed_blake3_128_pair(
+            &aux.csb_file_resolution_fp,
+            &topology.topology_fp,
+        ),
+        docstring: None,
+    };
+    nodes.insert(file_mod_key.clone(), mod_node);
+
+    for sym in &ext.symbols {
+        let ck = sym_canonical_key(sym);
+        let kind = csharp_ir_node_kind(sym);
+        let node = IrNode {
+            canonical_key: ck.clone(),
+            file_path: file.clone(),
+            module_name: sym.namespace_name.clone().unwrap_or_default(),
+            container: sym.container.clone(),
+            name: sym.name.clone(),
+            qualified_name: sym.qualified_name.clone(),
+            kind: kind.to_string(),
+            start_line: sym.start_line,
+            end_line: sym.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: sym.identity_stability,
+            has_parse_error: sym.has_parse_error,
+            ast_v2_fp: fp_to_opt_string(sym.fingerprint.as_ref()),
+            resolution_fp: aux.csb_file_resolution_fp.clone(),
+            docstring: sym.docstring.clone(),
+        };
+        nodes.insert(ck, node);
+    }
+
+    nodes
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_csharp_file(
+    file: &String, ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction,
+    content_blake3: &str, topology: &CsProjectTopology, extractions: &CsExtractionMap,
+    context: &CsResolutionContext,
+    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
+) -> Result<CsFileResolution, crate::resource::ResourceBudgetError> {
+    use crate::partition_driver::ResolverOutputAdmission;
+    let CsResolutionContext {
+        project_global_usings, incomplete_type_projects,
+        incomplete_global_using_projects, workspace_incomplete_types, logical_types,
+    } = context;
+    let caller_proj = topology.file_to_project.get(file).map(|s| s.as_str());
+    let block_reason = topology.file_block_reason.get(file).cloned();
+
+    let nodes = if admission.is_none() {
+        csharp_declaration_nodes(file, ext, aux, topology)
+    } else {
+        BTreeMap::new()
+    };
+    let mut edges = Vec::new();
+    let mut unresolved = Vec::new();
+    let mut forward_file_deps = BTreeSet::new();
+    let mut unresolved_waiters = BTreeSet::new();
+
+    if let Some(reason) = &block_reason {
+        unresolved.push(UnresolvedReference {
+            file: file.clone(),
+            enclosing_symbol: None,
+            line: 1,
+            kind: UnresolvedRefKind::Import,
+            raw_target: caller_proj.unwrap_or("").to_string(),
+            reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: reason.clone(),
+            },
+        });
+    }
+
+    let file_mod_key = format!("{file}::<module>#module");
+    let file_res_fp = framed_blake3_128_pair(
+        &aux.csb_file_resolution_fp,
+        &topology.topology_fp,
+    );
+
+    // Heritage edges (D-CS-B4 Option 2A: multipart logical types NEVER receive physical edges)
+    for h in &ext.heritage {
+        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+        if let Some(owner_sym) = ext
+            .symbols
+            .get(h.owner_symbol_idx)
+            .filter(|s| sym_canonical_key(s) == h.owner_canonical_key)
+            .or_else(|| {
+                ext.symbols
+                    .iter()
+                    .find(|s| sym_canonical_key(s) == h.owner_canonical_key)
+            })
+        {
+            let (qual, name, arity, is_global) = extract_name_and_arity(&h.target_type);
+            let res = resolve_type_name(
+                file,
+                owner_sym.decl_start_byte,
+                &name,
+                qual.as_deref(),
+                arity,
+                is_global,
+                aux,
+                topology,
+                &project_global_usings,
+                &incomplete_type_projects,
+                &incomplete_global_using_projects,
+                extractions,
+                &logical_types,
+            );
+            match res {
+                TypeLookupResult::Unique(lkey) => {
+                    if let Some(lt) = logical_types.get(&lkey) {
+                        if lt.is_multipart || !lt.compatible {
+                            let cands: Vec<String> = lt
+                                .part_entries
+                                .iter()
+                                .map(|e| {
+                                    sym_canonical_key(
+                                        &extractions[&e.file].0.symbols[e.symbol_idx],
+                                    )
+                                })
+                                .collect();
+                            unresolved.push(UnresolvedReference {
+                                file: file.clone(),
+                                enclosing_symbol: Some(h.owner_canonical_key.clone()),
+                                line: owner_sym.start_line,
+                                kind: UnresolvedRefKind::Inheritance,
+                                raw_target: h.target_type.clone(),
+                                reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                    candidates: cands,
+                                },
+                            });
+                        } else if let Some(entry) = lt.part_entries.first() {
+                            let target_sym =
+                                &extractions[&entry.file].0.symbols[entry.symbol_idx];
+                            if entry.file != *file {
+                                forward_file_deps.insert(entry.file.clone());
+                            }
+                            let prov = if owner_sym.kind == "interface" {
+                                EdgeProvenanceKind::InterfaceExtends
+                            } else if target_sym.kind == "interface" {
+                                EdgeProvenanceKind::ImplementsInterface
+                            } else {
+                                EdgeProvenanceKind::ExplicitClassBase
+                            };
+                            edges.push(IrEdge::new(
+                                h.owner_canonical_key.clone(),
+                                sym_canonical_key(target_sym),
+                                RelationKind::Inherits,
+                                prov,
+                                file.clone(),
+                                owner_sym.start_line,
+                                vec![h.target_type.clone()],
+                            ));
+                        }
+                    }
+                }
+                TypeLookupResult::Ambiguous(cands) => {
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: Some(h.owner_canonical_key.clone()),
+                        line: owner_sym.start_line,
+                        kind: UnresolvedRefKind::Inheritance,
+                        raw_target: h.target_type.clone(),
+                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                    });
+                }
+                TypeLookupResult::BlockedIncomplete => {
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: Some(h.owner_canonical_key.clone()),
+                        line: owner_sym.start_line,
+                        kind: UnresolvedRefKind::Inheritance,
+                        raw_target: h.target_type.clone(),
+                        reason: UnresolvedRefReason::UnboundName,
+                    });
+                }
+                TypeLookupResult::NotFound => {
+                    if let Some(proj) = caller_proj {
+                        unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
+                    }
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: Some(h.owner_canonical_key.clone()),
+                        line: owner_sym.start_line,
+                        kind: UnresolvedRefKind::Inheritance,
+                        raw_target: h.target_type.clone(),
+                        reason: if caller_proj.is_none() {
+                            UnresolvedRefReason::ExternalOrMissingModule
+                        } else {
+                            UnresolvedRefReason::SymbolNotFoundInModule
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    // Type ref events
+    for tr in &aux.type_refs {
+        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+        if tr.isolated {
+            continue;
+        }
+        let src_key = tr
+            .enclosing_symbol
+            .clone()
+            .unwrap_or_else(|| file_mod_key.clone());
+        match resolve_type_name(
+            file,
+            tr.byte_offset,
+            &tr.base_name,
+            tr.qualifier.as_deref(),
+            tr.generic_arity,
+            tr.is_global_qualified,
+            aux,
+            topology,
+            &project_global_usings,
+            &incomplete_type_projects,
+            &incomplete_global_using_projects,
+            extractions,
+            &logical_types,
+        ) {
+            TypeLookupResult::Unique(lkey) => {
+                if let Some(lt) = logical_types.get(&lkey) {
+                    if lt.is_multipart || !lt.compatible {
+                        let cands: Vec<String> = lt
+                            .part_entries
+                            .iter()
+                            .map(|e| {
+                                sym_canonical_key(
+                                    &extractions[&e.file].0.symbols[e.symbol_idx],
+                                )
+                            })
+                            .collect();
+                        unresolved.push(UnresolvedReference {
+                            file: file.clone(),
+                            enclosing_symbol: tr.enclosing_symbol.clone(),
+                            line: tr.line,
+                            kind: UnresolvedRefKind::Reference,
+                            raw_target: tr.raw_type.clone(),
+                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                candidates: cands,
+                            },
+                        });
+                    } else if let Some(entry) = lt.part_entries.first() {
+                        let target_sym =
+                            &extractions[&entry.file].0.symbols[entry.symbol_idx];
+                        if entry.file != *file {
+                            forward_file_deps.insert(entry.file.clone());
+                        }
+                        edges.push(IrEdge::new(
+                            src_key,
+                            sym_canonical_key(target_sym),
+                            RelationKind::References,
+                            EdgeProvenanceKind::TypeAnnotationReference,
+                            file.clone(),
+                            tr.line,
+                            vec![tr.raw_type.clone()],
+                        ));
+                    }
+                }
+            }
+            TypeLookupResult::Ambiguous(cands) => {
+                unresolved.push(UnresolvedReference {
+                    file: file.clone(),
+                    enclosing_symbol: tr.enclosing_symbol.clone(),
+                    line: tr.line,
+                    kind: UnresolvedRefKind::Reference,
+                    raw_target: tr.raw_type.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                });
+            }
+            TypeLookupResult::BlockedIncomplete => {
+                unresolved.push(UnresolvedReference {
+                    file: file.clone(),
+                    enclosing_symbol: tr.enclosing_symbol.clone(),
+                    line: tr.line,
+                    kind: UnresolvedRefKind::Reference,
+                    raw_target: tr.raw_type.clone(),
+                    reason: UnresolvedRefReason::UnboundName,
+                });
+            }
+            TypeLookupResult::NotFound => {
+                if let Some(proj) = caller_proj {
+                    unresolved_waiters
+                        .insert(format!("cs:proj:{proj}:name:{}", tr.base_name));
+                }
+            }
+        }
+    }
+
+    // Call events (CS-B-C03 + R03-A..D)
+    for call in &aux.calls {
+        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+        if call.isolated {
+            continue;
+        }
+        let src_key = call
+            .enclosing_symbol
+            .clone()
+            .unwrap_or_else(|| file_mod_key.clone());
+
+        // Exact enclosing physical caller type chain (innermost -> outermost)
+        let mut enc_types_at_call: Vec<(&CsSymbol, usize)> = ext
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.type_meta.is_some()
+                    && call.byte_offset >= s.decl_start_byte
+                    && call.byte_offset <= s.stmt_end_byte
+            })
+            .map(|s| (s, s.stmt_end_byte.saturating_sub(s.decl_start_byte)))
+            .collect();
+        enc_types_at_call.sort_by_key(|(_, span)| *span);
+        let caller_logical_keys: BTreeSet<String> = enc_types_at_call
+            .iter()
+            .map(|(s, _)| logical_type_key_for_sym(file, s, topology).2)
+            .collect();
+        let innermost_enc_sym = enc_types_at_call.first().map(|(s, _)| *s);
+        let enc_tfqn = innermost_enc_sym.map(|s| s.qualified_name.clone());
+
+        let mut enc_callable: Option<&CsSymbol> = None;
+        let mut best_c_span = usize::MAX;
+        for sym in &ext.symbols {
+            if sym.callable.is_some()
+                && call.byte_offset >= sym.decl_start_byte
+                && call.byte_offset <= sym.stmt_end_byte
+            {
+                let sp = sym.stmt_end_byte.saturating_sub(sym.decl_start_byte);
+                if sp < best_c_span {
+                    best_c_span = sp;
+                    enc_callable = Some(sym);
+                }
+            }
+        }
+        let caller_is_static = if let Some(csym) = enc_callable {
+            Some(csym.modifiers.is_static)
+        } else {
+            Some(false)
+        };
+
+        let arg_ident_types: Vec<CsResolvedValueType> = call
+            .arg_kinds
+            .iter()
+            .map(|ak| match ak {
+                CsIrArgKind::Ident(id) => resolve_arg_ident_type(
+                    id,
+                    call.byte_offset,
+                    file,
+                    aux,
+                    enc_tfqn.as_deref(),
+                    topology,
+                    &project_global_usings,
+                    &incomplete_type_projects,
+                    &incomplete_global_using_projects,
+                    extractions,
+                    &logical_types,
+                ),
+                _ => CsResolvedValueType::Unknown,
+            })
+            .collect();
+
+        if call.is_object_creation {
+            // D-CS-3 + R03-C: Never synthesize implicit constructors or emit Calls to type nodes.
+            let (qual, name, arity, is_global) = extract_name_and_arity(&call.raw_target);
+            let mut ctor_outcome = MethodResolutionOutcome::NotFound;
+            if aux.incomplete_using_context
+                || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
+            {
+                ctor_outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+            } else {
+                match resolve_type_name(
+                    file,
+                    call.byte_offset,
+                    &name,
+                    qual.as_deref(),
+                    arity,
+                    is_global,
+                    aux,
+                    topology,
+                    &project_global_usings,
+                    &incomplete_type_projects,
+                    &incomplete_global_using_projects,
+                    extractions,
+                    &logical_types,
+                ) {
+                    TypeLookupResult::Unique(lkey) => {
+                        if let Some(lt) = logical_types.get(&lkey) {
+                            if !lt.compatible {
+                                let cands = lt
+                                    .part_entries
+                                    .iter()
+                                    .map(|e| {
+                                        sym_canonical_key(
+                                            &extractions[&e.file].0.symbols[e.symbol_idx],
+                                        )
+                                    })
+                                    .collect();
+                                ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
+                            } else if lt.is_multipart || lt.has_incomplete_members {
+                                ctor_outcome =
+                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else {
+                                let entry = &lt.part_entries[0];
+                                let targ_ext = &extractions[&entry.file].0;
+                                let tsym = &targ_ext.symbols[entry.symbol_idx];
+                                let tkind = tsym.type_meta.as_ref().map(|m| m.type_kind);
+                                let instantiable = !matches!(
+                                    tkind,
+                                    Some(
+                                        CsTypeKind::Interface
+                                            | CsTypeKind::Enum
+                                            | CsTypeKind::Delegate
+                                    )
+                                ) && !tsym.modifiers.is_abstract
+                                    && !tsym.modifiers.is_static;
+                                if instantiable {
+                                    let same_proj = match &lt.scope {
+                                        CsTypeScope::Project(p) => {
+                                            caller_proj == Some(p.as_str())
+                                        }
+                                        CsTypeScope::FileLocal(f)
+                                        | CsTypeScope::OrphanFile(f) => file == f,
+                                    };
+                                    let same_type = caller_logical_keys.contains(&lkey);
+                                    let mut exact_ctors = Vec::new();
+                                    let mut impl_ctors = Vec::new();
+                                    let mut has_ctor_blocker = false;
+                                    for sym in &targ_ext.symbols {
+                                        if sym.kind == "constructor"
+                                            && sym.owner_type_symbol_idx
+                                                == Some(entry.symbol_idx)
+                                        {
+                                            let Some(cm) = &sym.callable else {
+                                                continue;
+                                            };
+                                            if cm.is_static_constructor
+                                                || sym.modifiers.is_static
+                                            {
+                                                continue;
+                                            }
+                                            if !is_member_accessible(
+                                                sym.modifiers.visibility,
+                                                same_type,
+                                                same_type,
+                                                same_proj,
+                                            ) {
+                                                continue;
+                                            }
+                                            match eval_callable_applicability(
+                                                sym,
+                                                &entry.file,
+                                                &sym.name,
+                                                0,
+                                                &call.arg_modes,
+                                                &call.arg_kinds,
+                                                &arg_ident_types,
+                                                call.has_named_arg,
+                                                topology,
+                                                &project_global_usings,
+                                                &incomplete_type_projects,
+                                                &incomplete_global_using_projects,
+                                                extractions,
+                                                &logical_types,
+                                            ) {
+                                                CandidateApplicability::NotApplicable => {}
+                                                CandidateApplicability::PotentiallyApplicable => {
+                                                    has_ctor_blocker = true;
+                                                }
+                                                CandidateApplicability::ProvenExact => {
+                                                    if sym.has_parse_error
+                                                        || sym.identity_stability
+                                                            != IrIdentityStability::DurableCanonical
+                                                        || sym.semantic_collision_detected
+                                                    {
+                                                        has_ctor_blocker = true;
+                                                    } else {
+                                                        exact_ctors.push((
+                                                            sym_canonical_key(sym),
+                                                            entry.file.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                                CandidateApplicability::ProvenImplicit => {
+                                                    if sym.has_parse_error
+                                                        || sym.identity_stability
+                                                            != IrIdentityStability::DurableCanonical
+                                                        || sym.semantic_collision_detected
+                                                    {
+                                                        has_ctor_blocker = true;
+                                                    } else {
+                                                        impl_ctors.push((
+                                                            sym_canonical_key(sym),
+                                                            entry.file.clone(),
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if has_ctor_blocker {
+                                        ctor_outcome =
+                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                    } else if exact_ctors.len() == 1 {
+                                        let (ck, f) = exact_ctors.remove(0);
+                                        if let Some(cands) =
+                                            lt.colliding_member_keys.get(&ck)
+                                        {
+                                            ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                cands.clone(),
+                                            );
+                                        } else {
+                                            ctor_outcome =
+                                                MethodResolutionOutcome::Resolved(ck, f);
+                                        }
+                                    } else if exact_ctors.len() > 1 {
+                                        ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                            exact_ctors.into_iter().map(|(c, _)| c).collect(),
+                                        );
+                                    } else if impl_ctors.len() == 1 {
+                                        let (ck, f) = impl_ctors.remove(0);
+                                        if let Some(cands) =
+                                            lt.colliding_member_keys.get(&ck)
+                                        {
+                                            ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                                cands.clone(),
+                                            );
+                                        } else {
+                                            ctor_outcome =
+                                                MethodResolutionOutcome::Resolved(ck, f);
+                                        }
+                                    } else if impl_ctors.len() > 1 {
+                                        ctor_outcome = MethodResolutionOutcome::Ambiguous(
+                                            impl_ctors.into_iter().map(|(c, _)| c).collect(),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TypeLookupResult::Ambiguous(cands) => {
+                        ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
+                    }
+                    TypeLookupResult::BlockedIncomplete => {
+                        ctor_outcome =
+                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    }
+                    TypeLookupResult::NotFound => {}
+                }
+            }
+
+            match ctor_outcome {
+                MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
+                    let prov = if dst_file != *file {
+                        forward_file_deps.insert(dst_file);
+                        EdgeProvenanceKind::ImportedDirectCall
+                    } else {
+                        EdgeProvenanceKind::LexicalDirectCall
+                    };
+                    edges.push(IrEdge::new(
+                        src_key,
+                        dst_key,
+                        RelationKind::Calls,
+                        prov,
+                        file.clone(),
+                        call.line,
+                        vec![call.raw_target.clone()],
+                    ));
+                }
+                MethodResolutionOutcome::Ambiguous(cands) => {
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: call.enclosing_symbol.clone(),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: call.raw_target.clone(),
+                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                    });
+                }
+                MethodResolutionOutcome::BlockedPotentiallyApplicable => {
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: call.enclosing_symbol.clone(),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: call.raw_target.clone(),
+                        reason: UnresolvedRefReason::UnboundName,
+                    });
+                }
+                MethodResolutionOutcome::NotFound => {
+                    if let Some(proj) = caller_proj {
+                        unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
+                    }
+                    unresolved.push(UnresolvedReference {
+                        file: file.clone(),
+                        enclosing_symbol: call.enclosing_symbol.clone(),
+                        line: call.line,
+                        kind: UnresolvedRefKind::Call,
+                        raw_target: call.raw_target.clone(),
+                        reason: if caller_proj.is_none() {
+                            UnresolvedRefReason::ExternalOrMissingModule
+                        } else {
+                            UnresolvedRefReason::SymbolNotFoundInModule
+                        },
+                    });
+                }
+            }
+            continue;
+        }
+
+        let mut outcome = MethodResolutionOutcome::NotFound;
+
+        if aux.incomplete_using_context
+            || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
+        {
+            outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+        } else {
+            match &call.receiver {
+                CsIrReceiverKind::Unqualified => {
+                    if is_shadowed_by_barrier(aux, &call.method_name, call.byte_offset)
+                        || has_active_using_static(
+                            file,
+                            call.byte_offset,
+                            aux,
+                            topology,
+                            &project_global_usings,
+                        )
+                    {
+                        outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    } else if let Some(enc_sym) = innermost_enc_sym {
+                        let lkey =
+                            logical_type_key_for_sym(file, enc_sym, topology).2;
+                        let req_static = match caller_is_static {
+                            Some(true) => Some(true),
+                            Some(false) => None,
+                            None => Some(true),
+                        };
+                        outcome = resolve_method_on_logical_type(
+                            &lkey,
+                            &lkey,
+                            true,
+                            caller_proj,
+                            file,
+                            &caller_logical_keys,
+                            req_static,
+                            &call.method_name,
+                            call.type_arg_count,
+                            &call.arg_modes,
+                            &call.arg_kinds,
+                            &arg_ident_types,
+                            call.has_named_arg,
+                            topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            extractions,
+                            &logical_types,
+                            0,
+                        );
+                        if enc_types_at_call.len() > 1
+                            && matches!(outcome, MethodResolutionOutcome::NotFound)
+                        {
+                            outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                        }
+                    }
+                }
+                CsIrReceiverKind::This => {
+                    if caller_is_static != Some(false) {
+                        outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    } else if let Some(enc_sym) = innermost_enc_sym {
+                        let lkey =
+                            logical_type_key_for_sym(file, enc_sym, topology).2;
+                        outcome = resolve_method_on_logical_type(
+                            &lkey,
+                            &lkey,
+                            true,
+                            caller_proj,
+                            file,
+                            &caller_logical_keys,
+                            Some(false),
+                            &call.method_name,
+                            call.type_arg_count,
+                            &call.arg_modes,
+                            &call.arg_kinds,
+                            &arg_ident_types,
+                            call.has_named_arg,
+                            topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            extractions,
+                            &logical_types,
+                            0,
+                        );
+                    }
+                }
+                CsIrReceiverKind::Base => {
+                    if caller_is_static != Some(false) {
+                        outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    } else if let Some(enc_sym) = innermost_enc_sym {
+                        let lkey =
+                            logical_type_key_for_sym(file, enc_sym, topology).2;
+                        if let Some(lt) = logical_types.get(&lkey) {
+                            if !lt.compatible
+                                || lt.has_unresolved_base
+                                || lt.resolved_base_class_keys.len() != 1
+                            {
+                                outcome =
+                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            } else {
+                                let bkey = &lt.resolved_base_class_keys[0];
+                                outcome = resolve_method_on_logical_type(
+                                    bkey,
+                                    &lkey,
+                                    true,
+                                    caller_proj,
+                                    file,
+                                    &caller_logical_keys,
+                                    Some(false),
+                                    &call.method_name,
+                                    call.type_arg_count,
+                                    &call.arg_modes,
+                                    &call.arg_kinds,
+                                    &arg_ident_types,
+                                    call.has_named_arg,
+                                    topology,
+                                    &project_global_usings,
+                                    &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
+                                    extractions,
+                                    &logical_types,
+                                    1,
+                                );
+                            }
+                        }
+                    }
+                }
+                CsIrReceiverKind::ObjectCreation(type_raw) => {
+                    let (qual, name, arity, is_global) = extract_name_and_arity(type_raw);
+                    match resolve_type_name(
+                        file,
+                        call.byte_offset,
+                        &name,
+                        qual.as_deref(),
+                        arity,
+                        is_global,
+                        aux,
+                        topology,
+                        &project_global_usings,
+                        &incomplete_type_projects,
+                        &incomplete_global_using_projects,
+                        extractions,
+                        &logical_types,
+                    ) {
+                        TypeLookupResult::Unique(lkey) => {
+                            outcome = resolve_method_on_logical_type(
+                                &lkey,
+                                &lkey,
+                                false,
+                                caller_proj,
+                                file,
+                                &caller_logical_keys,
+                                Some(false),
+                                &call.method_name,
+                                call.type_arg_count,
+                                &call.arg_modes,
+                                &call.arg_kinds,
+                                &arg_ident_types,
+                                call.has_named_arg,
+                                topology,
+                                &project_global_usings,
+                                &incomplete_type_projects,
+                                &incomplete_global_using_projects,
+                                extractions,
+                                &logical_types,
+                                0,
+                            );
+                        }
+                        TypeLookupResult::Ambiguous(cands) => {
+                            outcome = MethodResolutionOutcome::Ambiguous(cands);
+                        }
+                        TypeLookupResult::BlockedIncomplete => {
+                            outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                        }
+                        TypeLookupResult::NotFound => {}
+                    }
+                }
+                CsIrReceiverKind::Ident(id) => {
+                    if let Some(var_ty) = lookup_var_type_checked(
+                        id,
+                        call.byte_offset,
+                        aux,
+                        enc_tfqn.as_deref(),
+                    ) {
+                        let (qual, name, arity, is_global) =
+                            extract_name_and_arity(&var_ty);
+                        match resolve_type_name(
+                            file,
+                            call.byte_offset,
+                            &name,
+                            qual.as_deref(),
+                            arity,
+                            is_global,
+                            aux,
+                            topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            extractions,
+                            &logical_types,
+                        ) {
+                            TypeLookupResult::Unique(lkey) => {
+                                outcome = resolve_method_on_logical_type(
+                                    &lkey,
+                                    &lkey,
+                                    false,
+                                    caller_proj,
+                                    file,
+                                    &caller_logical_keys,
+                                    Some(false),
+                                    &call.method_name,
+                                    call.type_arg_count,
+                                    &call.arg_modes,
+                                    &call.arg_kinds,
+                                    &arg_ident_types,
+                                    call.has_named_arg,
+                                    topology,
+                                    &project_global_usings,
+                                    &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
+                                    extractions,
+                                    &logical_types,
+                                    0,
+                                );
+                            }
+                            TypeLookupResult::Ambiguous(cands) => {
+                                outcome = MethodResolutionOutcome::Ambiguous(cands);
+                            }
+                            TypeLookupResult::BlockedIncomplete => {
+                                outcome =
+                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            }
+                            TypeLookupResult::NotFound => {
+                                if var_ty == "var" || var_ty == "dynamic" {
+                                    outcome =
+                                        MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                }
+                            }
+                        }
+                    } else if is_shadowed_by_barrier(aux, id, call.byte_offset) {
+                        outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                    } else {
+                        match resolve_type_name(
+                            file,
+                            call.byte_offset,
+                            id,
+                            None,
+                            0,
+                            false,
+                            aux,
+                            topology,
+                            &project_global_usings,
+                            &incomplete_type_projects,
+                            &incomplete_global_using_projects,
+                            extractions,
+                            &logical_types,
+                        ) {
+                            TypeLookupResult::Unique(lkey) => {
+                                outcome = resolve_method_on_logical_type(
+                                    &lkey,
+                                    &lkey,
+                                    true,
+                                    caller_proj,
+                                    file,
+                                    &caller_logical_keys,
+                                    Some(true),
+                                    &call.method_name,
+                                    call.type_arg_count,
+                                    &call.arg_modes,
+                                    &call.arg_kinds,
+                                    &arg_ident_types,
+                                    call.has_named_arg,
+                                    topology,
+                                    &project_global_usings,
+                                    &incomplete_type_projects,
+                                    &incomplete_global_using_projects,
+                                    extractions,
+                                    &logical_types,
+                                    0,
+                                );
+                            }
+                            TypeLookupResult::Ambiguous(cands) => {
+                                outcome = MethodResolutionOutcome::Ambiguous(cands);
+                            }
+                            TypeLookupResult::BlockedIncomplete => {
+                                outcome =
+                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                            }
+                            TypeLookupResult::NotFound => {}
+                        }
+                    }
+                }
+                CsIrReceiverKind::Chain(parts) => {
+                    if parts.len() >= 2 {
+                        let head = &parts[0];
+                        if is_shadowed_by_barrier(aux, head, call.byte_offset)
+                            || lookup_var_type_checked(
+                                head,
+                                call.byte_offset,
+                                aux,
+                                enc_tfqn.as_deref(),
+                            )
+                            .is_some()
+                        {
+                            outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                        } else {
+                            let qual = parts[..parts.len() - 1].join(".");
+                            let name = &parts[parts.len() - 1];
+                            match resolve_type_name(
+                                file,
+                                call.byte_offset,
+                                name,
+                                Some(&qual),
+                                0,
+                                false,
+                                aux,
+                                topology,
+                                &project_global_usings,
+                                &incomplete_type_projects,
+                                &incomplete_global_using_projects,
+                                extractions,
+                                &logical_types,
+                            ) {
+                                TypeLookupResult::Unique(lkey) => {
+                                    outcome = resolve_method_on_logical_type(
+                                        &lkey,
+                                        &lkey,
+                                        true,
+                                        caller_proj,
+                                        file,
+                                        &caller_logical_keys,
+                                        Some(true),
+                                        &call.method_name,
+                                        call.type_arg_count,
+                                        &call.arg_modes,
+                                        &call.arg_kinds,
+                                        &arg_ident_types,
+                                        call.has_named_arg,
+                                        topology,
+                                        &project_global_usings,
+                                        &incomplete_type_projects,
+                                        &incomplete_global_using_projects,
+                                        extractions,
+                                        &logical_types,
+                                        0,
+                                    );
+                                }
+                                TypeLookupResult::Ambiguous(cands) => {
+                                    outcome = MethodResolutionOutcome::Ambiguous(cands);
+                                }
+                                TypeLookupResult::BlockedIncomplete => {
+                                    outcome =
+                                        MethodResolutionOutcome::BlockedPotentiallyApplicable;
+                                }
+                                TypeLookupResult::NotFound => {}
+                            }
+                        }
+                    }
+                }
+                CsIrReceiverKind::GlobalQualified | CsIrReceiverKind::Complex => {}
+            }
+        }
+
+        match outcome {
+            MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
+                let prov_kind = if dst_file != *file {
+                    forward_file_deps.insert(dst_file);
+                    EdgeProvenanceKind::ImportedDirectCall
+                } else {
+                    EdgeProvenanceKind::LexicalDirectCall
+                };
+                edges.push(IrEdge::new(
+                    src_key,
+                    dst_key,
+                    RelationKind::Calls,
+                    prov_kind,
+                    file.clone(),
+                    call.line,
+                    vec![call.raw_target.clone()],
+                ));
+            }
+            MethodResolutionOutcome::Ambiguous(cands) => {
+                unresolved.push(UnresolvedReference {
+                    file: file.clone(),
+                    enclosing_symbol: call.enclosing_symbol.clone(),
+                    line: call.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target: call.raw_target.clone(),
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
+                });
+            }
+            MethodResolutionOutcome::BlockedPotentiallyApplicable => {
+                unresolved.push(UnresolvedReference {
+                    file: file.clone(),
+                    enclosing_symbol: call.enclosing_symbol.clone(),
+                    line: call.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target: call.raw_target.clone(),
+                    reason: UnresolvedRefReason::UnboundName,
+                });
+            }
+            MethodResolutionOutcome::NotFound => {
+                if let Some(proj) = caller_proj {
+                    unresolved_waiters
+                        .insert(format!("cs:proj:{proj}:member:{}", call.method_name));
+                }
+                unresolved.push(UnresolvedReference {
+                    file: file.clone(),
+                    enclosing_symbol: call.enclosing_symbol.clone(),
+                    line: call.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target: call.raw_target.clone(),
+                    reason: if caller_proj.is_none() {
+                        UnresolvedRefReason::ExternalOrMissingModule
+                    } else {
+                        UnresolvedRefReason::SymbolNotFoundInModule
+                    },
+                });
+            }
+        }
+    }
+
+    ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+    unresolved.sort();
+    unresolved.dedup();
+    let is_complete = ext.parse_error_count == 0
+        && block_reason.is_none()
+        && !topology.workspace_has_unbounded
+        && !aux.incomplete_using_context
+        && !*workspace_incomplete_types;
+
+    let summary = FileIrSummary {
+        rel_path: file.clone(),
+        module_name: caller_proj.unwrap_or("").to_string(),
+        content_blake3: content_blake3.to_owned(),
+        body_fp: ext.body_fp.clone(),
+        resolution_fp: file_res_fp,
+        resolution_completeness: if is_complete {
+            IrResolutionCompleteness::Complete
+        } else {
+            IrResolutionCompleteness::ConservativeApproximate
+        },
+        has_wildcard_import: false,
+        parse_error_count: ext.parse_error_count,
+        capability: FileCapability {
+            language: "csharp".to_string(),
+            analysis_tier: 1, // D-CS-B2 Option 1
+            parse_status: ext.parse_status.as_str().to_string(),
+            symbol_resolution: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "ast_v2_local".to_string()
+            },
+            call_graph: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
+                "unavailable".to_string()
+            } else {
+                "csharp_ast_v2_cross_file".to_string()
+            },
+            unresolved_references: unresolved.len() as u32,
+        },
+    };
+
+    Ok(CsFileResolution {
+        summary, nodes, edges, unresolved, forward_file_deps, unresolved_waiters,
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct CSharpGraphBuilder {
     graph: GraphIr,
@@ -4121,1127 +5294,19 @@ impl CSharpGraphBuilder {
     }
 
     fn resolve_files(&mut self, target_files: &BTreeSet<String>) {
-        // Collect project-scoped global usings ONLY for their own admitted project (CS-B-C02).
-        let mut project_global_usings: BTreeMap<String, Vec<CsIrUsingEntry>> = BTreeMap::new();
-        let mut incomplete_type_projects: BTreeSet<String> = BTreeSet::new();
-        let mut incomplete_global_using_projects: BTreeSet<String> = BTreeSet::new();
-        let mut workspace_incomplete_types = false;
-        for (f, (_, aux)) in &self.extractions {
-            if aux.has_conditional_or_malformed_types {
-                workspace_incomplete_types = true;
-                if let Some(proj) = self.topology.file_to_project.get(f) {
-                    incomplete_type_projects.insert(proj.clone());
-                }
-            }
-            if aux.has_incomplete_global_using {
-                if let Some(proj) = self.topology.file_to_project.get(f) {
-                    incomplete_global_using_projects.insert(proj.clone());
-                }
-            }
-            if let Some(proj) = self.topology.file_to_project.get(f) {
-                for u in &aux.usings {
-                    if u.is_global {
-                        project_global_usings
-                            .entry(proj.clone())
-                            .or_default()
-                            .push(u.clone());
-                    }
-                }
-            }
-        }
-
-        let logical_types = build_logical_types(
-            &self.extractions,
-            &self.topology,
-            &project_global_usings,
-            &incomplete_type_projects,
-            &incomplete_global_using_projects,
-        );
-
+        let context = CsResolutionContext::build(&self.extractions, &self.topology, None)
+            .expect("compatibility logical model has no budget admission");
         for file in target_files {
-            let Some((ext, aux)) = self.extractions.get(file) else {
-                continue;
-            };
+            let Some((ext, aux)) = self.extractions.get(file) else { continue };
             let source_bytes = self.sources.get(file).cloned().unwrap_or_default();
             let content_blake3 = blake3::hash(&source_bytes).to_hex().to_string();
-            let caller_proj = self.topology.file_to_project.get(file).map(|s| s.as_str());
-            let block_reason = self.topology.file_block_reason.get(file).cloned();
-
-            let mut nodes = BTreeMap::new();
-            let mut edges = Vec::new();
-            let mut unresolved = Vec::new();
-            let mut forward_file_deps = BTreeSet::new();
-            let mut unresolved_waiters = BTreeSet::new();
-
-            if let Some(reason) = &block_reason {
-                unresolved.push(UnresolvedReference {
-                    file: file.clone(),
-                    enclosing_symbol: None,
-                    line: 1,
-                    kind: UnresolvedRefKind::Import,
-                    raw_target: caller_proj.unwrap_or("").to_string(),
-                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                        detail: reason.clone(),
-                    },
-                });
-            }
-
-            let file_mod_key = format!("{file}::<module>#module");
-            let mod_node = IrNode {
-                canonical_key: file_mod_key.clone(),
-                file_path: file.clone(),
-                module_name: caller_proj.unwrap_or("").to_string(),
-                container: None,
-                name: "<module>".to_string(),
-                qualified_name: file.clone(),
-                kind: "module".to_string(),
-                start_line: 1,
-                end_line: 1,
-                identity_kind: NodeIdentityKind::Module,
-                identity_stability: IrIdentityStability::DurableCanonical,
-                has_parse_error: ext.parse_error_count > 0,
-                ast_v2_fp: None, // csr.rs:1500 requires module node ast_fp = [0; 8]
-                resolution_fp: framed_blake3_128_pair(
-                    &aux.csb_file_resolution_fp,
-                    &self.topology.topology_fp,
-                ),
-                docstring: None,
-            };
-            nodes.insert(file_mod_key.clone(), mod_node);
-
-            for sym in &ext.symbols {
-                let ck = sym_canonical_key(sym);
-                let kind = csharp_ir_node_kind(sym);
-                let node = IrNode {
-                    canonical_key: ck.clone(),
-                    file_path: file.clone(),
-                    module_name: sym.namespace_name.clone().unwrap_or_default(),
-                    container: sym.container.clone(),
-                    name: sym.name.clone(),
-                    qualified_name: sym.qualified_name.clone(),
-                    kind: kind.to_string(),
-                    start_line: sym.start_line,
-                    end_line: sym.end_line,
-                    identity_kind: NodeIdentityKind::Symbol,
-                    identity_stability: sym.identity_stability,
-                    has_parse_error: sym.has_parse_error,
-                    ast_v2_fp: fp_to_opt_string(sym.fingerprint.as_ref()),
-                    resolution_fp: aux.csb_file_resolution_fp.clone(),
-                    docstring: sym.docstring.clone(),
-                };
-                nodes.insert(ck, node);
-            }
-
-            let file_res_fp = framed_blake3_128_pair(
-                &aux.csb_file_resolution_fp,
-                &self.topology.topology_fp,
-            );
-
-            // Heritage edges (D-CS-B4 Option 2A: multipart logical types NEVER receive physical edges)
-            for h in &ext.heritage {
-                if let Some(owner_sym) = ext
-                    .symbols
-                    .get(h.owner_symbol_idx)
-                    .filter(|s| sym_canonical_key(s) == h.owner_canonical_key)
-                    .or_else(|| {
-                        ext.symbols
-                            .iter()
-                            .find(|s| sym_canonical_key(s) == h.owner_canonical_key)
-                    })
-                {
-                    let (qual, name, arity, is_global) = extract_name_and_arity(&h.target_type);
-                    let res = resolve_type_name(
-                        file,
-                        owner_sym.decl_start_byte,
-                        &name,
-                        qual.as_deref(),
-                        arity,
-                        is_global,
-                        aux,
-                        &self.topology,
-                        &project_global_usings,
-                        &incomplete_type_projects,
-                        &incomplete_global_using_projects,
-                        &self.extractions,
-                        &logical_types,
-                    );
-                    match res {
-                        TypeLookupResult::Unique(lkey) => {
-                            if let Some(lt) = logical_types.get(&lkey) {
-                                if lt.is_multipart || !lt.compatible {
-                                    let cands: Vec<String> = lt
-                                        .part_entries
-                                        .iter()
-                                        .map(|e| {
-                                            sym_canonical_key(
-                                                &self.extractions[&e.file].0.symbols[e.symbol_idx],
-                                            )
-                                        })
-                                        .collect();
-                                    unresolved.push(UnresolvedReference {
-                                        file: file.clone(),
-                                        enclosing_symbol: Some(h.owner_canonical_key.clone()),
-                                        line: owner_sym.start_line,
-                                        kind: UnresolvedRefKind::Inheritance,
-                                        raw_target: h.target_type.clone(),
-                                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                                            candidates: cands,
-                                        },
-                                    });
-                                } else if let Some(entry) = lt.part_entries.first() {
-                                    let target_sym =
-                                        &self.extractions[&entry.file].0.symbols[entry.symbol_idx];
-                                    if entry.file != *file {
-                                        forward_file_deps.insert(entry.file.clone());
-                                    }
-                                    let prov = if owner_sym.kind == "interface" {
-                                        EdgeProvenanceKind::InterfaceExtends
-                                    } else if target_sym.kind == "interface" {
-                                        EdgeProvenanceKind::ImplementsInterface
-                                    } else {
-                                        EdgeProvenanceKind::ExplicitClassBase
-                                    };
-                                    edges.push(IrEdge::new(
-                                        h.owner_canonical_key.clone(),
-                                        sym_canonical_key(target_sym),
-                                        RelationKind::Inherits,
-                                        prov,
-                                        file.clone(),
-                                        owner_sym.start_line,
-                                        vec![h.target_type.clone()],
-                                    ));
-                                }
-                            }
-                        }
-                        TypeLookupResult::Ambiguous(cands) => {
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: Some(h.owner_canonical_key.clone()),
-                                line: owner_sym.start_line,
-                                kind: UnresolvedRefKind::Inheritance,
-                                raw_target: h.target_type.clone(),
-                                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                            });
-                        }
-                        TypeLookupResult::BlockedIncomplete => {
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: Some(h.owner_canonical_key.clone()),
-                                line: owner_sym.start_line,
-                                kind: UnresolvedRefKind::Inheritance,
-                                raw_target: h.target_type.clone(),
-                                reason: UnresolvedRefReason::UnboundName,
-                            });
-                        }
-                        TypeLookupResult::NotFound => {
-                            if let Some(proj) = caller_proj {
-                                unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
-                            }
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: Some(h.owner_canonical_key.clone()),
-                                line: owner_sym.start_line,
-                                kind: UnresolvedRefKind::Inheritance,
-                                raw_target: h.target_type.clone(),
-                                reason: if caller_proj.is_none() {
-                                    UnresolvedRefReason::ExternalOrMissingModule
-                                } else {
-                                    UnresolvedRefReason::SymbolNotFoundInModule
-                                },
-                            });
-                        }
-                    }
-                }
-            }
-
-            // Type ref events
-            for tr in &aux.type_refs {
-                if tr.isolated {
-                    continue;
-                }
-                let src_key = tr
-                    .enclosing_symbol
-                    .clone()
-                    .unwrap_or_else(|| file_mod_key.clone());
-                match resolve_type_name(
-                    file,
-                    tr.byte_offset,
-                    &tr.base_name,
-                    tr.qualifier.as_deref(),
-                    tr.generic_arity,
-                    tr.is_global_qualified,
-                    aux,
-                    &self.topology,
-                    &project_global_usings,
-                    &incomplete_type_projects,
-                    &incomplete_global_using_projects,
-                    &self.extractions,
-                    &logical_types,
-                ) {
-                    TypeLookupResult::Unique(lkey) => {
-                        if let Some(lt) = logical_types.get(&lkey) {
-                            if lt.is_multipart || !lt.compatible {
-                                let cands: Vec<String> = lt
-                                    .part_entries
-                                    .iter()
-                                    .map(|e| {
-                                        sym_canonical_key(
-                                            &self.extractions[&e.file].0.symbols[e.symbol_idx],
-                                        )
-                                    })
-                                    .collect();
-                                unresolved.push(UnresolvedReference {
-                                    file: file.clone(),
-                                    enclosing_symbol: tr.enclosing_symbol.clone(),
-                                    line: tr.line,
-                                    kind: UnresolvedRefKind::Reference,
-                                    raw_target: tr.raw_type.clone(),
-                                    reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                                        candidates: cands,
-                                    },
-                                });
-                            } else if let Some(entry) = lt.part_entries.first() {
-                                let target_sym =
-                                    &self.extractions[&entry.file].0.symbols[entry.symbol_idx];
-                                if entry.file != *file {
-                                    forward_file_deps.insert(entry.file.clone());
-                                }
-                                edges.push(IrEdge::new(
-                                    src_key,
-                                    sym_canonical_key(target_sym),
-                                    RelationKind::References,
-                                    EdgeProvenanceKind::TypeAnnotationReference,
-                                    file.clone(),
-                                    tr.line,
-                                    vec![tr.raw_type.clone()],
-                                ));
-                            }
-                        }
-                    }
-                    TypeLookupResult::Ambiguous(cands) => {
-                        unresolved.push(UnresolvedReference {
-                            file: file.clone(),
-                            enclosing_symbol: tr.enclosing_symbol.clone(),
-                            line: tr.line,
-                            kind: UnresolvedRefKind::Reference,
-                            raw_target: tr.raw_type.clone(),
-                            reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                        });
-                    }
-                    TypeLookupResult::BlockedIncomplete => {
-                        unresolved.push(UnresolvedReference {
-                            file: file.clone(),
-                            enclosing_symbol: tr.enclosing_symbol.clone(),
-                            line: tr.line,
-                            kind: UnresolvedRefKind::Reference,
-                            raw_target: tr.raw_type.clone(),
-                            reason: UnresolvedRefReason::UnboundName,
-                        });
-                    }
-                    TypeLookupResult::NotFound => {
-                        if let Some(proj) = caller_proj {
-                            unresolved_waiters
-                                .insert(format!("cs:proj:{proj}:name:{}", tr.base_name));
-                        }
-                    }
-                }
-            }
-
-            // Call events (CS-B-C03 + R03-A..D)
-            for call in &aux.calls {
-                if call.isolated {
-                    continue;
-                }
-                let src_key = call
-                    .enclosing_symbol
-                    .clone()
-                    .unwrap_or_else(|| file_mod_key.clone());
-
-                // Exact enclosing physical caller type chain (innermost -> outermost)
-                let mut enc_types_at_call: Vec<(&CsSymbol, usize)> = ext
-                    .symbols
-                    .iter()
-                    .filter(|s| {
-                        s.type_meta.is_some()
-                            && call.byte_offset >= s.decl_start_byte
-                            && call.byte_offset <= s.stmt_end_byte
-                    })
-                    .map(|s| (s, s.stmt_end_byte.saturating_sub(s.decl_start_byte)))
-                    .collect();
-                enc_types_at_call.sort_by_key(|(_, span)| *span);
-                let caller_logical_keys: BTreeSet<String> = enc_types_at_call
-                    .iter()
-                    .map(|(s, _)| logical_type_key_for_sym(file, s, &self.topology).2)
-                    .collect();
-                let innermost_enc_sym = enc_types_at_call.first().map(|(s, _)| *s);
-                let enc_tfqn = innermost_enc_sym.map(|s| s.qualified_name.clone());
-
-                let mut enc_callable: Option<&CsSymbol> = None;
-                let mut best_c_span = usize::MAX;
-                for sym in &ext.symbols {
-                    if sym.callable.is_some()
-                        && call.byte_offset >= sym.decl_start_byte
-                        && call.byte_offset <= sym.stmt_end_byte
-                    {
-                        let sp = sym.stmt_end_byte.saturating_sub(sym.decl_start_byte);
-                        if sp < best_c_span {
-                            best_c_span = sp;
-                            enc_callable = Some(sym);
-                        }
-                    }
-                }
-                let caller_is_static = if let Some(csym) = enc_callable {
-                    Some(csym.modifiers.is_static)
-                } else {
-                    Some(false)
-                };
-
-                let arg_ident_types: Vec<CsResolvedValueType> = call
-                    .arg_kinds
-                    .iter()
-                    .map(|ak| match ak {
-                        CsIrArgKind::Ident(id) => resolve_arg_ident_type(
-                            id,
-                            call.byte_offset,
-                            file,
-                            aux,
-                            enc_tfqn.as_deref(),
-                            &self.topology,
-                            &project_global_usings,
-                            &incomplete_type_projects,
-                            &incomplete_global_using_projects,
-                            &self.extractions,
-                            &logical_types,
-                        ),
-                        _ => CsResolvedValueType::Unknown,
-                    })
-                    .collect();
-
-                if call.is_object_creation {
-                    // D-CS-3 + R03-C: Never synthesize implicit constructors or emit Calls to type nodes.
-                    let (qual, name, arity, is_global) = extract_name_and_arity(&call.raw_target);
-                    let mut ctor_outcome = MethodResolutionOutcome::NotFound;
-                    if aux.incomplete_using_context
-                        || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
-                    {
-                        ctor_outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                    } else {
-                        match resolve_type_name(
-                            file,
-                            call.byte_offset,
-                            &name,
-                            qual.as_deref(),
-                            arity,
-                            is_global,
-                            aux,
-                            &self.topology,
-                            &project_global_usings,
-                            &incomplete_type_projects,
-                            &incomplete_global_using_projects,
-                            &self.extractions,
-                            &logical_types,
-                        ) {
-                            TypeLookupResult::Unique(lkey) => {
-                                if let Some(lt) = logical_types.get(&lkey) {
-                                    if !lt.compatible {
-                                        let cands = lt
-                                            .part_entries
-                                            .iter()
-                                            .map(|e| {
-                                                sym_canonical_key(
-                                                    &self.extractions[&e.file].0.symbols[e.symbol_idx],
-                                                )
-                                            })
-                                            .collect();
-                                        ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
-                                    } else if lt.is_multipart || lt.has_incomplete_members {
-                                        ctor_outcome =
-                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                    } else {
-                                        let entry = &lt.part_entries[0];
-                                        let targ_ext = &self.extractions[&entry.file].0;
-                                        let tsym = &targ_ext.symbols[entry.symbol_idx];
-                                        let tkind = tsym.type_meta.as_ref().map(|m| m.type_kind);
-                                        let instantiable = !matches!(
-                                            tkind,
-                                            Some(
-                                                CsTypeKind::Interface
-                                                    | CsTypeKind::Enum
-                                                    | CsTypeKind::Delegate
-                                            )
-                                        ) && !tsym.modifiers.is_abstract
-                                            && !tsym.modifiers.is_static;
-                                        if instantiable {
-                                            let same_proj = match &lt.scope {
-                                                CsTypeScope::Project(p) => {
-                                                    caller_proj == Some(p.as_str())
-                                                }
-                                                CsTypeScope::FileLocal(f)
-                                                | CsTypeScope::OrphanFile(f) => file == f,
-                                            };
-                                            let same_type = caller_logical_keys.contains(&lkey);
-                                            let mut exact_ctors = Vec::new();
-                                            let mut impl_ctors = Vec::new();
-                                            let mut has_ctor_blocker = false;
-                                            for sym in &targ_ext.symbols {
-                                                if sym.kind == "constructor"
-                                                    && sym.owner_type_symbol_idx
-                                                        == Some(entry.symbol_idx)
-                                                {
-                                                    let Some(cm) = &sym.callable else {
-                                                        continue;
-                                                    };
-                                                    if cm.is_static_constructor
-                                                        || sym.modifiers.is_static
-                                                    {
-                                                        continue;
-                                                    }
-                                                    if !is_member_accessible(
-                                                        sym.modifiers.visibility,
-                                                        same_type,
-                                                        same_type,
-                                                        same_proj,
-                                                    ) {
-                                                        continue;
-                                                    }
-                                                    match eval_callable_applicability(
-                                                        sym,
-                                                        &entry.file,
-                                                        &sym.name,
-                                                        0,
-                                                        &call.arg_modes,
-                                                        &call.arg_kinds,
-                                                        &arg_ident_types,
-                                                        call.has_named_arg,
-                                                        &self.topology,
-                                                        &project_global_usings,
-                                                        &incomplete_type_projects,
-                                                        &incomplete_global_using_projects,
-                                                        &self.extractions,
-                                                        &logical_types,
-                                                    ) {
-                                                        CandidateApplicability::NotApplicable => {}
-                                                        CandidateApplicability::PotentiallyApplicable => {
-                                                            has_ctor_blocker = true;
-                                                        }
-                                                        CandidateApplicability::ProvenExact => {
-                                                            if sym.has_parse_error
-                                                                || sym.identity_stability
-                                                                    != IrIdentityStability::DurableCanonical
-                                                                || sym.semantic_collision_detected
-                                                            {
-                                                                has_ctor_blocker = true;
-                                                            } else {
-                                                                exact_ctors.push((
-                                                                    sym_canonical_key(sym),
-                                                                    entry.file.clone(),
-                                                                ));
-                                                            }
-                                                        }
-                                                        CandidateApplicability::ProvenImplicit => {
-                                                            if sym.has_parse_error
-                                                                || sym.identity_stability
-                                                                    != IrIdentityStability::DurableCanonical
-                                                                || sym.semantic_collision_detected
-                                                            {
-                                                                has_ctor_blocker = true;
-                                                            } else {
-                                                                impl_ctors.push((
-                                                                    sym_canonical_key(sym),
-                                                                    entry.file.clone(),
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                            if has_ctor_blocker {
-                                                ctor_outcome =
-                                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                            } else if exact_ctors.len() == 1 {
-                                                let (ck, f) = exact_ctors.remove(0);
-                                                if let Some(cands) =
-                                                    lt.colliding_member_keys.get(&ck)
-                                                {
-                                                    ctor_outcome = MethodResolutionOutcome::Ambiguous(
-                                                        cands.clone(),
-                                                    );
-                                                } else {
-                                                    ctor_outcome =
-                                                        MethodResolutionOutcome::Resolved(ck, f);
-                                                }
-                                            } else if exact_ctors.len() > 1 {
-                                                ctor_outcome = MethodResolutionOutcome::Ambiguous(
-                                                    exact_ctors.into_iter().map(|(c, _)| c).collect(),
-                                                );
-                                            } else if impl_ctors.len() == 1 {
-                                                let (ck, f) = impl_ctors.remove(0);
-                                                if let Some(cands) =
-                                                    lt.colliding_member_keys.get(&ck)
-                                                {
-                                                    ctor_outcome = MethodResolutionOutcome::Ambiguous(
-                                                        cands.clone(),
-                                                    );
-                                                } else {
-                                                    ctor_outcome =
-                                                        MethodResolutionOutcome::Resolved(ck, f);
-                                                }
-                                            } else if impl_ctors.len() > 1 {
-                                                ctor_outcome = MethodResolutionOutcome::Ambiguous(
-                                                    impl_ctors.into_iter().map(|(c, _)| c).collect(),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            TypeLookupResult::Ambiguous(cands) => {
-                                ctor_outcome = MethodResolutionOutcome::Ambiguous(cands);
-                            }
-                            TypeLookupResult::BlockedIncomplete => {
-                                ctor_outcome =
-                                    MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                            }
-                            TypeLookupResult::NotFound => {}
-                        }
-                    }
-
-                    match ctor_outcome {
-                        MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
-                            let prov = if dst_file != *file {
-                                forward_file_deps.insert(dst_file);
-                                EdgeProvenanceKind::ImportedDirectCall
-                            } else {
-                                EdgeProvenanceKind::LexicalDirectCall
-                            };
-                            edges.push(IrEdge::new(
-                                src_key,
-                                dst_key,
-                                RelationKind::Calls,
-                                prov,
-                                file.clone(),
-                                call.line,
-                                vec![call.raw_target.clone()],
-                            ));
-                        }
-                        MethodResolutionOutcome::Ambiguous(cands) => {
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: call.enclosing_symbol.clone(),
-                                line: call.line,
-                                kind: UnresolvedRefKind::Call,
-                                raw_target: call.raw_target.clone(),
-                                reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                            });
-                        }
-                        MethodResolutionOutcome::BlockedPotentiallyApplicable => {
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: call.enclosing_symbol.clone(),
-                                line: call.line,
-                                kind: UnresolvedRefKind::Call,
-                                raw_target: call.raw_target.clone(),
-                                reason: UnresolvedRefReason::UnboundName,
-                            });
-                        }
-                        MethodResolutionOutcome::NotFound => {
-                            if let Some(proj) = caller_proj {
-                                unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
-                            }
-                            unresolved.push(UnresolvedReference {
-                                file: file.clone(),
-                                enclosing_symbol: call.enclosing_symbol.clone(),
-                                line: call.line,
-                                kind: UnresolvedRefKind::Call,
-                                raw_target: call.raw_target.clone(),
-                                reason: if caller_proj.is_none() {
-                                    UnresolvedRefReason::ExternalOrMissingModule
-                                } else {
-                                    UnresolvedRefReason::SymbolNotFoundInModule
-                                },
-                            });
-                        }
-                    }
-                    continue;
-                }
-
-                let mut outcome = MethodResolutionOutcome::NotFound;
-
-                if aux.incomplete_using_context
-                    || caller_proj.is_some_and(|p| incomplete_global_using_projects.contains(p))
-                {
-                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                } else {
-                    match &call.receiver {
-                        CsIrReceiverKind::Unqualified => {
-                            if is_shadowed_by_barrier(aux, &call.method_name, call.byte_offset)
-                                || has_active_using_static(
-                                    file,
-                                    call.byte_offset,
-                                    aux,
-                                    &self.topology,
-                                    &project_global_usings,
-                                )
-                            {
-                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                            } else if let Some(enc_sym) = innermost_enc_sym {
-                                let lkey =
-                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
-                                let req_static = match caller_is_static {
-                                    Some(true) => Some(true),
-                                    Some(false) => None,
-                                    None => Some(true),
-                                };
-                                outcome = resolve_method_on_logical_type(
-                                    &lkey,
-                                    &lkey,
-                                    true,
-                                    caller_proj,
-                                    file,
-                                    &caller_logical_keys,
-                                    req_static,
-                                    &call.method_name,
-                                    call.type_arg_count,
-                                    &call.arg_modes,
-                                    &call.arg_kinds,
-                                    &arg_ident_types,
-                                    call.has_named_arg,
-                                    &self.topology,
-                                    &project_global_usings,
-                                    &incomplete_type_projects,
-                                    &incomplete_global_using_projects,
-                                    &self.extractions,
-                                    &logical_types,
-                                    0,
-                                );
-                                if enc_types_at_call.len() > 1
-                                    && matches!(outcome, MethodResolutionOutcome::NotFound)
-                                {
-                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                }
-                            }
-                        }
-                        CsIrReceiverKind::This => {
-                            if caller_is_static != Some(false) {
-                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                            } else if let Some(enc_sym) = innermost_enc_sym {
-                                let lkey =
-                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
-                                outcome = resolve_method_on_logical_type(
-                                    &lkey,
-                                    &lkey,
-                                    true,
-                                    caller_proj,
-                                    file,
-                                    &caller_logical_keys,
-                                    Some(false),
-                                    &call.method_name,
-                                    call.type_arg_count,
-                                    &call.arg_modes,
-                                    &call.arg_kinds,
-                                    &arg_ident_types,
-                                    call.has_named_arg,
-                                    &self.topology,
-                                    &project_global_usings,
-                                    &incomplete_type_projects,
-                                    &incomplete_global_using_projects,
-                                    &self.extractions,
-                                    &logical_types,
-                                    0,
-                                );
-                            }
-                        }
-                        CsIrReceiverKind::Base => {
-                            if caller_is_static != Some(false) {
-                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                            } else if let Some(enc_sym) = innermost_enc_sym {
-                                let lkey =
-                                    logical_type_key_for_sym(file, enc_sym, &self.topology).2;
-                                if let Some(lt) = logical_types.get(&lkey) {
-                                    if !lt.compatible
-                                        || lt.has_unresolved_base
-                                        || lt.resolved_base_class_keys.len() != 1
-                                    {
-                                        outcome =
-                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                    } else {
-                                        let bkey = &lt.resolved_base_class_keys[0];
-                                        outcome = resolve_method_on_logical_type(
-                                            bkey,
-                                            &lkey,
-                                            true,
-                                            caller_proj,
-                                            file,
-                                            &caller_logical_keys,
-                                            Some(false),
-                                            &call.method_name,
-                                            call.type_arg_count,
-                                            &call.arg_modes,
-                                            &call.arg_kinds,
-                                            &arg_ident_types,
-                                            call.has_named_arg,
-                                            &self.topology,
-                                            &project_global_usings,
-                                            &incomplete_type_projects,
-                                            &incomplete_global_using_projects,
-                                            &self.extractions,
-                                            &logical_types,
-                                            1,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        CsIrReceiverKind::ObjectCreation(type_raw) => {
-                            let (qual, name, arity, is_global) = extract_name_and_arity(type_raw);
-                            match resolve_type_name(
-                                file,
-                                call.byte_offset,
-                                &name,
-                                qual.as_deref(),
-                                arity,
-                                is_global,
-                                aux,
-                                &self.topology,
-                                &project_global_usings,
-                                &incomplete_type_projects,
-                                &incomplete_global_using_projects,
-                                &self.extractions,
-                                &logical_types,
-                            ) {
-                                TypeLookupResult::Unique(lkey) => {
-                                    outcome = resolve_method_on_logical_type(
-                                        &lkey,
-                                        &lkey,
-                                        false,
-                                        caller_proj,
-                                        file,
-                                        &caller_logical_keys,
-                                        Some(false),
-                                        &call.method_name,
-                                        call.type_arg_count,
-                                        &call.arg_modes,
-                                        &call.arg_kinds,
-                                        &arg_ident_types,
-                                        call.has_named_arg,
-                                        &self.topology,
-                                        &project_global_usings,
-                                        &incomplete_type_projects,
-                                        &incomplete_global_using_projects,
-                                        &self.extractions,
-                                        &logical_types,
-                                        0,
-                                    );
-                                }
-                                TypeLookupResult::Ambiguous(cands) => {
-                                    outcome = MethodResolutionOutcome::Ambiguous(cands);
-                                }
-                                TypeLookupResult::BlockedIncomplete => {
-                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                }
-                                TypeLookupResult::NotFound => {}
-                            }
-                        }
-                        CsIrReceiverKind::Ident(id) => {
-                            if let Some(var_ty) = lookup_var_type_checked(
-                                id,
-                                call.byte_offset,
-                                aux,
-                                enc_tfqn.as_deref(),
-                            ) {
-                                let (qual, name, arity, is_global) =
-                                    extract_name_and_arity(&var_ty);
-                                match resolve_type_name(
-                                    file,
-                                    call.byte_offset,
-                                    &name,
-                                    qual.as_deref(),
-                                    arity,
-                                    is_global,
-                                    aux,
-                                    &self.topology,
-                                    &project_global_usings,
-                                    &incomplete_type_projects,
-                                    &incomplete_global_using_projects,
-                                    &self.extractions,
-                                    &logical_types,
-                                ) {
-                                    TypeLookupResult::Unique(lkey) => {
-                                        outcome = resolve_method_on_logical_type(
-                                            &lkey,
-                                            &lkey,
-                                            false,
-                                            caller_proj,
-                                            file,
-                                            &caller_logical_keys,
-                                            Some(false),
-                                            &call.method_name,
-                                            call.type_arg_count,
-                                            &call.arg_modes,
-                                            &call.arg_kinds,
-                                            &arg_ident_types,
-                                            call.has_named_arg,
-                                            &self.topology,
-                                            &project_global_usings,
-                                            &incomplete_type_projects,
-                                            &incomplete_global_using_projects,
-                                            &self.extractions,
-                                            &logical_types,
-                                            0,
-                                        );
-                                    }
-                                    TypeLookupResult::Ambiguous(cands) => {
-                                        outcome = MethodResolutionOutcome::Ambiguous(cands);
-                                    }
-                                    TypeLookupResult::BlockedIncomplete => {
-                                        outcome =
-                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                    }
-                                    TypeLookupResult::NotFound => {
-                                        if var_ty == "var" || var_ty == "dynamic" {
-                                            outcome =
-                                                MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                        }
-                                    }
-                                }
-                            } else if is_shadowed_by_barrier(aux, id, call.byte_offset) {
-                                outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                            } else {
-                                match resolve_type_name(
-                                    file,
-                                    call.byte_offset,
-                                    id,
-                                    None,
-                                    0,
-                                    false,
-                                    aux,
-                                    &self.topology,
-                                    &project_global_usings,
-                                    &incomplete_type_projects,
-                                    &incomplete_global_using_projects,
-                                    &self.extractions,
-                                    &logical_types,
-                                ) {
-                                    TypeLookupResult::Unique(lkey) => {
-                                        outcome = resolve_method_on_logical_type(
-                                            &lkey,
-                                            &lkey,
-                                            true,
-                                            caller_proj,
-                                            file,
-                                            &caller_logical_keys,
-                                            Some(true),
-                                            &call.method_name,
-                                            call.type_arg_count,
-                                            &call.arg_modes,
-                                            &call.arg_kinds,
-                                            &arg_ident_types,
-                                            call.has_named_arg,
-                                            &self.topology,
-                                            &project_global_usings,
-                                            &incomplete_type_projects,
-                                            &incomplete_global_using_projects,
-                                            &self.extractions,
-                                            &logical_types,
-                                            0,
-                                        );
-                                    }
-                                    TypeLookupResult::Ambiguous(cands) => {
-                                        outcome = MethodResolutionOutcome::Ambiguous(cands);
-                                    }
-                                    TypeLookupResult::BlockedIncomplete => {
-                                        outcome =
-                                            MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                    }
-                                    TypeLookupResult::NotFound => {}
-                                }
-                            }
-                        }
-                        CsIrReceiverKind::Chain(parts) => {
-                            if parts.len() >= 2 {
-                                let head = &parts[0];
-                                if is_shadowed_by_barrier(aux, head, call.byte_offset)
-                                    || lookup_var_type_checked(
-                                        head,
-                                        call.byte_offset,
-                                        aux,
-                                        enc_tfqn.as_deref(),
-                                    )
-                                    .is_some()
-                                {
-                                    outcome = MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                } else {
-                                    let qual = parts[..parts.len() - 1].join(".");
-                                    let name = &parts[parts.len() - 1];
-                                    match resolve_type_name(
-                                        file,
-                                        call.byte_offset,
-                                        name,
-                                        Some(&qual),
-                                        0,
-                                        false,
-                                        aux,
-                                        &self.topology,
-                                        &project_global_usings,
-                                        &incomplete_type_projects,
-                                        &incomplete_global_using_projects,
-                                        &self.extractions,
-                                        &logical_types,
-                                    ) {
-                                        TypeLookupResult::Unique(lkey) => {
-                                            outcome = resolve_method_on_logical_type(
-                                                &lkey,
-                                                &lkey,
-                                                true,
-                                                caller_proj,
-                                                file,
-                                                &caller_logical_keys,
-                                                Some(true),
-                                                &call.method_name,
-                                                call.type_arg_count,
-                                                &call.arg_modes,
-                                                &call.arg_kinds,
-                                                &arg_ident_types,
-                                                call.has_named_arg,
-                                                &self.topology,
-                                                &project_global_usings,
-                                                &incomplete_type_projects,
-                                                &incomplete_global_using_projects,
-                                                &self.extractions,
-                                                &logical_types,
-                                                0,
-                                            );
-                                        }
-                                        TypeLookupResult::Ambiguous(cands) => {
-                                            outcome = MethodResolutionOutcome::Ambiguous(cands);
-                                        }
-                                        TypeLookupResult::BlockedIncomplete => {
-                                            outcome =
-                                                MethodResolutionOutcome::BlockedPotentiallyApplicable;
-                                        }
-                                        TypeLookupResult::NotFound => {}
-                                    }
-                                }
-                            }
-                        }
-                        CsIrReceiverKind::GlobalQualified | CsIrReceiverKind::Complex => {}
-                    }
-                }
-
-                match outcome {
-                    MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
-                        let prov_kind = if dst_file != *file {
-                            forward_file_deps.insert(dst_file);
-                            EdgeProvenanceKind::ImportedDirectCall
-                        } else {
-                            EdgeProvenanceKind::LexicalDirectCall
-                        };
-                        edges.push(IrEdge::new(
-                            src_key,
-                            dst_key,
-                            RelationKind::Calls,
-                            prov_kind,
-                            file.clone(),
-                            call.line,
-                            vec![call.raw_target.clone()],
-                        ));
-                    }
-                    MethodResolutionOutcome::Ambiguous(cands) => {
-                        unresolved.push(UnresolvedReference {
-                            file: file.clone(),
-                            enclosing_symbol: call.enclosing_symbol.clone(),
-                            line: call.line,
-                            kind: UnresolvedRefKind::Call,
-                            raw_target: call.raw_target.clone(),
-                            reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                        });
-                    }
-                    MethodResolutionOutcome::BlockedPotentiallyApplicable => {
-                        unresolved.push(UnresolvedReference {
-                            file: file.clone(),
-                            enclosing_symbol: call.enclosing_symbol.clone(),
-                            line: call.line,
-                            kind: UnresolvedRefKind::Call,
-                            raw_target: call.raw_target.clone(),
-                            reason: UnresolvedRefReason::UnboundName,
-                        });
-                    }
-                    MethodResolutionOutcome::NotFound => {
-                        if let Some(proj) = caller_proj {
-                            unresolved_waiters
-                                .insert(format!("cs:proj:{proj}:member:{}", call.method_name));
-                        }
-                        unresolved.push(UnresolvedReference {
-                            file: file.clone(),
-                            enclosing_symbol: call.enclosing_symbol.clone(),
-                            line: call.line,
-                            kind: UnresolvedRefKind::Call,
-                            raw_target: call.raw_target.clone(),
-                            reason: if caller_proj.is_none() {
-                                UnresolvedRefReason::ExternalOrMissingModule
-                            } else {
-                                UnresolvedRefReason::SymbolNotFoundInModule
-                            },
-                        });
-                    }
-                }
-            }
-
-            unresolved.sort();
-            unresolved.dedup();
-            let is_complete = ext.parse_error_count == 0
-                && block_reason.is_none()
-                && !self.topology.workspace_has_unbounded
-                && !aux.incomplete_using_context
-                && !workspace_incomplete_types;
-
-            let summary = FileIrSummary {
-                rel_path: file.clone(),
-                module_name: caller_proj.unwrap_or("").to_string(),
-                content_blake3: content_blake3.clone(),
-                body_fp: ext.body_fp.clone(),
-                resolution_fp: file_res_fp,
-                resolution_completeness: if is_complete {
-                    IrResolutionCompleteness::Complete
-                } else {
-                    IrResolutionCompleteness::ConservativeApproximate
-                },
-                has_wildcard_import: false,
-                parse_error_count: ext.parse_error_count,
-                capability: FileCapability {
-                    language: "csharp".to_string(),
-                    analysis_tier: 1, // D-CS-B2 Option 1
-                    parse_status: ext.parse_status.as_str().to_string(),
-                    symbol_resolution: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
-                        "unavailable".to_string()
-                    } else {
-                        "ast_v2_local".to_string()
-                    },
-                    call_graph: if ext.parse_status == crate::csharp_lang::CSharpParseStatus::Failed {
-                        "unavailable".to_string()
-                    } else {
-                        "csharp_ast_v2_cross_file".to_string()
-                    },
-                    unresolved_references: unresolved.len() as u32,
-                },
-            };
-
-            self.resolved_files.insert(
-                file.clone(),
-                CSharpResolvedFile {
-                    rel_path: file.clone(),
-                    source_bytes,
-                    content_blake3,
-                    extract: ext.clone(),
-                    aux: aux.clone(),
-                    summary,
-                    nodes,
-                    edges,
-                    unresolved,
-                    forward_file_deps,
-                    unresolved_waiters,
-                },
-            );
+            let CsFileResolution { summary, nodes, edges, unresolved, forward_file_deps, unresolved_waiters } =
+                resolve_csharp_file(file, ext, aux, &content_blake3, &self.topology, &self.extractions, &context, None)
+                .expect("unmetered C# resolution");
+            self.resolved_files.insert(file.clone(), CSharpResolvedFile {
+                rel_path: file.clone(), source_bytes, content_blake3, extract: ext.clone(),
+                aux: aux.clone(), summary, nodes, edges, unresolved, forward_file_deps, unresolved_waiters,
+            });
         }
     }
 
@@ -7034,5 +7099,517 @@ public static class Ext {
         let dto = CsFileExtractDto::from_extraction(&ext);
         let round = dto.into_extraction().expect("lossless DTO decode");
         assert_eq!(round, ext);
+    }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::csharp_lang::{CsTypeSpec, CsTypeCollisionShape, CsParamSpec};
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::partition_driver::{
+        add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
+        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
+        SourceBatch, SourceBatches,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{allocate_admitted_vec, AdmissionGuard, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+    use std::mem::size_of;
+
+    struct ProjectInputs {
+        topology: CsProjectTopology,
+        files: BTreeSet<String>,
+        _admission: AdmissionGuard,
+    }
+
+    pub(crate) struct CSharpPartitionDriver {
+        parser: Option<Parser>,
+        exports: ExportSummaryIndex<(CSharpFileExtraction, CsIrAuxExtraction)>,
+        project: Option<ProjectInputs>,
+    }
+
+    impl Default for CSharpPartitionDriver {
+        fn default() -> Self {
+            Self { parser: new_csharp_parser(), exports: ExportSummaryIndex::default(),
+                project: None }
+        }
+    }
+
+    fn capacity(ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction)
+        -> Result<SummaryCapacity, ResourceBudgetError>
+    {
+        fn shape(bytes: &mut SummaryCapacity, item: &CsTypeCollisionShape) -> Result<(), ResourceBudgetError> {
+            use CsTypeCollisionShape::*;
+            match item {
+                Predef(name) | NullablePredef(name) | Binder(name) | UnresolvedAlias(name) | Raw(name) => bytes.text(name)?,
+                Named { alias, qualifier, name } | Generic { alias, qualifier, name, .. } => {
+                    bytes.texts(alias)?;
+                    bytes.text(name)?;
+                    if let Some(qualifier) = qualifier {
+                        bytes.add(size_of::<CsTypeCollisionShape>())?;
+                        shape(bytes, qualifier)?;
+                    }
+                    if let Generic { args, .. } = item {
+                        bytes.rows(args)?;
+                        for arg in args { shape(bytes, arg)?; }
+                    }
+                }
+                Array { elem, .. } | Ref { elem, .. } => {
+                    bytes.add(size_of::<CsTypeCollisionShape>())?;
+                    shape(bytes, elem)?;
+                    if let Array { ranks, .. } = item { bytes.text(ranks)?; }
+                }
+                Tuple(elements) => {
+                    bytes.rows(elements)?;
+                    for elem in elements { shape(bytes, elem)?; }
+                }
+            }
+            Ok(())
+        }
+        fn ty(bytes: &mut SummaryCapacity, item: &CsTypeSpec) -> Result<(), ResourceBudgetError> {
+            bytes.texts([&item.normalized_source, &item.raw_spelling, &item.semantic_collision_norm])?;
+            shape(bytes, &item.collision_shape)
+        }
+        fn params(bytes: &mut SummaryCapacity, params: &Vec<CsParamSpec>) -> Result<(), ResourceBudgetError> {
+            bytes.rows(params)?;
+            for param in params {
+                bytes.texts(&param.name)?;
+                ty(bytes, &param.ty)?;
+            }
+            Ok(())
+        }
+
+        let mut bytes = SummaryCapacity::default();
+        bytes.texts([&ext.rel_path, &ext.body_fp, &ext.resolution_fp, &aux.csb_provider_fp, &aux.csb_file_resolution_fp])?;
+        bytes.rows(&ext.symbols)?;
+        for sym in &ext.symbols {
+            bytes.key(&sym.key)?;
+            bytes.texts([&sym.name, &sym.qualified_name, &sym.kind])?;
+            bytes.texts(sym.namespace_name.iter().chain(&sym.container).chain(&sym.explicit_interface))?;
+            bytes.fingerprint(&sym.fingerprint)?;
+            bytes.strings(&sym.modifiers.annotations)?;
+            bytes.rows(&sym.type_params)?;
+            for param in &sym.type_params {
+                bytes.text(&param.name)?;
+                bytes.texts(&param.variance)?;
+                bytes.strings(&param.constraints)?;
+            }
+            for spec in sym.explicit_interface_spec.iter().chain(&sym.member_type) {
+                ty(&mut bytes, spec)?;
+            }
+            if let Some(meta) = &sym.type_meta {
+                bytes.texts([&meta.type_path_with_arity, &meta.logical_fqn_with_arity])?;
+                bytes.texts(&meta.namespace_name)?;
+                params(&mut bytes, &meta.primary_constructor_params)?;
+            }
+            if let Some(callable) = &sym.callable {
+                bytes.text(&callable.normalized_full_sig)?;
+                bytes.texts(&callable.explicit_interface)?;
+                for spec in callable.explicit_interface_spec.iter().chain(&callable.return_type) {
+                    ty(&mut bytes, spec)?;
+                }
+                params(&mut bytes, &callable.params)?;
+            }
+        }
+        bytes.rows(&ext.heritage)?;
+        for heritage in &ext.heritage {
+            bytes.texts([&heritage.owner_canonical_key, &heritage.owner_qualified_name,
+                &heritage.owner_logical_fqn, &heritage.target_type])?;
+        }
+        bytes.rows(&aux.namespace_blocks)?;
+        bytes.texts(aux.namespace_blocks.iter().map(|b| &b.fqn))?;
+        bytes.rows(&aux.usings)?;
+        for using in &aux.usings {
+            bytes.text(&using.raw_target)?;
+            bytes.texts(&using.alias)?;
+        }
+        Ok(bytes)
+    }
+
+    fn tree_row<K, V>() -> usize {
+        12 * (size_of::<(K, V)>() + size_of::<usize>()) + 128
+    }
+
+    fn key_row() -> usize { tree_row::<String, ()>() }
+
+    pub(super) struct ModelAdmission {
+        governor: ResourceGovernor,
+        retained: AdmissionGuard,
+    }
+
+    impl ModelAdmission {
+        pub(super) fn admit_collision(
+            &mut self, existing: &BTreeMap<String, BTreeSet<String>>, owner: &String, peer: &String,
+        ) -> Result<(), ResourceBudgetError> {
+            let mut bytes = SummaryCapacity::default();
+            let prior = existing.get(owner);
+            if prior.is_none() {
+                bytes.add(tree_row::<String, BTreeSet<String>>())?;
+                bytes.text(owner)?;
+            }
+            for key in [owner, peer].into_iter().take(if owner == peer { 1 } else { 2 }) {
+                if !prior.is_some_and(|prior| prior.contains(key)) {
+                    // A live set row and its resulting vector slot can coexist.
+                    bytes.add(key_row() + 2 * size_of::<String>())?;
+                    bytes.text(key)?;
+                }
+            }
+            if bytes.bytes() > 0 {
+                self.retained.absorb(admit_partition_index(&mut self.governor, "csharp-member-collisions", &[(1, bytes.bytes())])?);
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct ModelBounds {
+        retained: SummaryCapacity,
+        grouping: SummaryCapacity,
+        type_query: SummaryCapacity,
+        file_query: usize,
+        overload_query: usize,
+    }
+
+    fn admit_model_census(
+        extractions: &CsExtractionMap, topology: &CsProjectTopology, gov: &mut ResourceGovernor,
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        const RESOURCE: &str = "csharp-model-census";
+        let mut rows = SummaryCapacity::default();
+        let mut largest_key = 0;
+        let mut visible_projects = 0;
+        for (file, (ext, aux)) in extractions {
+            let scope = topology.file_to_project.get(file);
+            if let Some(project) = scope {
+                if aux.usings.iter().any(|entry| entry.is_global) {
+                    rows.add(tree_row::<&str, usize>())?;
+                }
+                let mut references = SummaryCapacity::default();
+                references.add(4 * size_of::<(String, bool)>())?;
+                references.text(project)?;
+                if let Some(info) = topology.projects.get(project) {
+                    for reference in &info.project_references {
+                        references.add(2 * size_of::<(String, bool)>())?;
+                        references.text(reference)?;
+                    }
+                }
+                visible_projects = visible_projects.max(references.bytes());
+            }
+            for meta in ext.symbols.iter().filter_map(|symbol| symbol.type_meta.as_ref()) {
+                let scope_bytes = scope.map_or(file.len(), |project| file.len().max(project.len()));
+                let key_bytes = add_work(scope_bytes, meta.logical_fqn_with_arity.len(), RESOURCE)?;
+                largest_key = largest_key.max(key_bytes);
+                // The overload census has at most one owned logical key per type declaration.
+                rows.add(tree_row::<String, usize>())?;
+                rows.add(add_work(key_bytes, 32, RESOURCE)?)?;
+            }
+        }
+        admit_working_set(gov, RESOURCE, &[
+            (1, rows.bytes()), (1, visible_projects), (4, largest_key),
+        ])
+    }
+
+    fn model_bounds(extractions: &CsExtractionMap, topology: &CsProjectTopology) -> Result<ModelBounds, ResourceBudgetError> {
+        const RESOURCE: &str = "csharp-summary-model";
+        let mut bounds = ModelBounds::default();
+        let mut longest_logical_key = 0;
+        let mut heritage_count = 0;
+        let mut largest_global_usings = 0;
+        let mut global_usings = BTreeMap::<&str, usize>::new();
+        let mut overload_bytes = BTreeMap::<String, usize>::new();
+        for (file, (ext, aux)) in extractions {
+            let project = topology.file_to_project.get(file);
+            if let Some(project) = project {
+                for _ in [aux.has_conditional_or_malformed_types, aux.has_incomplete_global_using]
+                    .into_iter().filter(|present| *present)
+                {
+                    bounds.retained.add(key_row())?;
+                    bounds.retained.text(project)?;
+                }
+            }
+            let mut local = SummaryCapacity::default();
+            for (project, _) in visible_projects_for_file(topology, file) {
+                local.add(2 * size_of::<(String, bool)>())?;
+                local.text(&project)?;
+            }
+            for block in &aux.namespace_blocks {
+                local.add(2 * size_of::<(usize, &CsIrNamespaceBlock, usize)>())?;
+                local.text(&block.fqn)?;
+            }
+            for entry in &aux.usings {
+                let mut row = SummaryCapacity::default();
+                row.add(key_row() + 4 * size_of::<CsIrUsingEntry>())?;
+                row.text(&entry.raw_target)?;
+                row.texts(&entry.alias)?;
+                local.add(row.bytes())?;
+                if let Some(project) = project.filter(|_| entry.is_global) {
+                    bounds.retained.add(tree_row::<String, Vec<CsIrUsingEntry>>())?;
+                    bounds.retained.text(project)?;
+                    bounds.retained.add(row.bytes())?;
+                    let scope = global_usings.entry(project).or_default();
+                    *scope = add_work(*scope, row.bytes(), RESOURCE)?;
+                    largest_global_usings = largest_global_usings.max(*scope);
+                }
+            }
+            for sym in &ext.symbols {
+                if let Some(meta) = &sym.type_meta {
+                    let (scope, _, logical) = logical_type_key_for_sym(file, sym, topology);
+                    let scope_name = match &scope {
+                        CsTypeScope::Project(name) | CsTypeScope::OrphanFile(name) | CsTypeScope::FileLocal(name) => name,
+                    };
+                    longest_logical_key = longest_logical_key.max(logical.len());
+                    bounds.retained.add(tree_row::<String, CsLogicalType>() + 4 * size_of::<CsDeclIndexEntry>())?;
+                    bounds.retained.texts([&logical, scope_name, file])?;
+                    bounds.grouping.add(tree_row::<String, (CsTypeScope, String, Vec<CsDeclIndexEntry>)>()
+                        + 4 * size_of::<CsDeclIndexEntry>() + 2 * size_of::<String>())?;
+                    bounds.grouping.texts([&logical, scope_name, &meta.logical_fqn_with_arity, file])?;
+                    bounds.grouping.text(&logical)?;
+                    // Matched logical keys and canonical diagnostic keys can coexist.
+                    bounds.type_query.add(2 * key_row() + 2 * size_of::<String>())?;
+                    bounds.type_query.texts([&logical, &sym_canonical_key(sym)])?;
+                    local.add(2 * size_of::<(&CsSymbol, usize)>())?;
+                }
+                if sym.callable.is_some() {
+                    if let Some(owner) = sym.owner_type_symbol_idx.and_then(|idx| ext.symbols.get(idx))
+                        .filter(|owner| owner.type_meta.is_some())
+                    {
+                        let (_, _, key) = logical_type_key_for_sym(file, owner, topology);
+                        let mut row = SummaryCapacity::default();
+                        row.add(4 * size_of::<(String, String)>() + 2 * size_of::<(&str, &CsSymbol)>())?;
+                        row.texts([file, &sym_canonical_key(sym)])?;
+                        let total = overload_bytes.entry(key).or_default();
+                        *total = add_work(*total, row.bytes(), RESOURCE)?;
+                        bounds.overload_query = bounds.overload_query.max(*total);
+                    }
+                }
+            }
+            heritage_count = add_work(heritage_count, ext.heritage.len(), RESOURCE)?;
+            bounds.file_query = bounds.file_query.max(local.bytes());
+        }
+        // Base-type keys are owned by the model, one possible result per heritage row.
+        let heritage_rows = add_work(4 * size_of::<String>(), longest_logical_key, RESOURCE)?;
+        let heritage_bytes = crate::partition_driver::mul_work(heritage_count, heritage_rows, RESOURCE)?;
+        bounds.retained.add(heritage_bytes)?;
+        bounds.grouping.add(bounds.overload_query)?;
+        bounds.grouping.add(heritage_bytes)?;
+        bounds.file_query = add_work(bounds.file_query, largest_global_usings, RESOURCE)?;
+        Ok(bounds)
+    }
+
+    impl CSharpPartitionDriver {
+        fn parse(&mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch)
+            -> Result<(CSharpFileExtraction, CsIrAuxExtraction), ResourceBudgetError>
+        {
+            let tree = parse_csharp_tree(self.parser.as_mut(), batch.bytes());
+            if let Some(tree) = &tree {
+                scratch.admit_syntax(tree.root_node(), |node| match node.kind() {
+                    "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration"
+                    | "enum_declaration" | "delegate_declaration" | "method_declaration"
+                    | "constructor_declaration" | "property_declaration" | "variable_declarator"
+                    | "event_declaration" => size_of::<CsSymbol>() + size_of::<IrNode>() + size_of::<CsIrVarBinding>(),
+                    "namespace_declaration" | "file_scoped_namespace_declaration" => size_of::<CsIrNamespaceBlock>(),
+                    "using_directive" => size_of::<CsIrUsingEntry>(),
+                    "parameter" | "variable_declaration" => size_of::<CsParamSpec>() + size_of::<CsIrLocalBarrier>()
+                        + size_of::<CsIrTypeRefEvent>() + size_of::<CsIrVarBinding>(),
+                    "invocation_expression" | "object_creation_expression" => size_of::<CsIrCallEvent>(),
+                    "argument" => size_of::<CsIrArgKind>(),
+                    "qualified_name" | "generic_name" | "identifier" => size_of::<CsIrTypeRefEvent>(),
+                    "base_list" => size_of::<crate::csharp_lang::CsHeritageSpec>(),
+                    "lambda_expression" | "anonymous_method_expression" | "local_function_statement" =>
+                        size_of::<CsIrLocalBarrier>() + size_of::<(usize, usize)>(),
+                    _ => 0,
+                }, |kind| kind.ends_with("_type") || matches!(kind, "qualified_name" | "generic_name"
+                    | "member_access_expression" | "argument" | "attribute" | "type_argument_list"))?;
+            }
+            let ext = extract_csharp_file_from_tree(&batch.entry.rel_path, batch.bytes(), tree.as_ref());
+            let aux = extract_csb_aux(&ext, batch.bytes(), tree.as_ref());
+            drop(tree);
+            if let Some(parser) = &mut self.parser { parser.reset(); }
+            Ok((ext, aux))
+        }
+    }
+
+    impl LanguagePartitionDriver for CSharpPartitionDriver {
+        fn kind(&self) -> PartitionKind { PartitionKind::CSharp }
+
+        fn extract_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            const RESOURCE: &str = "csharp-project-topology";
+            let kind = self.kind();
+            if batches.entries(kind).next().is_none() { return Ok(()); }
+            let mut inputs = SummaryCapacity::default();
+            for entry in batches.entries(kind) {
+                inputs.add(entry.rel_path.len() + 128)?;
+            }
+            let mut leases = Vec::new();
+            let mut manifests = BTreeMap::new();
+            for entry in batches.inventory.manifest_entries.iter().filter(|entry| is_csharp_manifest_rel_path(&entry.rel_path)) {
+                let batch = batches.read_batch(entry, gov)?;
+                leases.push(admit_working_set(gov, RESOURCE, &[(1, batch.bytes().len()), (1, entry.rel_path.len() + 128)])?);
+                let mut bytes = allocate_admitted_vec(batch.bytes().len(), "compact-builder", RESOURCE)?;
+                bytes.extend_from_slice(batch.bytes());
+                inputs.add(batch.bytes().len())?;
+                manifests.insert(normalize_csharp_rel_path(&entry.rel_path), bytes);
+            }
+            // File assignment, project input glob/alias tables and closure sets
+            // retain normalized paths and parsed manifest values.
+            let longest_manifest_path = manifests.keys().map(String::len).max().unwrap_or(0);
+            let long_path_rows = add_work(2 * longest_manifest_path, key_row(), RESOURCE)?;
+            let manifest_row = tree_row::<String, CsProjectInfo>() + 2 * size_of::<String>();
+            let mut manifest_tokens = 0;
+            for bytes in manifests.values() {
+                manifest_tokens = add_work(manifest_tokens, bytes.iter().filter(|&&b| b == b'<').count(), RESOURCE)?;
+            }
+            // Each opening token can contribute one parsed rule or a path resolved
+            // relative to its project directory, and each file has one final assignment.
+            let admission = admit_partition_index(gov, RESOURCE, &[
+                (manifests.len(), manifest_row), (manifest_tokens, long_path_rows),
+                (batches.entries(kind).count(), long_path_rows), (3, inputs.bytes()),
+            ])?;
+            let _setup = admit_working_set(gov, RESOURCE, &[
+                (manifests.len(), 2 * size_of::<&CsProjectInfo>()),
+                (manifest_tokens, size_of::<String>() + longest_manifest_path), (2, inputs.bytes()),
+            ])?;
+            let files: BTreeSet<String> = batches.entries(kind).map(|e| normalize_csharp_rel_path(&e.rel_path))
+                .filter(|path| !is_csharp_bin_or_obj_rel_path(path, &manifests)).collect();
+            let topology = build_project_topology(&manifests, &files);
+            self.project = Some(ProjectInputs { topology, files, _admission: admission });
+            drop(manifests);
+            drop(leases);
+            drop(_setup);
+            batches.process(kind, gov, |batch, gov| self.extract_batch(batch, sink, gov))
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let path = normalize_csharp_rel_path(&batch.entry.rel_path);
+            if !self.project.as_ref().is_some_and(|p| p.files.contains(&path)) { return Ok(()); }
+            let mut scratch = batch.rust_scratch(gov)?;
+            let (mut ext, mut aux) = self.parse(batch, &mut scratch)?;
+            let topology = &self.project.as_ref().expect("C# project inventory").topology;
+            let module = topology.file_to_project.get(&path).map_or("", String::as_str);
+            let summary = declaration_file(&path, module, &ext.body_fp);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            for (key, node) in csharp_declaration_nodes(&path, &ext, &aux, topology) {
+                sink.emit_node(file, &key, &node, gov).map_err(compact_error)?;
+            }
+
+            ext.usings = Vec::new();
+            ext.scope_barriers = Vec::new();
+            ext.conditional_region_lines = Vec::new();
+            for symbol in &mut ext.symbols { symbol.docstring = None; }
+            aux.barriers = Vec::new();
+            aux.var_bindings = Vec::new();
+            aux.type_refs = Vec::new();
+            aux.calls = Vec::new();
+            aux.isolated_ranges = Vec::new();
+            let capacity = capacity(&ext, &aux)?;
+            self.exports.insert(path, (ext, aux), capacity, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let Some(project) = self.project.take() else { return Ok(()) };
+            let exports = std::mem::take(&mut self.exports);
+            let bounds = {
+                let _census = admit_model_census(exports.entries(), &project.topology, gov)?;
+                model_bounds(exports.entries(), &project.topology)?
+            };
+            let mut admission = ModelAdmission {
+                retained: admit_partition_index(gov, "csharp-summary-model", &[(1, bounds.retained.bytes())])?,
+                governor: gov.clone(),
+            };
+            let model = {
+                let _working = admit_working_set(gov, "csharp-model-build", &[
+                    (1, bounds.grouping.bytes()), (1, bounds.type_query.bytes()), (1, bounds.file_query),
+                ])?;
+                CsResolutionContext::build(exports.entries(), &project.topology, Some(&mut admission))?
+            };
+            let collision_query = model.logical_types.values().flat_map(|typ| typ.colliding_member_keys.values())
+                .try_fold(0, |largest, row| {
+                    let mut bytes = SummaryCapacity::default();
+                    bytes.strings(row)?;
+                    Ok::<_, ResourceBudgetError>(largest.max(bytes.bytes()))
+                })?;
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                let path = normalize_csharp_rel_path(&batch.entry.rel_path);
+                if !project.files.contains(&path) { return Ok(()); }
+                let mut scratch = batch.rust_scratch(gov)?;
+                let (ext, aux) = self.parse(batch, &mut scratch)?;
+                // Candidate vectors and lexical tiers are reused between queries.
+                // A call may hold two overload results and a nested nominal lookup.
+                let _resolution = admit_working_set(gov, "csharp-resolver", &[
+                    (1, bounds.type_query.bytes()), (1, bounds.file_query),
+                    (2, bounds.overload_query), (2, collision_query),
+                    (1, batch.bytes().len()),
+                ])?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let hash = hex::encode(batch.entry.content_blake3);
+                let resolved = resolve_csharp_file(&path, &ext, &aux, &hash, &project.topology,
+                    exports.entries(), &model, Some(&mut output))?;
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                for edge in &resolved.edges { sink.emit_edge(edge, gov).map_err(compact_error)?; }
+                for reference in &resolved.unresolved { sink.emit_unresolved(reference, gov).map_err(compact_error)?; }
+                deps.emit(sink, kind, &path, resolved.forward_file_deps.iter().map(String::as_str),
+                    resolved.unresolved_waiters.iter().map(String::as_str), false, gov)
+            })
+        }
+    }
+}
+
+pub(crate) use compact_driver::CSharpPartitionDriver;
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3c_csharp_streaming_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let sources = BTreeMap::from([
+        ("app/Call.cs".to_owned(), b"using Provider; using Signature = System.String; public class Caller { public static int Use(Value value) { return Api.Accept(value); } }".to_vec()),
+        ("lib/Types.cs".to_owned(), b"namespace Provider; public class Value {}".to_vec()),
+        ("lib/Api.cs".to_owned(), b"using Signature = Provider.Value; namespace Provider; public class Api { public static int Accept(Signature x) { return 1; } }".to_vec()),
+    ]);
+    let manifests = BTreeMap::from([
+        ("app/App.csproj".to_owned(), b"<Project Sdk=\"Microsoft.NET.Sdk\"><ItemGroup><ProjectReference Include=\"../lib/Lib.csproj\" /></ItemGroup></Project>".to_vec()),
+        ("lib/Lib.csproj".to_owned(), b"<Project Sdk=\"Microsoft.NET.Sdk\" />".to_vec()),
+    ]);
+    for (path, bytes) in sources.iter().chain(&manifests) {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &manifests,
+    ).unwrap();
+    crate::csharp_lang::reset_csharp_thread_parse_stats();
+    let opts = crate::scanner::ScanOptions::default();
+    let scan = crate::scanner::scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = crate::resource::ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    assert_eq!(crate::csharp_lang::csharp_thread_parse_stats().file_parse_calls, 6);
+    assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    assert!(legacy.graph().edges.iter().any(|edge|
+        edge.relation == RelationKind::Calls && edge.provenance.site_file == "app/Call.cs"));
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    for boundary in ["csharp-model-census", "csharp-resolver", "resolver-output"] {
+        let denied = crate::resource::with_test_denial("compact-builder", boundary, 0, || {
+            crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+                root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+            )
+        });
+        assert!(matches!(denied, Err(crate::publish::PublishError::ResourceBudget(
+            ResourceBudgetError::ManagedBudgetExceeded { resource, .. }
+        )) if resource == boundary));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
 }

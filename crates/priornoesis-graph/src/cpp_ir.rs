@@ -21,6 +21,8 @@ use crate::ir::{
     UnresolvedReference,
 };
 use crate::ir_cache::{ExportedPartitionFile, HydratedPartitionFile, IrCacheError};
+use crate::partition_driver::ResolverOutputAdmission;
+use crate::resource::{ResourceBudgetError, ResourceGovernor};
 use crate::{Confidence, FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use std::collections::{BTreeMap, BTreeSet};
@@ -329,134 +331,19 @@ impl CppGraphBuilder {
             return;
         }
 
-        let ctx = GlobalCppContext::build(&self.extractions, &self.known_rejected_headers);
-
-        // Pass 1: resolve every file individually
-        let mut raw_resolutions: BTreeMap<String, PerFileResolution> = BTreeMap::new();
-        for (rel_path, ext) in &self.extractions {
-            raw_resolutions.insert(rel_path.clone(), resolve_single_file(rel_path, ext, &ctx));
+        let ctx = GlobalCppContext::build(&self.extractions, &self.known_rejected_headers, None, None)
+            .expect("compatibility TU has no budget admission");
+        let includers = collect_header_includers(&ctx, None)
+            .expect("compatibility TU has no budget admission");
+        for (path, ext) in &self.extractions {
+            let mut file = resolve_single_file(path, ext, &ctx, true, None)
+                .expect("compatibility resolver has no budget admission");
+            if ext.is_header {
+                filter_header_relationships(ext, &mut file, includers.get(path), &ctx, None)
+                    .expect("compatibility resolver has no budget admission");
+            }
+            self.per_file.insert(path.clone(), file);
         }
-
-        // Pass 2 (D-CPP-R04-1 Option A): Context-independence check for header-originating Calls & Inherits.
-        // Require >= 1 clean, unsuppressed, admitted source TU includer AND identical target/provenance
-        // resolution across EVERY includer TU; unincluded standalone headers drop semantic Calls/Inherits.
-        let mut header_to_tus: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (rel_path, ext) in &self.extractions {
-            if !ext.is_header {
-                let tu = collect_tu_closure(rel_path, &self.extractions, &ctx);
-                for h in tu.included_headers_order {
-                    header_to_tus.entry(h).or_default().insert(rel_path.clone());
-                }
-                for h in tu.all_referenced_headers {
-                    header_to_tus.entry(h).or_default().insert(rel_path.clone());
-                }
-            }
-        }
-
-        let header_paths: Vec<String> = self
-            .extractions
-            .iter()
-            .filter(|(_, e)| e.is_header)
-            .map(|(p, _)| p.clone())
-            .collect();
-
-        for hdr_path in header_paths {
-            let Some(hdr_ext) = self.extractions.get(&hdr_path) else {
-                continue;
-            };
-            let Some(hdr_res) = raw_resolutions.get_mut(&hdr_path) else {
-                continue;
-            };
-            let tus: Vec<String> = header_to_tus
-                .get(&hdr_path)
-                .map(|s| s.iter().cloned().collect())
-                .unwrap_or_default();
-
-            let mut keep_edges = Vec::with_capacity(hdr_res.edges.len());
-            let mut added_unres = Vec::new();
-            for edge in hdr_res.edges.drain(..) {
-                if edge.relation == RelationKind::ImportsFrom {
-                    keep_edges.push(edge);
-                    continue;
-                }
-                if edge.relation == RelationKind::Calls || edge.relation == RelationKind::Inherits {
-                    if tus.is_empty() {
-                        added_unres.push(UnresolvedReference {
-                            file: hdr_path.clone(),
-                            enclosing_symbol: Some(edge.src.clone()),
-                            line: edge.provenance.site_line,
-                            kind: if edge.relation == RelationKind::Calls {
-                                UnresolvedRefKind::Call
-                            } else {
-                                UnresolvedRefKind::Inheritance
-                            },
-                            raw_target: edge
-                                .provenance
-                                .evidence
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| edge.dst.clone()),
-                            reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                detail: "header-originating relationship lacks supporting C++ translation unit includer".to_string(),
-                            },
-                        });
-                        continue;
-                    }
-                    let mut all_agree = true;
-                    for tu_root in &tus {
-                        if *tu_root != *hdr_path {
-                            hdr_res.deps.insert(tu_root.clone());
-                        }
-                        let ok = if edge.relation == RelationKind::Calls {
-                            tu_agrees_on_header_call(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
-                        } else {
-                            tu_agrees_on_header_inherits(tu_root, hdr_ext, &edge, &self.extractions, &ctx)
-                        };
-                        if !ok {
-                            all_agree = false;
-                            break;
-                        }
-                    }
-                    if all_agree {
-                        keep_edges.push(edge);
-                    } else {
-                        added_unres.push(UnresolvedReference {
-                            file: hdr_path.clone(),
-                            enclosing_symbol: Some(edge.src.clone()),
-                            line: edge.provenance.site_line,
-                            kind: if edge.relation == RelationKind::Calls {
-                                UnresolvedRefKind::Call
-                            } else {
-                                UnresolvedRefKind::Inheritance
-                            },
-                            raw_target: edge
-                                .provenance
-                                .evidence
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| edge.dst.clone()),
-                            reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                        });
-                    }
-                    continue;
-                }
-                keep_edges.push(edge);
-            }
-            hdr_res.edges = keep_edges;
-            for u in added_unres {
-                hdr_res.unresolved.push(u);
-            }
-            hdr_res.unresolved.sort();
-            hdr_res.unresolved.dedup();
-            if let Some(ref mut sum) = hdr_res.file_summary {
-                sum.capability.unresolved_references = hdr_res.unresolved.len() as u32;
-                if !hdr_res.unresolved.is_empty() {
-                    sum.resolution_completeness = IrResolutionCompleteness::ConservativeApproximate;
-                }
-            }
-        }
-
-        self.per_file = raw_resolutions;
     }
 
     fn rebuild_graph_ir(&mut self) {
@@ -703,9 +590,8 @@ struct GlobalCppContext<'a> {
     ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
     /// External-linkage physical member definitions from `.cpp` TUs keyed by `(ns_scope, class_chain, name)`.
     ext_member_defs: BTreeMap<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
-    /// All body-defined classes keyed by `(ns_scope, owner_class_chain, name)`.
-    #[allow(dead_code)]
-    all_classes: BTreeMap<(Vec<String>, Vec<String>, String), Vec<(&'a str, &'a CppClassInfo)>>,
+    ordinal_symbols: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+    query_cohorts: BTreeMap<String, usize>,
 }
 
 impl<'a> GlobalCppContext<'a> {
@@ -713,32 +599,11 @@ impl<'a> GlobalCppContext<'a> {
     fn build(
         extractions: &'a BTreeMap<String, CppFileExtraction>,
         rejected_headers: &'a BTreeSet<String>,
-    ) -> Self {
-        let mut admitted_headers = BTreeSet::new();
-        let mut all_classes: BTreeMap<
-            (Vec<String>, Vec<String>, String),
-            Vec<(&'a str, &'a CppClassInfo)>,
-        > = BTreeMap::new();
-
-        for (rel, ext) in extractions {
-            if ext.is_header {
-                admitted_headers.insert(rel.clone());
-            }
-            for item in &ext.items {
-                if let CppTopLevelItem::Class(ci) = item {
-                    if ci.has_body {
-                        all_classes
-                            .entry((
-                                ci.ns_scope.clone(),
-                                ci.owner_class_chain.clone(),
-                                ci.name.clone(),
-                            ))
-                            .or_default()
-                            .push((rel.as_str(), ci));
-                    }
-                }
-            }
-        }
+        ordinal_symbols: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+        mut governor: Option<&mut ResourceGovernor>,
+    ) -> Result<Self, ResourceBudgetError> {
+        let admitted_headers = extractions.iter().filter(|(_, ext)| ext.is_header)
+            .map(|(path, _)| path.clone()).collect();
 
         let mut ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>> =
             BTreeMap::new();
@@ -752,6 +617,9 @@ impl<'a> GlobalCppContext<'a> {
                 // R03-C: Header definitions are only visible when included in a TU, never globally.
                 continue;
             }
+            let _working = governor.as_mut().map(|gov| {
+                compact_driver::admit_tu(rel, extractions, &admitted_headers, rejected_headers, gov)
+            }).transpose()?;
             let tu = collect_tu_closure_raw(
                 rel,
                 extractions,
@@ -835,14 +703,15 @@ impl<'a> GlobalCppContext<'a> {
             }
         }
 
-        Self {
-            extractions,
-            admitted_headers,
-            rejected_headers,
-            ext_free_defs,
-            ext_member_defs,
-            all_classes,
-        }
+        let query_cohorts = if ordinal_symbols.is_some() {
+            compact_driver::query_cohorts(&ext_free_defs, &ext_member_defs)?
+        } else {
+            BTreeMap::new()
+        };
+        Ok(Self {
+            extractions, admitted_headers, rejected_headers, ext_free_defs, ext_member_defs,
+            ordinal_symbols, query_cohorts,
+        })
     }
 }
 
@@ -1220,17 +1089,11 @@ impl<'a> CandItem<'a> {
     }
 }
 
-fn resolve_single_file(
-    rel_path: &str,
-    ext: &CppFileExtraction,
-    ctx: &GlobalCppContext<'_>,
-) -> PerFileResolution {
-    let mut res = PerFileResolution::default();
+fn cpp_declaration_nodes(rel_path: &str, ext: &CppFileExtraction) -> Vec<IrNode> {
+    let mut nodes = Vec::new();
     let mod_ck = cpp_module_canonical_key(rel_path);
-    let tu = collect_tu_closure(rel_path, ctx.extractions, ctx);
-
     // Module node
-    res.nodes.push(IrNode {
+    nodes.push(IrNode {
         canonical_key: mod_ck.clone(),
         file_path: rel_path.to_string(),
         module_name: ext.module_name.clone(),
@@ -1249,7 +1112,7 @@ fn resolve_single_file(
     });
 
     for sym in &ext.symbols {
-        res.nodes.push(IrNode {
+        nodes.push(IrNode {
             canonical_key: sym.key.to_canonical_string(),
             file_path: rel_path.to_string(),
             module_name: ext.module_name.clone(),
@@ -1268,10 +1131,29 @@ fn resolve_single_file(
         });
     }
 
+    nodes
+}
+
+fn resolve_single_file(
+    rel_path: &str,
+    ext: &CppFileExtraction,
+    ctx: &GlobalCppContext<'_>,
+    emit_declarations: bool,
+    mut output: Option<&mut ResolverOutputAdmission>,
+) -> Result<PerFileResolution, ResourceBudgetError> {
+    let mut res = PerFileResolution::default();
+    let mod_ck = cpp_module_canonical_key(rel_path);
+    let tu = collect_tu_closure(rel_path, ctx.extractions, ctx);
+
+    if emit_declarations {
+        res.nodes = cpp_declaration_nodes(rel_path, ext);
+    }
+
     let mut is_complete = !ext.has_parse_errors && !ext.has_unsupported_preproc && !tu.tainted_tous_wide;
 
     // Resolve includes
     for inc in &ext.includes {
+        ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
         if inc.is_conditional {
             is_complete = false;
             res.unresolved.push(UnresolvedReference {
@@ -1377,6 +1259,7 @@ fn resolve_single_file(
     }
 
     // Build ordered visible items for this TU (headers before current file items after their include line)
+    ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
     let ordered_items = collect_tu_ordered_items(rel_path, ext, ctx);
 
     // Resolve CPP-4 explicit single/direct inheritance (gated on TU completeness!)
@@ -1410,6 +1293,7 @@ fn resolve_single_file(
                 continue;
             }
             for base in &ci.bases {
+                ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
                 match resolve_class_in_tu(
                     &base.raw_name,
                     &ci.ns_scope,
@@ -1479,9 +1363,12 @@ fn resolve_single_file(
 
     // Resolve calls
     for call in &ext.calls {
+        ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
+        let _query = output.as_mut().map(|output| compact_driver::admit_call_query(output, call, ctx)).transpose()?;
         resolve_call_site(rel_path, ext, call, &tu, &ordered_items, ctx, &mut res, &mut is_complete);
     }
 
+    ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
     res.unresolved.sort();
     res.unresolved.dedup();
 
@@ -1501,12 +1388,15 @@ fn resolve_single_file(
         capability: cpp_capability(ext.parse_status, res.unresolved.len() as u32),
     };
     res.file_summary = Some(summary);
-    res
+    Ok(res)
 }
 
 fn cpp_ck_is_durable(target_file: &str, target_ck: &str, ctx: &GlobalCppContext<'_>) -> bool {
     if target_ck.ends_with("::<module>#module") {
         return true;
+    }
+    if let Some(symbols) = ctx.ordinal_symbols {
+        return !symbols.get(target_file).is_some_and(|keys| keys.contains(target_ck));
     }
     ctx.extractions
         .get(target_file)
@@ -4455,59 +4345,39 @@ fn build_header_site_prefix_items<'a>(
     Some((prefix, tu))
 }
 
-fn tu_agrees_on_header_call(
-    tu_root: &str,
+fn header_call_agrees(
     hdr_ext: &CppFileExtraction,
     edge: &IrEdge,
-    extractions: &BTreeMap<String, CppFileExtraction>,
+    prefix: &[OrderedTuItem<'_>],
+    tu: &TuClosure,
     ctx: &GlobalCppContext<'_>,
-) -> bool {
+    mut output: Option<&mut ResolverOutputAdmission>,
+) -> Result<bool, ResourceBudgetError> {
     let ev_first = edge.provenance.evidence.first().map(String::as_str);
     let Some(call) = hdr_ext.calls.iter().find(|c| {
         c.line == edge.provenance.site_line
             && c.enclosing_func_ck.as_deref() == Some(&edge.src)
             && ev_first.is_none_or(|ev| ev == format!("{}()", c.raw_callee))
     }) else {
-        return false;
+        return Ok(false);
     };
-    let Some((prefix_items, tu)) = build_header_site_prefix_items(
-        tu_root,
-        &hdr_ext.rel_path,
-        extractions,
-        ctx,
-    ) else {
-        return false;
-    };
-    if check_guard_collision(call, &tu, ctx) {
-        return false;
+    if check_guard_collision(call, tu, ctx) {
+        return Ok(false);
     }
-    let mut sim_res = PerFileResolution::default();
-    let mut sim_complete = true;
-    resolve_call_site(
-        &hdr_ext.rel_path,
-        hdr_ext,
-        call,
-        &tu,
-        &prefix_items,
-        ctx,
-        &mut sim_res,
-        &mut sim_complete,
-    );
-    sim_complete
-        && sim_res.unresolved.is_empty()
-        && sim_res.edges.iter().any(|e| {
-            e.src == edge.src
-                && e.dst == edge.dst
-                && e.relation == edge.relation
-                && e.provenance.kind == edge.provenance.kind
-        })
+    let _query = output.as_mut().map(|output| compact_driver::admit_call_query(output, call, ctx)).transpose()?;
+    let mut simulated = PerFileResolution::default();
+    let mut complete = true;
+    resolve_call_site(&hdr_ext.rel_path, hdr_ext, call, tu, prefix, ctx, &mut simulated, &mut complete);
+    Ok(complete && simulated.unresolved.is_empty() && simulated.edges.iter().any(|e| {
+        e.src == edge.src && e.dst == edge.dst && e.relation == edge.relation
+            && e.provenance.kind == edge.provenance.kind
+    }))
 }
 
-fn tu_agrees_on_header_inherits(
-    tu_root: &str,
+fn header_inheritance_agrees(
     hdr_ext: &CppFileExtraction,
     edge: &IrEdge,
-    extractions: &BTreeMap<String, CppFileExtraction>,
+    prefix: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
 ) -> bool {
     let Some(ci) = hdr_ext.items.iter().find_map(|it| match it {
@@ -4520,30 +4390,123 @@ fn tu_agrees_on_header_inherits(
     }) else {
         return false;
     };
-    let Some((prefix_items, _tu)) = build_header_site_prefix_items(
-        tu_root,
-        &hdr_ext.rel_path,
-        extractions,
-        ctx,
-    ) else {
-        return false;
-    };
     let ev_first = edge.provenance.evidence.first().map(String::as_str);
     ci.bases.iter().any(|b| {
         ev_first.is_none_or(|ev| ev == format!("{} : {}", ci.name, b.raw_name))
             && matches!(
                 resolve_class_in_tu(
-                    &b.raw_name,
-                    &ci.ns_scope,
-                    &hdr_ext.rel_path,
-                    ci.start_byte,
-                    None,
-                    &prefix_items,
-                    ctx,
+                    &b.raw_name, &ci.ns_scope, &hdr_ext.rel_path, ci.start_byte, None, prefix, ctx,
                 ),
                 ClassLookup::Unique(_, target_ci, _) if target_ci.canonical_key == edge.dst
             )
     })
+}
+
+type HeaderIncluders = BTreeMap<String, BTreeSet<String>>;
+
+fn collect_header_includers(
+    ctx: &GlobalCppContext<'_>, mut admission: Option<&mut compact_driver::IncluderAdmission>,
+) -> Result<HeaderIncluders, ResourceBudgetError> {
+    let mut includers = HeaderIncluders::new();
+    for (root, ext) in ctx.extractions {
+        if ext.is_header {
+            continue;
+        }
+        let _working = admission.as_mut().map(|admission| admission.tu(root, ctx)).transpose()?;
+        let tu = collect_tu_closure(root, ctx.extractions, ctx);
+        for header in tu.all_referenced_headers.into_iter().chain(tu.included_headers_order) {
+            if includers.get(&header).is_some_and(|roots| roots.contains(root)) {
+                continue;
+            }
+            if let Some(admission) = admission.as_mut() {
+                admission.retain(&header, root)?;
+            }
+            includers.entry(header).or_default().insert(root.clone());
+        }
+    }
+    Ok(includers)
+}
+
+fn filter_header_relationships(
+    ext: &CppFileExtraction, resolved: &mut PerFileResolution,
+    includers: Option<&BTreeSet<String>>, ctx: &GlobalCppContext<'_>,
+    mut governor: Option<&mut ResourceGovernor>,
+) -> Result<(), ResourceBudgetError> {
+    let mut output = governor.as_mut().map(|gov| ResolverOutputAdmission::new(gov)).transpose()?;
+    let mut active: Vec<bool> = resolved.edges.iter().map(|edge| {
+        matches!(edge.relation, RelationKind::Calls | RelationKind::Inherits)
+    }).collect();
+    let mut remaining = active.iter().filter(|&&test| test).count();
+    for root in includers.into_iter().flatten() {
+        if remaining == 0 {
+            break;
+        }
+        if root != &ext.rel_path {
+            resolved.deps.insert(root.clone());
+        }
+        let _working = governor.as_mut().map(|gov| {
+            compact_driver::admit_tu(root, ctx.extractions, &ctx.admitted_headers, ctx.rejected_headers, gov)
+        }).transpose()?;
+        let Some((prefix, tu)) = build_header_site_prefix_items(root, &ext.rel_path, ctx.extractions, ctx) else {
+            active.fill(false);
+            break;
+        };
+        for (edge, active) in resolved.edges.iter().zip(&mut active) {
+            if !*active {
+                continue;
+            }
+            let agree = if edge.relation == RelationKind::Calls {
+                header_call_agrees(ext, edge, &prefix, &tu, ctx, output.as_mut())?
+            } else {
+                header_inheritance_agrees(ext, edge, &prefix, ctx)
+            };
+            if !agree {
+                *active = false;
+                remaining -= 1;
+            }
+        }
+    }
+    let has_includers = includers.is_some_and(|roots| !roots.is_empty());
+    let mut added_unresolved = Vec::new();
+    let mut index = 0;
+    resolved.edges.retain(|edge| {
+        let keep = match edge.relation {
+            RelationKind::Calls | RelationKind::Inherits if !has_includers || !active[index] => {
+                added_unresolved.push(UnresolvedReference {
+                    file: ext.rel_path.clone(),
+                    enclosing_symbol: Some(edge.src.clone()),
+                    line: edge.provenance.site_line,
+                    kind: if edge.relation == RelationKind::Calls {
+                        UnresolvedRefKind::Call
+                    } else {
+                        UnresolvedRefKind::Inheritance
+                    },
+                    raw_target: edge.provenance.evidence.first().cloned().unwrap_or_else(|| edge.dst.clone()),
+                    reason: if has_includers {
+                        UnresolvedRefReason::MacroOrCfgUnsupported
+                    } else {
+                        UnresolvedRefReason::UnsupportedBuildConfig {
+                            detail: "header-originating relationship lacks supporting C++ translation unit includer".to_owned(),
+                        }
+                    },
+                });
+                false
+            }
+            _ => true,
+        };
+        index += 1;
+        keep
+    });
+    resolved.unresolved.extend(added_unresolved);
+    resolved.unresolved.sort();
+    resolved.unresolved.dedup();
+    if let Some(summary) = &mut resolved.file_summary {
+        summary.capability.unresolved_references = resolved.unresolved.len() as u32;
+        if !resolved.unresolved.is_empty() {
+            summary.resolution_completeness = IrResolutionCompleteness::ConservativeApproximate;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -6114,5 +6077,495 @@ mod d2_codec_tests {
             ),
             Err(IrCacheError::CapExceeded(_))
         ));
+    }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::cpp_lang::extract_cpp_file_with_syntax;
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::partition_driver::{
+        add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
+        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
+        SourceBatch, SourceBatches,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::AdmissionGuard;
+    use crate::workspace_ir::PartitionKind;
+    use std::mem::size_of;
+    use tree_sitter::Parser;
+
+    #[derive(Default)]
+    pub(crate) struct CppPartitionDriver {
+        parser: Option<Parser>,
+        exports: ExportSummaryIndex<CppFileExtraction>,
+        ordinals: ExportSummaryIndex<BTreeSet<String>>,
+    }
+
+    fn tree_row<K, V>() -> usize {
+        12 * (size_of::<(K, V)>() + size_of::<usize>()) + 128
+    }
+
+    fn name_row() -> usize { tree_row::<String, ()>() }
+
+    fn names(bytes: &mut SummaryCapacity, names: &BTreeSet<String>) -> Result<(), ResourceBudgetError> {
+        for name in names {
+            bytes.add(name_row())?;
+            bytes.text(name)?;
+        }
+        Ok(())
+    }
+
+    fn type_bytes(bytes: &mut SummaryCapacity, ty: &CppType) -> Result<(), ResourceBudgetError> {
+        match ty {
+            CppType::Pointer { pointee: inner, .. }
+            | CppType::LValueRef { target: inner } | CppType::RValueRef { target: inner } => {
+                bytes.add(size_of::<CppType>())?;
+                type_bytes(bytes, inner)
+            }
+            CppType::Named { raw_qualified, .. } => bytes.text(raw_qualified),
+            _ => Ok(()),
+        }
+    }
+
+    fn signature_bytes(bytes: &mut SummaryCapacity, sig: &CppSigStatus) -> Result<(), ResourceBudgetError> {
+        match sig {
+            CppSigStatus::Supported { return_type, params, ref_qualifier, .. } => {
+                bytes.texts(ref_qualifier)?;
+                bytes.rows(params)?;
+                type_bytes(bytes, return_type)?;
+                for param in params {
+                    type_bytes(bytes, param)?;
+                }
+            }
+            CppSigStatus::Unsupported { reason, ref_qualifier, .. } => {
+                bytes.text(reason)?;
+                bytes.texts(ref_qualifier)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn item_bytes(bytes: &mut SummaryCapacity, item: &CppTopLevelItem) -> Result<(), ResourceBudgetError> {
+        match item {
+            CppTopLevelItem::Include(inc) => bytes.text(&inc.raw_text),
+            CppTopLevelItem::Class(ci) => {
+                bytes.strings(&ci.ns_scope)?;
+                bytes.strings(&ci.owner_class_chain)?;
+                bytes.texts([&ci.name, &ci.canonical_key])?;
+                bytes.texts(&ci.container_str)?;
+                bytes.rows(&ci.bases)?;
+                bytes.texts(ci.bases.iter().map(|base| &base.raw_name))?;
+                names(bytes, &ci.data_member_names)?;
+                names(bytes, &ci.nested_type_names)?;
+                names(bytes, &ci.operator_names)
+            }
+            CppTopLevelItem::TypeAlias(alias) => {
+                bytes.strings(&alias.ns_scope)?;
+                bytes.strings(&alias.owner_class_chain)?;
+                bytes.texts([&alias.name, &alias.target_raw])?;
+                bytes.texts(&alias.canonical_key)
+            }
+            CppTopLevelItem::FuncDecl(decl) => {
+                bytes.strings(&decl.ns_scope)?;
+                bytes.strings(&decl.owner_class_chain)?;
+                bytes.text(&decl.name)?;
+                signature_bytes(bytes, &decl.sig)
+            }
+            CppTopLevelItem::FuncDef(def) => {
+                bytes.strings(&def.ns_scope)?;
+                bytes.strings(&def.owner_class_chain)?;
+                bytes.text(&def.name)?;
+                bytes.texts(&def.canonical_key)?;
+                signature_bytes(bytes, &def.sig)
+            }
+            CppTopLevelItem::UsingDirective(using) => {
+                bytes.strings(&using.enclosing_ns)?;
+                bytes.text(&using.target_ns)
+            }
+            CppTopLevelItem::UsingDecl(using) => {
+                bytes.strings(&using.enclosing_ns)?;
+                bytes.texts([&using.target_qualified, &using.local_name])
+            }
+            CppTopLevelItem::NsAlias(alias) => {
+                bytes.strings(&alias.enclosing_ns)?;
+                bytes.texts([&alias.alias_name, &alias.target_ns])
+            }
+            CppTopLevelItem::NonFuncDecl(decl) => {
+                bytes.strings(&decl.ns_scope)?;
+                bytes.text(&decl.name)?;
+                type_bytes(bytes, &decl.var_type)
+            }
+            CppTopLevelItem::NamespaceDecl { ns_scope, name, .. } => {
+                bytes.strings(ns_scope)?;
+                bytes.text(name)
+            }
+            CppTopLevelItem::InlineNamespace { ns_scope, .. } => bytes.strings(ns_scope),
+            CppTopLevelItem::UnsupportedPreprocOrStmt { kind, .. } => bytes.text(kind),
+        }
+    }
+
+    fn export_capacity(ext: &CppFileExtraction) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        bytes.texts([&ext.rel_path, &ext.module_name, &ext.content_blake3,
+            &ext.body_fp, &ext.provider_fp, &ext.resolution_fp])?;
+        bytes.texts(&ext.canonical_guard_macro)?;
+        names(&mut bytes, &ext.defined_macros)?;
+        names(&mut bytes, &ext.undefd_macros)?;
+        names(&mut bytes, &ext.referenced_idents)?;
+        names(&mut bytes, &ext.conditional_idents)?;
+        bytes.rows(&ext.includes)?;
+        bytes.texts(ext.includes.iter().map(|include| &include.raw_text))?;
+        bytes.rows(&ext.items)?;
+        for item in &ext.items {
+            item_bytes(&mut bytes, item)?;
+        }
+        Ok(bytes)
+    }
+
+    fn ordinal_keys(ext: &CppFileExtraction) -> Result<(BTreeSet<String>, SummaryCapacity), ResourceBudgetError> {
+        let mut set = BTreeSet::new();
+        let mut bytes = SummaryCapacity::default();
+        for symbol in ext.symbols.iter().filter(|symbol|
+            symbol.identity_stability != IrIdentityStability::DurableCanonical)
+        {
+            let key = symbol.key.to_canonical_string();
+            let first = ext.symbols.iter().find(|other| other.key == symbol.key);
+            if first.is_some_and(|first| first.identity_stability != IrIdentityStability::DurableCanonical)
+                && !set.contains(&key)
+            {
+                bytes.add(name_row())?;
+                bytes.text(&key)?;
+                set.insert(key);
+            }
+        }
+        Ok((set, bytes))
+    }
+
+    fn model_capacity(
+        exports: &BTreeMap<String, CppFileExtraction>,
+    ) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        for (path, ext) in exports {
+            if ext.is_header {
+                bytes.add(name_row())?;
+                bytes.text(path)?;
+                continue;
+            }
+            for item in &ext.items {
+                let CppTopLevelItem::FuncDef(def) = item else { continue };
+                // A provider entry borrows its declaration; the index owns scope/name keys.
+                bytes.add(tree_row::<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'_>>>())?;
+                bytes.add(tree_row::<String, usize>())?;
+                bytes.add(4 * size_of::<ProviderDefEntry<'_>>())?;
+                bytes.strings(&def.ns_scope)?;
+                bytes.strings(&def.owner_class_chain)?;
+                bytes.add(2 * def.name.capacity())?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn query_cohorts(
+        free: &BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'_>>>,
+        member: &BTreeMap<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'_>>>,
+    ) -> Result<BTreeMap<String, usize>, ResourceBudgetError> {
+        let mut cohorts = BTreeMap::<String, usize>::new();
+        for (name, entries) in free.iter().map(|((_, name), entries)| (name, entries))
+            .chain(member.iter().map(|((_, _, name), entries)| (name, entries)))
+        {
+            let cohort = cohorts.entry(name.clone()).or_default();
+            for entry in entries {
+                let mut size = SummaryCapacity::default();
+                // Borrowed candidates, copied diagnostic keys and dependency paths.
+                size.add(4 * size_of::<ProviderDefEntry<'_>>() + name_row() + 2 * size_of::<String>())?;
+                size.add(entry.file.len())?;
+                size.texts(&entry.def.canonical_key)?;
+                *cohort = add_work(*cohort, size.bytes(), "cpp-call-query")?;
+            }
+        }
+        Ok(cohorts)
+    }
+
+    pub(super) fn admit_tu(
+        root: &str, exports: &BTreeMap<String, CppFileExtraction>,
+        headers: &BTreeSet<String>, rejected: &BTreeSet<String>, gov: &mut ResourceGovernor,
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        const RESOURCE: &str = "cpp-tu-working";
+        let mut reservation = admit_working_set(gov, RESOURCE, &[(1, name_row() + size_of::<&str>())])?;
+        let mut queued = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(file) = pending.pop() {
+            let Some(ext) = exports.get(file) else { continue };
+            let mut size = SummaryCapacity::default();
+            // Root, closure order/references, recursion and visited state each own paths.
+            size.add(6 * name_row())?;
+            size.add(6 * file.len())?;
+            size.texts(&ext.canonical_guard_macro)?;
+            names(&mut size, &ext.defined_macros)?;
+            names(&mut size, &ext.undefd_macros)?;
+            names(&mut size, &ext.conditional_idents)?;
+            for item in &ext.items {
+                // Ordered rows, live candidate references, and a possible owned diagnostic key.
+                size.add(4 * (size_of::<OrderedTuItem<'_>>() + size_of::<&CppTopLevelItem>()))?;
+                match item {
+                    CppTopLevelItem::Class(ci) => {
+                        size.text(&ci.canonical_key)?;
+                        size.strings(&ci.ns_scope)?;
+                    }
+                    CppTopLevelItem::FuncDef(def) => {
+                        size.texts(&def.canonical_key)?;
+                        size.strings(&def.ns_scope)?;
+                        size.strings(&def.owner_class_chain)?;
+                        signature_bytes(&mut size, &def.sig)?;
+                    }
+                    CppTopLevelItem::FuncDecl(decl) => {
+                        size.strings(&decl.ns_scope)?;
+                        size.strings(&decl.owner_class_chain)?;
+                        signature_bytes(&mut size, &decl.sig)?;
+                    }
+                    _ => {}
+                }
+            }
+            reservation.absorb(admit_working_set(gov, RESOURCE, &[(1, size.bytes())])?);
+            for inc in &ext.includes {
+                let fname = inc.raw_text.rsplit(['/', '\\']).next().unwrap_or(&inc.raw_text);
+                let mut size = SummaryCapacity::default();
+                size.add(name_row() + size_of::<IrEdge>() + size_of::<UnresolvedReference>())?;
+                size.add(file.len())?;
+                size.text(&inc.raw_text)?;
+                if inc.kind == CppIncludeKind::Quoted {
+                    for path in headers.iter().chain(rejected).filter(|path|
+                        path.rsplit('/').next().unwrap_or(path) == fname)
+                    {
+                        size.add(name_row() + 2 * size_of::<String>())?;
+                        size.text(path)?;
+                    }
+                }
+                reservation.absorb(admit_working_set(gov, RESOURCE, &[(1, size.bytes())])?);
+                if let IncludeResolve::Admitted(target) = resolve_include_target_raw(file, inc, headers, rejected) {
+                    if let Some((path, _)) = exports.get_key_value(&target) {
+                        if queued.insert(path.as_str()) {
+                            pending.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(reservation)
+    }
+
+    pub(super) fn admit_call_query(
+        output: &mut ResolverOutputAdmission, call: &CppCallSite, ctx: &GlobalCppContext<'_>,
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        let cohort = call.callee_name.as_ref().and_then(|callee| ctx.query_cohorts.get(callee)).copied().unwrap_or(0);
+        let mut bytes = SummaryCapacity::default();
+        bytes.text(&call.raw_callee)?;
+        bytes.texts(&call.enclosing_func_ck)?;
+        bytes.strings(&call.scope_segments)?;
+        for arg in &call.args {
+            if let CppCallArg::ScalarIdent { ty, name } | CppCallArg::NonScalarIdent { ty, name } = arg {
+                bytes.text(name)?;
+                type_bytes(&mut bytes, ty)?;
+            }
+        }
+        output.admit_query("cpp-call-query", &[
+            (1, cohort), (2, bytes.bytes()), (1, size_of::<IrEdge>() + size_of::<UnresolvedReference>()),
+        ])
+    }
+
+    pub(super) fn admit_filter(
+        gov: &mut ResourceGovernor, edges: &[IrEdge], includers: Option<&BTreeSet<String>>,
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        for edge in edges.iter().filter(|edge| matches!(edge.relation, RelationKind::Calls | RelationKind::Inherits)) {
+            // Rejected edges may coexist with their diagnostic payload during partitioning.
+            bytes.add(4 * size_of::<UnresolvedReference>() + 88)?;
+            bytes.texts([&edge.src, &edge.dst, &edge.provenance.site_file])?;
+            bytes.texts(edge.provenance.evidence.first())?;
+        }
+        if let Some(includers) = includers {
+            names(&mut bytes, includers)?;
+        }
+        admit_working_set(gov, "cpp-header-filter", &[(1, bytes.bytes()), (edges.len(), size_of::<bool>())])
+    }
+
+    pub(super) struct IncluderAdmission {
+        governor: ResourceGovernor,
+        reservation: AdmissionGuard,
+    }
+
+    impl IncluderAdmission {
+        pub(super) fn tu(&mut self, root: &str, ctx: &GlobalCppContext<'_>) -> Result<AdmissionGuard, ResourceBudgetError> {
+            admit_tu(root, ctx.extractions, &ctx.admitted_headers, ctx.rejected_headers, &mut self.governor)
+        }
+
+        pub(super) fn retain(&mut self, header: &str, root: &str) -> Result<(), ResourceBudgetError> {
+            self.reservation.absorb(admit_partition_index(&mut self.governor, "cpp-header-includers", &[
+                (1, tree_row::<String, BTreeSet<String>>() + name_row()), (1, header.len()), (1, root.len()),
+            ])?);
+            Ok(())
+        }
+    }
+
+    impl CppPartitionDriver {
+        fn parse(&mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch) -> Result<CppFileExtraction, ResourceBudgetError> {
+            let parser = self.parser.get_or_insert_with(|| new_cpp_parser().expect("embedded C++ grammar"));
+            let ext = extract_cpp_file_with_syntax(Some(parser), &batch.entry.rel_path, batch.bytes(), |tree| {
+                scratch.admit_syntax(tree.root_node(), |node| match node.kind() {
+                    "function_definition" => size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<IrNode>(),
+                    "declaration" | "field_declaration" | "namespace_definition" | "namespace_alias_definition"
+                    | "alias_declaration" | "using_declaration" | "type_definition" | "preproc_if"
+                    | "preproc_ifdef" | "preproc_def" | "preproc_function_def" => size_of::<CppTopLevelItem>(),
+                    "class_specifier" | "struct_specifier" | "union_specifier" =>
+                        size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<IrNode>(),
+                    "preproc_include" => size_of::<CppTopLevelItem>() + size_of::<CppIncludeSite>(),
+                    "call_expression" => size_of::<CppCallSite>(),
+                    "parameter_declaration" | "pointer_declarator" | "reference_declarator" => size_of::<CppType>(),
+                    "argument_list" => node.named_child_count() * size_of::<CppCallArg>(),
+                    "base_class_clause" => node.named_child_count() * size_of::<CppBaseSpec>(),
+                    "identifier" | "type_identifier" | "field_identifier" => size_of::<String>(),
+                    _ => 0,
+                }, |kind| matches!(kind, "qualified_identifier" | "template_type" | "field_expression"
+                    | "parenthesized_expression" | "abstract_declarator" | "preproc_arg"))
+            })?;
+            parser.reset();
+            Ok(ext)
+        }
+    }
+
+    impl LanguagePartitionDriver for CppPartitionDriver {
+        fn kind(&self) -> PartitionKind { PartitionKind::Cpp }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut ext = self.parse(batch, &mut scratch)?;
+            if !ext.is_admitted {
+                return Ok(());
+            }
+            let summary = declaration_file(&ext.rel_path, &ext.module_name, &ext.content_blake3);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            for node in cpp_declaration_nodes(&ext.rel_path, &ext) {
+                sink.emit_node(file, &node.canonical_key, &node, gov).map_err(compact_error)?;
+            }
+            let (ordinals, bytes) = ordinal_keys(&ext)?;
+            if !ordinals.is_empty() {
+                self.ordinals.insert(ext.rel_path.clone(), ordinals, bytes, gov)?;
+            }
+            ext.calls = Vec::new();
+            ext.symbols = Vec::new();
+            let bytes = export_capacity(&ext)?;
+            self.exports.insert(ext.rel_path.clone(), ext, bytes, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let exports = std::mem::take(&mut self.exports);
+            let ordinals = std::mem::take(&mut self.ordinals);
+            let rejected = &batches.inventory.cpp_rejected_header_paths;
+            let bytes = model_capacity(exports.entries())?;
+            let _model = admit_partition_index(gov, "cpp-provider-index", &[(1, bytes.bytes())])?;
+            let ctx = GlobalCppContext::build(exports.entries(), rejected, Some(ordinals.entries()), Some(gov))?;
+            let mut admission = IncluderAdmission {
+                reservation: admit_partition_index(gov, "cpp-header-includers", &[])?,
+                governor: gov.clone(),
+            };
+            let includers = collect_header_includers(&ctx, Some(&mut admission))?;
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                if !exports.entries().contains_key(&batch.entry.rel_path) {
+                    return Ok(());
+                }
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = self.parse(batch, &mut scratch)?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let _working = admit_tu(&ext.rel_path, exports.entries(), &ctx.admitted_headers, rejected, gov)?;
+                let filter_admission;
+                let mut resolved = resolve_single_file(&ext.rel_path, &ext, &ctx, false, Some(&mut output))?;
+                filter_admission = if ext.is_header {
+                    Some(admit_filter(gov, &resolved.edges, includers.get(&ext.rel_path))?)
+                } else {
+                    None
+                };
+                if filter_admission.is_some() {
+                    filter_header_relationships(&ext, &mut resolved, includers.get(&ext.rel_path), &ctx, Some(gov))?;
+                }
+                let summary = resolved.file_summary.as_ref().expect("C++ file summary");
+                sink.update_file(summary, gov).map_err(compact_error)?;
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in &resolved.unresolved {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, kind, &ext.rel_path, resolved.deps.iter().map(String::as_str),
+                    resolved.waiters.iter().map(String::as_str), false, gov)
+            })
+        }
+    }
+}
+
+pub(crate) use compact_driver::CppPartitionDriver;
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3c_cpp_streaming_projection() {
+    let root = tempfile::tempdir().unwrap();
+    let sources = BTreeMap::from([
+        ("clean.hpp".to_owned(), b"#pragma once\ninline int clean_leaf(int x) { return x; }\ninline int clean_call(int x) { return clean_leaf(x); }\n".to_vec()),
+        ("clean_a.cpp".to_owned(), b"#include \"clean.hpp\"\nint clean_a() { return clean_call(1); }\n".to_vec()),
+        ("clean_b.cpp".to_owned(), b"#include \"clean.hpp\"\nint clean_b() { return clean_call(2); }\n".to_vec()),
+        ("shared.hpp".to_owned(), b"#pragma once\nstruct MixBase {};\nstruct Derived : MixBase {};\ninline int pub_leaf(int x) { return x; }\ninline int pub_call(int x) { return pub_leaf(x); }\n".to_vec()),
+        ("mix_a.cpp".to_owned(), b"struct MixBase {};\n#include \"shared.hpp\"\n".to_vec()),
+        ("mix_b.cpp".to_owned(), b"#define pub_leaf other\n#include \"shared.hpp\"\n".to_vec()),
+        ("mix_c.cpp".to_owned(), b"#include \"shared.hpp\"\n".to_vec()),
+        ("cycle_a.hpp".to_owned(), b"#ifndef CYCLE_A\n#define CYCLE_A\n#include \"cycle_b.hpp\"\n#endif\n".to_vec()),
+        ("cycle_b.hpp".to_owned(), b"#ifndef CYCLE_B\n#define CYCLE_B\n#include \"cycle_a.hpp\"\n#endif\n".to_vec()),
+        ("cycle.cpp".to_owned(), b"#include \"cycle_a.hpp\"\nint cycle_entry() { return 1; }\n".to_vec()),
+    ]);
+    for (path, bytes) in &sources {
+        std::fs::write(root.path().join(path), bytes).unwrap();
+    }
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &BTreeMap::new(),
+    ).unwrap();
+    crate::cpp_lang::reset_cpp_thread_parse_stats();
+    let opts = crate::scanner::ScanOptions::default();
+    let scan = crate::scanner::scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    assert_eq!(crate::cpp_lang::cpp_thread_parse_stats().file_parse_calls, 20);
+    let graph = compact.to_legacy_graph_ir_for_test().unwrap();
+    assert_eq!(&graph, legacy.graph());
+    assert!(graph.edges.iter().any(|edge|
+        edge.relation == RelationKind::Calls && edge.provenance.site_file == "clean.hpp"));
+    assert!(graph.unresolved_references.iter().any(|u|
+        u.file == "cycle_a.hpp" && u.reason == UnresolvedRefReason::ReExportCycle));
+    assert!(graph.unresolved_references.iter().any(|u|
+        u.file == "shared.hpp" && u.reason == UnresolvedRefReason::MacroOrCfgUnsupported));
+    assert_eq!(
+        graph.dependencies.forward_deps.get("shared.hpp"),
+        Some(&BTreeSet::from(["mix_a.cpp".to_owned(), "mix_b.cpp".to_owned()])),
+    );
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    for boundary in ["parser-collections", "cpp-tu-working", "cpp-header-includers", "cpp-header-filter"] {
+        let denied = crate::resource::with_test_denial("compact-builder", boundary, 0, || {
+            crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+                root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+            )
+        });
+        assert!(matches!(denied, Err(crate::publish::PublishError::ResourceBudget(
+            ResourceBudgetError::ManagedBudgetExceeded { resource, .. }
+        )) if resource == boundary));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
 }
