@@ -2373,3 +2373,82 @@ pub fn compute_dirty_sig_v2_with_borrowed_inputs(inputs: &WorktreeSigV2BorrowedI
         inputs.swift_rejected_paths,
     )
 }
+
+/// Reopen an inventoried file relative to a single no-follow worktree handle.
+#[cfg(unix)]
+pub(crate) struct InventorySourceReader(std::os::fd::OwnedFd);
+
+#[cfg(unix)]
+impl InventorySourceReader {
+    pub(crate) fn open(root: &Path) -> Result<Self, SnapshotScanError> {
+        open_root_nofollow_unix(root, &ScanHooks::default()).map(|(fd, _)| Self(fd))
+    }
+
+    pub(crate) fn read(
+        &self, entry: &WorktreeInventoryEntry, bytes: &mut [u8],
+    ) -> Result<(), SnapshotScanError> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::path::Component;
+
+        let mutated = || SnapshotScanError::ConcurrentMutation { path: entry.rel_path.clone() };
+        let mut fd: Option<OwnedFd> = None;
+        let mut components = Path::new(&entry.rel_path).components().peekable();
+        while let Some(component) = components.next() {
+            let Component::Normal(name) = component else { return Err(mutated()) };
+            use std::os::unix::ffi::OsStrExt;
+            let name = CString::new(name.as_bytes()).map_err(|_| mutated())?;
+            let kind = if components.peek().is_some() { libc::O_DIRECTORY } else { 0 };
+            // O_NONBLOCK also prevents a replaced FIFO from blocking the reader.
+            let child = unsafe {
+                libc::openat(
+                    fd.as_ref().unwrap_or(&self.0).as_raw_fd(), name.as_ptr(),
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | kind,
+                )
+            };
+            if child < 0 {
+                let error = std::io::Error::last_os_error();
+                return Err(match error.raw_os_error() {
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP) => mutated(),
+                    _ => SnapshotScanError::UnreadableEntry { path: entry.rel_path.clone(), source: error },
+                });
+            }
+            fd = Some(unsafe { OwnedFd::from_raw_fd(child) });
+        }
+        let mut file = File::from(fd.ok_or_else(mutated)?);
+        let unreadable = |source| SnapshotScanError::UnreadableEntry { path: entry.rel_path.clone(), source };
+        let metadata = file.metadata().map_err(unreadable)?;
+        if !metadata.is_file() || metadata.len() != entry.size_bytes {
+            return Err(mutated());
+        }
+        if let Err(error) = file.read_exact(bytes) {
+            if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Err(mutated());
+            }
+            return Err(unreadable(error));
+        }
+        let mut extra = [0u8; 1];
+        if file.read(&mut extra).map_err(unreadable)? != 0
+            || blake3::hash(bytes).as_bytes() != &entry.content_blake3
+        {
+            return Err(mutated());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(unix))]
+pub(crate) struct InventorySourceReader;
+
+#[cfg(not(unix))]
+impl InventorySourceReader {
+    pub(crate) fn open(_: &Path) -> Result<Self, SnapshotScanError> {
+        Err(SnapshotScanError::UnsupportedPlatformNoFollow(std::env::consts::OS.into()))
+    }
+
+    pub(crate) fn read(
+        &self, _: &WorktreeInventoryEntry, _: &mut [u8],
+    ) -> Result<(), SnapshotScanError> {
+        Err(SnapshotScanError::UnsupportedPlatformNoFollow(std::env::consts::OS.into()))
+    }
+}

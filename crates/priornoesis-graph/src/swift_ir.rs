@@ -629,6 +629,34 @@ impl<'a> FileScope<'a> {
     }
 }
 
+fn declaration_nodes(ext: &SwiftFileExtraction) -> Vec<IrNode> {
+    ext
+        .symbols
+        .iter()
+        .map(|s| IrNode {
+            canonical_key: s.key.clone(),
+            file_path: ext.rel_path.clone(),
+            module_name: ext.module_name.clone(),
+            container: s.container.clone(),
+            name: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            identity_kind: if s.kind == "module" {
+                NodeIdentityKind::Module
+            } else {
+                NodeIdentityKind::Symbol
+            },
+            identity_stability: s.identity_stability,
+            has_parse_error: s.has_parse_error,
+            ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
+            resolution_fp: ext.body_fp.clone(),
+            docstring: None,
+        })
+        .collect()
+}
+
 fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
@@ -658,31 +686,7 @@ fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
         }
     }
 
-    let nodes: Vec<IrNode> = ext
-        .symbols
-        .iter()
-        .map(|s| IrNode {
-            canonical_key: s.key.clone(),
-            file_path: ext.rel_path.clone(),
-            module_name: ext.module_name.clone(),
-            container: s.container.clone(),
-            name: s.name.clone(),
-            qualified_name: s.qualified_name.clone(),
-            kind: s.kind.clone(),
-            start_line: s.start_line,
-            end_line: s.end_line,
-            identity_kind: if s.kind == "module" {
-                NodeIdentityKind::Module
-            } else {
-                NodeIdentityKind::Symbol
-            },
-            identity_stability: s.identity_stability,
-            has_parse_error: s.has_parse_error,
-            ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
-            resolution_fp: ext.body_fp.clone(),
-            docstring: None,
-        })
-        .collect();
+    let nodes = declaration_nodes(ext);
 
     let completeness = if !unresolved.is_empty()
         || ext.parse_error_count > 0
@@ -3171,3 +3175,76 @@ mod d2_codec_tests {
         ));
     }
 }
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::partition_driver::{
+        add_work, admit_working_set, compact_error, mul_work, DependencySink,
+        LanguagePartitionDriver, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::ResourceGovernor;
+    use crate::workspace_ir::PartitionKind;
+
+    #[derive(Default)]
+    pub(crate) struct SwiftPartitionDriver(crate::swift_lang::SwiftParser);
+
+    impl LanguagePartitionDriver for SwiftPartitionDriver {
+        fn kind(&self) -> PartitionKind {
+            PartitionKind::Swift
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let ext = self.0.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
+            let summary = crate::partition_driver::declaration_file(
+                &ext.rel_path, &ext.module_name, &ext.body_fp,
+            );
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            self.0.reset();
+            crate::partition_driver::emit_declaration_nodes(file, declaration_nodes(&ext), sink, gov)
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            _: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            batches.process(self.kind(), gov, |batch, gov| {
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = self.0.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
+                const RESOURCE: &str = "swift-resolver-collections";
+                let local_rows = add_work(ext.symbols.len(), ext.blocks.len(), RESOURCE)?;
+                let local_rows = add_work(local_rows, ext.local_bindings.len(), RESOURCE)?;
+                let sites = add_work(ext.call_sites.len(), ext.inheritance_entries.len(), RESOURCE)?;
+                let outputs = add_work(sites, ext.imports.len(), RESOURCE)?;
+                let key_bytes = ext.symbols.iter().try_fold(0, |total, symbol| {
+                    add_work(total, symbol.key.len() + std::mem::size_of::<String>(), RESOURCE)
+                })?;
+                let site_text = mul_work(4, batch.bytes().len(), RESOURCE)?;
+                // Each syntax site may retain an ambiguity list over the local
+                // symbol set. The FileScope and lowered node rows coexist.
+                let _resolution = admit_working_set(gov, RESOURCE, &[
+                    (local_rows, RESOLVER_ROW_WIDTH), (outputs, RESOLVER_ROW_WIDTH),
+                    (sites, key_bytes), (outputs, site_text), (4, key_bytes),
+                ])?;
+                let mut resolved = resolve_file(&ext);
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                resolved.edges.sort_unstable();
+                resolved.edges.dedup();
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in &resolved.unresolved {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                self.0.reset();
+                Ok(())
+            })
+        }
+    }
+}
+
+pub(crate) use compact_driver::SwiftPartitionDriver;

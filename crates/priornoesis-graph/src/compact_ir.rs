@@ -1,11 +1,11 @@
 use crate::arena::{CompactInternIndex, StringId, TextBlobArena};
 use crate::dep_store::{CompactFileId, DependencyStore};
 use crate::ir::{
-    EdgeProvenanceKind, GraphIr, IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
+    FileIrSummary, IrEdge, IrNode, UnresolvedReference, EdgeProvenanceKind, GraphIr, IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
     NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
 };
 #[cfg(feature = "compact-test-support")]
-use crate::ir::{GoFileOwnershipMeta, IrNode};
+use crate::ir::GoFileOwnershipMeta;
 use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
 #[cfg(feature = "compact-test-support")]
 use crate::FileCapability;
@@ -1801,6 +1801,497 @@ impl CompactGraphStore {
             });
         }
         Ok(out)
+    }
+}
+
+/// Direct construction for the staged language drivers. File IDs and endpoint
+/// IDs become stable when declaration extraction is complete.
+pub(crate) struct CompactGraphSink {
+    store: CompactGraphStore,
+    exceptional_node_keys: BudgetedVec<(StringId, u32)>,
+    pending_edges: BudgetedVec<PendingEdge>,
+    pending_unresolved: BudgetedVec<PendingUnresolved>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingEdge {
+    index: usize,
+    src: StringId,
+    dst: StringId,
+    site: StringId,
+}
+
+#[derive(Clone, Copy)]
+struct PendingUnresolved {
+    index: usize,
+    file: StringId,
+    enclosing: Option<StringId>,
+}
+
+impl CompactGraphSink {
+    pub(crate) fn new(gov: &mut ResourceGovernor) -> Result<Self, CompactIrError> {
+        macro_rules! records {
+            ($label:literal) => {
+                gov.budgeted_vec(CapacityClass::PersistentGraph, "compact-builder", $label)?
+            };
+        }
+        Ok(Self {
+            store: CompactGraphStore {
+                interner: CompactInternIndex::new(gov)?,
+                blobs: TextBlobArena::new(gov)?,
+                files: records!("files"),
+                file_aux: records!("file-aux"),
+                nodes: records!("nodes"),
+                edges: records!("edges"),
+                edge_aux: records!("edge-aux"),
+                edge_evidence: records!("edge-evidence"),
+                unresolved: records!("unresolved"),
+                unresolved_candidates: records!("unresolved-candidates"),
+                go_ownership: records!("go-ownership"),
+                kind_vocab: records!("kind-vocab"),
+                dependencies: DependencyStore::new(0, gov)?,
+            },
+            exceptional_node_keys: gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", "exceptional-node-keys",
+            )?,
+            pending_edges: gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", "pending-edges",
+            )?,
+            pending_unresolved: gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", "pending-unresolved",
+            )?,
+        })
+    }
+
+    fn checked_index(index: usize, kind: &'static str) -> Result<u32, CompactIrError> {
+        u32::try_from(index).ok().filter(|&i| i != u32::MAX).ok_or_else(|| {
+            ResourceBudgetError::CapacityExhausted {
+                kind, actual: index as u64, max: u64::from(u32::MAX - 1),
+            }.into()
+        })
+    }
+
+    pub(crate) fn emit_file(
+        &mut self,
+        summary: &FileIrSummary,
+        gov: &mut ResourceGovernor,
+    ) -> Result<u32, CompactIrError> {
+        let id = Self::checked_index(self.store.files.len(), "compact-file-count")?;
+        let CompactGraphStore { interner, files, file_aux, .. } = &mut self.store;
+        let path = summary.rel_path.as_str();
+        let path_id = interner.intern_str(path, gov)?;
+        let module_id = interner.intern_str(&summary.module_name, gov)?;
+        let cap_language = interner.intern_str(&summary.capability.language, gov)?;
+        let parse_status = interner.intern_str(&summary.capability.parse_status, gov)?;
+        let symbol_resolution = interner.intern_str(&summary.capability.symbol_resolution, gov)?;
+        let call_graph = interner.intern_str(&summary.capability.call_graph, gov)?;
+        let mut flags = 0u8;
+        let mut aux_index = u32::MAX;
+        let content = decode_hex_exact::<32>(&summary.content_blake3);
+        let body = decode_hex_exact::<16>(&summary.body_fp);
+        let resolution = decode_hex_exact::<16>(&summary.resolution_fp);
+        let mut aux = FileAuxRec { content_blake3: None, body_fp: None, resolution_fp: None };
+        if content.is_none() {
+            flags |= 1;
+            aux.content_blake3 = Some(interner.intern_str(&summary.content_blake3, gov)?);
+        }
+        if body.is_none() {
+            flags |= 2;
+            aux.body_fp = Some(interner.intern_str(&summary.body_fp, gov)?);
+        }
+        if resolution.is_none() {
+            flags |= 4;
+            aux.resolution_fp = Some(interner.intern_str(&summary.resolution_fp, gov)?);
+        }
+        if flags != 0 {
+            aux_index = file_aux.len() as u32;
+            file_aux.try_push(aux)?;
+        }
+        files.try_push(FileCompactRec {
+            path: path_id,
+            module_name: module_id,
+            content_blake3: content.unwrap_or([0; 32]),
+            body_fp: body.unwrap_or([0; 16]),
+            resolution_fp: resolution.unwrap_or([0; 16]),
+            completeness: match summary.resolution_completeness {
+                IrResolutionCompleteness::ConservativeApproximate => 0,
+                IrResolutionCompleteness::Complete => 1,
+            },
+            has_wildcard_import: u8::from(summary.has_wildcard_import),
+            analysis_tier: summary.capability.analysis_tier,
+            fingerprint_flags: flags,
+            parse_error_count: summary.parse_error_count,
+            unresolved_references: summary.capability.unresolved_references,
+            cap_language,
+            parse_status,
+            symbol_resolution,
+            call_graph,
+            node_range: (0, 0),
+            aux_index,
+        })?;
+        Ok(id)
+    }
+
+    pub(crate) fn emit_node(
+        &mut self,
+        file_id: u32,
+        map_key: &str,
+        node: &IrNode,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        Self::checked_index(self.store.nodes.len(), "compact-node-count")?;
+        let CompactGraphStore {
+            files, nodes, interner, kind_vocab, blobs: blob_store, ..
+        } = &mut self.store;
+        let file_rec = files.as_slice()[file_id as usize];
+        let file_path = interner.get_str(file_rec.path).unwrap_or("");
+        let prefixed = map_key.strip_prefix(file_path).and_then(|rest| rest.strip_prefix("::"));
+        let (suffix_raw, non_prefix) = match prefixed {
+            Some(rest) => (rest, false),
+            None => (map_key, true),
+        };
+        let key_suffix = interner.intern_str(suffix_raw, gov)?;
+        let name = interner.intern_str(&node.name, gov)?;
+        let container = match &node.container {
+            Some(v) => Some(interner.intern_str(v, gov)?),
+            None => None,
+        };
+        let derived_qname = match &node.container {
+            Some(c) if !c.is_empty() => format!("{c}.{}", node.name),
+            _ => node.name.clone(),
+        };
+        let qname_override = if node.qualified_name == derived_qname {
+            None
+        } else {
+            Some(interner.intern_str(&node.qualified_name, gov)?)
+        };
+        let module_override = if node.module_name == interner.get_str(file_rec.module_name).unwrap_or("") {
+            None
+        } else {
+            Some(interner.intern_str(&node.module_name, gov)?)
+        };
+        let kind_id = CompactGraphStore::kind_id(kind_vocab, interner, &node.kind, gov)?;
+        let ast_fp = match &node.ast_v2_fp {
+            Some(v) => Some(interner.intern_str(v, gov)?),
+            None => None,
+        };
+        let resolution_fp = interner.intern_str(&node.resolution_fp, gov)?;
+        let docstring = match &node.docstring {
+            Some(v) => Some(blob_store.append(v.as_bytes(), gov)?),
+            None => None,
+        };
+        let canonical_override = if node.canonical_key != map_key {
+            Some(interner.intern_str(&node.canonical_key, gov)?)
+        } else {
+            None
+        };
+        let mut flags = 0u16;
+        if node.identity_kind == NodeIdentityKind::Module { flags |= NODE_FLAG_MODULE; }
+        if node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly { flags |= NODE_FLAG_ORDINAL; }
+        if node.has_parse_error { flags |= NODE_FLAG_PARSE_ERROR; }
+        if non_prefix { flags |= NODE_FLAG_NON_PREFIX_KEY; }
+        if canonical_override.is_some() { flags |= NODE_FLAG_CANONICAL_MISMATCH; }
+        nodes.try_push(CompactNodeRec {
+            file_id,
+            key_suffix,
+            name,
+            container,
+            qname_override,
+            module_override,
+            kind_id,
+            flags,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            ast_fp,
+            resolution_fp,
+            docstring,
+            canonical_override,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn finalize_nodes(&mut self, gov: &ResourceGovernor) -> Result<(), CompactIrError> {
+        let CompactGraphStore { interner, files, nodes, go_ownership, .. } = &mut self.store;
+        let mut ids = gov.budgeted_vec_with_capacity(
+            files.len(), CapacityClass::TransientWorking, "compact-builder", "file-permutation",
+        )?;
+        for (i, f) in files.iter().enumerate() {
+            ids.try_push((f.path, i as u32))?;
+        }
+        ids.sort_unstable_by(|a, b| interner.get_str(a.0).cmp(&interner.get_str(b.0)));
+        let mut remap = gov.budgeted_vec_with_capacity(
+            files.len(), CapacityClass::TransientWorking, "compact-builder", "file-remap",
+        )?;
+        remap.try_resize(files.len(), 0u32)?;
+        for (id, &(_, old)) in ids.iter().enumerate() {
+            remap.as_mut_slice()[old as usize] = id as u32;
+        }
+        files.sort_unstable_by(|a, b| interner.get_str(a.path).cmp(&interner.get_str(b.path)));
+        for node in nodes.as_mut_slice() {
+            node.file_id = remap.as_slice()[node.file_id as usize];
+        }
+        for record in go_ownership.as_mut_slice() {
+            record.file_id = remap.as_slice()[record.file_id as usize];
+        }
+        go_ownership.sort_unstable_by(|a, b| a.file_id.cmp(&b.file_id));
+        nodes.sort_unstable_by(|a, b| {
+            a.file_id.cmp(&b.file_id).then_with(|| {
+                interner.get_str(a.key_suffix).cmp(&interner.get_str(b.key_suffix))
+            })
+        });
+        for f in files.as_mut_slice() {
+            f.node_range = (u32::MAX, 0);
+        }
+        for (idx, node) in nodes.iter().enumerate() {
+            let f = &mut files.as_mut_slice()[node.file_id as usize];
+            if f.node_range.0 == u32::MAX {
+                f.node_range.0 = idx as u32;
+            }
+            f.node_range.1 = idx as u32 + 1;
+            if node.flags & NODE_FLAG_NON_PREFIX_KEY != 0 {
+                self.exceptional_node_keys.try_push((node.key_suffix, idx as u32))?;
+            }
+        }
+        self.exceptional_node_keys.sort_unstable_by(|a, b| {
+            interner.get_str(a.0).cmp(&interner.get_str(b.0))
+        });
+        self.store.dependencies = DependencyStore::new_for_canonical_paths(
+            files.iter().map(|file| interner.get_str(file.path).expect("interned path")), gov,
+        ).map_err(|e| match e {
+            crate::dep_store::GenerationReconcileError::Resource(e) => CompactIrError::Resource(e),
+            _ => CompactIrError::InvalidReference,
+        })?;
+        for i in 0..self.pending_edges.len() {
+            let pending = self.pending_edges.as_slice()[i];
+            let txt = |id| self.store.interner_str(id).ok_or(CompactIrError::InvalidReference);
+            let src = self.node_id(txt(pending.src)?)?;
+            let dst = self.node_id(txt(pending.dst)?)?;
+            let site_file_id = self.file_id(txt(pending.site)?)?.0;
+            let edge = &mut self.store.edges.as_mut_slice()[pending.index];
+            edge.src = src;
+            edge.dst = dst;
+            edge.site_file_id = site_file_id;
+        }
+        for i in 0..self.pending_unresolved.len() {
+            let pending = self.pending_unresolved.as_slice()[i];
+            let txt = |id| self.store.interner_str(id).ok_or(CompactIrError::InvalidReference);
+            let file_id = self.file_id(txt(pending.file)?)?.0;
+            let enclosing_symbol_idx = match pending.enclosing {
+                Some(key) => self.node_id(txt(key)?)?,
+                None => u32::MAX,
+            };
+            let unresolved = &mut self.store.unresolved.as_mut_slice()[pending.index];
+            unresolved.file_id = file_id;
+            unresolved.enclosing_symbol_idx = enclosing_symbol_idx;
+        }
+        self.pending_edges = gov.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", "pending-edges",
+        )?;
+        self.pending_unresolved = gov.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", "pending-unresolved",
+        )?;
+        Ok(())
+    }
+
+    /// Resolve a canonical endpoint by looking up each possible file prefix,
+    /// longest first, and searching just that file's sorted node range.
+    fn node_id(&self, key: &str) -> Result<u32, CompactIrError> {
+        for (split, _) in key.char_indices().rev().filter(|&(i, _)| key[i..].starts_with("::")) {
+            let Some(file) = self.find_file_id(&key[..split]) else { continue };
+            let (start, end) = self.store.files.as_slice()[file.0 as usize].node_range;
+            if start >= end {
+                continue;
+            }
+            let suffix = &key[split + 2..];
+            let range = &self.store.nodes.as_slice()[start as usize..end as usize];
+            if let Ok(i) = range.binary_search_by(|node| {
+                self.store.interner_str(node.key_suffix).unwrap_or("").cmp(suffix)
+            }) {
+                if range[i].flags & NODE_FLAG_NON_PREFIX_KEY == 0 {
+                    return Ok(start + i as u32);
+                }
+            }
+        }
+        let keys = self.exceptional_node_keys.as_slice();
+        keys.binary_search_by(|&(id, _)| self.store.interner_str(id).unwrap_or("").cmp(key))
+            .map(|i| keys[i].1)
+            .map_err(|_| CompactIrError::MissingNode(key.to_owned()))
+    }
+
+    pub(crate) fn unfinalized_file_id(&self, path: &str) -> Result<u32, CompactIrError> {
+        self.store.files.iter().rposition(|file| self.store.interner_str(file.path) == Some(path))
+            .map(|i| i as u32).ok_or_else(|| CompactIrError::MissingFile(path.to_owned()))
+    }
+
+    fn find_file_id(&self, path: &str) -> Option<CompactFileId> {
+        self.store.files.as_slice().binary_search_by(|file| {
+            self.store.interner_str(file.path).unwrap_or("").cmp(path)
+        }).ok().map(|i| CompactFileId(i as u32))
+    }
+
+    pub(crate) fn file_id(&self, path: &str) -> Result<CompactFileId, CompactIrError> {
+        self.find_file_id(path).ok_or_else(|| CompactIrError::MissingFile(path.to_owned()))
+    }
+
+    pub(crate) fn interned_file_id(&self, path: StringId) -> Result<CompactFileId, CompactIrError> {
+        self.file_id(self.store.interner_str(path).ok_or(CompactIrError::InvalidReference)?)
+    }
+
+    pub(crate) fn update_file(
+        &mut self, summary: &FileIrSummary, gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let id = self.file_id(&summary.rel_path)?.0 as usize;
+        let old = self.store.files.as_slice()[id];
+        self.emit_file(summary, gov)?;
+        let mut entry = self.store.files.pop().ok_or(CompactIrError::InvalidReference)?;
+        entry.node_range = old.node_range;
+        self.store.files.as_mut_slice()[id] = entry;
+        Ok(())
+    }
+
+    pub(crate) fn emit_edge(
+        &mut self, edge: &IrEdge, gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let src = self.node_id(&edge.src)?;
+        let dst = self.node_id(&edge.dst)?;
+        let site_file_id = self.file_id(&edge.provenance.site_file)?.0;
+        self.encode_edge(edge, src, dst, site_file_id, gov)
+    }
+
+    pub(crate) fn defer_edge(
+        &mut self, edge: &IrEdge, gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let pending = PendingEdge {
+            index: self.store.edges.len(),
+            src: self.intern(&edge.src, gov)?,
+            dst: self.intern(&edge.dst, gov)?,
+            site: self.intern(&edge.provenance.site_file, gov)?,
+        };
+        self.pending_edges.try_push(pending)?;
+        self.encode_edge(edge, 0, 0, 0, gov)
+    }
+
+    fn encode_edge(
+        &mut self, edge: &IrEdge, src: u32, dst: u32, site_file_id: u32,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let CompactGraphStore { blobs: blob_store, edge_aux, edge_evidence, edges, .. } =
+            &mut self.store;
+        let mut evidence_handle = 0u32;
+        if !edge.provenance.evidence.is_empty() {
+            let start = edge_evidence.len() as u32;
+            for ev in &edge.provenance.evidence {
+                edge_evidence.try_push(blob_store.append(ev.as_bytes(), gov)?)?;
+            }
+            evidence_handle = edge_aux.len() as u32 + 1;
+            edge_aux.try_push(EdgeAuxRec { start, len: edge.provenance.evidence.len() as u32 })?;
+        }
+        let meta = pack_edge_meta(edge.relation, edge.confidence, edge.provenance.kind, !edge.provenance.evidence.is_empty());
+        edges.try_push(CompactEdgeRec {
+            src,
+            dst,
+            meta_packed: meta,
+            site_file_id,
+            site_line: edge.provenance.site_line,
+            evidence_aux: evidence_handle,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn emit_unresolved(
+        &mut self, u: &UnresolvedReference, gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let file_id = self.file_id(&u.file)?.0;
+        let enclosing = match &u.enclosing_symbol {
+            Some(key) => self.node_id(key)?,
+            None => u32::MAX,
+        };
+        self.encode_unresolved(u, file_id, enclosing, gov)
+    }
+
+    pub(crate) fn defer_unresolved(
+        &mut self, unresolved: &UnresolvedReference, gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let pending = PendingUnresolved {
+            index: self.store.unresolved.len(),
+            file: self.intern(&unresolved.file, gov)?,
+            enclosing: match &unresolved.enclosing_symbol {
+                Some(key) => Some(self.intern(key, gov)?),
+                None => None,
+            },
+        };
+        self.pending_unresolved.try_push(pending)?;
+        self.encode_unresolved(unresolved, 0, u32::MAX, gov)
+    }
+
+    fn encode_unresolved(
+        &mut self, u: &UnresolvedReference, file_id: u32, enclosing: u32,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let CompactGraphStore {
+            unresolved, unresolved_candidates, interner, blobs: blob_store, ..
+        } = &mut self.store;
+        let raw_target = interner.intern_str(&u.raw_target, gov)?;
+        let start = unresolved_candidates.len() as u32;
+        let mut detail = None;
+        match &u.reason {
+            UnresolvedRefReason::AmbiguousTarget { candidates }
+            | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                for c in candidates {
+                    unresolved_candidates.try_push(blob_store.append(c.as_bytes(), gov)?)?;
+                }
+            }
+            UnresolvedRefReason::UnsupportedBuildConfig { detail: d } => {
+                detail = Some(blob_store.append(d.as_bytes(), gov)?);
+            }
+            _ => {}
+        }
+        let len = unresolved_candidates.len() as u32 - start;
+        unresolved.try_push(CompactUnresolvedRec {
+            file_id,
+            enclosing_symbol_idx: enclosing,
+            line: u.line,
+            kind: unresolved_kind_tag(u.kind),
+            reason_tag: unresolved_reason_tag(&u.reason),
+            raw_target,
+            extra_start: start,
+            extra_len: len,
+            detail,
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn emit_go_ownership(
+        &mut self, file_id: u32, meta: &crate::ir::GoFileOwnershipMeta,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        self.store.go_ownership.try_push(GoOwnershipRec {
+            file_id,
+            declared_package: self.store.interner.intern_str(&meta.declared_package, gov)?,
+            is_test_file: u8::from(meta.is_test_file),
+            has_build_constraint: u8::from(meta.has_build_constraint),
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn install_java_group(
+        &mut self, root: &str, package: &str, providers: &[CompactFileId],
+        consumers: &[CompactFileId], gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let root = self.store.interner.intern_str(root, gov)?;
+        let package = self.store.interner.intern_str(package, gov)?;
+        self.store.dependencies.install_java_group(root, package, providers, consumers)?;
+        Ok(())
+    }
+
+    pub(crate) fn intern(
+        &mut self, text: &str, gov: &mut ResourceGovernor,
+    ) -> Result<StringId, CompactIrError> {
+        Ok(self.store.interner.intern_str(text, gov)?)
+    }
+
+    pub(crate) fn finish(self) -> CompactGraphStore {
+        self.store
     }
 }
 

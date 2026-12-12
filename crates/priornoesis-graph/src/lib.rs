@@ -41,6 +41,8 @@ pub mod go_ir;
 pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin"))]
+mod export_index;
 #[cfg(feature = "lang-java")]
 pub mod java_ir;
 #[cfg(feature = "lang-java")]
@@ -66,6 +68,7 @@ pub mod mmap_view;
     feature = "lang-kotlin",
     feature = "lang-swift"
 ))]
+mod partition_driver;
 pub mod publish;
 pub mod resource;
 #[cfg(feature = "lang-python")]

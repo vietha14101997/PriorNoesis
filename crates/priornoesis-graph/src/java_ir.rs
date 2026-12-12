@@ -224,10 +224,121 @@ struct JavaWorkspaceModel {
     jpms_by_module_name: BTreeMap<String, JpmsRootInfo>,
     jpms_by_root_id: BTreeMap<String, String>,
     known_packages: BTreeSet<String>,
-    supertypes_memo: std::cell::RefCell<
-        BTreeMap<TypeIdentity, (Vec<TypeIdentity>, bool, BTreeSet<String>, BTreeSet<String>)>,
-    >,
+    supertypes_memo: std::cell::RefCell<SupertypesMemo>,
 }
+
+type SupertypeResult = (Vec<TypeIdentity>, bool, BTreeSet<String>, BTreeSet<String>);
+
+#[derive(Default)]
+struct SupertypesMemo {
+    entries: BTreeMap<TypeIdentity, MemoEntry>,
+    fifo: VecDeque<TypeIdentity>,
+    budget: Option<crate::resource::ResourceGovernor>,
+    bytes: u64,
+}
+
+struct MemoEntry {
+    result: SupertypeResult,
+    bytes: u64,
+    _reservation: Option<crate::resource::AdmissionGuard>,
+}
+
+impl std::fmt::Debug for SupertypesMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SupertypesMemo")
+            .field("entries", &self.entries.len())
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+
+impl SupertypesMemo {
+    fn set_budget(&mut self, gov: &crate::resource::ResourceGovernor) {
+        self.budget = Some(gov.clone());
+    }
+
+    fn get(&self, key: &TypeIdentity) -> Option<&SupertypeResult> {
+        self.entries.get(key).map(|entry| &entry.result)
+    }
+
+    fn insert(
+        &mut self,
+        key: &TypeIdentity,
+        order: &[TypeIdentity],
+        complete: bool,
+        deps: BTreeSet<String>,
+        waiters: BTreeSet<String>,
+    ) {
+        let (bytes, reservation) = if let Some(gov) = &mut self.budget {
+            use crate::resource::CapacityClass;
+            let limit = gov.config().max_memo_bytes as u64;
+            // Charge two owned keys plus the tree/deque slots and all owned
+            // copies of the result strings. The allocator tripwire observes
+            // internal container overhead at the enclosing batch boundary.
+            let key_bytes = (key.file_path.len() + key.fqn.len()) as u64;
+            let mut bytes = 512u64.saturating_add(key_bytes.saturating_mul(2));
+            for id in order {
+                bytes = bytes.saturating_add(64 + (id.file_path.len() + id.fqn.len()) as u64);
+            }
+            for text in deps.iter().chain(&waiters) {
+                bytes = bytes.saturating_add(64 + text.len() as u64);
+            }
+            if bytes > limit {
+                return;
+            }
+            while self.bytes > limit - bytes {
+                let Some(old) = self.fifo.pop_front() else { return };
+                if let Some(entry) = self.entries.remove(&old) {
+                    self.bytes -= entry.bytes;
+                }
+            }
+            let Ok(reservation) = gov.try_admit_guard(
+                CapacityClass::TransientWorking, "compact-builder", "java-supertypes-memo", bytes,
+            ) else { return };
+            if self.fifo.try_reserve(1).is_err() {
+                return;
+            }
+            self.fifo.push_back(key.clone());
+            self.bytes += bytes;
+            (bytes, Some(reservation))
+        } else {
+            (0, None)
+        };
+        let result = (order.to_vec(), complete, deps, waiters);
+        self.entries.insert(key.clone(), MemoEntry { result, bytes, _reservation: reservation });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn supertypes_memo_releases_governed_ownership_on_eviction_and_drop() {
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+
+    let governor = ResourceGovernor::new(ResourceBudgetConfig {
+        max_memo_bytes: 768,
+        ..ResourceBudgetConfig::default()
+    });
+    let mut memo = SupertypesMemo::default();
+    memo.set_budget(&governor);
+    let a = TypeIdentity { file_path: "A.java".into(), fqn: "A".into() };
+    let b = TypeIdentity { file_path: "B.java".into(), fqn: "B".into() };
+    memo.insert(&a, std::slice::from_ref(&b), true, BTreeSet::new(), BTreeSet::new());
+    let retained = governor.ledger_snapshot().transient_working_bytes;
+    assert!(retained > 0);
+    assert_eq!(memo.get(&a).unwrap().0.as_slice(), std::slice::from_ref(&b));
+
+    let too_large = vec![b.clone(); 16];
+    memo.insert(&b, &too_large, true, BTreeSet::new(), BTreeSet::new());
+    assert!(memo.get(&b).is_none());
+    assert_eq!(governor.ledger_snapshot().transient_working_bytes, retained);
+    memo.insert(&b, std::slice::from_ref(&a), true, BTreeSet::new(), BTreeSet::new());
+    assert!(memo.get(&a).is_none());
+    assert!(memo.get(&b).is_some());
+    assert_eq!(governor.ledger_snapshot().transient_working_bytes, retained);
+    drop(memo);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
 
 fn fqn_for_type(pkg: Option<&str>, qname: &str) -> String {
     match pkg {
@@ -242,10 +353,14 @@ fn top_level_of_qname(qname: &str) -> &str {
 
 impl JavaWorkspaceModel {
     fn from_parsed_files(files: &BTreeMap<String, JavaFileCacheEntry>) -> Self {
+        Self::from_declarations(files.iter().map(|(path, file)| (path.clone(), file.parsed.clone())))
+    }
+
+    fn from_declarations(
+        files: impl IntoIterator<Item = (String, JavaParsedFile)>,
+    ) -> Self {
         let mut model = Self::default();
-        for (rel, entry) in files {
-            let parsed = &entry.parsed;
-            model.files_by_path.insert(rel.clone(), parsed.clone());
+        for (rel, parsed) in files {
             if let Some(pkg) = &parsed.ext.package_name {
                 model.known_packages.insert(pkg.clone());
             }
@@ -343,6 +458,7 @@ impl JavaWorkspaceModel {
                     .or_default()
                     .push(h.clone());
             }
+            model.files_by_path.insert(rel, parsed);
         }
 
         // Compute JPMS transitive readability closure (direct requires + requires transitive)
@@ -595,20 +711,13 @@ fn resolve_type_name(
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
     }
 
-    // 3. Same-package visible types (shadows on-demand imports including java.lang.*)
+    // 3. Same-package visible types (shadows on-demand imports including java.lang.*).
+    // The exact FQN identifies the top-level declaration directly.
     let my_pkg = file.ext.package_name.as_deref().unwrap_or("");
-    if let Some(pkg_types) = model.types_by_pkg.get(my_pkg) {
-        let same_pkg: Vec<TypeEntry> = pkg_types
-            .iter()
-            .filter(|t| {
-                !t.fqn
-                    .strip_prefix(if my_pkg.is_empty() { "" } else { my_pkg })
-                    .unwrap_or(&t.fqn)
-                    .trim_start_matches('.')
-                    .contains('.')
-                    && t.fqn.rsplit('.').next() == Some(clean)
-                    && model.check_type_visibility(&file.root, t, deps).is_ok()
-            })
+    if let Some(top_level_types) = model.types_by_fqn.get(&fqn_for_type(Some(my_pkg), clean)) {
+        let same_pkg: Vec<TypeEntry> = top_level_types.iter()
+            .filter(|t| t.package_name.as_deref().unwrap_or("") == my_pkg
+                && model.check_type_visibility(&file.root, t, deps).is_ok())
             .cloned()
             .collect();
         if same_pkg.len() == 1 {
@@ -1352,10 +1461,7 @@ fn collect_type_supertypes_bfs(
         collect_type_supertypes_bfs_uncached(model, start, &mut local_deps, &mut local_waiters);
     deps.extend(local_deps.iter().cloned());
     waiters.extend(local_waiters.iter().cloned());
-    model.supertypes_memo.borrow_mut().insert(
-        start.clone(),
-        (order.clone(), complete, local_deps, local_waiters),
-    );
+    model.supertypes_memo.borrow_mut().insert(start, &order, complete, local_deps, local_waiters);
     (order, complete)
 }
 
@@ -1955,21 +2061,14 @@ fn select_unique_callable_target<'a>(
     Ok((None, Confidence::Inferred))
 }
 
-fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
-    // Per-file canonical-key index: preserves first-match semantics for duplicate keys.
-    let mut sym_index_by_ck: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::with_capacity(parsed.ext.symbols.len());
-    for (i, sym) in parsed.ext.symbols.iter().enumerate() {
-        sym_index_by_ck
-            .entry(sym.key.to_canonical_string())
-            .or_insert(i);
-    }
-    let mut nodes = BTreeMap::new();
-    let mut edges = BTreeSet::new();
-    let mut unresolved = BTreeSet::new();
-    let mut deps = BTreeSet::new();
-    let mut waiters = BTreeSet::new();
+fn is_package_provider(kind: &str) -> bool {
+    matches!(kind, "class" | "interface" | "enum" | "record" | "annotation")
+}
 
+fn java_declarations(
+    model: &JavaWorkspaceModel, parsed: &JavaParsedFile,
+) -> (String, String, String, BTreeMap<String, IrNode>) {
+    let mut nodes = BTreeMap::new();
     let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
     let module_node_key = format!("{}::<module>#module", parsed.rel_path);
     let mod_display = if parsed.ext.is_module_info {
@@ -1998,24 +2097,6 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
     }]);
     eff_res_h.update(model.effective_jpms_sig_for_root(&parsed.root.root_id).as_bytes());
     let eff_resolution_fp = hex::encode(&eff_res_h.finalize().as_bytes()[..16]);
-
-    // Same-package peers & root module-info are dependencies for conservative invalidation
-    if let Some(pkg_peers) = model.types_by_pkg.get(pkg_name) {
-        for peer in pkg_peers {
-            if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root
-            {
-                deps.insert(peer.file_path.clone());
-            }
-        }
-    }
-    if let Some(mod_name) = model.jpms_by_root_id.get(&parsed.root.root_id) {
-        if let Some(jm) = model.jpms_by_module_name.get(mod_name) {
-            if jm.module_file != parsed.rel_path {
-                deps.insert(jm.module_file.clone());
-            }
-        }
-    }
-
     let max_end_line = parsed
         .ext
         .symbols
@@ -2068,6 +2149,48 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
                 docstring: sym.docstring.clone(),
             },
         );
+    }
+    (module_node_key, mod_display, eff_resolution_fp, nodes)
+}
+
+fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
+    resolve_java_file_with_groups(model, parsed, false)
+}
+
+fn resolve_java_file_with_groups(
+    model: &JavaWorkspaceModel, parsed: &JavaParsedFile, grouped: bool,
+) -> JavaResolvedFile {
+    // Per-file canonical-key index: preserves first-match semantics for duplicate keys.
+    let mut sym_index_by_ck: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(parsed.ext.symbols.len());
+    for (i, sym) in parsed.ext.symbols.iter().enumerate() {
+        sym_index_by_ck
+            .entry(sym.key.to_canonical_string())
+            .or_insert(i);
+    }
+    let mut edges = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
+    let mut deps = BTreeSet::new();
+    let mut waiters = BTreeSet::new();
+
+    let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
+    let (module_node_key, mod_display, eff_resolution_fp, nodes) = java_declarations(model, parsed);
+
+    // Same-package peers & root module-info are dependencies for conservative invalidation
+    if let Some(pkg_peers) = model.types_by_pkg.get(pkg_name).filter(|_| !grouped) {
+        for peer in pkg_peers {
+            if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root
+            {
+                deps.insert(peer.file_path.clone());
+            }
+        }
+    }
+    if let Some(mod_name) = model.jpms_by_root_id.get(&parsed.root.root_id) {
+        if let Some(jm) = model.jpms_by_module_name.get(mod_name) {
+            if jm.module_file != parsed.rel_path {
+                deps.insert(jm.module_file.clone());
+            }
+        }
     }
 
     // JPMS requires -> ImportsFrom between module-info.java files
@@ -3547,6 +3670,15 @@ fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> Jav
     }
 
     deps.remove(&parsed.rel_path);
+    if grouped {
+        // Semantic dependencies already represented by the conservative package
+        // group can share that representation with the implicit peer relation.
+        deps.retain(|path| !model.files_by_path.get(path).is_some_and(|target| {
+            target.root.module_root == parsed.root.module_root
+                && target.ext.package_name.as_deref().unwrap_or("") == pkg_name
+                && target.ext.symbols.iter().any(|symbol| is_package_provider(&symbol.kind))
+        }));
+    }
     let completeness = if parsed.ext.has_wildcard_import
         || parsed.ext.parse_error_count > 0
         || parsed.ext.parse_status != JavaParseStatus::Ok
@@ -5213,3 +5345,324 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
     }
 }
 
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::partition_driver::{
+        add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
+        mul_work, DependencySink, LanguagePartitionDriver, RustBatchScratch, SourceBatch,
+        SourceBatches, RESOLVER_ROW_WIDTH,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{AdmissionGuard, CapacityClass, ResourceBudgetError, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+
+    pub(crate) struct JavaPartitionDriver {
+        parser: Option<tree_sitter::Parser>,
+        model: JavaWorkspaceModel,
+        // The model owns the declarations transferred out of the export map.
+        // Keep both reservations until the model has been dropped.
+        exports: ExportSummaryIndex<JavaParsedFile>,
+        index_admission: Option<AdmissionGuard>,
+        resolver_keys: usize,
+        resolver_files: usize,
+        resolver_modules: usize,
+    }
+
+    impl Default for JavaPartitionDriver {
+        fn default() -> Self {
+            Self {
+                parser: new_java_parser(),
+                exports: ExportSummaryIndex::default(),
+                model: JavaWorkspaceModel::default(),
+                index_admission: None,
+                resolver_keys: 0,
+                resolver_files: 0,
+                resolver_modules: 0,
+            }
+        }
+    }
+
+    impl JavaPartitionDriver {
+        fn parse(&mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch) -> Result<JavaParsedFile, ResourceBudgetError> {
+            let rel = &batch.entry.rel_path;
+            let ext = crate::java_lang::extract_java_file_with_scratch(
+                self.parser.as_mut(), rel, batch.bytes(), scratch,
+            )?;
+            if let Some(parser) = self.parser.as_mut() {
+                parser.reset();
+            }
+            Ok(JavaParsedFile {
+                rel_path: rel.clone(), content_blake3: hex::encode(batch.entry.content_blake3),
+                ext, root: classify_java_source_root(rel),
+            })
+        }
+
+        fn admit_index(&mut self, gov: &mut ResourceGovernor) -> Result<(), ResourceBudgetError> {
+            const RESOURCE: &str = "java-declaration-index";
+            let mut declarations = 0;
+            let mut key_bytes = 0;
+            let mut file_bytes = 0;
+            let mut symbol_payload = 0;
+            let mut modules = 0;
+            let mut module_names = 0;
+            for (path, parsed) in self.exports.entries() {
+                declarations = add_work(declarations, parsed.ext.symbols.len(), RESOURCE)?;
+                key_bytes = add_work(key_bytes, declaration_bytes(&parsed.ext, RESOURCE)?, RESOURCE)?;
+                file_bytes = add_work(file_bytes, path.len() + 128, RESOURCE)?;
+                symbol_payload = add_work(symbol_payload, summary_capacity(parsed)?.bytes(), RESOURCE)?;
+                if let Some(module) = &parsed.ext.jpms_module {
+                    modules = add_work(modules, 1, RESOURCE)?;
+                    module_names = add_work(module_names, module.module_name.len() + 128, RESOURCE)?;
+                    for req in &module.requires {
+                        module_names = add_work(module_names, req.module_name.len() + 128, RESOURCE)?;
+                    }
+                }
+            }
+            // Package and FQN own type rows, callable/field tables own typed
+            // rows, and the JPMS read graph owns root and module identities.
+            let row = 2 * std::mem::size_of::<TypeEntry>() + std::mem::size_of::<CallableEntry>()
+                + std::mem::size_of::<FieldEntry>() + std::mem::size_of::<JavaHeritageSpec>() + 256;
+            self.index_admission = Some(admit_partition_index(gov, RESOURCE, &[
+                (declarations, row), (8, key_bytes), (8, file_bytes),
+                (2, symbol_payload), (modules + 2, module_names),
+            ])?);
+            self.resolver_keys = key_bytes;
+            self.resolver_files = file_bytes;
+            self.resolver_modules = module_names;
+            Ok(())
+        }
+
+        fn admit_resolution(&self, parsed: &JavaParsedFile, source_len: usize, gov: &mut ResourceGovernor)
+            -> Result<AdmissionGuard, ResourceBudgetError> {
+            const RESOURCE: &str = "java-resolver-collections";
+            let ext = &parsed.ext;
+            let mut sites = add_work(ext.imports.len(), ext.heritage.len(), RESOURCE)?;
+            sites = add_work(sites, ext.type_refs.len(), RESOURCE)?;
+            if let Some(module) = &ext.jpms_module {
+                sites = add_work(sites, module.requires.len(), RESOURCE)?;
+            }
+            for call in &ext.body_events {
+                sites = add_work(sites, call.events.len(), RESOURCE)?;
+            }
+            let mut fanout = 0;
+            let mut fanout_paths = 0;
+            for import in &ext.imports {
+                if import.is_wildcard && !import.is_static {
+                    if let Some(types) = self.model.types_by_pkg.get(&import.raw_path) {
+                        fanout = add_work(fanout, types.len(), RESOURCE)?;
+                        for target in types {
+                            fanout_paths = add_work(fanout_paths, target.file_path.len(), RESOURCE)?;
+                        }
+                    }
+                }
+            }
+            let key_width = mul_work(4, add_work(source_len, parsed.rel_path.len(), RESOURCE)?, RESOURCE)?;
+            let outputs = add_work(sites, fanout, RESOURCE)?;
+            // A normal site has bounded edge/diagnostic rows. Package wildcard
+            // output instead grows with package membership. Ambiguous sites can
+            // retain keys from the declaration index until this file is emitted.
+            admit_working_set(gov, RESOURCE, &[
+                (ext.symbols.len(), RESOLVER_ROW_WIDTH), (outputs, RESOLVER_ROW_WIDTH),
+                (outputs, key_width), (sites, self.resolver_keys), (4, self.resolver_files),
+                (4, declaration_bytes(ext, RESOURCE)?), (4, fanout_paths), (2, self.resolver_modules),
+            ])
+        }
+
+        fn install_groups(
+            &self, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let files = &self.model.files_by_path;
+            let mut order = gov.budgeted_vec_with_capacity(
+                files.len(), CapacityClass::TransientWorking, "compact-builder", "java-package-order",
+            )?;
+            for (path, file) in files {
+                let group = (
+                    file.root.module_root.as_str(), file.ext.package_name.as_deref().unwrap_or(""),
+                );
+                let provider = file.ext.symbols.iter().any(|s| is_package_provider(&s.kind));
+                order.try_push((group, provider, sink.file_id(path).map_err(compact_error)?))?;
+            }
+            order.sort_unstable_by(Ord::cmp);
+            let mut members = gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", "java-package-members",
+            )?;
+            for group in order.as_slice().chunk_by(|a, b| a.0 == b.0) {
+                members.clear();
+                for &(_, _, id) in group {
+                    members.try_push(id)?;
+                }
+                let ((root, package), _, _) = group[0];
+                let split = group.partition_point(|(_, is_provider, _)| !*is_provider);
+                let (consumers, providers) = members.as_slice().split_at(split);
+                if !providers.is_empty() {
+                    sink.install_java_group(root, package, providers, consumers, gov)
+                        .map_err(compact_error)?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn declaration_bytes(ext: &JavaFileExtraction, resource: &'static str) -> Result<usize, ResourceBudgetError> {
+        ext.symbols.iter().try_fold(0, |total, symbol| {
+            let key = symbol.key.canonical_parts().into_iter().try_fold(0, |len, part| {
+                add_work(len, part.len(), resource)
+            })?;
+            let with_key = add_work(total, key + std::mem::size_of::<String>(), resource)?;
+            add_work(with_key, symbol.docstring.as_ref().map_or(0, String::len), resource)
+        })
+    }
+
+    fn summary_capacity(parsed: &JavaParsedFile) -> Result<SummaryCapacity, ResourceBudgetError> {
+        use crate::java_lang::{JavaParamSpec, JavaTypeSpec};
+
+        fn type_payload(bytes: &mut SummaryCapacity, ty: &JavaTypeSpec) -> Result<(), ResourceBudgetError> {
+            bytes.texts([&ty.normalized_source, &ty.base_raw_type])
+        }
+
+        fn param_payload(bytes: &mut SummaryCapacity, params: &Vec<JavaParamSpec>) -> Result<(), ResourceBudgetError> {
+            bytes.rows(params)?;
+            for param in params {
+                bytes.texts(&param.name)?;
+                type_payload(bytes, &param.ty)?;
+            }
+            Ok(())
+        }
+
+        let mut bytes = SummaryCapacity::default();
+        let ext = &parsed.ext;
+        bytes.texts([&parsed.rel_path, &parsed.content_blake3, &parsed.root.root_id,
+            &parsed.root.module_root, &ext.rel_path, &ext.body_fp, &ext.resolution_fp])?;
+        bytes.texts(&ext.package_name)?;
+        bytes.rows(&ext.imports)?;
+        bytes.texts(ext.imports.iter().map(|import| &import.raw_path))?;
+        bytes.rows(&ext.heritage)?;
+        for heritage in &ext.heritage {
+            bytes.texts([&heritage.owner_qualified_name, &heritage.target_type])?;
+        }
+        bytes.rows(&ext.symbols)?;
+        for symbol in &ext.symbols {
+            bytes.key(&symbol.key)?;
+            bytes.texts([&symbol.name, &symbol.qualified_name, &symbol.kind])?;
+            bytes.texts(symbol.container.iter().chain(&symbol.docstring))?;
+            bytes.fingerprint(&symbol.fingerprint)?;
+            bytes.strings(&symbol.modifiers.annotations)?;
+            bytes.rows(&symbol.type_params)?;
+            for param in &symbol.type_params {
+                bytes.text(&param.name)?;
+                bytes.strings(&param.bounds)?;
+            }
+            if let Some(callable) = &symbol.callable {
+                bytes.text(&callable.normalized_full_sig)?;
+                param_payload(&mut bytes, &callable.params)?;
+                if let Some(ty) = &callable.return_type {
+                    type_payload(&mut bytes, ty)?;
+                }
+            }
+            if let Some(ty) = &symbol.field_type {
+                type_payload(&mut bytes, ty)?;
+            }
+            param_payload(&mut bytes, &symbol.record_components)?;
+        }
+        if let Some(module) = &ext.jpms_module {
+            bytes.text(&module.module_name)?;
+            bytes.rows(&module.requires)?;
+            bytes.texts(module.requires.iter().map(|req| &req.module_name))?;
+            bytes.rows(&module.exports)?;
+            bytes.rows(&module.opens)?;
+            for directive in module.exports.iter().chain(&module.opens) {
+                bytes.text(&directive.package_name)?;
+                bytes.strings(&directive.to_modules)?;
+            }
+            bytes.strings(&module.uses)?;
+            bytes.rows(&module.provides)?;
+            for (service, implementations) in &module.provides {
+                bytes.text(service)?;
+                bytes.strings(implementations)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    impl LanguagePartitionDriver for JavaPartitionDriver {
+        fn kind(&self) -> PartitionKind {
+            PartitionKind::Java
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, _: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut parsed = self.parse(batch, &mut scratch)?;
+            parsed.ext.body_events = Vec::new();
+            parsed.ext.type_refs = Vec::new();
+            let capacity = summary_capacity(&parsed)?;
+            self.exports.insert(parsed.rel_path.clone(), parsed, capacity, gov)?;
+            Ok(())
+        }
+
+        fn extract_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            batches.process(self.kind(), gov, |batch, gov| self.extract_batch(batch, sink, gov))?;
+            self.admit_index(gov)?;
+            self.model = JavaWorkspaceModel::from_declarations(self.exports.take_entries());
+            self.model.supertypes_memo.borrow_mut().set_budget(gov);
+            for parsed in self.model.files_by_path.values() {
+                let _declarations = admit_working_set(gov, "java-declaration-lowering", &[
+                    (parsed.ext.symbols.len(), RESOLVER_ROW_WIDTH),
+                    (4, declaration_bytes(&parsed.ext, "java-declaration-lowering")?),
+                    (2, self.resolver_modules),
+                ])?;
+                let (_, module, _, nodes) = java_declarations(&self.model, parsed);
+                let summary = declaration_file(&parsed.rel_path, &module, &parsed.ext.body_fp);
+                let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+                for (key, node) in &nodes {
+                    sink.emit_node(file, key, node, gov).map_err(compact_error)?;
+                }
+            }
+            // Docstrings were emitted with the pass-one nodes and are not used by resolution.
+            for parsed in self.model.files_by_path.values_mut() {
+                for symbol in &mut parsed.ext.symbols {
+                    symbol.docstring = None;
+                }
+            }
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            self.install_groups(sink, gov)?;
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                let mut scratch = batch.rust_scratch(gov)?;
+                let parsed = self.parse(batch, &mut scratch)?;
+                let _resolution = self.admit_resolution(&parsed, batch.bytes().len(), gov)?;
+                let resolved = resolve_java_file_with_groups(&self.model, &parsed, true);
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in &resolved.unresolved {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(
+                    sink, kind, &parsed.rel_path, resolved.forward_file_deps.iter().map(String::as_str),
+                    resolved.unresolved_waiters.iter().map(String::as_str), false, gov,
+                )
+            })?;
+            self.model = JavaWorkspaceModel::default();
+            self.exports = ExportSummaryIndex::default();
+            self.index_admission = None;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) use compact_driver::JavaPartitionDriver;

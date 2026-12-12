@@ -347,14 +347,45 @@ fn make_failed_swift_module_symbol(norm_rel: &str, module_name: &str, byte_len: 
     }
 }
 
+#[derive(Default)]
+pub(crate) struct SwiftParser {
+    parser: Option<Parser>,
+}
+
+impl SwiftParser {
+    pub(crate) fn reset(&mut self) {
+        if let Some(parser) = self.parser.as_mut() {
+            parser.reset();
+        }
+    }
+
+    pub(crate) fn extract(&mut self, rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
+        extract_with_parser(rel_path, bytes, &mut self.parser, None).expect("legacy extraction has no scratch admission")
+    }
+
+    pub(crate) fn extract_with_scratch(
+        &mut self, rel_path: &str, bytes: &[u8],
+        scratch: &mut crate::partition_driver::RustBatchScratch,
+    ) -> Result<SwiftFileExtraction, crate::resource::ResourceBudgetError> {
+        extract_with_parser(rel_path, bytes, &mut self.parser, Some(scratch))
+    }
+}
+
 pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
+    SwiftParser::default().extract(rel_path, bytes)
+}
+
+fn extract_with_parser(
+    rel_path: &str, bytes: &[u8], parser: &mut Option<Parser>,
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<SwiftFileExtraction, crate::resource::ResourceBudgetError> {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let module_name = derive_module_name(&norm_rel);
     let body_fp = hex::encode(blake3::hash(bytes).as_bytes());
     let is_admitted = is_swift_source_admitted(&norm_rel, bytes);
 
     if !is_admitted {
-        return SwiftFileExtraction {
+        return Ok(SwiftFileExtraction {
             rel_path: norm_rel,
             module_name,
             is_admitted: false,
@@ -373,13 +404,13 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             blocks: Vec::new(),
             local_bindings: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     }
 
     let source_str = match std::str::from_utf8(bytes) {
         Ok(s) => s,
         Err(_) => {
-            return SwiftFileExtraction {
+            return Ok(SwiftFileExtraction {
                 rel_path: norm_rel,
                 module_name,
                 is_admitted: false,
@@ -398,15 +429,20 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
                 blocks: Vec::new(),
                 local_bindings: Vec::new(),
                 call_sites: Vec::new(),
-            };
+            });
         }
     };
 
-    let mut parser = Parser::new();
-    let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
-    SW_PARSER_INIT_CALLS.with(|c| c.set(c.get() + 1));
-    if parser.set_language(&lang).is_err() {
-        return SwiftFileExtraction {
+    let mut configured = true;
+    let parser = parser.get_or_insert_with(|| {
+        let mut parser = Parser::new();
+        let lang: tree_sitter::Language = tree_sitter_swift::LANGUAGE.into();
+        SW_PARSER_INIT_CALLS.with(|c| c.set(c.get() + 1));
+        configured = parser.set_language(&lang).is_ok();
+        parser
+    });
+    if !configured {
+        return Ok(SwiftFileExtraction {
             rel_path: norm_rel.clone(),
             module_name: module_name.clone(),
             is_admitted: true,
@@ -425,12 +461,12 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             blocks: Vec::new(),
             local_bindings: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     }
 
     SW_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
     let Some(tree) = parser.parse(bytes, None) else {
-        return SwiftFileExtraction {
+        return Ok(SwiftFileExtraction {
             rel_path: norm_rel.clone(),
             module_name: module_name.clone(),
             is_admitted: true,
@@ -449,10 +485,22 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
             blocks: Vec::new(),
             local_bindings: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     };
 
     let root = tree.root_node();
+    if let Some(scratch) = scratch {
+        let row_width = std::mem::size_of::<SwiftSymbol>()
+            + std::mem::size_of::<PendingSymbol>()
+            + std::mem::size_of::<SwiftLexicalBlock>()
+            + std::mem::size_of::<SwiftLocalBinding>()
+            + std::mem::size_of::<SwiftParamSpec>()
+            + std::mem::size_of::<SwiftImport>()
+            + std::mem::size_of::<SwiftCallArg>()
+            + std::mem::size_of::<SwiftCallSite>()
+            + std::mem::size_of::<SwiftInheritanceEntry>();
+        scratch.admit_syntax(root, row_width)?;
+    }
     let parse_error_count = count_errors_and_missing(root);
     let parse_status = if parse_error_count > 0 || root.has_error() {
         SwiftParseStatus::PartialError
@@ -634,7 +682,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
         })
         .collect();
 
-    SwiftFileExtraction {
+    Ok(SwiftFileExtraction {
         rel_path: norm_rel,
         module_name,
         is_admitted: true,
@@ -653,7 +701,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
         blocks,
         local_bindings: ctx.local_bindings,
         call_sites,
-    }
+    })
 }
 
 struct ExtractCtx<'a> {

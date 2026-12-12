@@ -24,6 +24,7 @@ fn compact_err() -> CsrBuildError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CommunityCompilationMode {
     Production,
+    GovernedPublication,
     OverlayZeroCommunity,
 }
 
@@ -1137,10 +1138,11 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     mode: CommunityCompilationMode,
 ) -> Result<CompactCsrCompilation, CompactCsrFailure> {
     let zero_community_mode = mode == CommunityCompilationMode::OverlayZeroCommunity;
+    let typed_admission = mode != CommunityCompilationMode::Production;
     store
         .validate_invariants_direct(gov)
         .map_err(|e| match e {
-            crate::compact_ir::CompactValidationError::Resource(error) if zero_community_mode => {
+            crate::compact_ir::CompactValidationError::Resource(error) if typed_admission => {
                 CompactCsrFailure::Resource(error)
             }
             other => invalid_input(format!("compact direct validation failed: {other}")).into(),
@@ -1206,7 +1208,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             envelopes.output_upper_bytes,
         )
         .map_err(|e| {
-            if zero_community_mode {
+            if typed_admission {
                 return CompactCsrFailure::Resource(e);
             }
             invalid_input(format!(
@@ -1221,7 +1223,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             envelopes.scratch_upper_bytes,
         )
         .map_err(|e| {
-            if zero_community_mode {
+            if typed_admission {
                 return CompactCsrFailure::Resource(e);
             }
             invalid_input(format!(
@@ -1697,6 +1699,21 @@ pub fn compile_compact_store_to_csr_with_handoff(
         super::current_index_build_limits(),
         CommunityCompilationMode::Production,
     ).map_err(CompactCsrFailure::into_public_error)
+}
+
+/// The compact publisher preserves typed admission failures at its boundary.
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+pub(crate) fn compile_compact_store_for_publication(
+    store: &CompactGraphStore,
+    meta: CsrHeaderMetadata,
+    assignment: &CompactCommunityAssignment,
+    handoff: &CompactLeidenHandoff,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<CompactCsrCompilation, CompactCsrFailure> {
+    compile_compact_store_to_csr_with_handoff_impl(
+        store, meta, assignment, handoff, gov, super::current_index_build_limits(),
+        CommunityCompilationMode::GovernedPublication,
+    )
 }
 
 /// Overlay-only compilation using an explicit zero-community assignment.

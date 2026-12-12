@@ -591,8 +591,14 @@ struct RootKey {
 
 type KotlinPkgSymbolMap<'a> = BTreeMap<(RootKey, String, String), Vec<(&'a KotlinFileExtraction, &'a KotlinSymbol)>>;
 
+/// Names used only to diagnose a declaration that exists beyond the caller's
+/// visibility boundary. Keep path ordering for the legacy first-match rule.
+type KotlinForeignExports<'a> = BTreeMap<String, Vec<(&'a str, &'a str, &'a str)>>;
+
 struct WorkspaceIndex<'a> {
     extractions: &'a BTreeMap<String, KotlinFileExtraction>,
+    foreign_exports: KotlinForeignExports<'a>,
+    source_sets_by_module_name: BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>,
     kmp_modules: BTreeSet<String>,
     expect_actual_modules: BTreeSet<String>,
     global_expect_actual: bool,
@@ -728,6 +734,8 @@ impl<'a> WorkspaceIndex<'a> {
             (RootKey, String),
             Vec<(&'a KotlinFileExtraction, &'a KotlinSymbol)>,
         > = BTreeMap::new();
+        let mut foreign_exports = KotlinForeignExports::new();
+        let mut source_sets_by_module_name: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
         let mut symbol_by_key = BTreeMap::new();
         let mut companion_by_class = BTreeMap::new();
         let mut members_by_container: BTreeMap<
@@ -745,6 +753,12 @@ impl<'a> WorkspaceIndex<'a> {
                     module_prefix: module_prefix.clone(),
                     source_set: source_set.clone(),
                 };
+                for sym in &ext.symbols {
+                    foreign_exports.entry(fq_join(&ext.package_name, &sym.name))
+                        .or_default().push((&ext.rel_path, module_prefix, source_set));
+                    source_sets_by_module_name.entry((module_prefix, &sym.name))
+                        .or_default().insert(source_set);
+                }
                 if kmp_modules.contains(module_prefix) {
                     root_taints.insert(rk.clone(), "kmp_module_taint");
                 } else if global_expect_actual || expect_actual_modules.contains(module_prefix) {
@@ -815,6 +829,8 @@ impl<'a> WorkspaceIndex<'a> {
 
         let mut idx = Self {
             extractions,
+            foreign_exports,
+            source_sets_by_module_name,
             kmp_modules,
             expect_actual_modules,
             global_expect_actual,
@@ -1043,6 +1059,34 @@ impl<'a> WorkspaceIndex<'a> {
     }
 }
 
+fn declaration_nodes(ext: &KotlinFileExtraction) -> Vec<IrNode> {
+    ext
+        .symbols
+        .iter()
+        .map(|s| IrNode {
+            canonical_key: s.key.clone(),
+            file_path: ext.rel_path.clone(),
+            module_name: ext.package_name.clone(),
+            container: s.container.clone(),
+            name: s.name.clone(),
+            qualified_name: s.qualified_name.clone(),
+            kind: s.kind.clone(),
+            start_line: s.start_line,
+            end_line: s.end_line,
+            identity_kind: if s.kind == "module" {
+                NodeIdentityKind::Module
+            } else {
+                NodeIdentityKind::Symbol
+            },
+            identity_stability: s.identity_stability,
+            has_parse_error: s.has_parse_error,
+            ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
+            resolution_fp: ext.body_fp.clone(),
+            docstring: None,
+        })
+        .collect()
+}
+
 fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileResolutionOutput {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
@@ -1138,31 +1182,7 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
         }
     }
 
-    let nodes: Vec<IrNode> = ext
-        .symbols
-        .iter()
-        .map(|s| IrNode {
-            canonical_key: s.key.clone(),
-            file_path: ext.rel_path.clone(),
-            module_name: ext.package_name.clone(),
-            container: s.container.clone(),
-            name: s.name.clone(),
-            qualified_name: s.qualified_name.clone(),
-            kind: s.kind.clone(),
-            start_line: s.start_line,
-            end_line: s.end_line,
-            identity_kind: if s.kind == "module" {
-                NodeIdentityKind::Module
-            } else {
-                NodeIdentityKind::Symbol
-            },
-            identity_stability: s.identity_stability,
-            has_parse_error: s.has_parse_error,
-            ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
-            resolution_fp: ext.body_fp.clone(),
-            docstring: None,
-        })
-        .collect();
+    let nodes = declaration_nodes(ext);
 
     unresolved.sort();
     unresolved.dedup();
@@ -1819,41 +1839,30 @@ fn resolve_direct_call(
             }
             return;
         } else {
-            // Check if the imported FQN exists in another module or source_set (KT-C02d, KT-C02e)
-            for other_ext in ctx.extractions.values() {
-                if other_ext.rel_path == ext.rel_path {
-                    continue;
-                }
-                if let KotlinSourceRoot::Clean {
-                    module_prefix: o_mod,
-                    source_set: o_set,
-                } = &other_ext.source_root
-                {
-                    if o_mod != &rk.module_prefix || o_set != &rk.source_set {
-                        let has_fq = other_ext.symbols.iter().any(|s| {
-                            let fq = fq_join(&other_ext.package_name, &s.name);
-                            matching_imports.contains(&fq)
-                        });
-                        if has_fq {
-                            let detail = if o_mod != &rk.module_prefix {
-                                "cross_module_blocked"
-                            } else {
-                                "cross_source_root_blocked"
-                            };
-                            unresolved.push(UnresolvedReference {
-                                file: ext.rel_path.clone(),
-                                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                                line: cs.line,
-                                kind: UnresolvedRefKind::Call,
-                                raw_target: callee_name.to_string(),
-                                reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                                    detail: detail.to_string(),
-                                },
-                            });
-                            return;
-                        }
-                    }
-                }
+            // Report the first blocked file in canonical path order (KT-C02d/e).
+            let first_blocked = matching_imports.iter()
+                .filter_map(|fq| ctx.foreign_exports.get(fq))
+                .filter_map(|matches| matches.iter().find(|&&(_, module, source_set)| {
+                    module != rk.module_prefix || source_set != rk.source_set
+                }))
+                .min_by_key(|&&(path, _, _)| path);
+            if let Some(&(_, module, _)) = first_blocked {
+                let detail = if module != rk.module_prefix {
+                    "cross_module_blocked"
+                } else {
+                    "cross_source_root_blocked"
+                };
+                unresolved.push(UnresolvedReference {
+                    file: ext.rel_path.clone(),
+                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    line: cs.line,
+                    kind: UnresolvedRefKind::Call,
+                    raw_target: callee_name.to_string(),
+                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                        detail: detail.to_string(),
+                    },
+                });
+                return;
             }
             // Unresolved explicit import blocks fallthrough to same-package peer (KT-C04d)
             for fq in &matching_imports {
@@ -2110,31 +2119,21 @@ fn resolve_direct_call(
         }
     }
 
-    // 7. Check cross-source-root boundary within same module for diagnostic precision (KT-C02d)
-    for other_ext in ctx.extractions.values() {
-        if other_ext.rel_path == ext.rel_path {
-            continue;
-        }
-        if let KotlinSourceRoot::Clean {
-            module_prefix: o_mod,
-            source_set: o_set,
-        } = &other_ext.source_root
-        {
-            let has_match = other_ext.symbols.iter().any(|s| s.name == callee_name);
-            if has_match && o_mod == &rk.module_prefix && o_set != &rk.source_set {
-                unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
-                    line: cs.line,
-                    kind: UnresolvedRefKind::Call,
-                    raw_target: callee_name.to_string(),
-                    reason: UnresolvedRefReason::UnsupportedBuildConfig {
-                        detail: "cross_source_root_blocked".to_string(),
-                    },
-                });
-                return;
-            }
-        }
+    // 7. Check cross-source-root boundary within the same module (KT-C02d).
+    if ctx.source_sets_by_module_name.get(&(rk.module_prefix.as_str(), callee_name))
+        .is_some_and(|sets| sets.len() > usize::from(sets.contains(rk.source_set.as_str())))
+    {
+        unresolved.push(UnresolvedReference {
+            file: ext.rel_path.clone(),
+            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            line: cs.line,
+            kind: UnresolvedRefKind::Call,
+            raw_target: callee_name.to_string(),
+            reason: UnresolvedRefReason::UnsupportedBuildConfig {
+                detail: "cross_source_root_blocked".to_string(),
+            },
+        });
+        return;
     }
 
     let fq = fq_join(&ext.package_name, callee_name);
@@ -4672,3 +4671,153 @@ mod tests {
         ));
     }
 }
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::partition_driver::{
+        add_work, admit_partition_index, admit_working_set, compact_error, mul_work, DependencySink,
+        LanguagePartitionDriver, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{ResourceBudgetError, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+
+    #[derive(Default)]
+    pub(crate) struct KotlinPartitionDriver {
+        parser: crate::kotlin_lang::KotlinParser,
+        exports: ExportSummaryIndex<KotlinFileExtraction>,
+    }
+
+    fn summary_capacity(ext: &KotlinFileExtraction) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        bytes.texts([&ext.rel_path, &ext.body_fp, &ext.package_name, &ext.module_key])?;
+        match &ext.source_root {
+            KotlinSourceRoot::Clean { module_prefix, source_set }
+            | KotlinSourceRoot::Kmp { module_prefix, source_set } => bytes.texts([module_prefix, source_set])?,
+            KotlinSourceRoot::Unclassified => {}
+        }
+        bytes.rows(&ext.imports)?;
+        for import in &ext.imports {
+            match &import.kind {
+                KotlinImportKind::Explicit { fq_path, alias } => {
+                    bytes.text(fq_path)?;
+                    bytes.texts(alias)?;
+                }
+                KotlinImportKind::Wildcard { package_prefix } => bytes.text(package_prefix)?,
+            }
+        }
+        bytes.rows(&ext.symbols)?;
+        for symbol in &ext.symbols {
+            bytes.key(&symbol.symbol_key)?;
+            bytes.texts([&symbol.key, &symbol.name, &symbol.qualified_name, &symbol.kind])?;
+            bytes.texts(symbol.container.iter().chain(&symbol.full_sig).chain(&symbol.sig_hash).chain(&symbol.return_type))?;
+            bytes.fingerprint(&symbol.fingerprint)?;
+            bytes.strings(&symbol.type_params)?;
+            bytes.rows(&symbol.params)?;
+            for param in &symbol.params {
+                bytes.texts([&param.name, &param.type_raw, &param.base_type])?;
+            }
+        }
+        bytes.rows(&ext.supertypes)?;
+        for supertype in &ext.supertypes {
+            bytes.texts([&supertype.owner_class_key, &supertype.raw_type_name, &supertype.simple_name])?;
+            bytes.texts(&supertype.owner_ctor_key)?;
+            bytes.rows(&supertype.ctor_args)?;
+            for arg in &supertype.ctor_args {
+                if let KotlinArgKind::TypedVar { base_type, .. } = &arg.kind {
+                    bytes.text(base_type)?;
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    impl LanguagePartitionDriver for KotlinPartitionDriver {
+        fn kind(&self) -> PartitionKind {
+            PartitionKind::Kotlin
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut ext = self.parser.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
+            let summary = crate::partition_driver::declaration_file(
+                &ext.rel_path, &ext.package_name, &ext.body_fp,
+            );
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            crate::partition_driver::emit_declaration_nodes(file, declaration_nodes(&ext), sink, gov)?;
+            ext.call_sites = Vec::new();
+            ext.ctor_delegations = Vec::new();
+            let capacity = summary_capacity(&ext)?;
+            self.exports.insert(ext.rel_path.clone(), ext, capacity, gov)?;
+            self.parser.reset();
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let kind = self.kind();
+            let exports = std::mem::take(&mut self.exports);
+            const INDEX: &str = "kotlin-declaration-index";
+            let mut declarations = 0;
+            let mut supers = 0;
+            let mut key_bytes = 0;
+            let mut path_bytes = 0;
+            for ext in exports.entries().values() {
+                declarations = add_work(declarations, ext.symbols.len(), INDEX)?;
+                supers = add_work(supers, ext.supertypes.len(), INDEX)?;
+                path_bytes = add_work(path_bytes, ext.rel_path.len() + 128, INDEX)?;
+                for symbol in &ext.symbols {
+                    key_bytes = add_work(key_bytes, symbol.key.len() + std::mem::size_of::<String>(), INDEX)?;
+                }
+            }
+            for path in batches.inventory.kotlin_inventory.rejected_kt_paths.iter()
+                .chain(&batches.inventory.kotlin_inventory.colocated_java_paths) {
+                path_bytes = add_work(path_bytes, path.len() + 128, INDEX)?;
+            }
+            // Grouped visibility, named and FQN lookups, owner members, and
+            // root/taint indices retain copies while the export map is live.
+            let _index = admit_partition_index(gov, INDEX, &[
+                (declarations, 512), (8, key_bytes), (8, path_bytes), (supers, 256),
+            ])?;
+            let ctx = WorkspaceIndex::build(exports.entries(), &batches.inventory.kotlin_inventory);
+            batches.process(kind, gov, |batch, gov| {
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = self.parser.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
+                const RESOURCE: &str = "kotlin-resolver-collections";
+                let sites = add_work(ext.call_sites.len(), ext.ctor_delegations.len(), RESOURCE)?;
+                let sites = add_work(sites, ext.supertypes.len(), RESOURCE)?;
+                let width = mul_work(4, add_work(batch.bytes().len(), ext.rel_path.len(), RESOURCE)?, RESOURCE)?;
+                // Resolution keeps one file's output and any ambiguity lists,
+                // plus dependency/waiter keys that can come from foreign roots.
+                let _resolution = admit_working_set(gov, RESOURCE, &[
+                    (ext.symbols.len(), RESOLVER_ROW_WIDTH), (sites, RESOLVER_ROW_WIDTH),
+                    (sites, width), (sites, key_bytes), (4, path_bytes), (4, key_bytes),
+                ])?;
+                let mut resolved = resolve_file(&ext, &ctx);
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                resolved.edges.sort_unstable();
+                resolved.edges.dedup();
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in &resolved.unresolved {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(
+                    sink, kind, &ext.rel_path, resolved.file_deps.iter().map(String::as_str),
+                    resolved.waiter_keys.iter().map(String::as_str), false, gov,
+                )?;
+                self.parser.reset();
+                Ok(())
+            })
+        }
+    }
+}
+
+pub(crate) use compact_driver::KotlinPartitionDriver;

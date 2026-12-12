@@ -1515,7 +1515,7 @@ pub struct WorkspaceGraphBuilder {
     last_apply_full_merge_outcome: FullMergeOutcome,
 }
 
-fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
+pub(crate) fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
     match ns {
         "py" => format!("py:{raw_key}"),
         "tsjs" => {
@@ -4990,5 +4990,249 @@ mod tests {
                 .unwrap()
                 .graph()
         );
+    }
+}
+
+impl WorkspaceGraphBuilder {
+    /// Full publication path for the bounded drivers. The retained workspace
+    /// builder continues to support V2 cache hydration and dirty transactions.
+    pub(crate) fn build_compact_for_publish(
+        worktree_root: &Path,
+        inventory: &crate::scanner::WorktreeInventory,
+        enabled_langs_mask: u32,
+        governor: &mut crate::resource::ResourceGovernor,
+    ) -> Result<crate::compact_ir::CompactGraphStore, crate::publish::PublishError> {
+        use crate::compact_ir::{CompactGraphSink, CompactValidationError};
+        use crate::partition_driver::{
+            compact_error, sample_boundary, DependencySink, LanguagePartitionDriver,
+            LegacyPartitionDrainAdapter, SourceBatches,
+        };
+        use crate::resource::{allocate_admitted_vec, CapacityClass, ResourceBudgetError};
+
+        let mut exact = governor.for_dirty_overlay();
+        let governor = &mut exact;
+        let batches = SourceBatches::open(worktree_root, inventory, enabled_langs_mask)?;
+        let mut sink = CompactGraphSink::new(governor).map_err(compact_error)?;
+        let mut deps = DependencySink::new(governor)?;
+        let mut legacy = LegacyPartitionDrainAdapter::new(governor)?;
+
+        #[cfg(feature = "lang-swift")]
+        let mut swift_driver = crate::swift_ir::SwiftPartitionDriver::default();
+        #[cfg(feature = "lang-swift")]
+        let mut swift: Option<&mut dyn LanguagePartitionDriver> = Some(&mut swift_driver);
+        #[cfg(not(feature = "lang-swift"))]
+        let mut swift: Option<&mut dyn LanguagePartitionDriver> = None;
+        #[cfg(feature = "lang-java")]
+        let mut java_driver = crate::java_ir::JavaPartitionDriver::default();
+        #[cfg(feature = "lang-java")]
+        let mut java: Option<&mut dyn LanguagePartitionDriver> = Some(&mut java_driver);
+        #[cfg(not(feature = "lang-java"))]
+        let mut java: Option<&mut dyn LanguagePartitionDriver> = None;
+        #[cfg(feature = "lang-kotlin")]
+        let mut kotlin_driver = crate::kotlin_ir::KotlinPartitionDriver::default();
+        #[cfg(feature = "lang-kotlin")]
+        let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = Some(&mut kotlin_driver);
+        #[cfg(not(feature = "lang-kotlin"))]
+        let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        for driver in [&mut swift, &mut java, &mut kotlin].into_iter().flatten() {
+            driver.extract_partition(&batches, &mut sink, governor)?;
+        }
+        let mut manifests = BTreeMap::new();
+        let mut manifest_reservations = Vec::new();
+        for entry in &inventory.manifest_entries {
+            let batch = batches.read_batch(entry, governor)?;
+            let admission = governor.try_admit_guard(
+                CapacityClass::TransientWorking, "compact-builder", "legacy-manifests", entry.size_bytes,
+            )?;
+            let mut bytes = allocate_admitted_vec(
+                batch.bytes().len(), "compact-builder", "legacy-manifests",
+            )?;
+            bytes.extend_from_slice(batch.bytes());
+            manifests.insert(entry.rel_path.clone(), bytes);
+            manifest_reservations.push(admission);
+        }
+        for kind in PartitionKind::ALL {
+            if !kind.is_compiled()
+                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift)
+                || batches.entries(kind).next().is_none()
+            {
+                continue;
+            }
+
+            sample_boundary(governor, "before-legacy-partition")?;
+            let mut sources = BTreeMap::new();
+            let mut reservations = Vec::new();
+            for entry in batches.entries(kind) {
+                let batch = batches.read_batch(entry, governor)?;
+                let estimate = entry.size_bytes.checked_mul(12).and_then(|n| n.checked_add(4096))
+                    .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+                        phase: "compact-builder", resource: "legacy-partition",
+                    })?;
+                let admission = governor.try_admit_guard(
+                    CapacityClass::TransientWorking, "compact-builder", "legacy-partition", estimate,
+                )?;
+                let mut bytes = allocate_admitted_vec(
+                    batch.bytes().len(), "compact-builder", "legacy-partition-source",
+                )?;
+                bytes.extend_from_slice(batch.bytes());
+                sources.insert(entry.rel_path.clone(), bytes);
+                reservations.push(admission);
+            }
+            let partition = build_partition_from_sources_with_inventories(
+                kind, &sources, &manifests, &inventory.c_rejected_header_paths,
+                &inventory.cpp_rejected_header_paths, &inventory.kotlin_inventory,
+                &inventory.swift_inventory, false,
+            ).map_err(|error| match error {
+                DirtyWorkspaceError::Invariant(error) => crate::publish::PublishError::IrInvariant(error),
+                DirtyWorkspaceError::Resource(error) => crate::publish::PublishError::ResourceBudget(error),
+            })?;
+            if let Some(partition) = partition {
+                legacy.drain(kind, partition.graph(), &mut sink, governor)?;
+            }
+            drop(sources);
+            drop(reservations);
+            sample_boundary(governor, "after-legacy-partition")?;
+        }
+        drop(manifests);
+        drop(manifest_reservations);
+
+        sink.finalize_nodes(governor).map_err(compact_error)?;
+        legacy.finalize(&sink, &mut deps)?;
+        for driver in [swift, java, kotlin].into_iter().flatten() {
+            driver.resolve_partition(&batches, &mut sink, &mut deps, governor)?;
+        }
+        let store = deps.finish(sink)?;
+        store.validate_invariants_direct(governor).map_err(|error| match error {
+            CompactValidationError::Legacy(error) => crate::publish::PublishError::IrInvariant(error),
+            CompactValidationError::Resource(error) => crate::publish::PublishError::ResourceBudget(error),
+            CompactValidationError::InvalidReference =>
+                compact_error(crate::compact_ir::CompactIrError::InvalidReference),
+        })?;
+        sample_boundary(governor, "after-compact-build")?;
+        Ok(store)
+    }
+}
+
+#[cfg(all(test, feature = "compact-test-support", feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+mod s3a_compact_builder_tests {
+    use super::*;
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+    use crate::scanner::{
+        scan_workspace_inventory_with_options, scan_workspace_worktree_with_options, ScanHooks, ScanOptions,
+    };
+
+    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+    #[test]
+    fn s3a_rust_working_set_denial_cleans_up_all_three_drivers() {
+        use crate::publish::PublishError;
+        use crate::resource::{with_test_denial, ResourceBudgetError};
+
+        let options = ScanOptions::default();
+        for (path, source, resolver) in [
+            ("src/main/java/A.java", "class A { int value() { return 1; } }", "java-resolver-collections"),
+            ("src/main/kotlin/A.kt", "fun value() = 1\n", "kotlin-resolver-collections"),
+            ("A.swift", "func value() -> Int { 1 }\n", "swift-resolver-collections"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+            let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), options).unwrap();
+            let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+            for site in ["parser-collections", resolver] {
+                let stopped = with_test_denial("compact-builder", site, 0, || {
+                    WorkspaceGraphBuilder::build_compact_for_publish(root.path(), &inventory, options.enabled_langs_mask, &mut governor)
+                });
+                assert!(matches!(stopped, Err(PublishError::ResourceBudget(
+                    ResourceBudgetError::ManagedBudgetExceeded { resource, .. })
+                ) if resource == site), "{path} should fail at {site}");
+                assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+            }
+        }
+    }
+
+    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+    #[test]
+    fn java_wildcard_resolver_admits_expansion_before_emission() {
+        use crate::publish::PublishError;
+        use crate::resource::{with_test_denial, ResourceBudgetError};
+
+        let root = tempfile::tempdir().unwrap();
+        let java = root.path().join("src/main/java");
+        std::fs::create_dir_all(java.join("a")).unwrap();
+        std::fs::create_dir_all(java.join("fan")).unwrap();
+        std::fs::write(java.join("a/Caller.java"), "package a; import fan.*; class Caller {}\n").unwrap();
+        for index in 0..64 {
+            let name = format!("C{index}");
+            std::fs::write(java.join(format!("fan/{name}.java")), format!("package fan; public class {name} {{}}\n")).unwrap();
+        }
+        let options = ScanOptions::default();
+        let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), options).unwrap();
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let blocked = with_test_denial("compact-builder", "java-resolver-collections", 0, || {
+            WorkspaceGraphBuilder::build_compact_for_publish(
+                root.path(), &inventory, options.enabled_langs_mask, &mut governor,
+            )
+        });
+        assert!(matches!(blocked, Err(PublishError::ResourceBudget(
+            ResourceBudgetError::ManagedBudgetExceeded {
+                resource: "java-resolver-collections", requested_bytes, ..
+            })
+        ) if requested_bytes >= 64 * crate::partition_driver::RESOLVER_ROW_WIDTH as u64));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        let store = WorkspaceGraphBuilder::build_compact_for_publish(
+            root.path(), &inventory, options.enabled_langs_mask, &mut governor,
+        ).unwrap();
+        let projected = store.to_legacy_graph_ir_for_test().unwrap();
+        let caller_edges = projected.edges.iter().filter(|edge| {
+            edge.provenance.site_file.ends_with("a/Caller.java")
+                && edge.provenance.kind == crate::ir::EdgeProvenanceKind::WildcardImportResolution
+        }).count();
+        assert_eq!(caller_edges, 64);
+        drop(store);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn direct_builder_preserves_mixed_partition_ir_and_java_group_membership() {
+        let root = tempfile::tempdir().unwrap();
+        let fixtures = [
+            ("java/src/main/java/p/A.java", "package p; public class A { public int value() { return 1; } }"),
+            ("java/src/main/java/p/B.java", "package p; public class B extends A { public int call() { return value(); } }"),
+            ("kt/src/main/kotlin/p/Base.kt", "package p\nopen class Base { fun value() = 1 }\n"),
+            ("kt/src/main/kotlin/p/Child.kt", "package p\nclass Child : Base() { fun call() = value() }\n"),
+            ("swift/C.swift", "func sample() -> Int { return 1 }\n"),
+            ("py/a.py", "def sample():\n    return 1\n"),
+            ("ts/a.ts", "export function a(): number { return 1; }\n"),
+            ("js/a.js", "export function a() { return 1; }\n"),
+            ("rust/lib.rs", "pub fn sample() -> i32 { 1 }\n"),
+            ("go/main.go", "package main\nfunc Sample() int { return 1 }\n"),
+            ("cs/A.cs", "public class A { public int Sample() { return 1; } }\n"),
+            ("sh/a.sh", "#!/bin/bash\nsample() { return 0; }\n"),
+            ("c/a.c", "int sample(void) { return 1; }\n"),
+            ("cpp/a.cpp", "int sample() { return 1; }\n"),
+        ];
+        for (rel_path, text) in fixtures {
+            let path = root.path().join(rel_path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let options = ScanOptions::default();
+        let legacy_input = scan_workspace_worktree_with_options(root.path(), &ScanHooks::default(), options).unwrap();
+        let legacy = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
+            &legacy_input.sources, &legacy_input.manifests,
+            &legacy_input.c_rejected_header_paths, &legacy_input.cpp_rejected_header_paths,
+            &legacy_input.kotlin_inventory, &legacy_input.swift_inventory,
+        ).unwrap().into_graph();
+        let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), options).unwrap();
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let compact = WorkspaceGraphBuilder::build_compact_for_publish(
+            root.path(), &inventory, options.enabled_langs_mask, &mut governor,
+        ).unwrap();
+        assert_eq!(compact.dependencies.java_groups.len(), 1);
+        assert_eq!(compact.to_legacy_graph_ir_for_test().unwrap(), legacy);
+        drop(compact);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
 }

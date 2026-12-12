@@ -359,13 +359,44 @@ fn make_failed_kotlin_module_symbol(norm_rel: &str, module_key: &str, byte_len: 
     }
 }
 
+#[derive(Default)]
+pub(crate) struct KotlinParser {
+    parser: Option<Parser>,
+}
+
+impl KotlinParser {
+    pub(crate) fn reset(&mut self) {
+        if let Some(parser) = self.parser.as_mut() {
+            parser.reset();
+        }
+    }
+
+    pub(crate) fn extract(&mut self, rel_path: &str, source_bytes: &[u8]) -> KotlinFileExtraction {
+        extract_with_parser(rel_path, source_bytes, &mut self.parser, None).expect("legacy extraction has no scratch admission")
+    }
+
+    pub(crate) fn extract_with_scratch(
+        &mut self, rel_path: &str, source_bytes: &[u8],
+        scratch: &mut crate::partition_driver::RustBatchScratch,
+    ) -> Result<KotlinFileExtraction, crate::resource::ResourceBudgetError> {
+        extract_with_parser(rel_path, source_bytes, &mut self.parser, Some(scratch))
+    }
+}
+
 pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExtraction {
+    KotlinParser::default().extract(rel_path, source_bytes)
+}
+
+fn extract_with_parser(
+    rel_path: &str, source_bytes: &[u8], parser: &mut Option<Parser>,
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<KotlinFileExtraction, crate::resource::ResourceBudgetError> {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let body_fp = hex::encode(blake3::hash(source_bytes).as_bytes());
     let source_root = KotlinSourceRoot::classify(&norm_rel);
 
     if !is_kotlin_source_admitted(&norm_rel, source_bytes) {
-        return KotlinFileExtraction {
+        return Ok(KotlinFileExtraction {
             rel_path: norm_rel.clone(),
             body_fp,
             is_admitted: false,
@@ -382,19 +413,22 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     }
 
     let source_str = std::str::from_utf8(source_bytes).unwrap_or("");
     KT_FILE_PARSE_CALLS.with(|c| c.set(c.get() + 1));
-    let mut parser = Parser::new();
-    KT_PARSER_INIT_CALLS.with(|c| c.set(c.get() + 1));
-    if parser
-        .set_language(&tree_sitter_kotlin_ng::LANGUAGE.into())
-        .is_err()
-    {
+    let mut configured = true;
+    let parser = parser.get_or_insert_with(|| {
+        let mut parser = Parser::new();
+        let lang: tree_sitter::Language = tree_sitter_kotlin_ng::LANGUAGE.into();
+        KT_PARSER_INIT_CALLS.with(|c| c.set(c.get() + 1));
+        configured = parser.set_language(&lang).is_ok();
+        parser
+    });
+    if !configured {
         let module_key = format!("{norm_rel}::<module>#module");
-        return KotlinFileExtraction {
+        return Ok(KotlinFileExtraction {
             rel_path: norm_rel.clone(),
             body_fp,
             is_admitted: true,
@@ -415,12 +449,12 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     }
 
     let Some(tree) = parser.parse(source_bytes, None) else {
         let module_key = format!("{norm_rel}::<module>#module");
-        return KotlinFileExtraction {
+        return Ok(KotlinFileExtraction {
             rel_path: norm_rel.clone(),
             body_fp,
             is_admitted: true,
@@ -441,10 +475,21 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     };
 
     let root = tree.root_node();
+    if let Some(scratch) = scratch {
+        let row_width = std::mem::size_of::<KotlinSymbol>()
+            + std::mem::size_of::<KotlinCallSite>()
+            + std::mem::size_of::<KotlinSupertypeRef>()
+            + std::mem::size_of::<KotlinCtorDelegation>()
+            + std::mem::size_of::<KotlinCallArg>()
+            + std::mem::size_of::<KotlinParam>()
+            + std::mem::size_of::<KotlinImport>()
+            + std::mem::size_of::<LocalVarState>();
+        scratch.admit_syntax(root, row_width)?;
+    }
     let parse_error_count = count_errors(root);
     let parse_status = if parse_error_count == 0 {
         KotlinParseStatus::Ok
@@ -548,7 +593,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
     });
 
     if poisoned_header {
-        return KotlinFileExtraction {
+        return Ok(KotlinFileExtraction {
             rel_path: norm_rel,
             body_fp,
             is_admitted: true,
@@ -565,7 +610,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
             supertypes: Vec::new(),
             ctor_delegations: Vec::new(),
             call_sites: Vec::new(),
-        };
+        });
     }
 
     let (mut supertypes, mut ctor_delegations, mut call_sites, has_kmp_expect_actual) = {
@@ -684,7 +729,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
         }
     }
 
-    KotlinFileExtraction {
+    Ok(KotlinFileExtraction {
         rel_path: norm_rel,
         body_fp,
         is_admitted: true,
@@ -701,7 +746,7 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
         supertypes,
         ctor_delegations,
         call_sites,
-    }
+    })
 }
 
 struct ExtractCtx<'a> {

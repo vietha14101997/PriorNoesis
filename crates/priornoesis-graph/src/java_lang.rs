@@ -2145,6 +2145,23 @@ pub fn extract_java_file_with_parser(
     rel_path: &str,
     source_bytes: &[u8],
 ) -> JavaFileExtraction {
+    extract_java_file_impl(parser_opt, rel_path, source_bytes, None)
+        .expect("legacy extraction has no scratch admission")
+}
+
+pub(crate) fn extract_java_file_with_scratch(
+    parser_opt: Option<&mut Parser>, rel_path: &str, source_bytes: &[u8],
+    scratch: &mut crate::partition_driver::RustBatchScratch,
+) -> Result<JavaFileExtraction, crate::resource::ResourceBudgetError> {
+    extract_java_file_impl(parser_opt, rel_path, source_bytes, Some(scratch))
+}
+
+fn extract_java_file_impl(
+    parser_opt: Option<&mut Parser>,
+    rel_path: &str,
+    source_bytes: &[u8],
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<JavaFileExtraction, crate::resource::ResourceBudgetError> {
     let norm_path = normalize_java_rel_path(rel_path);
     let file_name = Path::new(&norm_path)
         .file_name()
@@ -2161,7 +2178,7 @@ pub fn extract_java_file_with_parser(
     });
 
     let Some(tree) = tree else {
-        return JavaFileExtraction {
+        return Ok(JavaFileExtraction {
             rel_path: norm_path,
             package_name: None,
             is_module_info,
@@ -2177,10 +2194,23 @@ pub fn extract_java_file_with_parser(
             has_wildcard_import: false,
             body_fp: String::new(),
             resolution_fp: String::new(),
-        };
+        });
     };
 
     let root = tree.root_node();
+    if let Some(scratch) = scratch {
+        let row_width = std::mem::size_of::<JavaSymbol>()
+            + std::mem::size_of::<JavaTypeParamSpec>()
+            + std::mem::size_of::<JavaTypeRefSite>()
+            + std::mem::size_of::<JavaBodyEvent>()
+            + std::mem::size_of::<JavaCallableBodyEvents>()
+            + std::mem::size_of::<JavaParamSpec>()
+            + std::mem::size_of::<JavaArgExpr>()
+            + std::mem::size_of::<JavaHeritageSpec>()
+            + std::mem::size_of::<JavaImportSpec>()
+            + std::mem::size_of::<SigCandidate>();
+        scratch.admit_syntax(root, row_width)?;
+    }
     let parse_error_count = count_parse_errors(root);
     let mut package_name: Option<String> = None;
     let mut imports = Vec::new();
@@ -2523,7 +2553,7 @@ pub fn extract_java_file_with_parser(
     }
     drop(ctx);
 
-    JavaFileExtraction {
+    Ok(JavaFileExtraction {
         rel_path: norm_path,
         package_name,
         is_module_info,
@@ -2539,7 +2569,7 @@ pub fn extract_java_file_with_parser(
         has_wildcard_import,
         body_fp,
         resolution_fp,
-    }
+    })
 }
 
 #[cfg(test)]
