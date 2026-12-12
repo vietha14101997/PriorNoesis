@@ -69,6 +69,20 @@ pub mod mmap_view;
     feature = "lang-swift"
 ))]
 mod partition_driver;
+#[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-bash",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
 pub mod publish;
 pub mod resource;
 #[cfg(feature = "lang-python")]

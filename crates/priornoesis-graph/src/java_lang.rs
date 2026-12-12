@@ -2199,17 +2199,44 @@ fn extract_java_file_impl(
 
     let root = tree.root_node();
     if let Some(scratch) = scratch {
-        let row_width = std::mem::size_of::<JavaSymbol>()
-            + std::mem::size_of::<JavaTypeParamSpec>()
-            + std::mem::size_of::<JavaTypeRefSite>()
-            + std::mem::size_of::<JavaBodyEvent>()
-            + std::mem::size_of::<JavaCallableBodyEvents>()
-            + std::mem::size_of::<JavaParamSpec>()
-            + std::mem::size_of::<JavaArgExpr>()
-            + std::mem::size_of::<JavaHeritageSpec>()
-            + std::mem::size_of::<JavaImportSpec>()
-            + std::mem::size_of::<SigCandidate>();
-        scratch.admit_syntax(root, row_width)?;
+        use std::mem::size_of;
+        let symbol = size_of::<JavaSymbol>() + size_of::<SigCandidate>()
+            + size_of::<Vec<String>>() + size_of::<crate::ir::IrNode>();
+        scratch.admit_syntax(root, |node| {
+            let body_event = size_of::<JavaBodyEvent>();
+            let rows = match node.kind() {
+                "class_declaration" | "interface_declaration" | "enum_declaration"
+                | "record_declaration" | "annotation_type_declaration" | "enum_constant"
+                | "variable_declarator" => symbol + body_event,
+                "method_declaration" | "annotation_type_element_declaration"
+                | "constructor_declaration" | "compact_constructor_declaration" =>
+                    symbol + size_of::<JavaCallableBodyEvents>(),
+                "formal_parameter" | "spread_parameter" | "receiver_parameter" =>
+                    size_of::<JavaParamSpec>() + body_event,
+                "type_parameter" => size_of::<JavaTypeParamSpec>(),
+                "type_identifier" | "scoped_type_identifier" | "annotation" | "marker_annotation" =>
+                    size_of::<JavaTypeRefSite>() + size_of::<JavaHeritageSpec>(),
+                "method_invocation" | "method_reference" | "field_access" | "class_literal"
+                | "cast_expression" | "instanceof_expression" | "lambda_expression"
+                | "local_variable_declaration" => body_event,
+                "block" | "object_creation_expression" => 2 * body_event,
+                "enhanced_for_statement" => 4 * body_event,
+                "import_declaration" => size_of::<JavaImportSpec>(),
+                "module_declaration" => size_of::<JavaJpmsModuleInfo>(),
+                "requires_module_directive" => size_of::<JavaJpmsRequires>(),
+                "exports_module_directive" | "opens_module_directive" | "uses_module_directive"
+                | "provides_module_directive" => size_of::<JavaJpmsExports>() + size_of::<String>(),
+                _ => 0,
+            };
+            rows + node.parent().map_or(0, |parent| {
+                if parent.kind() == "argument_list" { size_of::<JavaArgExpr>() } else { 0 }
+            })
+        }, |kind| {
+            kind.ends_with("_type")
+                || matches!(kind, "type_arguments" | "type_parameters" | "annotation"
+                    | "marker_annotation" | "scoped_identifier" | "field_access"
+                    | "method_reference" | "object_creation_expression")
+        })?;
     }
     let parse_error_count = count_parse_errors(root);
     let mut package_name: Option<String> = None;

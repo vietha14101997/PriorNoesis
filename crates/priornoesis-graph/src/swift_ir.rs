@@ -658,12 +658,21 @@ fn declaration_nodes(ext: &SwiftFileExtraction) -> Vec<IrNode> {
 }
 
 fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
+    resolve_file_with_admission(ext, None).expect("unmetered Swift resolution")
+}
+
+fn resolve_file_with_admission(
+    ext: &SwiftFileExtraction,
+    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
+) -> Result<FileResolutionOutput, crate::resource::ResourceBudgetError> {
+    use crate::partition_driver::ResolverOutputAdmission;
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
     let file_deps = BTreeSet::new();
     let waiter_keys = BTreeSet::new();
 
     for imp in &ext.imports {
+        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
         unresolved.push(UnresolvedReference {
             file: ext.rel_path.clone(),
             enclosing_symbol: None,
@@ -674,15 +683,18 @@ fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
         });
     }
 
+    ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
     let scope = FileScope::new(ext);
     let mut resolved_superclass_by_sub: BTreeMap<String, &SwiftSymbol> = BTreeMap::new();
 
     if ext.parse_status != SwiftParseStatus::Failed {
         for inh in &ext.inheritance_entries {
             resolve_inheritance_entry(inh, &scope, &mut edges, &mut unresolved, &mut resolved_superclass_by_sub);
+            ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
         }
         for call in &ext.call_sites {
             resolve_call_site(call, &scope, &resolved_superclass_by_sub, &mut edges, &mut unresolved);
+            ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
         }
     }
 
@@ -728,7 +740,7 @@ fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
         },
     };
 
-    FileResolutionOutput {
+    Ok(FileResolutionOutput {
         nodes,
         edges,
         unresolved,
@@ -737,7 +749,7 @@ fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
         summary,
         file_resolution_fp,
         resolution_fp,
-    }
+    })
 }
 
 fn resolve_inheritance_entry<'a>(
@@ -3180,8 +3192,8 @@ mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
     use crate::partition_driver::{
-        add_work, admit_working_set, compact_error, mul_work, DependencySink,
-        LanguagePartitionDriver, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
+        add_work, admit_working_set, compact_error, DependencySink,
+        LanguagePartitionDriver, ResolverOutputAdmission, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
     };
     use crate::publish::PublishError;
     use crate::resource::ResourceGovernor;
@@ -3218,19 +3230,19 @@ mod compact_driver {
                 const RESOURCE: &str = "swift-resolver-collections";
                 let local_rows = add_work(ext.symbols.len(), ext.blocks.len(), RESOURCE)?;
                 let local_rows = add_work(local_rows, ext.local_bindings.len(), RESOURCE)?;
-                let sites = add_work(ext.call_sites.len(), ext.inheritance_entries.len(), RESOURCE)?;
-                let outputs = add_work(sites, ext.imports.len(), RESOURCE)?;
                 let key_bytes = ext.symbols.iter().try_fold(0, |total, symbol| {
                     add_work(total, symbol.key.len() + std::mem::size_of::<String>(), RESOURCE)
                 })?;
-                let site_text = mul_work(4, batch.bytes().len(), RESOURCE)?;
-                // Each syntax site may retain an ambiguity list over the local
-                // symbol set. The FileScope and lowered node rows coexist.
+                // FileScope borrows the file's declarations. One lookup can
+                // temporarily copy its ambiguity keys, even if candidates
+                // come from more than one local bucket. Completed results
+                // are charged from their own rows and strings.
                 let _resolution = admit_working_set(gov, RESOURCE, &[
-                    (local_rows, RESOLVER_ROW_WIDTH), (outputs, RESOLVER_ROW_WIDTH),
-                    (sites, key_bytes), (outputs, site_text), (4, key_bytes),
+                    (local_rows, RESOLVER_ROW_WIDTH), (ext.imports.len(), RESOLVER_ROW_WIDTH),
+                    (4, key_bytes), (4, batch.bytes().len()),
                 ])?;
-                let mut resolved = resolve_file(&ext);
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let mut resolved = resolve_file_with_admission(&ext, Some(&mut output))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 resolved.edges.sort_unstable();
                 resolved.edges.dedup();

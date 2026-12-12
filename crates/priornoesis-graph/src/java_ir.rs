@@ -616,13 +616,13 @@ fn resolve_type_name(
             let mut blocked_reason: Option<UnresolvedRefReason> = None;
             for te in cands {
                 match model.check_type_visibility(&file.root, te, deps) {
-                    Ok(()) => visible.push(te.clone()),
+                    Ok(()) => visible.push(te),
                     Err(r) => blocked_reason = Some(r),
                 }
             }
             if visible.len() == 1 {
                 deps.insert(visible[0].file_path.clone());
-                return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
+                return TypeLookupOutcome::Resolved(visible[0].clone());
             }
             if visible.len() > 1 {
                 for t in &visible {
@@ -630,7 +630,7 @@ fn resolve_type_name(
                     waiters.insert(format!("fqn:{}", t.fqn));
                 }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-                    candidates: visible.into_iter().map(|t| t.node_key).collect(),
+                    candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
                 });
             }
             if let Some(r) = blocked_reason {
@@ -683,13 +683,13 @@ fn resolve_type_name(
             let mut blocked = None;
             for te in cands {
                 match model.check_type_visibility(&file.root, te, deps) {
-                    Ok(()) => visible.push(te.clone()),
+                    Ok(()) => visible.push(te),
                     Err(r) => blocked = Some(r),
                 }
             }
             if visible.len() == 1 {
                 deps.insert(visible[0].file_path.clone());
-                return TypeLookupOutcome::Resolved(visible.into_iter().next().unwrap());
+                return TypeLookupOutcome::Resolved(visible[0].clone());
             }
             if visible.len() > 1 {
                 for t in &visible {
@@ -697,7 +697,7 @@ fn resolve_type_name(
                     waiters.insert(format!("fqn:{}", t.fqn));
                 }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-                    candidates: visible.into_iter().map(|t| t.node_key).collect(),
+                    candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
                 });
             }
             if let Some(r) = blocked {
@@ -715,14 +715,13 @@ fn resolve_type_name(
     // The exact FQN identifies the top-level declaration directly.
     let my_pkg = file.ext.package_name.as_deref().unwrap_or("");
     if let Some(top_level_types) = model.types_by_fqn.get(&fqn_for_type(Some(my_pkg), clean)) {
-        let same_pkg: Vec<TypeEntry> = top_level_types.iter()
+        let same_pkg: Vec<&TypeEntry> = top_level_types.iter()
             .filter(|t| t.package_name.as_deref().unwrap_or("") == my_pkg
                 && model.check_type_visibility(&file.root, t, deps).is_ok())
-            .cloned()
             .collect();
         if same_pkg.len() == 1 {
             deps.insert(same_pkg[0].file_path.clone());
-            return TypeLookupOutcome::Resolved(same_pkg.into_iter().next().unwrap());
+            return TypeLookupOutcome::Resolved(same_pkg[0].clone());
         }
         if same_pkg.len() > 1 {
             for t in &same_pkg {
@@ -730,13 +729,13 @@ fn resolve_type_name(
                 waiters.insert(format!("fqn:{}", t.fqn));
             }
             return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-                candidates: same_pkg.into_iter().map(|t| t.node_key).collect(),
+                candidates: same_pkg.into_iter().map(|t| t.node_key.clone()).collect(),
             });
         }
     }
 
     // 4. On-demand tier: explicit non-static wildcards + implicit java.lang.* (D4 equal footing!)
-    let mut ondemand_workspace_cands: Vec<TypeEntry> = Vec::new();
+    let mut ondemand_workspace_cands: Vec<&TypeEntry> = Vec::new();
     let mut unknown_wildcard_present = false;
     for imp in file
         .ext
@@ -756,7 +755,7 @@ fn resolve_type_name(
                     && rel_qname == clean
                     && model.check_type_visibility(&file.root, te, deps).is_ok()
                 {
-                    ondemand_workspace_cands.push(te.clone());
+                    ondemand_workspace_cands.push(te);
                 }
             }
         } else {
@@ -771,7 +770,7 @@ fn resolve_type_name(
         }
         let mut cands: Vec<String> = ondemand_workspace_cands
             .into_iter()
-            .map(|t| t.node_key)
+            .map(|t| t.node_key.clone())
             .collect();
         cands.push(format!("java.lang.{clean}"));
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
@@ -785,7 +784,7 @@ fn resolve_type_name(
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: ondemand_workspace_cands
                 .into_iter()
-                .map(|t| t.node_key)
+                .map(|t| t.node_key.clone())
                 .collect(),
         });
     }
@@ -795,7 +794,7 @@ fn resolve_type_name(
         }
         let hit = ondemand_workspace_cands.into_iter().next().unwrap();
         deps.insert(hit.file_path.clone());
-        return TypeLookupOutcome::Resolved(hit);
+        return TypeLookupOutcome::Resolved(hit.clone());
     }
     if is_core_java_lang {
         return TypeLookupOutcome::ExternalCoreJavaLang(format!("java.lang.{clean}"));
@@ -2154,12 +2153,16 @@ fn java_declarations(
 }
 
 fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
-    resolve_java_file_with_groups(model, parsed, false)
+    resolve_java_file_with_groups(model, parsed, false, None).expect("unmetered Java resolution")
 }
 
 fn resolve_java_file_with_groups(
-    model: &JavaWorkspaceModel, parsed: &JavaParsedFile, grouped: bool,
-) -> JavaResolvedFile {
+    model: &JavaWorkspaceModel,
+    parsed: &JavaParsedFile,
+    grouped: bool,
+    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
+) -> Result<JavaResolvedFile, crate::resource::ResourceBudgetError> {
+    use crate::partition_driver::ResolverOutputAdmission;
     // Per-file canonical-key index: preserves first-match semantics for duplicate keys.
     let mut sym_index_by_ck: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(parsed.ext.symbols.len());
@@ -2200,7 +2203,7 @@ fn resolve_java_file_with_groups(
             if let Some(target_jm) = model.jpms_by_module_name.get(&req.module_name) {
                 let dst_mod_key = format!("{}::<module>#module", target_jm.module_file);
                 deps.insert(target_jm.module_file.clone());
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                     module_node_key.clone(),
                     dst_mod_key,
                     RelationKind::ImportsFrom,
@@ -2208,18 +2211,18 @@ fn resolve_java_file_with_groups(
                     parsed.rel_path.clone(),
                     req.line,
                     vec![format!("requires {}", req.module_name)],
-                ));
+                ))?;
             } else if !req.module_name.starts_with("java.")
                 && !req.module_name.starts_with("jdk.")
             {
-                unresolved.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(module_node_key.clone()),
                     line: req.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: req.module_name.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                })?;
             }
         }
     }
@@ -2238,7 +2241,7 @@ fn resolve_java_file_with_groups(
                         let t = visible[0];
                         deps.insert(t.file_path.clone());
                         if t.stability == IrIdentityStability::DurableCanonical {
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                 module_node_key.clone(),
                                 t.node_key.clone(),
                                 RelationKind::ImportsFrom,
@@ -2246,7 +2249,7 @@ fn resolve_java_file_with_groups(
                                 parsed.rel_path.clone(),
                                 imp.line,
                                 vec![format!("import static {}.*", imp.raw_path)],
-                            ));
+                            ))?;
                         }
                     }
                 }
@@ -2259,7 +2262,7 @@ fn resolve_java_file_with_groups(
                             && linked_files.insert(t.file_path.clone())
                         {
                             deps.insert(t.file_path.clone());
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                 module_node_key.clone(),
                                 format!("{}::<module>#module", t.file_path),
                                 RelationKind::ImportsFrom,
@@ -2267,7 +2270,7 @@ fn resolve_java_file_with_groups(
                                 parsed.rel_path.clone(),
                                 imp.line,
                                 vec![format!("import {}.*", imp.raw_path)],
-                            ));
+                            ))?;
                         }
                     }
                 }
@@ -2287,7 +2290,7 @@ fn resolve_java_file_with_groups(
                     let t = visible[0];
                     deps.insert(t.file_path.clone());
                     if t.stability == IrIdentityStability::DurableCanonical {
-                        edges.insert(IrEdge::new(
+                        ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                             module_node_key.clone(),
                             t.node_key.clone(),
                             RelationKind::ImportsFrom,
@@ -2295,10 +2298,10 @@ fn resolve_java_file_with_groups(
                             parsed.rel_path.clone(),
                             imp.line,
                             vec![format!("import {}", imp.raw_path)],
-                        ));
+                        ))?;
                     }
                 } else if visible.len() > 1 {
-                    unresolved.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(module_node_key.clone()),
                         line: imp.line,
@@ -2307,26 +2310,26 @@ fn resolve_java_file_with_groups(
                         reason: UnresolvedRefReason::AmbiguousTarget {
                             candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
                         },
-                    });
+                    })?;
                 } else if let Some(r) = blocked {
-                    unresolved.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(module_node_key.clone()),
                         line: imp.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: imp.raw_path.clone(),
                         reason: r,
-                    });
+                    })?;
                 }
             } else if !imp.raw_path.starts_with("java.") && !imp.raw_path.starts_with("javax.") {
-                unresolved.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(module_node_key.clone()),
                     line: imp.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: imp.raw_path.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                })?;
             }
         }
     }
@@ -2350,7 +2353,7 @@ fn resolve_java_file_with_groups(
         match resolve_type_name(model, parsed, &enc, raw_t, &mut deps, &mut waiters) {
             TypeLookupOutcome::Resolved(te) => {
                 if te.stability == IrIdentityStability::SnapshotOrdinalOnly {
-                    unresolved.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(src_key),
                         line: h.line,
@@ -2359,7 +2362,7 @@ fn resolve_java_file_with_groups(
                         reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                             candidates: vec![te.node_key],
                         },
-                    });
+                    })?;
                 } else {
                     let prov = match h.kind {
                         JavaHeritageKind::ImplementsInterface => {
@@ -2372,7 +2375,7 @@ fn resolve_java_file_with_groups(
                             EdgeProvenanceKind::ExplicitClassBase
                         }
                     };
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                         src_key,
                         te.node_key,
                         RelationKind::Inherits,
@@ -2380,19 +2383,19 @@ fn resolve_java_file_with_groups(
                         parsed.rel_path.clone(),
                         h.line,
                         vec![h.target_type.clone()],
-                    ));
+                    ))?;
                 }
             }
             TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
             TypeLookupOutcome::Unresolved(reason) => {
-                unresolved.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(src_key),
                     line: h.line,
                     kind: UnresolvedRefKind::Inheritance,
                     raw_target: raw_t.to_string(),
                     reason,
-                });
+                })?;
             }
         }
     }
@@ -2432,7 +2435,7 @@ fn resolve_java_file_with_groups(
                     } else {
                         EdgeProvenanceKind::TypeAnnotationReference
                     };
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                         src_key,
                         te.node_key,
                         RelationKind::References,
@@ -2440,37 +2443,38 @@ fn resolve_java_file_with_groups(
                         parsed.rel_path.clone(),
                         tr.line,
                         vec![tr.type_expr.clone()],
-                    ));
+                    ))?;
                 }
             }
             TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
             TypeLookupOutcome::Unresolved(reason) => {
-                unresolved.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(src_key),
                     line: tr.line,
                     kind: UnresolvedRefKind::Reference,
                     raw_target: tr.type_expr.clone(),
                     reason,
-                });
+                })?;
             }
         }
     }
 
     // Body events resolution (calls, constructors, method references, field refs, local type refs)
-    let mut be_enc_context_cache: std::collections::HashMap<
-        String,
-        (Vec<String>, Vec<(TypeIdentity, BTreeSet<TypeIdentity>)>),
-    > = std::collections::HashMap::new();
+    let mut context_admission: Option<crate::resource::AdmissionGuard> = None;
+    let mut enclosing_contexts = std::collections::HashMap::new();
     for be in &parsed.ext.body_events {
         let src_key = be.enclosing_key.clone();
         let owner_top = top_level_of_qname(&be.owner_type_qname);
-        // Per-file memo of enclosing-context construction: body events repeatedly
-        // share the same owner type; inputs are immutable within this resolution.
-        if !be_enc_context_cache.contains_key(&be.owner_type_qname) {
+        if !enclosing_contexts.contains_key(&be.owner_type_qname) {
+            // The compact path reuses only the current owner's context. Keep
+            // the compatibility resolver's existing memo unchanged.
+            if grouped {
+                enclosing_contexts.clear();
+                context_admission = None;
+            }
             let enc_type_qnames = enclosing_qname_prefixes(&be.owner_type_qname);
-            let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> =
-                Vec::new();
+            let mut enclosing_supers: Vec<(TypeIdentity, BTreeSet<TypeIdentity>)> = Vec::new();
             for enc_qn in &enc_type_qnames {
                 let enc_fqn = fqn_for_type(parsed.ext.package_name.as_deref(), enc_qn);
                 let enc_id = TypeIdentity {
@@ -2479,16 +2483,30 @@ fn resolve_java_file_with_groups(
                 };
                 let (supers, _) =
                     collect_type_supertypes_bfs(model, &enc_id, &mut deps, &mut waiters);
+                if let Some(admission) = &mut admission {
+                    const RESOURCE: &str = "java-enclosing-context";
+                    let bytes = std::iter::once(&enc_id).chain(&supers).try_fold(
+                        enc_qn.capacity(), |bytes, identity| {
+                            let bytes = crate::partition_driver::add_work(bytes, identity.fqn.capacity(), RESOURCE)?;
+                            crate::partition_driver::add_work(bytes, identity.file_path.capacity(), RESOURCE)
+                        },
+                    )?;
+                    let reserved = admission.admit_context(&[
+                        (supers.len(), std::mem::size_of::<TypeIdentity>() + 48),
+                        (2, std::mem::size_of::<TypeIdentity>() + std::mem::size_of::<String>() + 48),
+                        (1, bytes),
+                    ])?;
+                    if let Some(context_admission) = &mut context_admission {
+                        context_admission.absorb(reserved);
+                    } else {
+                        context_admission = Some(reserved);
+                    }
+                }
                 enclosing_supers.push((enc_id, supers.into_iter().collect()));
             }
-            be_enc_context_cache.insert(
-                be.owner_type_qname.clone(),
-                (enc_type_qnames, enclosing_supers),
-            );
+            enclosing_contexts.insert(be.owner_type_qname.clone(), (enc_type_qnames, enclosing_supers));
         }
-        let (enc_type_qnames, enclosing_supers) = be_enc_context_cache
-            .get(&be.owner_type_qname)
-            .expect("inserted above");
+        let (enc_type_qnames, enclosing_supers) = &enclosing_contexts[&be.owner_type_qname];
         let caller_sym = sym_index_by_ck
             .get(src_key.as_str())
             .map(|&i| &parsed.ext.symbols[i]);
@@ -2542,7 +2560,7 @@ fn resolve_java_file_with_groups(
                     ) {
                         TypeLookupOutcome::Resolved(te) => {
                             if te.stability == IrIdentityStability::DurableCanonical {
-                                edges.insert(IrEdge::new(
+                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                     src_key.clone(),
                                     te.node_key,
                                     RelationKind::References,
@@ -2550,19 +2568,19 @@ fn resolve_java_file_with_groups(
                                     parsed.rel_path.clone(),
                                     *line,
                                     vec![type_expr.clone()],
-                                ));
+                                ))?;
                             }
                         }
                         TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
                         TypeLookupOutcome::Unresolved(reason) => {
-                            unresolved.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
                                 kind: UnresolvedRefKind::Reference,
                                 raw_target: type_expr.clone(),
                                 reason,
-                            });
+                            })?;
                         }
                     }
                 }
@@ -2590,7 +2608,7 @@ fn resolve_java_file_with_groups(
                             if declared_ctors.is_empty() {
                                 // D2: No synthetic implicit constructor nodes and no Calls edges targeting type nodes!
                                 if te.stability == IrIdentityStability::DurableCanonical {
-                                    edges.insert(IrEdge::new(
+                                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                         src_key.clone(),
                                         te.node_key,
                                         RelationKind::References,
@@ -2598,7 +2616,7 @@ fn resolve_java_file_with_groups(
                                         parsed.rel_path.clone(),
                                         *line,
                                         vec![format!("new {target_type}() [implicit]")],
-                                    ));
+                                    ))?;
                                 }
                             } else {
                                 let ctors: Vec<&CallableEntry> = declared_ctors
@@ -2619,14 +2637,14 @@ fn resolve_java_file_with_groups(
                                     })
                                     .collect();
                                 if ctors.is_empty() {
-                                    unresolved.insert(UnresolvedReference {
+                                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                         file: parsed.rel_path.clone(),
                                         enclosing_symbol: Some(src_key.clone()),
                                         line: *line,
                                         kind: UnresolvedRefKind::Call,
                                         raw_target: format!("new {target_type}"),
                                         reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                                    });
+                                    })?;
                                 } else {
                                     let locals = flat_locals(&scopes);
                                     match select_unique_callable_target(
@@ -2644,7 +2662,7 @@ fn resolve_java_file_with_groups(
                                             if winner.sym.identity_stability
                                                 == IrIdentityStability::SnapshotOrdinalOnly
                                             {
-                                                unresolved.insert(UnresolvedReference {
+                                                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                                     file: parsed.rel_path.clone(),
                                                     enclosing_symbol: Some(src_key.clone()),
                                                     line: *line,
@@ -2657,14 +2675,14 @@ fn resolve_java_file_with_groups(
                                                                 .key
                                                                 .to_canonical_string()],
                                                         },
-                                                });
+                                                })?;
                                             } else {
                                                 let prov = if conf == Confidence::Extracted {
                                                     EdgeProvenanceKind::LexicalDirectCall
                                                 } else {
                                                     EdgeProvenanceKind::ConstructorBindingMethodDispatch
                                                 };
-                                                edges.insert(IrEdge::new(
+                                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                                     src_key.clone(),
                                                     winner.sym.key.to_canonical_string(),
                                                     RelationKind::Calls,
@@ -2672,28 +2690,28 @@ fn resolve_java_file_with_groups(
                                                     parsed.rel_path.clone(),
                                                     *line,
                                                     vec![format!("new {target_type}")],
-                                                ));
+                                                ))?;
                                             }
                                         }
                                         Ok((None, _)) => {
-                                            unresolved.insert(UnresolvedReference {
+                                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                                 file: parsed.rel_path.clone(),
                                                 enclosing_symbol: Some(src_key.clone()),
                                                 line: *line,
                                                 kind: UnresolvedRefKind::Call,
                                                 raw_target: format!("new {target_type}"),
                                                 reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                                            });
+                                            })?;
                                         }
                                         Err(reason) => {
-                                            unresolved.insert(UnresolvedReference {
+                                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                                 file: parsed.rel_path.clone(),
                                                 enclosing_symbol: Some(src_key.clone()),
                                                 line: *line,
                                                 kind: UnresolvedRefKind::Call,
                                                 raw_target: format!("new {target_type}"),
                                                 reason,
-                                            });
+                                            })?;
                                         }
                                     }
                                 }
@@ -2701,14 +2719,14 @@ fn resolve_java_file_with_groups(
                         }
                         TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
                         TypeLookupOutcome::Unresolved(reason) => {
-                            unresolved.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: format!("new {target_type}"),
                                 reason,
-                            });
+                            })?;
                         }
                     }
                 }
@@ -2755,27 +2773,27 @@ fn resolve_java_file_with_groups(
                         }
                     };
                     let Some(target_id) = target_id_opt else {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
                             kind: UnresolvedRefKind::Reference,
                             raw_target: format!("{target}::{method_name}"),
                             reason: UnresolvedRefReason::UnboundName,
-                        });
+                        })?;
                         continue;
                     };
                     let (supertypes, disc_ok) =
                         collect_type_supertypes_bfs(model, &target_id, &mut deps, &mut waiters);
                     if !disc_ok {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
                             kind: UnresolvedRefKind::Reference,
                             raw_target: format!("{target}::{method_name}"),
                             reason: UnresolvedRefReason::ExternalOrMissingModule,
-                        });
+                        })?;
                         continue;
                     }
                     let target_supers: BTreeSet<TypeIdentity> = supertypes.iter().cloned().collect();
@@ -2819,7 +2837,7 @@ fn resolve_java_file_with_groups(
                         } else {
                             EdgeProvenanceKind::ImportedSymbolReference
                         };
-                        edges.insert(IrEdge::new(
+                        ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                             src_key.clone(),
                             cands[0].sym.key.to_canonical_string(),
                             RelationKind::References,
@@ -2827,9 +2845,9 @@ fn resolve_java_file_with_groups(
                             parsed.rel_path.clone(),
                             *line,
                             vec![format!("{target}::{method_name}")],
-                        ));
+                        ))?;
                     } else if cands.len() > 1 {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -2841,16 +2859,16 @@ fn resolve_java_file_with_groups(
                                     .map(|c| c.sym.key.to_canonical_string())
                                     .collect(),
                             },
-                        });
+                        })?;
                     } else {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
                             kind: UnresolvedRefKind::Reference,
                             raw_target: format!("{target}::{method_name}"),
                             reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                        });
+                        })?;
                     }
                 }
                 JavaBodyEvent::MethodCall {
@@ -3439,19 +3457,19 @@ fn resolve_java_file_with_groups(
 
                     // J-C03: Incomplete candidate discovery MUST fail closed! No directly-declared exact-match bypass!
                     if !discovery_complete {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: method_name.clone(),
                             reason: UnresolvedRefReason::ExternalOrMissingModule,
-                        });
+                        })?;
                         continue;
                     }
 
                     if static_cross_tier_ambiguous {
-                        unresolved.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -3463,7 +3481,7 @@ fn resolve_java_file_with_groups(
                                     .map(|c| c.sym.key.to_canonical_string())
                                     .collect(),
                             },
-                        });
+                        })?;
                         continue;
                     }
 
@@ -3482,7 +3500,7 @@ fn resolve_java_file_with_groups(
                             if winner.sym.identity_stability
                                 == IrIdentityStability::SnapshotOrdinalOnly
                             {
-                                unresolved.insert(UnresolvedReference {
+                                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                     file: parsed.rel_path.clone(),
                                     enclosing_symbol: Some(src_key.clone()),
                                     line: *line,
@@ -3491,7 +3509,7 @@ fn resolve_java_file_with_groups(
                                     reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                         candidates: vec![winner.sym.key.to_canonical_string()],
                                     },
-                                });
+                                })?;
                             } else {
                                 let is_inherited_dispatch = receiver_start_id
                                     .as_ref()
@@ -3507,7 +3525,7 @@ fn resolve_java_file_with_groups(
                                 } else {
                                     EdgeProvenanceKind::ImportedDirectCall
                                 };
-                                edges.insert(IrEdge::new(
+                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                     src_key.clone(),
                                     winner.sym.key.to_canonical_string(),
                                     RelationKind::Calls,
@@ -3515,28 +3533,28 @@ fn resolve_java_file_with_groups(
                                     parsed.rel_path.clone(),
                                     *line,
                                     vec![method_name.clone()],
-                                ));
+                                ))?;
                             }
                         }
                         Ok((None, _)) => {
-                            unresolved.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: method_name.clone(),
                                 reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                            });
+                            })?;
                         }
                         Err(reason) => {
-                            unresolved.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: method_name.clone(),
                                 reason,
-                            });
+                            })?;
                         }
                     }
                 }
@@ -3651,7 +3669,7 @@ fn resolve_java_file_with_groups(
                                 } else {
                                     EdgeProvenanceKind::ImportedSymbolReference
                                 };
-                                edges.insert(IrEdge::new(
+                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
                                     src_key.clone(),
                                     flist[0].sym.key.to_canonical_string(),
                                     RelationKind::References,
@@ -3659,7 +3677,7 @@ fn resolve_java_file_with_groups(
                                     parsed.rel_path.clone(),
                                     *line,
                                     vec![field_name.clone()],
-                                ));
+                                ))?;
                             }
                         }
                     }
@@ -3704,7 +3722,7 @@ fn resolve_java_file_with_groups(
         unresolved_references: unresolved.len() as u32,
     };
 
-    JavaResolvedFile {
+    Ok(JavaResolvedFile {
         summary: FileIrSummary {
             rel_path: parsed.rel_path.clone(),
             module_name: mod_display,
@@ -3724,7 +3742,7 @@ fn resolve_java_file_with_groups(
         unresolved: unresolved.into_iter().map(std::sync::Arc::new).collect(),
         forward_file_deps: deps,
         unresolved_waiters: waiters,
-    }
+    })
 }
 
 fn assemble_java_graph_ir(files: &BTreeMap<String, JavaFileCacheEntry>) -> Result<GraphIr, IrInvariantError> {
@@ -5352,7 +5370,7 @@ mod compact_driver {
     use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
     use crate::partition_driver::{
         add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
-        mul_work, DependencySink, LanguagePartitionDriver, RustBatchScratch, SourceBatch,
+        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch, SourceBatch,
         SourceBatches, RESOLVER_ROW_WIDTH,
     };
     use crate::publish::PublishError;
@@ -5367,6 +5385,7 @@ mod compact_driver {
         exports: ExportSummaryIndex<JavaParsedFile>,
         index_admission: Option<AdmissionGuard>,
         resolver_keys: usize,
+        resolver_declarations: usize,
         resolver_files: usize,
         resolver_modules: usize,
     }
@@ -5379,6 +5398,7 @@ mod compact_driver {
                 model: JavaWorkspaceModel::default(),
                 index_admission: None,
                 resolver_keys: 0,
+                resolver_declarations: 0,
                 resolver_files: 0,
                 resolver_modules: 0,
             }
@@ -5430,6 +5450,7 @@ mod compact_driver {
                 (2, symbol_payload), (modules + 2, module_names),
             ])?);
             self.resolver_keys = key_bytes;
+            self.resolver_declarations = symbol_payload;
             self.resolver_files = file_bytes;
             self.resolver_modules = module_names;
             Ok(())
@@ -5439,35 +5460,31 @@ mod compact_driver {
             -> Result<AdmissionGuard, ResourceBudgetError> {
             const RESOURCE: &str = "java-resolver-collections";
             let ext = &parsed.ext;
-            let mut sites = add_work(ext.imports.len(), ext.heritage.len(), RESOURCE)?;
-            sites = add_work(sites, ext.type_refs.len(), RESOURCE)?;
-            if let Some(module) = &ext.jpms_module {
-                sites = add_work(sites, module.requires.len(), RESOURCE)?;
-            }
-            for call in &ext.body_events {
-                sites = add_work(sites, call.events.len(), RESOURCE)?;
-            }
             let mut fanout = 0;
             let mut fanout_paths = 0;
             for import in &ext.imports {
                 if import.is_wildcard && !import.is_static {
                     if let Some(types) = self.model.types_by_pkg.get(&import.raw_path) {
-                        fanout = add_work(fanout, types.len(), RESOURCE)?;
-                        for target in types {
-                            fanout_paths = add_work(fanout_paths, target.file_path.len(), RESOURCE)?;
-                        }
+                        // The temporary linked-files set is scoped to one
+                        // import; emitted rows retain their own reservations.
+                        fanout = fanout.max(types.len());
+                        let paths = types.iter().try_fold(0, |bytes, target| {
+                            add_work(bytes, target.file_path.len(), RESOURCE)
+                        })?;
+                        fanout_paths = fanout_paths.max(paths);
                     }
                 }
             }
-            let key_width = mul_work(4, add_work(source_len, parsed.rel_path.len(), RESOURCE)?, RESOURCE)?;
-            let outputs = add_work(sites, fanout, RESOURCE)?;
-            // A normal site has bounded edge/diagnostic rows. Package wildcard
-            // output instead grows with package membership. Ambiguous sites can
-            // retain keys from the declaration index until this file is emitted.
+            // Reserve a reusable query envelope for the one active callable
+            // and its candidate/type traversal. Dependencies are unique paths
+            // held until file emission. Actual emitted edges and diagnostics
+            // own the separate output admission, including ambiguity payloads.
             admit_working_set(gov, RESOURCE, &[
-                (ext.symbols.len(), RESOLVER_ROW_WIDTH), (outputs, RESOLVER_ROW_WIDTH),
-                (outputs, key_width), (sites, self.resolver_keys), (4, self.resolver_files),
-                (4, declaration_bytes(ext, RESOURCE)?), (4, fanout_paths), (2, self.resolver_modules),
+                (ext.symbols.len(), RESOLVER_ROW_WIDTH),
+                (4, declaration_bytes(ext, RESOURCE)?), (4, source_len),
+                (2, self.resolver_declarations), (4, self.resolver_keys),
+                (4, self.resolver_files), (2, self.resolver_modules),
+                (fanout, RESOLVER_ROW_WIDTH), (4, fanout_paths),
             ])
         }
 
@@ -5644,7 +5661,8 @@ mod compact_driver {
                 let mut scratch = batch.rust_scratch(gov)?;
                 let parsed = self.parse(batch, &mut scratch)?;
                 let _resolution = self.admit_resolution(&parsed, batch.bytes().len(), gov)?;
-                let resolved = resolve_java_file_with_groups(&self.model, &parsed, true);
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let resolved = resolve_java_file_with_groups(&self.model, &parsed, true, Some(&mut output))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 for edge in &resolved.edges {
                     sink.emit_edge(edge, gov).map_err(compact_error)?;

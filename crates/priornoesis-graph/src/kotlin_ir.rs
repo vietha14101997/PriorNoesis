@@ -2,6 +2,8 @@
 //! incremental dependency/waiter invalidation (`kt:`), and lossless `KTIRV` v1 per-file codec.
 
 use crate::ast_v2::KOTLIN_GRAMMAR_EPOCH;
+use crate::partition_driver::ResolverOutputAdmission;
+use crate::resource::ResourceBudgetError;
 use crate::ir::{
     EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
     InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
@@ -1088,6 +1090,14 @@ fn declaration_nodes(ext: &KotlinFileExtraction) -> Vec<IrNode> {
 }
 
 fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileResolutionOutput {
+    resolve_file_with_admission(ext, ctx, None).expect("unmetered Kotlin resolution")
+}
+
+fn resolve_file_with_admission(
+    ext: &KotlinFileExtraction,
+    ctx: &WorkspaceIndex<'_>,
+    mut admission: Option<&mut ResolverOutputAdmission>,
+) -> Result<FileResolutionOutput, ResourceBudgetError> {
     let mut edges = Vec::new();
     let mut unresolved = Vec::new();
     let mut file_deps = BTreeSet::new();
@@ -1137,6 +1147,7 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
     if !ext.poisoned_header {
         if let Some(taint_detail) = taint {
             for sup in &ext.supertypes {
+                ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
                     enclosing_symbol: Some(sup.owner_class_key.clone()),
@@ -1149,6 +1160,7 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
                 });
             }
             for cs in &ext.call_sites {
+                ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
                 let raw = call_raw_target(&cs.form);
                 unresolved.push(UnresolvedReference {
                     file: ext.rel_path.clone(),
@@ -1169,8 +1181,9 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
                 &mut unresolved,
                 &mut file_deps,
                 &mut waiter_keys,
-            );
-            resolve_ctor_delegations(ext, ctx, &mut edges, &mut unresolved, &mut file_deps);
+                &mut admission,
+            )?;
+            resolve_ctor_delegations(ext, ctx, &mut edges, &mut unresolved, &mut file_deps, &mut admission)?;
             resolve_call_sites(
                 ext,
                 ctx,
@@ -1178,10 +1191,12 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
                 &mut unresolved,
                 &mut file_deps,
                 &mut waiter_keys,
-            );
+                &mut admission,
+            )?;
         }
     }
 
+    ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
     let nodes = declaration_nodes(ext);
 
     unresolved.sort();
@@ -1223,7 +1238,7 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
         },
     };
 
-    FileResolutionOutput {
+    Ok(FileResolutionOutput {
         nodes,
         edges,
         unresolved,
@@ -1232,7 +1247,7 @@ fn resolve_file(ext: &KotlinFileExtraction, ctx: &WorkspaceIndex<'_>) -> FileRes
         summary,
         file_resolution_fp,
         resolution_fp,
-    }
+    })
 }
 
 fn resolve_supertypes(
@@ -1242,7 +1257,8 @@ fn resolve_supertypes(
     unresolved: &mut Vec<UnresolvedReference>,
     file_deps: &mut BTreeSet<String>,
     waiter_keys: &mut BTreeSet<String>,
-) {
+    admission: &mut Option<&mut ResolverOutputAdmission>,
+) -> Result<(), ResourceBudgetError> {
     let owner_is_interface = ctx
         .symbol_by_key
         .get(ext.supertypes.first().map(|s| s.owner_class_key.as_str()).unwrap_or(""))
@@ -1250,6 +1266,7 @@ fn resolve_supertypes(
     let _ = owner_is_interface;
 
     for sup in &ext.supertypes {
+        ResolverOutputAdmission::record_step(admission, edges, unresolved)?;
         if sup.is_delegated_by {
             unresolved.push(UnresolvedReference {
                 file: ext.rel_path.clone(),
@@ -1387,6 +1404,7 @@ fn resolve_supertypes(
             }
         }
     }
+    ResolverOutputAdmission::record_step(admission, edges, unresolved)
 }
 
 fn resolve_ctor_delegations(
@@ -1395,8 +1413,10 @@ fn resolve_ctor_delegations(
     edges: &mut Vec<IrEdge>,
     unresolved: &mut Vec<UnresolvedReference>,
     file_deps: &mut BTreeSet<String>,
-) {
+    admission: &mut Option<&mut ResolverOutputAdmission>,
+) -> Result<(), ResourceBudgetError> {
     for deleg in &ext.ctor_delegations {
+        ResolverOutputAdmission::record_step(admission, edges, unresolved)?;
         let target_class_opt = if deleg.is_this {
             ctx.symbol_by_key.get(&deleg.owner_class_key).copied()
         } else {
@@ -1463,6 +1483,7 @@ fn resolve_ctor_delegations(
             }
         }
     }
+    ResolverOutputAdmission::record_step(admission, edges, unresolved)
 }
 
 fn resolve_call_sites(
@@ -1472,8 +1493,10 @@ fn resolve_call_sites(
     unresolved: &mut Vec<UnresolvedReference>,
     file_deps: &mut BTreeSet<String>,
     waiter_keys: &mut BTreeSet<String>,
-) {
+    admission: &mut Option<&mut ResolverOutputAdmission>,
+) -> Result<(), ResourceBudgetError> {
     for cs in &ext.call_sites {
+        ResolverOutputAdmission::record_step(admission, edges, unresolved)?;
         match &cs.form {
             KotlinCallForm::Dynamic {
                 raw_target,
@@ -1536,6 +1559,7 @@ fn resolve_call_sites(
             }
         }
     }
+    ResolverOutputAdmission::record_step(admission, edges, unresolved)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4677,11 +4701,11 @@ mod compact_driver {
     use crate::compact_ir::CompactGraphSink;
     use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
     use crate::partition_driver::{
-        add_work, admit_partition_index, admit_working_set, compact_error, mul_work, DependencySink,
+        add_work, admit_partition_index, admit_working_set, compact_error, DependencySink,
         LanguagePartitionDriver, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
     };
     use crate::publish::PublishError;
-    use crate::resource::{ResourceBudgetError, ResourceGovernor};
+    use crate::resource::ResourceGovernor;
     use crate::workspace_ir::PartitionKind;
 
     #[derive(Default)]
@@ -4790,16 +4814,16 @@ mod compact_driver {
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.parser.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
                 const RESOURCE: &str = "kotlin-resolver-collections";
-                let sites = add_work(ext.call_sites.len(), ext.ctor_delegations.len(), RESOURCE)?;
-                let sites = add_work(sites, ext.supertypes.len(), RESOURCE)?;
-                let width = mul_work(4, add_work(batch.bytes().len(), ext.rel_path.len(), RESOURCE)?, RESOURCE)?;
-                // Resolution keeps one file's output and any ambiguity lists,
-                // plus dependency/waiter keys that can come from foreign roots.
+                // Applicability and ancestry temporaries are reused between
+                // calls. Borrowed lookup cohorts and possible copied keys need
+                // a single envelope. Taint and dependency paths are unique
+                // within the file and can include foreign roots.
                 let _resolution = admit_working_set(gov, RESOURCE, &[
-                    (ext.symbols.len(), RESOLVER_ROW_WIDTH), (sites, RESOLVER_ROW_WIDTH),
-                    (sites, width), (sites, key_bytes), (4, path_bytes), (4, key_bytes),
+                    (ext.symbols.len(), RESOLVER_ROW_WIDTH), (4, batch.bytes().len()),
+                    (4, key_bytes), (4, path_bytes),
                 ])?;
-                let mut resolved = resolve_file(&ext, &ctx);
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let mut resolved = resolve_file_with_admission(&ext, &ctx, Some(&mut output))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 resolved.edges.sort_unstable();
                 resolved.edges.dedup();

@@ -490,16 +490,32 @@ fn extract_with_parser(
 
     let root = tree.root_node();
     if let Some(scratch) = scratch {
-        let row_width = std::mem::size_of::<SwiftSymbol>()
-            + std::mem::size_of::<PendingSymbol>()
-            + std::mem::size_of::<SwiftLexicalBlock>()
-            + std::mem::size_of::<SwiftLocalBinding>()
-            + std::mem::size_of::<SwiftParamSpec>()
-            + std::mem::size_of::<SwiftImport>()
-            + std::mem::size_of::<SwiftCallArg>()
-            + std::mem::size_of::<SwiftCallSite>()
-            + std::mem::size_of::<SwiftInheritanceEntry>();
-        scratch.admit_syntax(root, row_width)?;
+        use std::mem::size_of;
+        let symbol = size_of::<SwiftSymbol>() + size_of::<PendingSymbol>()
+            + size_of::<crate::ir::IrNode>() + size_of::<SigCandidate>();
+        let scope = size_of::<SwiftLexicalBlock>();
+        let binding = size_of::<SwiftLocalBinding>();
+        scratch.admit_syntax(root, |node| match node.kind() {
+            "class_declaration" | "protocol_declaration" | "function_declaration"
+            | "init_declaration" | "deinit_declaration" | "property_declaration"
+            | "typealias_declaration" | "associatedtype_declaration" | "enum_entry" =>
+                symbol + scope + binding,
+            "if_statement" | "guard_statement" | "while_statement" | "repeat_while_statement"
+            | "for_statement" | "do_statement" | "catch_block" | "switch_entry"
+            | "lambda_literal" | "statements" => 2 * scope + binding,
+            "parameter" | "lambda_parameter" => size_of::<SwiftParamSpec>() + binding,
+            "pattern" | "switch_pattern" | "capture_list_item" => binding,
+            "inheritance_specifier" => size_of::<SwiftInheritanceEntry>(),
+            "import_declaration" => size_of::<SwiftImport>(),
+            "call_expression" => size_of::<SwiftCallSite>(),
+            "value_argument" => size_of::<SwiftCallArg>(),
+            _ => 0,
+        }, |kind| {
+            kind.ends_with("_type")
+                || matches!(kind, "navigation_expression" | "call_expression"
+                    | "prefix_expression" | "postfix_expression" | "type_arguments"
+                    | "type_parameters" | "type_constraints" | "attribute")
+        })?;
     }
     let parse_error_count = count_errors_and_missing(root);
     let parse_status = if parse_error_count > 0 || root.has_error() {

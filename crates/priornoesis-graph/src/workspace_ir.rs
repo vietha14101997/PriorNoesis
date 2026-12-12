@@ -5130,9 +5130,9 @@ mod s3a_compact_builder_tests {
 
         let options = ScanOptions::default();
         for (path, source, resolver) in [
-            ("src/main/java/A.java", "class A { int value() { return 1; } }", "java-resolver-collections"),
-            ("src/main/kotlin/A.kt", "fun value() = 1\n", "kotlin-resolver-collections"),
-            ("A.swift", "func value() -> Int { 1 }\n", "swift-resolver-collections"),
+            ("src/main/java/A.java", "class A { int value() { return 1; } int run() { return value(); } }", "java-resolver-collections"),
+            ("src/main/kotlin/A.kt", "fun value() = 1\nfun run() = value()\n", "kotlin-resolver-collections"),
+            ("A.swift", "func value() -> Int { 1 }\nfunc run() -> Int { value() }\n", "swift-resolver-collections"),
         ] {
             let root = tempfile::tempdir().unwrap();
             let file = root.path().join(path);
@@ -5140,7 +5140,7 @@ mod s3a_compact_builder_tests {
             std::fs::write(file, source).unwrap();
             let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), options).unwrap();
             let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
-            for site in ["parser-collections", resolver] {
+            for site in ["parser-collections", resolver, "resolver-output"] {
                 let stopped = with_test_denial("compact-builder", site, 0, || {
                     WorkspaceGraphBuilder::build_compact_for_publish(root.path(), &inventory, options.enabled_langs_mask, &mut governor)
                 });

@@ -480,15 +480,28 @@ fn extract_with_parser(
 
     let root = tree.root_node();
     if let Some(scratch) = scratch {
-        let row_width = std::mem::size_of::<KotlinSymbol>()
-            + std::mem::size_of::<KotlinCallSite>()
-            + std::mem::size_of::<KotlinSupertypeRef>()
-            + std::mem::size_of::<KotlinCtorDelegation>()
-            + std::mem::size_of::<KotlinCallArg>()
-            + std::mem::size_of::<KotlinParam>()
-            + std::mem::size_of::<KotlinImport>()
-            + std::mem::size_of::<LocalVarState>();
-        scratch.admit_syntax(root, row_width)?;
+        use std::mem::size_of;
+        let symbol = size_of::<KotlinSymbol>() + size_of::<crate::ir::IrNode>();
+        scratch.admit_syntax(root, |node| match node.kind() {
+            "class_declaration" => 2 * symbol + size_of::<LocalVarState>(),
+            "object_declaration" | "companion_object" | "function_declaration" | "property_declaration" | "enum_entry" =>
+                symbol + size_of::<LocalVarState>(),
+            "primary_constructor" | "secondary_constructor" =>
+                symbol + size_of::<KotlinCtorDelegation>(),
+            "class_parameter" => symbol + size_of::<KotlinParam>() + size_of::<LocalVarState>(),
+            "parameter" | "variable_declaration" => size_of::<KotlinParam>() + size_of::<LocalVarState>(),
+            "delegation_specifier" | "constructor_invocation" | "user_type" | "explicit_delegation" =>
+                size_of::<KotlinSupertypeRef>(),
+            "call_expression" => size_of::<KotlinCallSite>(),
+            "value_argument" => size_of::<KotlinCallArg>(),
+            "import" => size_of::<KotlinImport>(),
+            _ => 0,
+        }, |kind| {
+            kind.ends_with("_type")
+                || matches!(kind, "qualified_identifier" | "type_arguments" | "type_parameters"
+                    | "navigation_expression" | "call_expression" | "index_expression"
+                    | "parenthesized_expression" | "annotated_expression")
+        })?;
     }
     let parse_error_count = count_errors(root);
     let parse_status = if parse_error_count == 0 {

@@ -907,7 +907,6 @@ impl<T> BudgetedVec<T> {
         self.vec.sort_unstable_by(compare);
     }
 
-    #[cfg(feature = "lang-go")]
     pub(crate) fn dedup_by(&mut self, same: impl FnMut(&mut T, &mut T) -> bool) {
         self.vec.dedup_by(same);
     }
