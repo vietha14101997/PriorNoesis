@@ -1702,7 +1702,7 @@ pub fn compile_compact_store_to_csr_with_handoff(
 }
 
 /// The compact publisher preserves typed admission failures at its boundary.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 pub(crate) fn compile_compact_store_for_publication(
     store: &CompactGraphStore,
     meta: CsrHeaderMetadata,

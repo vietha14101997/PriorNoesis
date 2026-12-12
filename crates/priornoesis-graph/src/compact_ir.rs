@@ -2284,6 +2284,22 @@ impl CompactGraphSink {
         Ok(())
     }
 
+    #[cfg(feature = "lang-go")]
+    pub(crate) fn install_go_group(
+        &mut self,
+        dir: &str,
+        package: &str,
+        non_test: &[CompactFileId],
+        white_box: &[CompactFileId],
+        black_box: &[CompactFileId],
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let dir = self.store.interner.intern_str(dir, gov)?;
+        let package = self.store.interner.intern_str(package, gov)?;
+        self.store.dependencies.install_go_group(dir, package, non_test, white_box, black_box)?;
+        Ok(())
+    }
+
     pub(crate) fn intern(
         &mut self, text: &str, gov: &mut ResourceGovernor,
     ) -> Result<StringId, CompactIrError> {

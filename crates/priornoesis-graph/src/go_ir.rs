@@ -339,6 +339,10 @@ enum ImportPackageResolution {
 
 impl GoWorkspaceModel {
     fn from_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> Self {
+        Self::from_manifest_entries(manifests.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())))
+    }
+
+    fn from_manifest_entries<'a>(manifests: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Self {
         let mut mods_by_dir = BTreeMap::new();
         let mut works = Vec::new();
         let mut h = blake3::Hasher::new();
@@ -1779,6 +1783,14 @@ trait GoWaiterSink {
     type Error;
 
     fn record(&mut self, key_parts: &[&str]) -> Result<(), Self::Error>;
+
+    const GROUPED: bool = false;
+
+    fn record_outputs(
+        &mut self, _edges: &[IrEdge], _unresolved: &[UnresolvedReference],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
 }
 
 impl GoWaiterSink for BTreeSet<String> {
@@ -1887,25 +1899,10 @@ impl GoWorkspaceWaiters {
     }
 }
 
-fn resolve_go_file_with_waiters<S: GoWaiterSink>(
-    pf: &GoParsedFile,
-    parsed_files: &BTreeMap<String, GoParsedFile>,
-    catalog: &GoPackageCatalog,
-    ws_model: &GoWorkspaceModel,
-    unresolved_waiters: &mut S,
-) -> Result<GoResolvedFile, S::Error> {
+fn go_declaration_nodes(pf: &GoParsedFile) -> Vec<IrNode> {
     let ext = &pf.extraction;
     let rel = &ext.rel_path;
-    let caller_dir = go_dir_of(rel);
-    let same_pkg_files = catalog.visible_same_package_files(pf);
-
-    let mut nodes: Vec<IrNode> = Vec::new();
-    let mut edges: Vec<IrEdge> = Vec::new();
-    let mut unresolved: Vec<UnresolvedReference> = Vec::new();
-    let mut forward_file_deps: BTreeSet<String> = BTreeSet::new();
-    let mut probed_targets: Vec<ProbedTarget> = Vec::new();
-    let mut approx = ext.parse_status != GoParseStatus::Ok;
-
+    let mut nodes = Vec::with_capacity(1 + ext.symbols.len());
     // 1. Canonical module node `<rel_path>::<module>#module`
     let mod_key = format!("{rel}::<module>#module");
     let (pkg_start_line, pkg_end_line) = ext.package_line_span.unwrap_or((1, 1));
@@ -1948,10 +1945,67 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
         });
     }
 
+    nodes
+}
+
+/// Hash the exact sorted set seen by the legacy resolver without storing a
+/// second copy of the implicit dependencies in the compact partition.
+fn go_resolution_fingerprint(
+    file_fingerprint: &str, explicit: &BTreeSet<String>, peers: &[String], rel: &str,
+) -> String {
+    use std::cmp::Ordering;
+    let mut hash = blake3::Hasher::new();
+    hash.update(file_fingerprint.as_bytes());
+    let mut explicit = explicit.iter().peekable();
+    for peer in peers.iter().filter(|peer| *peer != rel) {
+        while let Some(path) = explicit.peek() {
+            match path.as_str().cmp(peer.as_str()) {
+                Ordering::Less => {
+                    hash.update(path.as_bytes());
+                    explicit.next();
+                }
+                Ordering::Equal => {
+                    explicit.next();
+                    break;
+                }
+                Ordering::Greater => break,
+            }
+        }
+        hash.update(peer.as_bytes());
+    }
+    for path in explicit {
+        hash.update(path.as_bytes());
+    }
+    hex::encode(&hash.finalize().as_bytes()[..16])
+}
+
+fn resolve_go_file_with_waiters<S: GoWaiterSink>(
+    pf: &GoParsedFile,
+    parsed_files: &BTreeMap<String, GoParsedFile>,
+    catalog: &GoPackageCatalog,
+    ws_model: &GoWorkspaceModel,
+    unresolved_waiters: &mut S,
+) -> Result<GoResolvedFile, S::Error> {
+    let ext = &pf.extraction;
+    let rel = &ext.rel_path;
+    let caller_dir = go_dir_of(rel);
+    let same_pkg_files = catalog.visible_same_package_files(pf);
+
+    let mut nodes = if S::GROUPED { Vec::new() } else { go_declaration_nodes(pf) };
+    let mut edges: Vec<IrEdge> = Vec::new();
+    let mut unresolved: Vec<UnresolvedReference> = Vec::new();
+    let mut forward_file_deps: BTreeSet<String> = BTreeSet::new();
+    let mut probed_targets: Vec<ProbedTarget> = Vec::new();
+    let mut approx = ext.parse_status != GoParseStatus::Ok;
+
+    let mod_key = format!("{rel}::<module>#module");
+
     // Add same-package sibling dependencies so unexported/exported edits propagate via P1-IR-01
-    for sib in &same_pkg_files {
-        if sib != rel {
-            forward_file_deps.insert(sib.clone());
+    if !S::GROUPED {
+        for sib in &same_pkg_files {
+            if sib != rel {
+                forward_file_deps.insert(sib.clone());
+            }
         }
     }
 
@@ -1961,6 +2015,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
     let mut has_wildcard_import = false;
 
     for imp in &ext.imports {
+        unresolved_waiters.record_outputs(&edges, &unresolved)?;
         if imp.is_dot {
             has_wildcard_import = true;
             approx = true;
@@ -2628,6 +2683,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
 
     // 4. Struct & interface embeds (`Inherits` only when interface category is proven for interface embeds)
     for emb in &ext.embeds {
+        unresolved_waiters.record_outputs(&edges, &unresolved)?;
         let Some(owner_sym) = ext
             .symbols
             .iter()
@@ -2701,6 +2757,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
             LookupResult::NotFound
         );
     for asrt in &ext.interface_assertions {
+        unresolved_waiters.record_outputs(&edges, &unresolved)?;
         if asrt.impl_from_new_builtin && !is_pkg_new_unshadowed {
             continue;
         }
@@ -2777,6 +2834,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
 
     // 6. Type references on struct fields, signatures, vars, and blank-identifier decls (`<module>`)
     for tr in &ext.type_refs {
+        unresolved_waiters.record_outputs(&edges, &unresolved)?;
         let src_key = tr.enclosing_symbol.as_deref().unwrap_or(&mod_key);
         let tr_tp: BTreeSet<String> = ext
             .decl_type_params
@@ -2811,6 +2869,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
 
     // 7. Sequential lexical scope walk for function & method bodies
     for fbe in &ext.body_events {
+        unresolved_waiters.record_outputs(&edges, &unresolved)?;
         if fbe.enclosing_key.is_empty() {
             continue;
         }
@@ -2914,6 +2973,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
             };
 
         for ev in &fbe.events {
+            unresolved_waiters.record_outputs(&edges, &unresolved)?;
             match ev {
                 GoBodyEvent::BuiltinArgTypeBranchBegin { builtin } => {
                     let parent_active = is_branch_active(&branch_stack);
@@ -4543,6 +4603,7 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
         }
     }
 
+    unresolved_waiters.record_outputs(&edges, &unresolved)?;
     nodes.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
     edges.sort();
     edges.dedup();
@@ -4569,12 +4630,11 @@ fn resolve_go_file_with_waiters<S: GoWaiterSink>(
         IrResolutionCompleteness::Complete
     };
 
-    let mut rh = blake3::Hasher::new();
-    rh.update(pf.file_resolution_fp.as_bytes());
-    for d in &forward_file_deps {
-        rh.update(d.as_bytes());
+    let peers = if S::GROUPED { same_pkg_files.as_slice() } else { &[] };
+    let resolution_fp = go_resolution_fingerprint(&pf.file_resolution_fp, &forward_file_deps, peers, rel);
+    if S::GROUPED {
+        forward_file_deps.retain(|path| path == rel || peers.binary_search(path).is_err());
     }
-    let resolution_fp = hex::encode(&rh.finalize().as_bytes()[..16]);
 
     let mut cap = ext.capability.clone();
     cap.unresolved_references = unresolved.len() as u32;
@@ -7340,4 +7400,424 @@ mod overlay_waiter_admission_tests {
         drop(sink);
         assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::ir::GoFileOwnershipMeta;
+    use crate::partition_driver::{
+        add_work, admit_partition_index, admit_working_set, compact_error, DependencySink,
+        LanguagePartitionDriver, ResolverOutputAdmission, SourceBatch, SourceBatches,
+        RESOLVER_ROW_WIDTH,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::AdmissionGuard;
+    use crate::workspace_ir::PartitionKind;
+
+    pub(crate) struct GoPartitionDriver {
+        parser: Option<Parser>,
+        exports: ExportSummaryIndex<GoParsedFile>,
+        workspace: Option<(GoWorkspaceModel, AdmissionGuard)>,
+        declaration_bytes: usize,
+        path_bytes: usize,
+    }
+
+    impl Default for GoPartitionDriver {
+        fn default() -> Self {
+            Self {
+                parser: new_go_parser(),
+                exports: ExportSummaryIndex::default(),
+                workspace: None,
+                declaration_bytes: 0,
+                path_bytes: 0,
+            }
+        }
+    }
+
+    struct CompactGoResolver<'a> {
+        waiters: BudgetedWaiterSink<'a>,
+        output: Option<&'a mut ResolverOutputAdmission>,
+    }
+
+    impl GoWaiterSink for CompactGoResolver<'_> {
+        type Error = ResourceBudgetError;
+        const GROUPED: bool = true;
+
+        fn record(&mut self, parts: &[&str]) -> Result<(), Self::Error> {
+            self.waiters.record(parts)
+        }
+
+        fn record_outputs(
+            &mut self, edges: &[IrEdge], unresolved: &[UnresolvedReference],
+        ) -> Result<(), Self::Error> {
+            ResolverOutputAdmission::record_step(&mut self.output, edges, unresolved)
+        }
+    }
+
+    fn summary_capacity(parsed: &GoParsedFile) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let ext = &parsed.extraction;
+        let mut bytes = SummaryCapacity::default();
+        bytes.texts([
+            &parsed.content_blake3, &parsed.body_fp, &parsed.file_resolution_fp,
+            &parsed.effective_manifest_fp, &ext.rel_path, &ext.package_name, &ext.module_name,
+            &ext.capability.language, &ext.capability.parse_status, &ext.capability.symbol_resolution,
+            &ext.capability.call_graph,
+        ])?;
+        bytes.strings(&ext.build_meta.build_constraints)?;
+        bytes.strings(&ext.build_meta.filename_tags)?;
+        bytes.rows(&ext.imports)?;
+        for import in &ext.imports {
+            bytes.text(&import.path)?;
+            bytes.texts(&import.alias)?;
+        }
+        bytes.rows(&ext.symbols)?;
+        for symbol in &ext.symbols {
+            bytes.key(&symbol.key)?;
+            bytes.texts([&symbol.name, &symbol.qualified_name, &symbol.kind])?;
+            bytes.texts(symbol.container.iter().chain(&symbol.receiver_base_type).chain(&symbol.return_type))?;
+            bytes.fingerprint(&symbol.fingerprint)?;
+        }
+        bytes.rows(&ext.embeds)?;
+        for embed in &ext.embeds {
+            bytes.texts([&embed.owner_name, &embed.owner_kind, &embed.embedded_type_expr])?;
+        }
+        bytes.rows(&ext.struct_fields)?;
+        for field in &ext.struct_fields {
+            bytes.texts([&field.struct_name, &field.field_name, &field.type_expr])?;
+        }
+        Ok(bytes)
+    }
+
+    impl GoPartitionDriver {
+        fn parse(
+            &mut self, batch: &SourceBatch<'_>, scratch: &mut crate::partition_driver::RustBatchScratch,
+        ) -> Result<GoParsedFile, ResourceBudgetError> {
+            let model = &self.workspace.as_ref().expect("manifests read before Go files").0;
+            let extraction = crate::go_lang::extract_go_file_with_scratch(
+                &batch.entry.rel_path, batch.bytes(), self.parser.as_mut(), scratch,
+            )?;
+            if let Some(parser) = self.parser.as_mut() {
+                parser.reset();
+            }
+            let (content_blake3, body_fp, file_resolution_fp) =
+                compute_go_fps(&extraction, batch.bytes(), &model.global_manifest_fp);
+            Ok(GoParsedFile {
+                extraction,
+                content_blake3,
+                body_fp,
+                file_resolution_fp,
+                effective_manifest_fp: model.global_manifest_fp.clone(),
+            })
+        }
+
+        fn load_workspace(
+            &mut self, sources: &SourceBatches<'_>, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            const RESOURCE: &str = "go-manifest-topology";
+            let entries = sources.inventory.manifest_entries.iter()
+                .filter(|entry| is_go_manifest(&entry.rel_path));
+            let mut inputs = gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", RESOURCE,
+            )?;
+            let mut bytes = 0;
+            let mut workspaces = 0;
+            for entry in entries {
+                let input = sources.read_batch(entry, gov)?;
+                let path_bytes = add_work(entry.rel_path.len(), 128, RESOURCE)?;
+                bytes = add_work(bytes, add_work(path_bytes, input.bytes().len(), RESOURCE)?, RESOURCE)?;
+                workspaces += usize::from(entry.rel_path.ends_with("go.work"));
+                inputs.try_push(input)?;
+            }
+            // Each go.work may retain a view of replacements from enrolled
+            // modules. The raw inventory buffers drop after topology creation.
+            let model = admit_partition_index(gov, RESOURCE, &[
+                (8, bytes), (workspaces, bytes),
+            ])?;
+            let _parse = admit_working_set(gov, RESOURCE, &[(4, bytes)])?;
+            let workspace = GoWorkspaceModel::from_manifest_entries(
+                inputs.iter().map(|batch| (batch.entry.rel_path.as_str(), batch.bytes())),
+            );
+            self.workspace = Some((workspace, model));
+            Ok(())
+        }
+
+        fn install_groups(
+            &self, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut order = gov.budgeted_vec_with_capacity(self.exports.entries().len(),
+                CapacityClass::TransientWorking, "compact-builder", "go-package-order")?;
+            for (path, parsed) in self.exports.entries() {
+                let ext = &parsed.extraction;
+                if ext.package_name.is_empty() {
+                    continue;
+                }
+                let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                // This order matches GoPackageCatalog::from_parsed.
+                let role = if ext.build_meta.is_external_test_pkg { 2 }
+                    else if ext.build_meta.is_test_file { 1 } else { 0 };
+                order.try_push(((dir, ext.package_name.as_str()), role, sink.file_id(path).map_err(compact_error)?))?;
+            }
+            order.sort_unstable_by(Ord::cmp);
+            let mut members = gov.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", "go-package-members",
+            )?;
+            for group in order.as_slice().chunk_by(|a, b| a.0 == b.0) {
+                members.clear();
+                for &(_, _, file) in group {
+                    members.try_push(file)?;
+                }
+                let ((dir, package), _, _) = group[0];
+                let white = group.partition_point(|(_, role, _)| *role < 1);
+                let black = group.partition_point(|(_, role, _)| *role < 2);
+                let (non_test, test) = members.as_slice().split_at(white);
+                let (white_box, black_box) = test.split_at(black - white);
+                sink.install_go_group(dir, package, non_test, white_box, black_box, gov)
+                    .map_err(compact_error)?;
+            }
+            Ok(())
+        }
+
+        fn largest_path_cohort(catalog: &GoPackageCatalog) -> Result<usize, ResourceBudgetError> {
+            const RESOURCE: &str = "go-resolver-collections";
+            fn bytes<'a>(mut paths: impl Iterator<Item = &'a String>) -> Result<usize, ResourceBudgetError> {
+                paths.try_fold(0, |total, path| add_work(total, path.len() + 96, RESOURCE))
+            }
+
+            let mut maximum = 0;
+            for (key, paths) in &catalog.white_box_test_files {
+                let non_test = catalog.non_test_files.get(key).into_iter().flatten();
+                maximum = maximum.max(bytes(paths.iter().chain(non_test))?);
+            }
+            for paths in catalog.black_box_test_files.values() {
+                maximum = maximum.max(bytes(paths.iter())?);
+            }
+            // An import may consider every non-test package in its directory,
+            // while a same-package query only adds that package's white-box files.
+            for (dir, packages) in &catalog.dir_pkgs {
+                let imported = packages.iter()
+                    .filter_map(|package| catalog.non_test_files.get(&(dir.clone(), package.clone())))
+                    .flatten();
+                maximum = maximum.max(bytes(imported)?);
+            }
+            Ok(maximum)
+        }
+
+        fn admit_resolver(
+            &self, parsed: &GoParsedFile, source_bytes: usize, cohort_bytes: usize,
+            gov: &mut ResourceGovernor,
+        ) -> Result<AdmissionGuard, ResourceBudgetError> {
+            const RESOURCE: &str = "go-resolver-collections";
+            let ext = &parsed.extraction;
+            let mut locals = 0;
+            for body in &ext.body_events {
+                let bindings = body.events.iter().filter(|event| {
+                    matches!(event, GoBodyEvent::LocalBind { .. })
+                }).count();
+                locals = locals.max(add_work(body.params.len(), bindings, RESOURCE)?);
+            }
+            // The lookup frontier and copied declarations are reusable query
+            // scratch. Each live alias or local can own one package cohort.
+            // Locals drop between callables, and retained output is charged
+            // from the edges and diagnostic payloads themselves.
+            admit_working_set(gov, RESOURCE, &[
+                (4, source_bytes), (2, self.declaration_bytes), (4, self.path_bytes),
+                (ext.imports.len(), cohort_bytes), (locals, cohort_bytes),
+                (ext.symbols.len(), RESOLVER_ROW_WIDTH),
+            ])
+        }
+    }
+
+    impl LanguagePartitionDriver for GoPartitionDriver {
+        fn kind(&self) -> PartitionKind {
+            PartitionKind::Go
+        }
+
+        fn extract_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            if batches.entries(self.kind()).next().is_none() {
+                return Ok(());
+            }
+            self.load_workspace(batches, gov)?;
+            batches.process(self.kind(), gov, |batch, gov| self.extract_batch(batch, sink, gov))
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink,
+            gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut parsed = self.parse(batch, &mut scratch)?;
+            let ext = &parsed.extraction;
+            let summary = crate::partition_driver::declaration_file(&ext.rel_path, &ext.module_name, &parsed.body_fp);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            sink.emit_go_ownership(file, &GoFileOwnershipMeta {
+                declared_package: ext.package_name.clone(),
+                is_test_file: ext.build_meta.is_test_file,
+                has_build_constraint: ext.build_meta.has_build_constraint,
+            }, gov).map_err(compact_error)?;
+            crate::partition_driver::emit_declaration_nodes(file, go_declaration_nodes(&parsed), sink, gov)?;
+            let ext = &mut parsed.extraction;
+            ext.body_events = Vec::new();
+            ext.type_refs = Vec::new();
+            ext.interface_assertions = Vec::new();
+            ext.decl_type_params = BTreeMap::new();
+            for symbol in &mut ext.symbols {
+                symbol.docstring = None;
+            }
+            let capacity = summary_capacity(&parsed)?;
+            self.declaration_bytes = add_work(self.declaration_bytes, capacity.bytes(), "go-declaration-index")?;
+            let path = parsed.extraction.rel_path.clone();
+            let row = add_work(path.len(), 96, "go-declaration-index")?;
+            self.path_bytes = add_work(self.path_bytes, row, "go-declaration-index")?;
+            self.exports.insert(path, parsed, capacity, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            if self.workspace.is_none() {
+                return Ok(());
+            }
+            self.install_groups(sink, gov)?;
+            let exports = std::mem::take(&mut self.exports);
+            let _catalog = admit_partition_index(gov, "go-package-catalog", &[(4, self.path_bytes)])?;
+            let catalog = GoPackageCatalog::from_parsed(exports.entries());
+            let cohort_bytes = Self::largest_path_cohort(&catalog)?;
+            let waiter_governor = gov.clone();
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                let mut scratch = batch.rust_scratch(gov)?;
+                let parsed = self.parse(batch, &mut scratch)?;
+                let _resolution = self.admit_resolver(&parsed, batch.bytes().len(), cohort_bytes, gov)?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                // The workspace-level prefix is admitted before the first key
+                // copy, just as it is in the S2D waiter vertical.
+                let mut resolver = CompactGoResolver {
+                    waiters: BudgetedWaiterSink::new(&waiter_governor, "go:")?,
+                    output: Some(&mut output),
+                };
+                let model = &self.workspace.as_ref().expect("Go topology loaded").0;
+                let resolved = resolve_go_file_with_waiters(&parsed, exports.entries(), &catalog, model, &mut resolver)?;
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                for edge in &resolved.edges {
+                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                }
+                for reference in &resolved.unresolved {
+                    sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+                }
+                let path = &parsed.extraction.rel_path;
+                deps.emit(sink, kind, path, resolved.forward_file_deps.iter().map(String::as_str),
+                    std::iter::empty(), true, gov)?;
+                let file = sink.file_id(path).map_err(compact_error)?;
+                for key in resolver.waiters.keys.iter() {
+                    // A waiter is built entirely from UTF-8 source fragments.
+                    let key = std::str::from_utf8(key.as_slice()).expect("validated waiter fragments");
+                    deps.emit_prefixed_waiter(sink, file, key, gov)?;
+                }
+                Ok(())
+            })?;
+            self.workspace = None;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) use compact_driver::GoPartitionDriver;
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3b_grouped_projection_preserves_roles_waiters_and_fingerprints() {
+    use crate::scanner::{scan_workspace_inventory_with_options, scan_workspace_worktree_with_options,
+        ScanHooks, ScanOptions, LANG_MASK_GO};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+
+    let root = tempfile::tempdir().unwrap();
+    for (path, content) in [
+        ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        ("pkg/a.go", "package p\ntype Receiver struct{}\nfunc Sibling() int { return 1 }\n"),
+        ("pkg/b.go", "package p\nfunc Call() int { r := Receiver{}; return r.Measure() }\n"),
+        ("pkg/z.go", "package p\nimport \"example.com/app/pkg/lib\"\nfunc (r Receiver) Measure() int { return lib.Value()+Sibling() }\n"),
+        ("pkg/white_a_test.go", "package p\nfunc WhiteA() int { return Sibling() }\n"),
+        ("pkg/white_b_test.go", "package p\nfunc WhiteB() int { return WhiteA() }\n"),
+        ("pkg/black_a_test.go", "package p_test\nimport \"example.com/app/pkg\"\nfunc BlackA() int { return p.Sibling() }\n"),
+        ("pkg/black_b_test.go", "package p_test\nfunc BlackB() int { return BlackA() }\n"),
+        ("pkg/lib/x.go", "package lib\nfunc Value() int { return 5 }\n"),
+        ("other/x.go", "package other\nimport \"example.com/app/missing\"\nfunc Waiter() int { return missing.Call() }\n"),
+    ] {
+        let file = root.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, content).unwrap();
+    }
+    let options = ScanOptions { enabled_langs_mask: LANG_MASK_GO, ..Default::default() };
+    let hooks = ScanHooks::default();
+    let legacy = scan_workspace_worktree_with_options(root.path(), &hooks, options).unwrap();
+    let legacy = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &legacy.sources, &legacy.manifests,
+    ).unwrap();
+    let inventory = scan_workspace_inventory_with_options(root.path(), &hooks, options).unwrap();
+    let mut governor = ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &inventory, options.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    let projected = compact.to_legacy_graph_ir_for_test().unwrap();
+    assert_eq!(&projected, legacy.graph());
+    assert_eq!(compact.dependencies.go_groups.len(), 4);
+    let deps = &projected.dependencies.forward_deps;
+    assert_eq!(deps["pkg/z.go"], ["pkg/a.go", "pkg/b.go", "pkg/lib/x.go"].map(str::to_owned).into());
+    assert!(deps["pkg/white_a_test.go"].contains("pkg/white_b_test.go"));
+    assert!(!deps["pkg/a.go"].contains("pkg/white_a_test.go"));
+    assert_eq!(deps["pkg/black_b_test.go"], ["pkg/black_a_test.go".to_owned()].into());
+    assert!(projected.dependencies.unresolved_module_waiters.keys().any(|key| key.starts_with("go:go:")));
+    // Move a non-test file into the white-box role, remove a black-box
+    // member, and give the formerly unresolved importer a provider.
+    use crate::dep_store::{DependencyStore, GenerationFileReconciliation};
+    use crate::ir::union_dependency_index;
+    std::fs::rename(root.path().join("pkg/b.go"), root.path().join("pkg/b_test.go")).unwrap();
+    std::fs::remove_file(root.path().join("pkg/black_b_test.go")).unwrap();
+    std::fs::create_dir(root.path().join("missing")).unwrap();
+    std::fs::write(root.path().join("missing/x.go"), "package missing\nfunc Call() int { return 0 }\n").unwrap();
+
+    let next_scan = scan_workspace_worktree_with_options(root.path(), &hooks, options).unwrap();
+    let next_legacy = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &next_scan.sources, &next_scan.manifests,
+    ).unwrap();
+    let next_inventory = scan_workspace_inventory_with_options(root.path(), &hooks, options).unwrap();
+    let next = WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &next_inventory, options.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    let next_projection = next.to_legacy_graph_ir_for_test().unwrap();
+    assert_eq!(&next_projection, next_legacy.graph());
+    assert!(next_projection.edges.iter().any(|edge| edge.provenance.site_file == "other/x.go"
+        && edge.dst.starts_with("missing/x.go::")));
+    let before_paths: Vec<_> = projected.files.keys().map(String::as_str).collect();
+    let after_paths: Vec<_> = next_projection.files.keys().map(String::as_str).collect();
+    let reconcile = GenerationFileReconciliation::from_sorted_canonical_paths(
+        &before_paths, &after_paths, &governor,
+    ).unwrap();
+    let survive = reconcile.surviving_new_file_bitset(&governor).unwrap();
+    let union = union_dependency_index(&legacy.graph().dependencies, &next_legacy.graph().dependencies);
+    for seed in 0..reconcile.shared_count() as u32 {
+        let seed_path = reconcile.shared_to_new(seed).map(|id| after_paths[id.0 as usize])
+            .or_else(|| reconcile.shared_to_old(seed).map(|id| before_paths[id.0 as usize])).unwrap();
+        let expected = union.transitive_dependents(seed_path).into_iter()
+            .filter(|path| next_projection.files.contains_key(path)).collect::<BTreeSet<_>>();
+        let found = DependencyStore::expand_transitive_dependents_union(
+            &compact.dependencies, &next.dependencies, &reconcile, &[seed], &survive, reconcile.shared_count(),
+        ).unwrap();
+        let paths: BTreeSet<_> = found.iter().map(|&shared| {
+            after_paths[reconcile.shared_to_new(shared).unwrap().0 as usize].to_owned()
+        }).collect();
+        assert_eq!(paths, expected, "{seed_path}");
+    }
+    drop(survive);
+    drop(reconcile);
+    drop(next);
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

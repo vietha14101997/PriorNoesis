@@ -5035,7 +5035,14 @@ impl WorkspaceGraphBuilder {
         #[cfg(not(feature = "lang-kotlin"))]
         let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = None;
 
-        for driver in [&mut swift, &mut java, &mut kotlin].into_iter().flatten() {
+        #[cfg(feature = "lang-go")]
+        let mut go_driver = crate::go_ir::GoPartitionDriver::default();
+        #[cfg(feature = "lang-go")]
+        let mut go: Option<&mut dyn LanguagePartitionDriver> = Some(&mut go_driver);
+        #[cfg(not(feature = "lang-go"))]
+        let mut go: Option<&mut dyn LanguagePartitionDriver> = None;
+
+        for driver in [&mut swift, &mut java, &mut kotlin, &mut go].into_iter().flatten() {
             driver.extract_partition(&batches, &mut sink, governor)?;
         }
         let mut manifests = BTreeMap::new();
@@ -5054,7 +5061,7 @@ impl WorkspaceGraphBuilder {
         }
         for kind in PartitionKind::ALL {
             if !kind.is_compiled()
-                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift)
+                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift | PartitionKind::Go)
                 || batches.entries(kind).next().is_none()
             {
                 continue;
@@ -5099,7 +5106,7 @@ impl WorkspaceGraphBuilder {
 
         sink.finalize_nodes(governor).map_err(compact_error)?;
         legacy.finalize(&sink, &mut deps)?;
-        for driver in [swift, java, kotlin].into_iter().flatten() {
+        for driver in [swift, java, kotlin, go].into_iter().flatten() {
             driver.resolve_partition(&batches, &mut sink, &mut deps, governor)?;
         }
         let store = deps.finish(sink)?;

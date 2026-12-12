@@ -1512,13 +1512,31 @@ pub fn extract_go_file_with_parser(
     source_bytes: &[u8],
     parser: Option<&mut Parser>,
 ) -> GoFileExtraction {
+    extract_go_file_impl(rel_path, source_bytes, parser, None).expect("unmetered Go extraction")
+}
+
+pub(crate) fn extract_go_file_with_scratch(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: Option<&mut Parser>,
+    scratch: &mut crate::partition_driver::RustBatchScratch,
+) -> Result<GoFileExtraction, crate::resource::ResourceBudgetError> {
+    extract_go_file_impl(rel_path, source_bytes, parser, Some(scratch))
+}
+
+fn extract_go_file_impl(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: Option<&mut Parser>,
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<GoFileExtraction, crate::resource::ResourceBudgetError> {
     GO_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
     let norm_rel = normalize_go_rel_path(rel_path);
     let (is_test_file, filename_tags) = extract_filename_tags(&norm_rel);
 
     let parsed_tree: Option<Tree> = parser.and_then(|p| p.parse(source_bytes, None));
     let Some(tree) = parsed_tree else {
-        return GoFileExtraction {
+        return Ok(GoFileExtraction {
             rel_path: norm_rel,
             package_name: String::new(),
             package_line_span: None,
@@ -1548,10 +1566,36 @@ pub fn extract_go_file_with_parser(
                 call_graph: "unavailable".to_string(),
                 unresolved_references: 0,
             },
-        };
+        });
     };
 
     let root = tree.root_node();
+    if let Some(scratch) = scratch {
+        use std::mem::size_of;
+        let symbol = size_of::<GoSymbol>() + size_of::<SigCandidate>()
+            + size_of::<crate::ir::IrNode>();
+        let event = size_of::<GoBodyEvent>();
+        scratch.admit_syntax(root, |node| match node.kind() {
+            "function_declaration" | "method_declaration" =>
+                symbol + size_of::<GoFunctionBodyEvents>(),
+            "type_spec" | "type_alias" | "var_spec" | "const_spec" | "method_elem" =>
+                symbol + size_of::<GoExplicitIfaceAssertion>(),
+            "field_declaration" => size_of::<GoStructFieldType>() + size_of::<GoEmbedEdgeSpec>(),
+            "parameter_declaration" | "variadic_parameter_declaration" =>
+                size_of::<(String, String)>() + event,
+            "import_spec" => size_of::<GoImportSpec>(),
+            "type_identifier" | "qualified_type" => size_of::<GoTypeRefSite>() + event,
+            "block" | "short_var_declaration" | "assignment_statement" | "range_clause"
+            | "if_statement" | "for_statement" | "expression_switch_statement"
+            | "type_switch_statement" | "communication_case" => 2 * event,
+            "call_expression" | "index_expression" | "type_instantiation_expression" => 4 * event,
+            "identifier" | "field_identifier" | "selector_expression" => event + symbol,
+            _ => 0,
+        }, |kind| {
+            kind.ends_with("_type") || matches!(kind, "selector_expression" | "type_arguments"
+                | "index_expression" | "type_instantiation_expression" | "call_expression")
+        })?;
+    }
     let parse_error_count = count_syntax_errors(root);
 
     let mut package_name = String::new();
@@ -2476,7 +2520,7 @@ pub fn extract_go_file_with_parser(
         package_name.clone()
     };
 
-    GoFileExtraction {
+    Ok(GoFileExtraction {
         rel_path: norm_rel,
         package_name,
         package_line_span,
@@ -2506,7 +2550,7 @@ pub fn extract_go_file_with_parser(
             call_graph: cg_cap,
             unresolved_references: 0,
         },
-    }
+    })
 }
 
 fn extract_type_refs_from_type_shaped_node(node: Node<'_>, source: &[u8]) -> Vec<String> {

@@ -28,7 +28,7 @@ impl SourceBatch<'_> {
         self.bytes.as_slice()
     }
 
-    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
     pub(crate) fn rust_scratch(&self, governor: &mut ResourceGovernor) -> Result<RustBatchScratch, ResourceBudgetError> {
         let path_bytes = self.entry.rel_path.len();
         let metadata = admit_working_set(governor, "parser-metadata", &[
@@ -40,7 +40,7 @@ impl SourceBatch<'_> {
 
 /// Estimates the Rust-owned work of one file. Source buffers have a separate
 /// exact lease and the native parser is covered by the batch tripwire.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 pub(crate) struct RustBatchScratch {
     governor: ResourceGovernor,
     path_bytes: usize,
@@ -48,7 +48,7 @@ pub(crate) struct RustBatchScratch {
     syntax: Option<AdmissionGuard>,
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 impl RustBatchScratch {
     /// Match owned extraction payloads to their source. Statement, declaration,
     /// and block envelopes are borrowed or hashed with fixed scratch. The
@@ -151,26 +151,26 @@ pub(crate) const RESOLVER_ROW_WIDTH: usize = 2 * (std::mem::size_of::<crate::ir:
 
 /// A query's scratch admission covers the result it is constructing. Charge
 /// the rows transferred out of that scratch before starting the next query.
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 pub(crate) struct ResolverOutputAdmission {
     governor: ResourceGovernor,
     retained: AdmissionGuard,
-    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
+    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
     edge_count: usize,
-    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
+    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
     unresolved_count: usize,
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 impl ResolverOutputAdmission {
     pub(crate) fn new(governor: &mut ResourceGovernor) -> Result<Self, ResourceBudgetError> {
         let retained = admit_working_set(governor, "resolver-output", &[])?;
         Ok(Self {
             governor: governor.clone(),
             retained,
-            #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
+            #[cfg(any(feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
             edge_count: 0,
-            #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
+            #[cfg(any(feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
             unresolved_count: 0,
         })
     }
@@ -193,7 +193,7 @@ impl ResolverOutputAdmission {
         Ok(())
     }
 
-    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
+    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
     pub(crate) fn record_step(
         admission: &mut Option<&mut Self>,
         edges: &[crate::ir::IrEdge],
@@ -230,12 +230,12 @@ impl ResolverOutputAdmission {
     }
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 pub(crate) trait ResolvedRow {
     fn working_bytes(&self) -> Result<usize, ResourceBudgetError>;
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 fn resolution_text<'a>(
     vector: &'a Vec<String>, scalars: impl Iterator<Item = &'a String>, resource: &'static str,
 ) -> Result<usize, ResourceBudgetError> {
@@ -245,7 +245,7 @@ fn resolution_text<'a>(
     })
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 impl ResolvedRow for crate::ir::IrEdge {
     fn working_bytes(&self) -> Result<usize, ResourceBudgetError> {
         const RESOURCE: &str = "resolver-output";
@@ -255,7 +255,7 @@ impl ResolvedRow for crate::ir::IrEdge {
     }
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
+#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go"))]
 impl ResolvedRow for crate::ir::UnresolvedReference {
     fn working_bytes(&self) -> Result<usize, ResourceBudgetError> {
         use crate::ir::UnresolvedRefReason;
@@ -429,9 +429,17 @@ impl DependencySink {
         }
         for key in waiters {
             let key = workspace_waiter_key(kind.waiter_ns(), key);
-            let id = sink.intern(&key, gov).map_err(compact_error)?;
-            self.waiters.try_push((id, source))?;
+            self.emit_prefixed_waiter(sink, source, &key, gov)?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn emit_prefixed_waiter(
+        &mut self, sink: &mut CompactGraphSink, source: CompactFileId, key: &str,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), PublishError> {
+        let id = sink.intern(key, gov).map_err(compact_error)?;
+        self.waiters.try_push((id, source))?;
         Ok(())
     }
 
