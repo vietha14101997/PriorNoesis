@@ -2375,4 +2375,214 @@ answer
         assert_eq!(v_ed.node_count(), v_bp.node_count());
         assert_eq!(v_ed.edge_count(), v_bp.edge_count());
     }
+
+    #[cfg(all(feature = "lang-python", feature = "compact-test-support"))]
+    #[test]
+    fn s4_wal_quota_publisher_active_reader_16384_vs_32768_and_existing_1024_db_cap() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        for i in 0..5 {
+            let body = format!("def fn_{i:02}_a():\n    return {i}\ndef fn_{i:02}_b():\n    return {i} + 1\n");
+            fs::write(root.path().join(format!("m_{i:02}.py")), body).unwrap();
+        }
+
+        // Seed valid cache through gen 3 (cleanly checkpointed to WAL = 0).
+        for rev in 1..=3 {
+            fs::write(
+                root.path().join("m_00.py"),
+                format!("def fn_00_a():\n    return {}\n", 100 + rev),
+            )
+            .unwrap();
+            let pub_res = GraphPublisher::publish_worktree(
+                root.path(),
+                graphs.path(),
+                &PublishOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(pub_res.cache_stats.write_status, CacheWriteStatus::Written);
+        }
+
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        let wal_path = layout.worktree_dir.join("ir_cache.sqlite-wal");
+        let shm_path = layout.worktree_dir.join("ir_cache.sqlite-shm");
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        let py_read_new_gen_and_ic = |db_path: &Path| -> (i64, String) {
+            let out = Command::new("python3")
+                .args([
+                    "-c",
+                    "import sqlite3, sys; c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None); g = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]; ic = c.execute('PRAGMA integrity_check;').fetchone()[0]; c.close(); print(f'{g}:{ic}')",
+                ])
+                .arg(db_path)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "python3 reader failed: {}", String::from_utf8_lossy(&out.stderr));
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let (g, ic) = s.split_once(':').unwrap();
+            (g.parse::<i64>().unwrap(), ic.to_string())
+        };
+
+        // Pin external OS process reader at cache gen 3 via SQLite transaction.
+        let mut reader_child = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+c.execute('BEGIN;')
+g = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+print(f'PIN:{g}', flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd == 'CHECK':
+        g2 = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+        ic = c.execute('PRAGMA integrity_check;').fetchone()[0]
+        print(f'OLD:{g2}:{ic}', flush=True)
+    elif cmd == 'RELEASE':
+        c.execute('COMMIT;')
+        c.close()
+        print('RELEASED', flush=True)
+        break
+",
+            ])
+            .arg(&layout.ir_cache_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut r_stdin = reader_child.stdin.take().unwrap();
+        let mut r_stdout = BufReader::new(reader_child.stdout.take().unwrap());
+        let mut line = String::new();
+        r_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "PIN:3");
+
+        let check_old_reader = |stdin: &mut std::process::ChildStdin,
+                                stdout: &mut BufReader<std::process::ChildStdout>|
+         -> (i64, String) {
+            writeln!(stdin, "CHECK").unwrap();
+            stdin.flush().unwrap();
+            let mut l = String::new();
+            stdout.read_line(&mut l).unwrap();
+            let rest = l.trim().strip_prefix("OLD:").unwrap();
+            let (g, ic) = rest.split_once(':').unwrap();
+            (g.parse::<i64>().unwrap(), ic.to_string())
+        };
+
+        // Edit 2 files cleanly so the single delta needs ~5-6 WAL frames (> 16,384, <= 32,768).
+        for i in 0..2 {
+            let body = format!("def fn_{i:02}_a():\n    return {}\ndef fn_{i:02}_b():\n    return {}\n", 200 + i, 300 + i);
+            fs::write(root.path().join(format!("m_{i:02}.py")), body).unwrap();
+        }
+
+        // 1. Failing-candidate discriminator: max_wal_bytes = 16384.
+        let lim_16k = IrCacheLimits {
+            max_wal_bytes: 16_384,
+            ..Default::default()
+        };
+        let r_deny = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_16k,
+        )
+        .unwrap();
+        assert!(matches!(r_deny.outcome, PublishOutcome::Published { generation_id: 4, .. }));
+        assert_eq!(r_deny.durability, DurabilityStatus::Confirmed);
+        assert!(crate::csr::validate_framed_snapshot(&fs::read(layout.snapshot_path(4)).unwrap(), None).is_ok());
+        assert!(
+            matches!(r_deny.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }),
+            "expected QuotaExceededSkipped, got {:?}",
+            r_deny.cache_stats.write_status
+        );
+        let wal_after_deny = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_WAL_CONTROL] deny_16384 write_status={:?} wal_bytes={wal_after_deny}", r_deny.cache_stats.write_status);
+        assert!(
+            wal_after_deny <= 16_384,
+            "WAL bytes {wal_after_deny} exceeded 16384 cap"
+        );
+        assert_eq!(check_old_reader(&mut r_stdin, &mut r_stdout), (3, "ok".to_string()));
+        assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (3, "ok".to_string()));
+        assert!(shm_path.exists());
+
+        // 2. Positive control: same workload + same active reader + max_wal_bytes = 32768.
+        fs::write(
+            root.path().join("m_00.py"),
+            "def fn_00_a():\n    return 299\ndef fn_00_b():\n    return 399\n",
+        )
+        .unwrap();
+        let lim_32k = IrCacheLimits {
+            max_wal_bytes: 32_768,
+            ..Default::default()
+        };
+        let r_admit = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_32k,
+        )
+        .unwrap();
+        assert!(matches!(r_admit.outcome, PublishOutcome::Published { generation_id: 5, .. }));
+        assert_eq!(r_admit.durability, DurabilityStatus::Confirmed);
+        assert_eq!(r_admit.cache_stats.write_status, CacheWriteStatus::Written);
+        let wal_after_admit = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_WAL_CONTROL] admit_32768 write_status={:?} wal_bytes={wal_after_admit}", r_admit.cache_stats.write_status);
+        assert!(
+            wal_after_admit > 16_384 && wal_after_admit <= 32_768,
+            "expected WAL in (16384, 32768], got {wal_after_admit}"
+        );
+        assert_eq!(check_old_reader(&mut r_stdin, &mut r_stdout), (3, "ok".to_string()));
+        assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (5, "ok".to_string()));
+
+        // 3. max_db_bytes = 1024 on existing valid cache preserves gen 5 cleanly.
+        fs::write(root.path().join("m_04.py"), "def fn_04_a():\n    return 999\ndef fn_04_b():\n    return 1000\n").unwrap();
+        let r_1024 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits { max_db_bytes: 1024, ..Default::default() },
+        )
+        .unwrap();
+        assert!(matches!(r_1024.outcome, PublishOutcome::Published { generation_id: 6, .. }));
+        assert!(matches!(r_1024.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }));
+        assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (5, "ok".to_string()));
+
+        // 4. Close reader -> quiescent write commits cleanly and truncates WAL to 0 bytes.
+        writeln!(r_stdin, "RELEASE").unwrap();
+        r_stdin.flush().unwrap();
+        line.clear();
+        r_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "RELEASED");
+        assert!(reader_child.wait().unwrap().success());
+
+        fs::write(
+            root.path().join("m_04.py"),
+            "def fn_04_a():\n    return 1001\ndef fn_04_b():\n    return 1002\n",
+        )
+        .unwrap();
+        let r_quiescent = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_32k,
+        )
+        .unwrap();
+        assert!(matches!(r_quiescent.outcome, PublishOutcome::Published { generation_id: 7, .. }));
+        assert_eq!(r_quiescent.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (7, "ok".to_string()));
+    }
 }

@@ -4,8 +4,10 @@ use crate::StorageError;
 use priornoesis_core::now_unix_secs;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::{LazyLock, Mutex};
+use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
 
@@ -598,6 +600,687 @@ fn validate_entry_fstatat(
 }
 
 #[cfg(unix)]
+mod quota_vfs {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    pub(super) const QUOTA_VFS_NAME: &str = "priornoesis_ir_cache_quota_vfs";
+    const QUOTA_VFS_NAME_C: &CStr = c"priornoesis_ir_cache_quota_vfs";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum QuotaFileKind {
+        MainDb,
+        Wal,
+        Other,
+    }
+
+    #[derive(Debug)]
+    pub(super) struct QuotaCap {
+        pub(super) max_db_bytes: u64,
+        pub(super) max_wal_bytes: u64,
+        pub(super) page_size: AtomicU64,
+        pub(super) wal_cap_hit: AtomicBool,
+        pub(super) db_cap_hit: AtomicBool,
+        pub(super) wal_rejected_end: AtomicU64,
+        pub(super) db_rejected_end: AtomicU64,
+    }
+
+    impl QuotaCap {
+        pub(super) fn new(max_db_bytes: u64, max_wal_bytes: u64) -> Self {
+            Self {
+                max_db_bytes,
+                max_wal_bytes,
+                page_size: AtomicU64::new(4096),
+                wal_cap_hit: AtomicBool::new(false),
+                db_cap_hit: AtomicBool::new(false),
+                wal_rejected_end: AtomicU64::new(0),
+                db_rejected_end: AtomicU64::new(0),
+            }
+        }
+
+        pub(super) fn clear_flags(&self) {
+            self.wal_cap_hit.store(false, Ordering::SeqCst);
+            self.db_cap_hit.store(false, Ordering::SeqCst);
+            self.wal_rejected_end.store(0, Ordering::SeqCst);
+            self.db_rejected_end.store(0, Ordering::SeqCst);
+        }
+
+        pub(super) fn take_cap_error(&self) -> Option<IrCacheDbError> {
+            if self.wal_cap_hit.load(Ordering::SeqCst) {
+                let end = self.wal_rejected_end.load(Ordering::SeqCst);
+                return Some(IrCacheDbError::CapExceeded(format!(
+                    "IR cache WAL quota exceeded during transaction: attempted end {end} exceeds max_wal_bytes {}",
+                    self.max_wal_bytes
+                )));
+            }
+            if self.db_cap_hit.load(Ordering::SeqCst) {
+                let end = self.db_rejected_end.load(Ordering::SeqCst);
+                return Some(IrCacheDbError::CapExceeded(format!(
+                    "IR cache DB quota exceeded during transaction: attempted end {end} exceeds max_db_bytes {}",
+                    self.max_db_bytes
+                )));
+            }
+            None
+        }
+
+        fn check_write(&self, kind: QuotaFileKind, offset: i64, len: i32) -> Result<(), c_int> {
+            if offset < 0 || len < 0 {
+                return Err(rusqlite::ffi::SQLITE_ERROR);
+            }
+            let end = (offset as u64)
+                .checked_add(len as u64)
+                .ok_or(rusqlite::ffi::SQLITE_FULL)?;
+            match kind {
+                QuotaFileKind::MainDb => {
+                    if end > self.max_db_bytes {
+                        self.db_cap_hit.store(true, Ordering::SeqCst);
+                        self.db_rejected_end.store(end, Ordering::SeqCst);
+                        return Err(rusqlite::ffi::SQLITE_FULL);
+                    }
+                }
+                QuotaFileKind::Wal => {
+                    let page_sz = self.page_size.load(Ordering::SeqCst).max(512);
+                    let frame_sz = page_sz.checked_add(24).ok_or(rusqlite::ffi::SQLITE_FULL)?;
+                    let required_end = if (offset as u64) < 32 {
+                        let first_frame = 32u64
+                            .checked_add(frame_sz)
+                            .ok_or(rusqlite::ffi::SQLITE_FULL)?;
+                        end.max(first_frame)
+                    } else {
+                        let rel = (offset as u64) - 32;
+                        let frame_idx = rel / frame_sz;
+                        let frames_span = (frame_idx + 1)
+                            .checked_mul(frame_sz)
+                            .ok_or(rusqlite::ffi::SQLITE_FULL)?;
+                        let frame_end = 32u64
+                            .checked_add(frames_span)
+                            .ok_or(rusqlite::ffi::SQLITE_FULL)?;
+                        end.max(frame_end)
+                    };
+                    if required_end > self.max_wal_bytes {
+                        self.wal_cap_hit.store(true, Ordering::SeqCst);
+                        self.wal_rejected_end.store(required_end, Ordering::SeqCst);
+                        return Err(rusqlite::ffi::SQLITE_FULL);
+                    }
+                }
+                QuotaFileKind::Other => {}
+            }
+            Ok(())
+        }
+    }
+
+    static NEXT_QUOTA_ID: AtomicU64 = AtomicU64::new(1);
+    static QUOTA_REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Vec<(u64, Arc<QuotaCap>)>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(super) struct QuotaRegistryGuard {
+        path: PathBuf,
+        id: u64,
+    }
+
+    impl QuotaRegistryGuard {
+        pub(super) fn register(path: PathBuf, cap: Arc<QuotaCap>) -> Self {
+            let id = NEXT_QUOTA_ID.fetch_add(1, Ordering::SeqCst);
+            let mut reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            reg.entry(path.clone()).or_default().push((id, cap));
+            Self { path, id }
+        }
+    }
+
+    impl Drop for QuotaRegistryGuard {
+        fn drop(&mut self) {
+            let mut reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entries) = reg.get_mut(&self.path) {
+                entries.retain(|(entry_id, _)| *entry_id != self.id);
+                if entries.is_empty() {
+                    reg.remove(&self.path);
+                }
+            }
+        }
+    }
+
+    fn lookup_quota_cap(z_name: *const c_char, is_wal: bool) -> Option<Arc<QuotaCap>> {
+        if z_name.is_null() {
+            return None;
+        }
+        let raw_bytes = unsafe { CStr::from_ptr(z_name) }.to_bytes();
+        let db_bytes = if is_wal {
+            raw_bytes.strip_suffix(b"-wal")?
+        } else {
+            raw_bytes
+        };
+        let db_path = Path::new(std::ffi::OsStr::from_bytes(db_bytes));
+        let reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cap) = reg.get(db_path).and_then(|v| v.last()).map(|(_, c)| Arc::clone(c)) {
+            return Some(cap);
+        }
+        drop(reg);
+        let parent = db_path.parent()?;
+        let file_name = db_path.file_name()?;
+        let canon_parent = std::fs::canonicalize(parent).ok()?;
+        let canon_db = canon_parent.join(file_name);
+        let reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.get(&canon_db)
+            .and_then(|v| v.last())
+            .map(|(_, c)| Arc::clone(c))
+    }
+
+    #[repr(C)]
+    struct QuotaFileHead {
+        base: rusqlite::ffi::sqlite3_file,
+        inner_methods: *const rusqlite::ffi::sqlite3_io_methods,
+        cap: Option<Arc<QuotaCap>>,
+        kind: QuotaFileKind,
+    }
+
+    const QUOTA_FILE_INNER_OFFSET: usize =
+        std::mem::size_of::<QuotaFileHead>().div_ceil(16) * 16;
+
+    #[inline]
+    unsafe fn quota_parts(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+    ) -> (
+        *mut QuotaFileHead,
+        *mut rusqlite::ffi::sqlite3_file,
+        *const rusqlite::ffi::sqlite3_io_methods,
+    ) {
+        let head = p_file.cast::<QuotaFileHead>();
+        let inner = p_file
+            .cast::<u8>()
+            .add(QUOTA_FILE_INNER_OFFSET)
+            .cast::<rusqlite::ffi::sqlite3_file>();
+        (head, inner, (*head).inner_methods)
+    }
+
+    unsafe extern "C" fn quota_x_close(p_file: *mut rusqlite::ffi::sqlite3_file) -> c_int {
+        let (head, inner, methods) = quota_parts(p_file);
+        let rc = if !methods.is_null() {
+            if let Some(f) = (*methods).xClose {
+                f(inner)
+            } else {
+                rusqlite::ffi::SQLITE_OK
+            }
+        } else {
+            rusqlite::ffi::SQLITE_OK
+        };
+        ptr::drop_in_place(&mut (*head).cap);
+        rc
+    }
+
+    unsafe extern "C" fn quota_x_read(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        buf: *mut c_void,
+        amt: c_int,
+        ofst: rusqlite::ffi::sqlite3_int64,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xRead.expect("xRead"))(inner, buf, amt, ofst)
+    }
+
+    unsafe extern "C" fn quota_x_write(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        buf: *const c_void,
+        amt: c_int,
+        ofst: rusqlite::ffi::sqlite3_int64,
+    ) -> c_int {
+        let (head, inner, methods) = quota_parts(p_file);
+        if let Some(ref cap) = (*head).cap {
+            if let Err(rc) = cap.check_write((*head).kind, ofst, amt) {
+                return rc;
+            }
+        }
+        ((*methods).xWrite.expect("xWrite"))(inner, buf, amt, ofst)
+    }
+
+    unsafe extern "C" fn quota_x_truncate(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        size: rusqlite::ffi::sqlite3_int64,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xTruncate.expect("xTruncate"))(inner, size)
+    }
+
+    unsafe extern "C" fn quota_x_sync(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        flags: c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xSync.expect("xSync"))(inner, flags)
+    }
+
+    unsafe extern "C" fn quota_x_file_size(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        p_size: *mut rusqlite::ffi::sqlite3_int64,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xFileSize.expect("xFileSize"))(inner, p_size)
+    }
+
+    unsafe extern "C" fn quota_x_lock(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        lock: c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xLock.expect("xLock"))(inner, lock)
+    }
+
+    unsafe extern "C" fn quota_x_unlock(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        lock: c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xUnlock.expect("xUnlock"))(inner, lock)
+    }
+
+    unsafe extern "C" fn quota_x_check_reserved_lock(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        p_res_out: *mut c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xCheckReservedLock.expect("xCheckReservedLock"))(inner, p_res_out)
+    }
+
+    unsafe extern "C" fn quota_x_file_control(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        op: c_int,
+        p_arg: *mut c_void,
+    ) -> c_int {
+        let (head, inner, methods) = quota_parts(p_file);
+        if op == rusqlite::ffi::SQLITE_FCNTL_SIZE_HINT && !p_arg.is_null() {
+            if let Some(ref cap) = (*head).cap {
+                let hint = *p_arg.cast::<rusqlite::ffi::sqlite3_int64>();
+                let limit = match (*head).kind {
+                    QuotaFileKind::MainDb => cap.max_db_bytes,
+                    QuotaFileKind::Wal => cap.max_wal_bytes,
+                    QuotaFileKind::Other => u64::MAX,
+                };
+                if hint < 0 || (hint as u64) > limit {
+                    return rusqlite::ffi::SQLITE_OK;
+                }
+            }
+        }
+        ((*methods).xFileControl.expect("xFileControl"))(inner, op, p_arg)
+    }
+
+    unsafe extern "C" fn quota_x_sector_size(p_file: *mut rusqlite::ffi::sqlite3_file) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xSectorSize.expect("xSectorSize"))(inner)
+    }
+
+    unsafe extern "C" fn quota_x_device_characteristics(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods)
+            .xDeviceCharacteristics
+            .expect("xDeviceCharacteristics"))(inner)
+    }
+
+    unsafe extern "C" fn quota_x_shm_map(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        i_pg: c_int,
+        pgsz: c_int,
+        b_extend: c_int,
+        pp: *mut *mut c_void,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xShmMap.expect("xShmMap"))(inner, i_pg, pgsz, b_extend, pp)
+    }
+
+    unsafe extern "C" fn quota_x_shm_lock(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        offset: c_int,
+        n: c_int,
+        flags: c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xShmLock.expect("xShmLock"))(inner, offset, n, flags)
+    }
+
+    unsafe extern "C" fn quota_x_shm_barrier(p_file: *mut rusqlite::ffi::sqlite3_file) {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xShmBarrier.expect("xShmBarrier"))(inner);
+    }
+
+    unsafe extern "C" fn quota_x_shm_unmap(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        delete_flag: c_int,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xShmUnmap.expect("xShmUnmap"))(inner, delete_flag)
+    }
+
+    unsafe extern "C" fn quota_x_fetch(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        i_ofst: rusqlite::ffi::sqlite3_int64,
+        i_amt: c_int,
+        pp: *mut *mut c_void,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xFetch.expect("xFetch"))(inner, i_ofst, i_amt, pp)
+    }
+
+    unsafe extern "C" fn quota_x_unfetch(
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        i_ofst: rusqlite::ffi::sqlite3_int64,
+        p: *mut c_void,
+    ) -> c_int {
+        let (_, inner, methods) = quota_parts(p_file);
+        ((*methods).xUnfetch.expect("xUnfetch"))(inner, i_ofst, p)
+    }
+
+    const fn make_io_methods(version: c_int) -> rusqlite::ffi::sqlite3_io_methods {
+        rusqlite::ffi::sqlite3_io_methods {
+            iVersion: version,
+            xClose: Some(quota_x_close),
+            xRead: Some(quota_x_read),
+            xWrite: Some(quota_x_write),
+            xTruncate: Some(quota_x_truncate),
+            xSync: Some(quota_x_sync),
+            xFileSize: Some(quota_x_file_size),
+            xLock: Some(quota_x_lock),
+            xUnlock: Some(quota_x_unlock),
+            xCheckReservedLock: Some(quota_x_check_reserved_lock),
+            xFileControl: Some(quota_x_file_control),
+            xSectorSize: Some(quota_x_sector_size),
+            xDeviceCharacteristics: Some(quota_x_device_characteristics),
+            xShmMap: if version >= 2 { Some(quota_x_shm_map) } else { None },
+            xShmLock: if version >= 2 { Some(quota_x_shm_lock) } else { None },
+            xShmBarrier: if version >= 2 { Some(quota_x_shm_barrier) } else { None },
+            xShmUnmap: if version >= 2 { Some(quota_x_shm_unmap) } else { None },
+            xFetch: if version >= 3 { Some(quota_x_fetch) } else { None },
+            xUnfetch: if version >= 3 { Some(quota_x_unfetch) } else { None },
+        }
+    }
+
+    struct SyncIoMethods(rusqlite::ffi::sqlite3_io_methods);
+    unsafe impl Sync for SyncIoMethods {}
+
+    static QUOTA_IO_METHODS_V1: SyncIoMethods = SyncIoMethods(make_io_methods(1));
+    static QUOTA_IO_METHODS_V2: SyncIoMethods = SyncIoMethods(make_io_methods(2));
+    static QUOTA_IO_METHODS_V3: SyncIoMethods = SyncIoMethods(make_io_methods(3));
+
+    unsafe extern "C" fn quota_x_open(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: rusqlite::ffi::sqlite3_filename,
+        p_file: *mut rusqlite::ffi::sqlite3_file,
+        flags: c_int,
+        p_out_flags: *mut c_int,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        (*p_file).pMethods = ptr::null();
+        let inner = p_file
+            .cast::<u8>()
+            .add(QUOTA_FILE_INNER_OFFSET)
+            .cast::<rusqlite::ffi::sqlite3_file>();
+        ptr::write_bytes(inner.cast::<u8>(), 0, (*parent).szOsFile as usize);
+
+        let rc = ((*parent).xOpen.expect("parent xOpen"))(parent, z_name, inner, flags, p_out_flags);
+        if rc != rusqlite::ffi::SQLITE_OK {
+            let im = (*inner).pMethods;
+            if !im.is_null() {
+                if let Some(close_fn) = (*im).xClose {
+                    let _ = close_fn(inner);
+                }
+            }
+            return rc;
+        }
+        let inner_methods = (*inner).pMethods;
+        if inner_methods.is_null() {
+            return rusqlite::ffi::SQLITE_CANTOPEN;
+        }
+
+        let kind = if (flags & rusqlite::ffi::SQLITE_OPEN_MAIN_DB) != 0 {
+            QuotaFileKind::MainDb
+        } else if (flags & rusqlite::ffi::SQLITE_OPEN_WAL) != 0 {
+            QuotaFileKind::Wal
+        } else {
+            QuotaFileKind::Other
+        };
+        let cap = match kind {
+            QuotaFileKind::MainDb => match lookup_quota_cap(z_name, false) {
+                Some(c) => Some(c),
+                None => {
+                    if let Some(close_fn) = (*inner_methods).xClose {
+                        let _ = close_fn(inner);
+                    }
+                    return rusqlite::ffi::SQLITE_CANTOPEN;
+                }
+            },
+            QuotaFileKind::Wal => match lookup_quota_cap(z_name, true) {
+                Some(c) => Some(c),
+                None => {
+                    if let Some(close_fn) = (*inner_methods).xClose {
+                        let _ = close_fn(inner);
+                    }
+                    return rusqlite::ffi::SQLITE_CANTOPEN;
+                }
+            },
+            QuotaFileKind::Other => None,
+        };
+
+        let vtable = match (*inner_methods).iVersion {
+            v if v >= 3 => &QUOTA_IO_METHODS_V3.0,
+            2 => &QUOTA_IO_METHODS_V2.0,
+            _ => &QUOTA_IO_METHODS_V1.0,
+        };
+        ptr::write(
+            p_file.cast::<QuotaFileHead>(),
+            QuotaFileHead {
+                base: rusqlite::ffi::sqlite3_file { pMethods: vtable },
+                inner_methods,
+                cap,
+                kind,
+            },
+        );
+        rusqlite::ffi::SQLITE_OK
+    }
+
+    unsafe extern "C" fn quota_x_delete(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+        sync_dir: c_int,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xDelete.expect("parent xDelete"))(parent, z_name, sync_dir)
+    }
+
+    unsafe extern "C" fn quota_x_access(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+        flags: c_int,
+        p_res_out: *mut c_int,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xAccess.expect("parent xAccess"))(parent, z_name, flags, p_res_out)
+    }
+
+    unsafe extern "C" fn quota_x_full_pathname(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+        n_out: c_int,
+        z_out: *mut c_char,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xFullPathname.expect("parent xFullPathname"))(parent, z_name, n_out, z_out)
+    }
+
+    unsafe extern "C" fn quota_x_dl_open(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_filename: *const c_char,
+    ) -> *mut c_void {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        match (*parent).xDlOpen {
+            Some(f) => f(parent, z_filename),
+            None => ptr::null_mut(),
+        }
+    }
+
+    unsafe extern "C" fn quota_x_dl_error(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        n_byte: c_int,
+        z_err_msg: *mut c_char,
+    ) {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        if let Some(f) = (*parent).xDlError {
+            f(parent, n_byte, z_err_msg);
+        }
+    }
+
+    unsafe extern "C" fn quota_x_dl_sym(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        handle: *mut c_void,
+        z_symbol: *const c_char,
+    ) -> Option<unsafe extern "C" fn(*mut rusqlite::ffi::sqlite3_vfs, *mut c_void, *const c_char)> {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        match (*parent).xDlSym {
+            Some(f) => f(parent, handle, z_symbol),
+            None => None,
+        }
+    }
+
+    unsafe extern "C" fn quota_x_dl_close(p_vfs: *mut rusqlite::ffi::sqlite3_vfs, handle: *mut c_void) {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        if let Some(f) = (*parent).xDlClose {
+            f(parent, handle);
+        }
+    }
+
+    unsafe extern "C" fn quota_x_randomness(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        n_byte: c_int,
+        z_out: *mut c_char,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xRandomness.expect("parent xRandomness"))(parent, n_byte, z_out)
+    }
+
+    unsafe extern "C" fn quota_x_sleep(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        microseconds: c_int,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xSleep.expect("parent xSleep"))(parent, microseconds)
+    }
+
+    unsafe extern "C" fn quota_x_current_time(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        pr_now: *mut f64,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xCurrentTime.expect("parent xCurrentTime"))(parent, pr_now)
+    }
+
+    unsafe extern "C" fn quota_x_get_last_error(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        n_buf: c_int,
+        z_buf: *mut c_char,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xGetLastError.expect("parent xGetLastError"))(parent, n_buf, z_buf)
+    }
+
+    unsafe extern "C" fn quota_x_current_time_int64(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        pi_now: *mut rusqlite::ffi::sqlite3_int64,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        ((*parent).xCurrentTimeInt64.expect("parent xCurrentTimeInt64"))(parent, pi_now)
+    }
+
+    unsafe extern "C" fn quota_x_set_system_call(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+        p_new_func: rusqlite::ffi::sqlite3_syscall_ptr,
+    ) -> c_int {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        match (*parent).xSetSystemCall {
+            Some(f) => f(parent, z_name, p_new_func),
+            None => rusqlite::ffi::SQLITE_ERROR,
+        }
+    }
+
+    unsafe extern "C" fn quota_x_get_system_call(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+    ) -> rusqlite::ffi::sqlite3_syscall_ptr {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        match (*parent).xGetSystemCall {
+            Some(f) => f(parent, z_name),
+            None => None,
+        }
+    }
+
+    unsafe extern "C" fn quota_x_next_system_call(
+        p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
+        z_name: *const c_char,
+    ) -> *const c_char {
+        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        match (*parent).xNextSystemCall {
+            Some(f) => f(parent, z_name),
+            None => ptr::null(),
+        }
+    }
+
+    static QUOTA_VFS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+    pub(super) fn ensure_quota_vfs_registered() -> Result<(), IrCacheDbError> {
+        let res = QUOTA_VFS_INIT.get_or_init(|| unsafe {
+            let init_rc = rusqlite::ffi::sqlite3_initialize();
+            if init_rc != rusqlite::ffi::SQLITE_OK {
+                return Err(format!("sqlite3_initialize failed with rc={init_rc}"));
+            }
+            let parent = rusqlite::ffi::sqlite3_vfs_find(ptr::null());
+            if parent.is_null() {
+                return Err("sqlite3_vfs_find(NULL) returned null".to_string());
+            }
+            let parent_sz = (*parent).szOsFile;
+            if parent_sz < 0 {
+                return Err(format!("invalid parent sqlite3_vfs szOsFile={parent_sz}"));
+            }
+            let sz_os_file = i32::try_from(QUOTA_FILE_INNER_OFFSET)
+                .ok()
+                .and_then(|hdr| hdr.checked_add(parent_sz))
+                .ok_or_else(|| "quota VFS szOsFile overflow".to_string())?;
+            let wrapped = Box::new(rusqlite::ffi::sqlite3_vfs {
+                iVersion: (*parent).iVersion.clamp(1, 3),
+                szOsFile: sz_os_file,
+                mxPathname: (*parent).mxPathname,
+                pNext: ptr::null_mut(),
+                zName: QUOTA_VFS_NAME_C.as_ptr(),
+                pAppData: parent.cast::<c_void>(),
+                xOpen: Some(quota_x_open),
+                xDelete: (*parent).xDelete.map(|_| quota_x_delete as _),
+                xAccess: (*parent).xAccess.map(|_| quota_x_access as _),
+                xFullPathname: (*parent).xFullPathname.map(|_| quota_x_full_pathname as _),
+                xDlOpen: (*parent).xDlOpen.map(|_| quota_x_dl_open as _),
+                xDlError: (*parent).xDlError.map(|_| quota_x_dl_error as _),
+                xDlSym: (*parent).xDlSym.map(|_| quota_x_dl_sym as _),
+                xDlClose: (*parent).xDlClose.map(|_| quota_x_dl_close as _),
+                xRandomness: (*parent).xRandomness.map(|_| quota_x_randomness as _),
+                xSleep: (*parent).xSleep.map(|_| quota_x_sleep as _),
+                xCurrentTime: (*parent).xCurrentTime.map(|_| quota_x_current_time as _),
+                xGetLastError: (*parent).xGetLastError.map(|_| quota_x_get_last_error as _),
+                xCurrentTimeInt64: (*parent).xCurrentTimeInt64.map(|_| quota_x_current_time_int64 as _),
+                xSetSystemCall: (*parent).xSetSystemCall.map(|_| quota_x_set_system_call as _),
+                xGetSystemCall: (*parent).xGetSystemCall.map(|_| quota_x_get_system_call as _),
+                xNextSystemCall: (*parent).xNextSystemCall.map(|_| quota_x_next_system_call as _),
+            });
+            let vfs_ptr = Box::into_raw(wrapped);
+            let reg_rc = rusqlite::ffi::sqlite3_vfs_register(vfs_ptr, 0);
+            if reg_rc != rusqlite::ffi::SQLITE_OK {
+                drop(Box::from_raw(vfs_ptr));
+                return Err(format!("sqlite3_vfs_register failed with rc={reg_rc}"));
+            }
+            Ok(())
+        });
+        res.clone().map_err(IrCacheDbError::TransientIo)
+    }
+}
+
+#[cfg(unix)]
 fn check_sqlite_has_moved(conn: &Connection) -> Result<(), IrCacheDbError> {
     let mut moved: libc::c_int = 1;
     let rc = unsafe {
@@ -1009,6 +1692,10 @@ pub struct IrCacheDb<'g> {
     #[cfg(unix)]
     limits: IrCacheLimits,
     #[cfg(unix)]
+    quota_cap: Arc<quota_vfs::QuotaCap>,
+    #[cfg(unix)]
+    _quota_guard: Option<quota_vfs::QuotaRegistryGuard>,
+    #[cfg(unix)]
     _open_token: Option<OpenLifecycleToken>,
     _guard_borrow: std::marker::PhantomData<&'g ()>,
 }
@@ -1017,8 +1704,10 @@ impl Drop for IrCacheDb<'_> {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // Explicitly close SQLite connection BEFORE releasing the open lifecycle token.
+            // Explicitly close SQLite connection BEFORE releasing the quota registry entry
+            // and open lifecycle token.
             let _ = self.conn.take();
+            let _ = self._quota_guard.take();
             let _ = self._open_token.take();
         }
     }
@@ -1123,15 +1812,28 @@ impl<'g> IrCacheDb<'g> {
                             limits.max_db_bytes
                         )));
                     }
+                    if limits.max_wal_bytes < 4152 {
+                        return Err(IrCacheDbError::CapExceeded(format!(
+                            "ir_cache.sqlite minimum single-frame WAL size 4152 exceeds max_wal_bytes {}",
+                            limits.max_wal_bytes
+                        )));
+                    }
                     created_fresh = true;
                     create_db_exclusive_and_close(wt_fd, limits.max_db_bytes)?
                 }
             };
 
+            quota_vfs::ensure_quota_vfs_registered()?;
+            let quota_cap =
+                Arc::new(quota_vfs::QuotaCap::new(limits.max_db_bytes, limits.max_wal_bytes));
+            let quota_guard =
+                quota_vfs::QuotaRegistryGuard::register(db_path.clone(), Arc::clone(&quota_cap));
+
             let init_res = (|| -> Result<Connection, IrCacheDbError> {
-                let conn = Connection::open_with_flags(
+                let conn = Connection::open_with_flags_and_vfs(
                     &db_path,
                     OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                    quota_vfs::QUOTA_VFS_NAME,
                 )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
@@ -1150,6 +1852,37 @@ impl<'g> IrCacheDb<'g> {
                 }
                 check_sqlite_has_moved(&conn)?;
 
+                let page_sz_i64: i64 = conn
+                    .query_row("PRAGMA page_size", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let page_sz = u64::try_from(page_sz_i64)
+                    .ok()
+                    .filter(|&v| v >= 512)
+                    .unwrap_or(4096);
+                quota_cap.page_size.store(page_sz, Ordering::SeqCst);
+
+                let wal_limit_i64 =
+                    i64::try_from(limits.max_wal_bytes.min(33_554_432)).unwrap_or(33_554_432);
+                let max_pages_i64 =
+                    i64::try_from((limits.max_db_bytes / page_sz).max(1)).unwrap_or(i64::MAX);
+                conn.execute_batch(
+                    "PRAGMA synchronous = NORMAL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA cache_size = -16384;
+                     PRAGMA mmap_size = 0;
+                     PRAGMA wal_autocheckpoint = 0;",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let _: i64 = conn
+                    .query_row(&format!("PRAGMA max_page_count = {max_pages_i64}"), [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+
+                if created_fresh {
+                    Self::validate_or_init_schema(&conn, true)?;
+                }
+
                 // Initialize WAL / pragmas cleanly without unnecessary write locks if already WAL.
                 let current_mode: String = conn
                     .query_row("PRAGMA journal_mode", [], |r| r.get(0))
@@ -1164,24 +1897,8 @@ impl<'g> IrCacheDb<'g> {
                         )));
                     }
                 }
-                let wal_limit_i64 =
-                    i64::try_from(limits.max_wal_bytes.min(33_554_432)).unwrap_or(33_554_432);
-                let max_pages_i64 =
-                    i64::try_from((limits.max_db_bytes / 4096).max(1)).unwrap_or(i64::MAX);
-                conn.execute_batch(
-                    "PRAGMA synchronous = NORMAL;
-                     PRAGMA foreign_keys = ON;
-                     PRAGMA cache_size = -16384;
-                     PRAGMA mmap_size = 0;",
-                )
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                 let _: i64 = conn
                     .query_row(&format!("PRAGMA journal_size_limit = {wal_limit_i64}"), [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                let _: i64 = conn
-                    .query_row(&format!("PRAGMA max_page_count = {max_pages_i64}"), [], |r| {
                         r.get(0)
                     })
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
@@ -1199,15 +1916,26 @@ impl<'g> IrCacheDb<'g> {
                 let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
                 let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
 
-                Self::validate_or_init_schema(&conn, create_if_missing)?;
+                if !created_fresh {
+                    Self::validate_or_init_schema(&conn, false)?;
+                }
                 Ok(conn)
             })();
 
             let conn = match init_res {
                 Ok(conn) => conn,
-                Err(e) => {
+                Err(mut e) => {
+                    if let Some(cap_err) = quota_cap.take_cap_error() {
+                        e = cap_err;
+                    }
+                    drop(quota_guard);
                     if created_fresh && matches!(e, IrCacheDbError::CapExceeded(_)) {
-                        for name in [WAL_FILE_NAME, SHM_FILE_NAME, DB_FILE_NAME] {
+                        for name in [
+                            "ir_cache.sqlite-journal",
+                            WAL_FILE_NAME,
+                            SHM_FILE_NAME,
+                            DB_FILE_NAME,
+                        ] {
                             if let Ok(name_c) = std::ffi::CString::new(name) {
                                 let _ = unsafe { libc::unlinkat(wt_fd, name_c.as_ptr(), 0) };
                             }
@@ -1222,6 +1950,8 @@ impl<'g> IrCacheDb<'g> {
                 wt,
                 db_dev_ino: (pre_stat.dev, pre_stat.ino),
                 limits,
+                quota_cap,
+                _quota_guard: Some(quota_guard),
                 _open_token: Some(open_token),
                 _guard_borrow: std::marker::PhantomData,
             }))
@@ -2083,10 +2813,74 @@ impl<'g> IrCacheDb<'g> {
                 .as_ref()
                 .ok_or_else(|| IrCacheDbError::TransientIo("connection closed".to_string()))?;
 
+            self.quota_cap.clear_flags();
+            let page_sz = self.quota_cap.page_size.load(Ordering::SeqCst).max(512);
+            if self.limits.max_db_bytes < page_sz {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "max_db_bytes {} below SQLite page size {page_sz}",
+                    self.limits.max_db_bytes
+                )));
+            }
+            let frame_sz = page_sz.saturating_add(24);
+            let min_one_frame_wal = 32u64.saturating_add(frame_sz);
+            if self.limits.max_wal_bytes < min_one_frame_wal {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "max_wal_bytes {} below minimum single-frame WAL size {min_one_frame_wal}",
+                    self.limits.max_wal_bytes
+                )));
+            }
+
+            struct BusyTimeoutRestore<'c>(&'c Connection);
+            impl Drop for BusyTimeoutRestore<'_> {
+                fn drop(&mut self) {
+                    let _ = self
+                        .0
+                        .busy_timeout(Duration::from_millis(IR_CACHE_BUSY_TIMEOUT_MS));
+                }
+            }
+
+            let mut pre_busy: i64 = 0;
+            let mut pre_log: i64 = 0;
+            let mut pre_done: i64 = 0;
+            if let Some(wal_st) = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)? {
+                if wal_st.size > 0 {
+                    let _ = conn.busy_timeout(Duration::from_millis(0));
+                    let _restore = BusyTimeoutRestore(conn);
+                    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                    }) {
+                        Ok((busy, log, done)) => {
+                            pre_busy = busy;
+                            pre_log = log;
+                            pre_done = done;
+                        }
+                        Err(e) => {
+                            let mapped = map_sqlite_err(e, 0);
+                            if matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
+                                pre_busy = 1;
+                                pre_log = 0;
+                                pre_done = 0;
+                            } else {
+                                return Err(mapped);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, self.limits.max_shm_bytes)?;
+            let forced_existing_wal_frames = if pre_busy != 0 && pre_done < pre_log && pre_log > 0 {
+                u64::try_from(pre_log).unwrap_or(0)
+            } else {
+                0
+            };
+
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
             let mut stats = IrCacheDeltaWriteStats::default();
+            let mut manifests_mutated_blob_bytes: u64 = 0;
+            let mut files_mutated_blob_bytes: u64 = 0;
             let write_res = (|| -> Result<(), IrCacheDbError> {
                 let ts = if snap.meta.legacy.updated_at_unix == 0 {
                     now_unix_secs() as i64
@@ -2288,11 +3082,15 @@ impl<'g> IrCacheDb<'g> {
                             Some(_) => {
                                 upd.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
                                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                manifests_mutated_blob_bytes = manifests_mutated_blob_bytes
+                                    .saturating_add(m.raw_bytes.len() as u64);
                                 stats.manifests_updated += 1;
                             }
                             None => {
                                 ins.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
                                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                manifests_mutated_blob_bytes = manifests_mutated_blob_bytes
+                                    .saturating_add(m.raw_bytes.len() as u64);
                                 stats.manifests_inserted += 1;
                             }
                         }
@@ -2450,6 +3248,9 @@ impl<'g> IrCacheDb<'g> {
                                 ])
                                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                                 stats.files_updated += 1;
+                                files_mutated_blob_bytes = files_mutated_blob_bytes
+                                    .saturating_add(f.parsed_payload.len() as u64)
+                                    .saturating_add(f.resolved_payload.len() as u64);
                             }
                             (false, _) => {
                                 ins.execute(params![
@@ -2471,6 +3272,9 @@ impl<'g> IrCacheDb<'g> {
                                 ])
                                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                                 stats.files_inserted += 1;
+                                files_mutated_blob_bytes = files_mutated_blob_bytes
+                                    .saturating_add(f.parsed_payload.len() as u64)
+                                    .saturating_add(f.resolved_payload.len() as u64);
                             }
                         }
                     }
@@ -2598,31 +3402,101 @@ impl<'g> IrCacheDb<'g> {
                 )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
+                let min_pages_for = |mutated: bool, blob_bytes: u64| -> u64 {
+                    if !mutated {
+                        0
+                    } else {
+                        1u64.max(blob_bytes / page_sz)
+                    }
+                };
+                let meta_blob_bytes = snap
+                    .meta
+                    .legacy
+                    .community_state_blob
+                    .as_ref()
+                    .map_or(0u64, |b| b.len() as u64);
+                let manifests_mutated =
+                    stats.manifests_deleted > 0 || stats.manifests_updated > 0 || stats.manifests_inserted > 0;
+                let files_mutated =
+                    stats.files_deleted > 0 || stats.files_updated > 0 || stats.files_inserted > 0;
+                let groups_mutated =
+                    stats.group_rows_deleted > 0 || stats.group_rows_updated > 0 || stats.group_rows_inserted > 0;
+                let deps_mutated = stats.dep_rows_deleted > 0 || stats.dep_rows_inserted > 0;
+                let waiters_mutated = stats.waiter_rows_deleted > 0 || stats.waiter_rows_inserted > 0;
+                let min_dirty_pages = min_pages_for(true, meta_blob_bytes)
+                    .saturating_add(min_pages_for(files_mutated, files_mutated_blob_bytes))
+                    .saturating_add(min_pages_for(manifests_mutated, manifests_mutated_blob_bytes))
+                    .saturating_add(u64::from(groups_mutated))
+                    .saturating_add(u64::from(deps_mutated))
+                    .saturating_add(u64::from(waiters_mutated));
+                let total_frames = forced_existing_wal_frames
+                    .checked_add(min_dirty_pages)
+                    .ok_or_else(|| IrCacheDbError::CapExceeded("WAL frame count overflow".to_string()))?;
+                let wal_bytes_lower_bound = 32u64
+                    .checked_add(total_frames.checked_mul(frame_sz).ok_or_else(|| {
+                        IrCacheDbError::CapExceeded("WAL byte bound overflow".to_string())
+                    })?)
+                    .ok_or_else(|| IrCacheDbError::CapExceeded("WAL byte bound overflow".to_string()))?;
+                if wal_bytes_lower_bound > self.limits.max_wal_bytes {
+                    return Err(IrCacheDbError::CapExceeded(format!(
+                        "IR cache pre-commit WAL lower bound {wal_bytes_lower_bound} exceeds max_wal_bytes {} (existing_frames={forced_existing_wal_frames}, min_dirty_pages={min_dirty_pages})",
+                        self.limits.max_wal_bytes
+                    )));
+                }
+
                 Ok(())
             })();
 
             match write_res {
-                Ok(()) => conn
-                    .execute_batch("COMMIT;")
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                Ok(()) => {
+                    if let Err(e) = conn.execute_batch("COMMIT;") {
+                        if !conn.is_autocommit() {
+                            let _ = conn.execute_batch("ROLLBACK;");
+                        }
+                        if let Some(cap_err) = self.quota_cap.take_cap_error() {
+                            return Err(cap_err);
+                        }
+                        return Err(map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS));
+                    }
+                }
                 Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK;");
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    }
+                    if let Some(cap_err) = self.quota_cap.take_cap_error() {
+                        return Err(cap_err);
+                    }
                     return Err(e);
                 }
             }
 
-            let (ckpt_busy, ckpt_log, ckpt_done): (i64, i64, i64) = conn
-                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-            stats.wal_checkpoint_busy = ckpt_busy;
-            stats.wal_checkpoint_log = ckpt_log;
-            stats.wal_checkpoint_checkpointed = ckpt_done;
+            {
+                let _ = conn.busy_timeout(Duration::from_millis(0));
+                let _restore = BusyTimeoutRestore(conn);
+                match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                }) {
+                    Ok((ckpt_busy, ckpt_log, ckpt_done)) => {
+                        stats.wal_checkpoint_busy = ckpt_busy;
+                        stats.wal_checkpoint_log = ckpt_log;
+                        stats.wal_checkpoint_checkpointed = ckpt_done;
+                    }
+                    Err(e) => {
+                        let mapped = map_sqlite_err(e, 0);
+                        if matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
+                            stats.wal_checkpoint_busy = 1;
+                        } else {
+                            return Err(mapped);
+                        }
+                    }
+                }
+            }
 
-            let _ = validate_entry_fstatat(wt_fd, DB_FILE_NAME, self.limits.max_db_bytes)?;
-            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)?;
-            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, self.limits.max_shm_bytes)?;
+            // COMMIT has already succeeded; only verify path security without turning an
+            // already-committed transaction into CapExceeded/QuotaExceededSkipped.
+            let _ = validate_entry_fstatat(wt_fd, DB_FILE_NAME, u64::MAX)?;
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, u64::MAX)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, u64::MAX)?;
             Ok(stats)
         }
     }
@@ -3462,5 +4336,283 @@ mod reset_probe_classification_tests {
         assert_eq!(s2.wal_checkpoint_busy, 0);
         assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
         assert_eq!(db.load_snapshot_v3().unwrap().unwrap(), v3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_wal_quota_active_reader_16384_uncommitted_and_32768_admitted() {
+        use super::*;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_wal_reader_quota").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+
+        let mk_file = |idx: usize, rev: u8| CachedFileRow {
+            rel_path: format!("src/File{idx:03}.java"),
+            partition: "java".to_string(),
+            content_blake3: format!("{rev:02x}").repeat(32),
+            body_fp: format!("{rev:02x}").repeat(32),
+            file_resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: format!("{rev:02x}").repeat(32),
+            parsed_payload: vec![rev; 1800],
+            resolved_payload_blake3: format!("{rev:02x}").repeat(32),
+            resolved_payload: vec![rev; 1800],
+            updated_at_unix: 1_700_000_000,
+        };
+
+        let mut base = make_valid_v2_snapshot("wt_wal_reader_quota", 3);
+        base.meta.legacy.last_generation_id = 3;
+        let files: Vec<CachedFileRow> = (0..12).map(|i| mk_file(i, 1)).collect();
+        let snap = IrCacheSnapshotV3 {
+            meta: base.meta,
+            manifests: vec![],
+            files,
+            file_deps: vec![],
+            dep_groups: vec![],
+            unresolved_waiters: vec![],
+        };
+
+        {
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let s0 = db.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
+            assert_eq!(s0.wal_checkpoint_busy, 0);
+        }
+        let wal_path = layout.worktree_dir.join(WAL_FILE_NAME);
+        let shm_path = layout.worktree_dir.join(SHM_FILE_NAME);
+        let db_path = &layout.ir_cache_file;
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        let read_gen_and_integrity = |conn: &Connection| -> (i64, String) {
+            let g: i64 = conn
+                .query_row("SELECT last_generation_id FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            (g, ic)
+        };
+
+        // Hold an ordinary SQLite WAL reader pinning generation 3.
+        let old_reader =
+            Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        old_reader.execute_batch("BEGIN;").unwrap();
+        assert_eq!(read_gen_and_integrity(&old_reader), (3, "ok".to_string()));
+
+        // Mutate 5 files (~24,752 WAL bytes): exceeds 16,384 B, fits 32,768 B.
+        let mut snap5 = snap.clone();
+        snap5.meta.legacy.last_generation_id = 5;
+        snap5.meta.legacy.updated_at_unix = 1_700_000_010;
+        for i in 0..5 {
+            snap5.files[i] = mk_file(i, 5);
+        }
+
+        // 1. Failing discriminator (max_wal_bytes = 16384): must abort BEFORE commit.
+        {
+            let lim_16k = IrCacheLimits {
+                max_wal_bytes: 16_384,
+                ..IrCacheLimits::default()
+            };
+            let mut db_16k = IrCacheDb::open_or_create(&layout, lim_16k, &guard).unwrap();
+            let err = db_16k
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect_err("16 KiB WAL cap must reject over-quota commit");
+            assert!(
+                matches!(err, IrCacheDbError::CapExceeded(_)),
+                "expected CapExceeded, got {err:?}"
+            );
+        }
+        let wal_after_16k = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_after_16k <= 16_384,
+            "WAL exceeded 16384 cap: {wal_after_16k}"
+        );
+        assert_eq!(read_gen_and_integrity(&old_reader).0, 3);
+        {
+            let new_reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(read_gen_and_integrity(&new_reader), (3, "ok".to_string()));
+        }
+        assert!(shm_path.exists(), "must never delete live -shm sidecar");
+
+        // 2. Positive control (max_wal_bytes = 32768, same active reader): commits gen 5.
+        {
+            let lim_32k = IrCacheLimits {
+                max_wal_bytes: 32_768,
+                ..IrCacheLimits::default()
+            };
+            let mut db_32k = IrCacheDb::open_or_create(&layout, lim_32k, &guard).unwrap();
+            let st5 = db_32k
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect("32 KiB WAL cap must admit ~24.7 KiB update");
+            assert_eq!(st5.wal_checkpoint_busy, 1);
+            assert_eq!(st5.files_updated, 5);
+            assert_eq!(st5.files_unchanged, 7);
+        }
+        let wal_after_32k = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            wal_after_32k > 16_384 && wal_after_32k <= 32_768,
+            "expected retained WAL in (16384, 32768], got {wal_after_32k}"
+        );
+        assert_eq!(read_gen_and_integrity(&old_reader).0, 3);
+        {
+            let new_reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(read_gen_and_integrity(&new_reader), (5, "ok".to_string()));
+        }
+
+        // 3. Existing pinned WAL + new growth boundary: gen 6 with old_reader still open
+        // cannot fit remaining <8 KiB headroom under 32,768 -> rejected pre-commit; gen 5 kept.
+        let mut snap6 = snap5.clone();
+        snap6.meta.legacy.last_generation_id = 6;
+        snap6.meta.legacy.updated_at_unix = 1_700_000_020;
+        for i in 5..9 {
+            snap6.files[i] = mk_file(i, 6);
+        }
+        {
+            let lim_32k = IrCacheLimits {
+                max_wal_bytes: 32_768,
+                ..IrCacheLimits::default()
+            };
+            let mut db_32k = IrCacheDb::open_or_create(&layout, lim_32k, &guard).unwrap();
+            let err6 = db_32k
+                .write_snapshot_v3_with_stats(&snap6, &guard)
+                .expect_err("pinned WAL + gen 6 growth must reject under 32 KiB");
+            assert!(matches!(err6, IrCacheDbError::CapExceeded(_)));
+        }
+        let wal_after_gen6_deny = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert!(wal_after_gen6_deny <= 32_768);
+        {
+            let new_reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(read_gen_and_integrity(&new_reader), (5, "ok".to_string()));
+        }
+
+        // 4. Quiescent recovery after reader closes: pre-write checkpoint reclaims WAL -> gen 6 commits -> WAL=0.
+        old_reader.execute_batch("COMMIT;").unwrap();
+        drop(old_reader);
+        {
+            let lim_32k = IrCacheLimits {
+                max_wal_bytes: 32_768,
+                ..IrCacheLimits::default()
+            };
+            let mut db_q = IrCacheDb::open_or_create(&layout, lim_32k, &guard).unwrap();
+            let st6 = db_q
+                .write_snapshot_v3_with_stats(&snap6, &guard)
+                .expect("quiescent gen 6 fits 32 KiB after pre-write truncate");
+            assert_eq!(st6.wal_checkpoint_busy, 0);
+        }
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        {
+            let new_reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            assert_eq!(read_gen_and_integrity(&new_reader), (6, "ok".to_string()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_wal_quota_vfs_commit_overflow_and_existing_1024_db_cap_preservation() {
+        use super::*;
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_vfs_spill_and_1024").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+
+        let mk_small = |idx: usize, rev: u8| CachedFileRow {
+            rel_path: format!("pkg/F{idx:03}.java"),
+            partition: "java".to_string(),
+            content_blake3: format!("{rev:02x}").repeat(32),
+            body_fp: format!("{rev:02x}").repeat(32),
+            file_resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: format!("{rev:02x}").repeat(32),
+            parsed_payload: vec![rev; 128],
+            resolved_payload_blake3: format!("{rev:02x}").repeat(32),
+            resolved_payload: vec![rev; 128],
+            updated_at_unix: 1_700_000_000,
+        };
+
+        let mut base = make_valid_v2_snapshot("wt_vfs_spill_and_1024", 1);
+        base.meta.legacy.last_generation_id = 1;
+        let snap1 = IrCacheSnapshotV3 {
+            meta: base.meta.clone(),
+            manifests: vec![],
+            files: (0..20).map(|i| mk_small(i, 1)).collect(),
+            file_deps: vec![],
+            dep_groups: vec![],
+            unresolved_waiters: vec![],
+        };
+        {
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&snap1, &guard).unwrap();
+        }
+
+        // Insert 200 tiny rows (~50 KiB across B-tree pages/indexes while blob bytes < 51 KiB
+        // might pass conservative lower bound -> Layer 2 VFS xWrite catches real page/index growth!).
+        let mut snap2 = snap1.clone();
+        snap2.meta.legacy.last_generation_id = 2;
+        snap2.files = (0..200).map(|i| mk_small(i, 2)).collect();
+        let wal_path = layout.worktree_dir.join(WAL_FILE_NAME);
+        {
+            let lim = IrCacheLimits {
+                max_wal_bytes: 20_000,
+                ..IrCacheLimits::default()
+            };
+            let mut db = IrCacheDb::open_or_create(&layout, lim, &guard).unwrap();
+            let err = db
+                .write_snapshot_v3_with_stats(&snap2, &guard)
+                .expect_err("VFS + pre-commit quota must block >20 KB B-tree WAL growth");
+            assert!(matches!(err, IrCacheDbError::CapExceeded(_)));
+        }
+        assert!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) <= 20_000);
+        {
+            let reader =
+                Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let gen: i64 = reader
+                .query_row("SELECT last_generation_id FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ic: String = reader
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(gen, 1);
+            assert_eq!(ic, "ok");
+        }
+
+        // max_db_bytes = 1024 on an existing valid cache must return CapExceeded AND preserve existing DB.
+        let before_meta = std::fs::metadata(&layout.ir_cache_file).unwrap();
+        let tiny_db = IrCacheLimits {
+            max_db_bytes: 1024,
+            ..IrCacheLimits::default()
+        };
+        assert!(matches!(
+            IrCacheDb::open_or_create(&layout, tiny_db, &guard).err().unwrap(),
+            IrCacheDbError::CapExceeded(_)
+        ));
+        let after_meta = std::fs::metadata(&layout.ir_cache_file).unwrap();
+        assert_eq!(
+            (before_meta.dev(), before_meta.ino(), before_meta.len()),
+            (after_meta.dev(), after_meta.ino(), after_meta.len())
+        );
     }
 }
