@@ -2495,8 +2495,12 @@ for line in sys.stdin:
         assert_eq!(r_deny.durability, DurabilityStatus::Confirmed);
         assert!(crate::csr::validate_framed_snapshot(&fs::read(layout.snapshot_path(4)).unwrap(), None).is_ok());
         assert!(
-            matches!(r_deny.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }),
-            "expected QuotaExceededSkipped, got {:?}",
+            matches!(
+                r_deny.cache_stats.write_status,
+                CacheWriteStatus::QuotaExceededSkipped { ref reason }
+                    if reason.contains("IR cache WAL quota exceeded during transaction: attempted end")
+            ),
+            "expected VFS QuotaExceededSkipped, got {:?}",
             r_deny.cache_stats.write_status
         );
         let wal_after_deny = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
@@ -2584,5 +2588,323 @@ for line in sys.stdin:
         assert_eq!(r_quiescent.cache_stats.write_status, CacheWriteStatus::Written);
         assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
         assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (7, "ok".to_string()));
+    }
+
+    #[cfg(all(feature = "lang-java", feature = "compact-test-support"))]
+    #[test]
+    fn s4_wal_quota_publisher_java_single_package_16384_vs_32768_and_close_reopen_recovery() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let build_java_pkg = |root: &Path, count: usize| {
+            let pkg_dir = root.join("src/main/java/p");
+            fs::create_dir_all(&pkg_dir).unwrap();
+            fs::write(
+                pkg_dir.join("C0000.java"),
+                "package p;\npublic class C0000 {\n  public int value() { return 1; }\n}\n",
+            )
+            .unwrap();
+            for i in 1..count {
+                fs::write(
+                    pkg_dir.join(format!("C{i:04}.java")),
+                    format!(
+                        "package p;\npublic class C{i:04} {{\n  public int call() {{ return new C0000().value(); }}\n}}\n"
+                    ),
+                )
+                .unwrap();
+            }
+        };
+
+        let py_read_state = |db_path: &Path| -> (i64, String, usize, String) {
+            let out = Command::new("python3")
+                .args([
+                    "-c",
+                    "import hashlib, sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+row = c.execute('SELECT last_generation_id, length(community_state_blob), community_state_blob FROM cache_meta WHERE id=1').fetchone()
+ic = c.execute('PRAGMA integrity_check;').fetchone()[0]
+c.close()
+blob = row[2] or b''
+print(f'{row[0]}:{ic}:{row[1] or 0}:{hashlib.sha256(blob).hexdigest()}')",
+                ])
+                .arg(db_path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "python3 reader failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let parts: Vec<&str> = s.split(':').collect();
+            assert_eq!(parts.len(), 4, "unexpected python3 output: {s}");
+            (
+                parts[0].parse().unwrap(),
+                parts[1].to_string(),
+                parts[2].parse().unwrap(),
+                parts[3].to_string(),
+            )
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        build_java_pkg(root.path(), 160);
+        let victim = root.path().join("src/main/java/p/C0080.java");
+
+        // Seed valid Java single-package cache through gen 3 (WAL truncated to 0).
+        for rev in 1..=3 {
+            if rev > 1 {
+                fs::write(
+                    &victim,
+                    format!(
+                        "package p;\npublic class C0080 {{\n  public int call() {{ int v = new C0000().value(); return v + {rev}; }}\n}}\n"
+                    ),
+                )
+                .unwrap();
+            }
+            let r = GraphPublisher::publish_worktree(
+                root.path(),
+                graphs.path(),
+                &PublishOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(r.cache_stats.write_status, CacheWriteStatus::Written);
+        }
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        let wal_path = layout.worktree_dir.join("ir_cache.sqlite-wal");
+        let shm_path = layout.worktree_dir.join("ir_cache.sqlite-shm");
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        let (gen0, ic0, comm_len, comm_sha) = py_read_state(&layout.ir_cache_file);
+        assert_eq!((gen0, ic0.as_str()), (3, "ok"));
+        eprintln!("[S4_JAVA_WAL_CONTROL] seeded gen=3 community_state_blob_bytes={comm_len} sha256={comm_sha}");
+        assert!(
+            comm_len > 32_768,
+            "expected >32 KiB unchanged community_state_blob in Java single-package fixture, got {comm_len}"
+        );
+
+        // Pin external OS process SQLite reader at gen 3.
+        let mut reader_child = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+c.execute('BEGIN;')
+g = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+print(f'PIN:{g}', flush=True)
+for line in sys.stdin:
+    cmd = line.strip()
+    if cmd == 'CHECK':
+        g2 = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+        ic = c.execute('PRAGMA integrity_check;').fetchone()[0]
+        print(f'OLD:{g2}:{ic}', flush=True)
+    elif cmd == 'RELEASE':
+        c.execute('COMMIT;')
+        c.close()
+        print('RELEASED', flush=True)
+        break
+",
+            ])
+            .arg(&layout.ir_cache_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut r_stdin = reader_child.stdin.take().unwrap();
+        let mut r_stdout = BufReader::new(reader_child.stdout.take().unwrap());
+        let mut line = String::new();
+        r_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "PIN:3");
+
+        let check_old_reader = |stdin: &mut std::process::ChildStdin,
+                                stdout: &mut BufReader<std::process::ChildStdout>|
+         -> (i64, String) {
+            writeln!(stdin, "CHECK").unwrap();
+            stdin.flush().unwrap();
+            let mut l = String::new();
+            stdout.read_line(&mut l).unwrap();
+            let rest = l.trim().strip_prefix("OLD:").unwrap();
+            let (g, ic) = rest.split_once(':').unwrap();
+            (g.parse::<i64>().unwrap(), ic.to_string())
+        };
+
+        // Mutate 1 file within same package (matching java-single 1-file edit shape) -> unchanged community_state_blob.
+        fs::write(
+            &victim,
+            "package p;\npublic class C0080 {\n  public int call() { int v = new C0000().value(); return v + 40; }\n}\n",
+        )
+        .unwrap();
+        let lim_16k = IrCacheLimits {
+            max_wal_bytes: 16_384,
+            ..Default::default()
+        };
+        let r_deny = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_16k,
+        )
+        .unwrap();
+        assert!(matches!(r_deny.outcome, PublishOutcome::Published { generation_id: 4, .. }));
+        assert_eq!(r_deny.durability, DurabilityStatus::Confirmed);
+        assert!(crate::csr::validate_framed_snapshot(&fs::read(layout.snapshot_path(4)).unwrap(), None).is_ok());
+        assert!(
+            matches!(
+                r_deny.cache_stats.write_status,
+                CacheWriteStatus::QuotaExceededSkipped { ref reason }
+                    if reason.contains("IR cache WAL quota exceeded during transaction: attempted end")
+            ),
+            "expected VFS QuotaExceededSkipped, got {:?}",
+            r_deny.cache_stats.write_status
+        );
+        let wal_deny = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_JAVA_WAL_CONTROL] deny_16384 wal_bytes={wal_deny} comm_len={comm_len}");
+        assert!(wal_deny > 0 && wal_deny <= 16_384);
+        assert!(shm_path.exists());
+        assert_eq!(check_old_reader(&mut r_stdin, &mut r_stdout), (3, "ok".to_string()));
+        assert_eq!(py_read_state(&layout.ir_cache_file), (3, "ok".to_string(), comm_len, comm_sha.clone()));
+
+        // Positive control: SAME active pinned reader + 1-file body edit + max_wal_bytes = 32768 -> commits gen 5!
+        fs::write(
+            &victim,
+            "package p;\npublic class C0080 {\n  public int call() { int v = new C0000().value(); return v + 41; }\n}\n",
+        )
+        .unwrap();
+        let lim_32k = IrCacheLimits {
+            max_wal_bytes: 32_768,
+            ..Default::default()
+        };
+        let r_admit = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_32k,
+        )
+        .unwrap();
+        assert!(matches!(r_admit.outcome, PublishOutcome::Published { generation_id: 5, .. }));
+        assert_eq!(r_admit.durability, DurabilityStatus::Confirmed);
+        assert!(crate::csr::validate_framed_snapshot(&fs::read(layout.snapshot_path(5)).unwrap(), None).is_ok());
+        assert_eq!(r_admit.cache_stats.write_status, CacheWriteStatus::Written);
+        let wal_admit = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_JAVA_WAL_CONTROL] admit_32768 wal_bytes={wal_admit} comm_len={comm_len}");
+        assert!(wal_admit > 16_384 && wal_admit <= 32_768);
+        assert_eq!(check_old_reader(&mut r_stdin, &mut r_stdout), (3, "ok".to_string()));
+        assert_eq!(py_read_state(&layout.ir_cache_file), (5, "ok".to_string(), comm_len, comm_sha.clone()));
+
+        // Release pinned reader -> quiescent write truncates WAL to 0 bytes cleanly.
+        writeln!(r_stdin, "RELEASE").unwrap();
+        r_stdin.flush().unwrap();
+        line.clear();
+        r_stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "RELEASED");
+        assert!(reader_child.wait().unwrap().success());
+
+        fs::write(
+            &victim,
+            "package p;\npublic class C0080 {\n  public int call() { int v = new C0000().value(); return v + 50; }\n}\n",
+        )
+        .unwrap();
+        let r_quiescent = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_32k,
+        )
+        .unwrap();
+        assert_eq!(r_quiescent.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        // Close/reopen recovery branch starting from clean WAL = 0:
+        // pin gen 6, trigger 16,384 VFS denial (uncommitted frames <= 16,384 B in WAL),
+        // close ALL connections, verify fresh reader recovers gen 6 cleanly, then commit under 32,768.
+        let mut pin2 = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+c.execute('BEGIN;')
+g = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+print(f'PIN:{g}', flush=True)
+sys.stdin.readline()
+c.execute('COMMIT;')
+c.close()
+print('RELEASED', flush=True)",
+            ])
+            .arg(&layout.ir_cache_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pin2_in = pin2.stdin.take().unwrap();
+        let mut pin2_out = BufReader::new(pin2.stdout.take().unwrap());
+        line.clear();
+        pin2_out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "PIN:6");
+
+        fs::write(
+            &victim,
+            "package p;\npublic class C0080 {\n  public int call() { int v = new C0000().value(); return v + 60; }\n}\n",
+        )
+        .unwrap();
+        let r_deny2 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_16k,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                r_deny2.cache_stats.write_status,
+                CacheWriteStatus::QuotaExceededSkipped { ref reason }
+                    if reason.contains("IR cache WAL quota exceeded during transaction: attempted end")
+            ),
+            "expected VFS QuotaExceededSkipped on close/reopen setup, got {:?}",
+            r_deny2.cache_stats.write_status
+        );
+        let wal_deny2 = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_JAVA_WAL_CONTROL] deny2_for_reopen wal_bytes={wal_deny2}");
+        assert!(wal_deny2 > 0 && wal_deny2 <= 16_384);
+
+        writeln!(pin2_in, "RELEASE").unwrap();
+        pin2_in.flush().unwrap();
+        line.clear();
+        pin2_out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "RELEASED");
+        assert!(pin2.wait().unwrap().success());
+
+        // Zero active SQLite handles remain; fresh reader triggers WAL recovery and sees gen 6 cleanly.
+        assert_eq!(py_read_state(&layout.ir_cache_file), (6, "ok".to_string(), comm_len, comm_sha.clone()));
+
+        fs::write(
+            &victim,
+            "package p;\npublic class C0080 {\n  public int call() { int v = new C0000().value(); return v + 61; }\n}\n",
+        )
+        .unwrap();
+        let r_rec = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            ScanOptions::default(),
+            CachePolicy::Enabled,
+            lim_32k,
+        )
+        .unwrap();
+        assert_eq!(r_rec.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        assert_eq!(py_read_state(&layout.ir_cache_file), (8, "ok".to_string(), comm_len, comm_sha));
     }
 }

@@ -669,6 +669,9 @@ mod quota_vfs {
             if offset < 0 || len < 0 {
                 return Err(rusqlite::ffi::SQLITE_ERROR);
             }
+            if len == 0 {
+                return Ok(());
+            }
             let end = (offset as u64)
                 .checked_add(len as u64)
                 .ok_or(rusqlite::ffi::SQLITE_FULL)?;
@@ -683,25 +686,49 @@ mod quota_vfs {
                 QuotaFileKind::Wal => {
                     let page_sz = self.page_size.load(Ordering::SeqCst).max(512);
                     let frame_sz = page_sz.checked_add(24).ok_or(rusqlite::ffi::SQLITE_FULL)?;
-                    let required_end = if (offset as u64) < 32 {
-                        let first_frame = 32u64
+                    let required_end = if end <= 32 {
+                        32u64
                             .checked_add(frame_sz)
-                            .ok_or(rusqlite::ffi::SQLITE_FULL)?;
-                        end.max(first_frame)
+                            .ok_or(rusqlite::ffi::SQLITE_FULL)?
                     } else {
-                        let rel = (offset as u64) - 32;
-                        let frame_idx = rel / frame_sz;
-                        let frames_span = (frame_idx + 1)
-                            .checked_mul(frame_sz)
+                        let end_rel = (end - 1) - 32;
+                        let frame_idx = end_rel / frame_sz;
+                        let frames_span = frame_idx
+                            .checked_add(1)
+                            .and_then(|n| n.checked_mul(frame_sz))
                             .ok_or(rusqlite::ffi::SQLITE_FULL)?;
-                        let frame_end = 32u64
+                        32u64
                             .checked_add(frames_span)
-                            .ok_or(rusqlite::ffi::SQLITE_FULL)?;
-                        end.max(frame_end)
+                            .ok_or(rusqlite::ffi::SQLITE_FULL)?
                     };
                     if required_end > self.max_wal_bytes {
                         self.wal_cap_hit.store(true, Ordering::SeqCst);
                         self.wal_rejected_end.store(required_end, Ordering::SeqCst);
+                        return Err(rusqlite::ffi::SQLITE_FULL);
+                    }
+                }
+                QuotaFileKind::Other => {}
+            }
+            Ok(())
+        }
+
+        fn check_truncate(&self, kind: QuotaFileKind, size: i64) -> Result<(), c_int> {
+            if size < 0 {
+                return Err(rusqlite::ffi::SQLITE_ERROR);
+            }
+            let size_u64 = size as u64;
+            match kind {
+                QuotaFileKind::MainDb => {
+                    if size_u64 > self.max_db_bytes {
+                        self.db_cap_hit.store(true, Ordering::SeqCst);
+                        self.db_rejected_end.store(size_u64, Ordering::SeqCst);
+                        return Err(rusqlite::ffi::SQLITE_FULL);
+                    }
+                }
+                QuotaFileKind::Wal => {
+                    if size_u64 > self.max_wal_bytes {
+                        self.wal_cap_hit.store(true, Ordering::SeqCst);
+                        self.wal_rejected_end.store(size_u64, Ordering::SeqCst);
                         return Err(rusqlite::ffi::SQLITE_FULL);
                     }
                 }
@@ -838,7 +865,12 @@ mod quota_vfs {
         p_file: *mut rusqlite::ffi::sqlite3_file,
         size: rusqlite::ffi::sqlite3_int64,
     ) -> c_int {
-        let (_, inner, methods) = quota_parts(p_file);
+        let (head, inner, methods) = quota_parts(p_file);
+        if let Some(ref cap) = (*head).cap {
+            if let Err(rc) = cap.check_truncate((*head).kind, size) {
+                return rc;
+            }
+        }
         ((*methods).xTruncate.expect("xTruncate"))(inner, size)
     }
 
@@ -1873,11 +1905,17 @@ impl<'g> IrCacheDb<'g> {
                      PRAGMA wal_autocheckpoint = 0;",
                 )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                let _: i64 = conn
+                let actual_max_pages: i64 = conn
                     .query_row(&format!("PRAGMA max_page_count = {max_pages_i64}"), [], |r| {
                         r.get(0)
                     })
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                if actual_max_pages > max_pages_i64 {
+                    return Err(IrCacheDbError::CapExceeded(format!(
+                        "existing logical IR cache page count {actual_max_pages} exceeds max_page_count {max_pages_i64} for max_db_bytes {}",
+                        limits.max_db_bytes
+                    )));
+                }
 
                 if created_fresh {
                     Self::validate_or_init_schema(&conn, true)?;
@@ -2839,9 +2877,6 @@ impl<'g> IrCacheDb<'g> {
                 }
             }
 
-            let mut pre_busy: i64 = 0;
-            let mut pre_log: i64 = 0;
-            let mut pre_done: i64 = 0;
             if let Some(wal_st) = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)? {
                 if wal_st.size > 0 {
                     let _ = conn.busy_timeout(Duration::from_millis(0));
@@ -2849,18 +2884,13 @@ impl<'g> IrCacheDb<'g> {
                     match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
                         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
                     }) {
-                        Ok((busy, log, done)) => {
-                            pre_busy = busy;
-                            pre_log = log;
-                            pre_done = done;
-                        }
+                        Ok((_busy, _log, _done)) => {}
                         Err(e) => {
+                            if let Some(cap_err) = self.quota_cap.take_cap_error() {
+                                return Err(cap_err);
+                            }
                             let mapped = map_sqlite_err(e, 0);
-                            if matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
-                                pre_busy = 1;
-                                pre_log = 0;
-                                pre_done = 0;
-                            } else {
+                            if !matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
                                 return Err(mapped);
                             }
                         }
@@ -2869,18 +2899,11 @@ impl<'g> IrCacheDb<'g> {
             }
             let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)?;
             let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, self.limits.max_shm_bytes)?;
-            let forced_existing_wal_frames = if pre_busy != 0 && pre_done < pre_log && pre_log > 0 {
-                u64::try_from(pre_log).unwrap_or(0)
-            } else {
-                0
-            };
 
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
             let mut stats = IrCacheDeltaWriteStats::default();
-            let mut manifests_mutated_blob_bytes: u64 = 0;
-            let mut files_mutated_blob_bytes: u64 = 0;
             let write_res = (|| -> Result<(), IrCacheDbError> {
                 let ts = if snap.meta.legacy.updated_at_unix == 0 {
                     now_unix_secs() as i64
@@ -3082,15 +3105,11 @@ impl<'g> IrCacheDb<'g> {
                             Some(_) => {
                                 upd.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
                                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                                manifests_mutated_blob_bytes = manifests_mutated_blob_bytes
-                                    .saturating_add(m.raw_bytes.len() as u64);
                                 stats.manifests_updated += 1;
                             }
                             None => {
                                 ins.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
                                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                                manifests_mutated_blob_bytes = manifests_mutated_blob_bytes
-                                    .saturating_add(m.raw_bytes.len() as u64);
                                 stats.manifests_inserted += 1;
                             }
                         }
@@ -3248,9 +3267,6 @@ impl<'g> IrCacheDb<'g> {
                                 ])
                                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                                 stats.files_updated += 1;
-                                files_mutated_blob_bytes = files_mutated_blob_bytes
-                                    .saturating_add(f.parsed_payload.len() as u64)
-                                    .saturating_add(f.resolved_payload.len() as u64);
                             }
                             (false, _) => {
                                 ins.execute(params![
@@ -3272,9 +3288,6 @@ impl<'g> IrCacheDb<'g> {
                                 ])
                                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                                 stats.files_inserted += 1;
-                                files_mutated_blob_bytes = files_mutated_blob_bytes
-                                    .saturating_add(f.parsed_payload.len() as u64)
-                                    .saturating_add(f.resolved_payload.len() as u64);
                             }
                         }
                     }
@@ -3401,48 +3414,6 @@ impl<'g> IrCacheDb<'g> {
                     ],
                 )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-
-                let min_pages_for = |mutated: bool, blob_bytes: u64| -> u64 {
-                    if !mutated {
-                        0
-                    } else {
-                        1u64.max(blob_bytes / page_sz)
-                    }
-                };
-                let meta_blob_bytes = snap
-                    .meta
-                    .legacy
-                    .community_state_blob
-                    .as_ref()
-                    .map_or(0u64, |b| b.len() as u64);
-                let manifests_mutated =
-                    stats.manifests_deleted > 0 || stats.manifests_updated > 0 || stats.manifests_inserted > 0;
-                let files_mutated =
-                    stats.files_deleted > 0 || stats.files_updated > 0 || stats.files_inserted > 0;
-                let groups_mutated =
-                    stats.group_rows_deleted > 0 || stats.group_rows_updated > 0 || stats.group_rows_inserted > 0;
-                let deps_mutated = stats.dep_rows_deleted > 0 || stats.dep_rows_inserted > 0;
-                let waiters_mutated = stats.waiter_rows_deleted > 0 || stats.waiter_rows_inserted > 0;
-                let min_dirty_pages = min_pages_for(true, meta_blob_bytes)
-                    .saturating_add(min_pages_for(files_mutated, files_mutated_blob_bytes))
-                    .saturating_add(min_pages_for(manifests_mutated, manifests_mutated_blob_bytes))
-                    .saturating_add(u64::from(groups_mutated))
-                    .saturating_add(u64::from(deps_mutated))
-                    .saturating_add(u64::from(waiters_mutated));
-                let total_frames = forced_existing_wal_frames
-                    .checked_add(min_dirty_pages)
-                    .ok_or_else(|| IrCacheDbError::CapExceeded("WAL frame count overflow".to_string()))?;
-                let wal_bytes_lower_bound = 32u64
-                    .checked_add(total_frames.checked_mul(frame_sz).ok_or_else(|| {
-                        IrCacheDbError::CapExceeded("WAL byte bound overflow".to_string())
-                    })?)
-                    .ok_or_else(|| IrCacheDbError::CapExceeded("WAL byte bound overflow".to_string()))?;
-                if wal_bytes_lower_bound > self.limits.max_wal_bytes {
-                    return Err(IrCacheDbError::CapExceeded(format!(
-                        "IR cache pre-commit WAL lower bound {wal_bytes_lower_bound} exceeds max_wal_bytes {} (existing_frames={forced_existing_wal_frames}, min_dirty_pages={min_dirty_pages})",
-                        self.limits.max_wal_bytes
-                    )));
-                }
 
                 Ok(())
             })();
@@ -4427,8 +4398,12 @@ mod reset_probe_classification_tests {
                 .write_snapshot_v3_with_stats(&snap5, &guard)
                 .expect_err("16 KiB WAL cap must reject over-quota commit");
             assert!(
-                matches!(err, IrCacheDbError::CapExceeded(_)),
-                "expected CapExceeded, got {err:?}"
+                matches!(
+                    err,
+                    IrCacheDbError::CapExceeded(ref msg)
+                        if msg.contains("IR cache WAL quota exceeded during transaction: attempted end")
+                ),
+                "expected VFS CapExceeded, got {err:?}"
             );
         }
         let wal_after_16k = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
@@ -4614,5 +4589,323 @@ mod reset_probe_classification_tests {
             (before_meta.dev(), before_meta.ino(), before_meta.len()),
             (after_meta.dev(), after_meta.ino(), after_meta.len())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_wal_quota_large_unchanged_blob_214kb_vfs_denial_admit_recovery_and_spill() {
+        use super::*;
+
+        let read_gen_ic_and_blob = |conn: &Connection| -> (i64, String, Option<Vec<u8>>) {
+            let g: i64 = conn
+                .query_row("SELECT last_generation_id FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ic: String = conn
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            let blob: Option<Vec<u8>> = conn
+                .query_row("SELECT community_state_blob FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            (g, ic, blob)
+        };
+
+        let large_blob: Vec<u8> = (0..214_572usize)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let mk_file = |idx: usize, rev: u8, payload_len: usize| CachedFileRow {
+            rel_path: format!("src/C{idx:04}.java"),
+            partition: "java".to_string(),
+            content_blake3: format!("{rev:02x}").repeat(32),
+            body_fp: format!("{rev:02x}").repeat(32),
+            file_resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: format!("{rev:02x}").repeat(32),
+            parsed_payload: vec![rev; payload_len],
+            resolved_payload_blake3: format!("{rev:02x}").repeat(32),
+            resolved_payload: vec![rev; payload_len],
+            updated_at_unix: 1_700_000_000,
+        };
+
+        // 1. Sub-case 1: Exact 214,572-byte unchanged community_state_blob discriminator.
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_blob_214kb").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+
+        let mut base = make_valid_v2_snapshot("wt_blob_214kb", 3);
+        base.meta.legacy.last_generation_id = 3;
+        base.meta.legacy.community_state_blake3 = "cc".repeat(32);
+        base.meta.legacy.community_state_blob = Some(large_blob.clone());
+        let snap3 = IrCacheSnapshotV3 {
+            meta: base.meta,
+            manifests: vec![],
+            files: (0..16).map(|i| mk_file(i, 1, 1800)).collect(),
+            file_deps: vec![],
+            dep_groups: vec![],
+            unresolved_waiters: vec![],
+        };
+        {
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let s0 = db.write_snapshot_v3_with_stats(&snap3, &guard).unwrap();
+            assert_eq!(s0.wal_checkpoint_busy, 0);
+        }
+        let wal_path = layout.worktree_dir.join(WAL_FILE_NAME);
+        let shm_path = layout.worktree_dir.join(SHM_FILE_NAME);
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        let old_reader =
+            Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .unwrap();
+        old_reader.execute_batch("BEGIN;").unwrap();
+        let (g0, ic0, b0) = read_gen_ic_and_blob(&old_reader);
+        assert_eq!((g0, ic0.as_str()), (3, "ok"));
+        assert_eq!(b0.as_deref(), Some(large_blob.as_slice()));
+
+        // Same-size metadata + 4 mutated file rows -> unchanged 214,572B BLOB reuses overflow pages.
+        let mut snap5 = snap3.clone();
+        snap5.meta.legacy.last_generation_id = 5;
+        snap5.meta.legacy.updated_at_unix = 1_700_000_010;
+        for i in 0..4 {
+            snap5.files[i] = mk_file(i, 5, 1800);
+        }
+
+        // Negative control: 16,384 B cap hits quota VFS mid-COMMIT (attempted end 16512 > 16384).
+        {
+            let lim_16k = IrCacheLimits {
+                max_wal_bytes: 16_384,
+                ..IrCacheLimits::default()
+            };
+            let mut db_16k = IrCacheDb::open_or_create(&layout, lim_16k, &guard).unwrap();
+            let err = db_16k
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect_err("16 KiB cap must trigger quota VFS denial");
+            assert!(
+                matches!(
+                    err,
+                    IrCacheDbError::CapExceeded(ref msg)
+                        if msg.contains("IR cache WAL quota exceeded during transaction: attempted end 16512 exceeds max_wal_bytes 16384")
+                ),
+                "expected exact VFS denial at frame 4 (16512 > 16384), got {err:?}"
+            );
+        }
+        let wal_deny = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_WAL_214KB] deny_16384 wal_bytes={wal_deny}");
+        assert!(wal_deny > 0 && wal_deny <= 16_384);
+        assert!(shm_path.exists());
+        assert_eq!(read_gen_ic_and_blob(&old_reader).0, 3);
+        {
+            let fresh =
+                Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let (fg, fic, fblob) = read_gen_ic_and_blob(&fresh);
+            assert_eq!((fg, fic.as_str()), (3, "ok"));
+            assert_eq!(fblob.as_deref(), Some(large_blob.as_slice()));
+        }
+
+        // Positive control: SAME active pinned reader + max_wal_bytes = 32,768 commits gen 5!
+        {
+            let lim_32k = IrCacheLimits {
+                max_wal_bytes: 32_768,
+                ..IrCacheLimits::default()
+            };
+            let mut db_32k = IrCacheDb::open_or_create(&layout, lim_32k, &guard).unwrap();
+            let st5 = db_32k
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect("32 KiB cap must admit update with unchanged 214,572B blob");
+            assert_eq!(st5.wal_checkpoint_busy, 1);
+            assert_eq!(st5.files_updated, 4);
+        }
+        let wal_admit = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        eprintln!("[S4_WAL_214KB] admit_32768 wal_bytes={wal_admit}");
+        assert!(wal_admit > 16_384 && wal_admit <= 32_768);
+        assert_eq!(read_gen_ic_and_blob(&old_reader).0, 3);
+        {
+            let fresh =
+                Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let (fg, fic, fblob) = read_gen_ic_and_blob(&fresh);
+            assert_eq!((fg, fic.as_str()), (5, "ok"));
+            assert_eq!(fblob.as_deref(), Some(large_blob.as_slice()));
+        }
+        old_reader.execute_batch("COMMIT;").unwrap();
+        drop(old_reader);
+
+        let mut snap6 = snap5.clone();
+        snap6.meta.legacy.last_generation_id = 6;
+        snap6.files[10] = mk_file(10, 6, 1800);
+        {
+            let lim_32k = IrCacheLimits {
+                max_wal_bytes: 32_768,
+                ..IrCacheLimits::default()
+            };
+            let mut db_q = IrCacheDb::open_or_create(&layout, lim_32k, &guard).unwrap();
+            let st6 = db_q.write_snapshot_v3_with_stats(&snap6, &guard).unwrap();
+            assert_eq!(st6.wal_checkpoint_busy, 0);
+        }
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        // 2. Sub-case 2: Close/reopen WAL recovery after VFS denial.
+        let tmp_rec = tempfile::tempdir().unwrap();
+        let layout_rec = GraphWorktreeLayout::new(tmp_rec.path(), "wt_close_reopen").unwrap();
+        layout_rec.ensure_dirs().unwrap();
+        let mut lock_rec = WorktreeCacheBuildLock::open(&layout_rec).unwrap();
+        let guard_rec = lock_rec.acquire().unwrap();
+        {
+            let mut db = IrCacheDb::open_or_create(&layout_rec, IrCacheLimits::default(), &guard_rec).unwrap();
+            db.write_snapshot_v3_with_stats(&snap3, &guard_rec).unwrap();
+        }
+        {
+            let pin = Connection::open_with_flags(&layout_rec.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            pin.execute_batch("BEGIN;").unwrap();
+            assert_eq!(read_gen_ic_and_blob(&pin).0, 3);
+            let mut db_16k = IrCacheDb::open_or_create(
+                &layout_rec,
+                IrCacheLimits { max_wal_bytes: 16_384, ..IrCacheLimits::default() },
+                &guard_rec,
+            ).unwrap();
+            let err = db_16k.write_snapshot_v3_with_stats(&snap5, &guard_rec).unwrap_err();
+            assert!(matches!(err, IrCacheDbError::CapExceeded(_)));
+            drop(db_16k);
+            pin.execute_batch("COMMIT;").unwrap();
+            drop(pin);
+        }
+        // All connections closed; reopen fresh reader and IrCacheDb::open_existing (walIndexRecover path).
+        {
+            let reopened = Connection::open_with_flags(&layout_rec.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let (g, ic, b) = read_gen_ic_and_blob(&reopened);
+            assert_eq!((g, ic.as_str()), (3, "ok"));
+            assert_eq!(b.as_deref(), Some(large_blob.as_slice()));
+        }
+        {
+            let mut db_reopen = IrCacheDb::open_or_create(
+                &layout_rec,
+                IrCacheLimits { max_wal_bytes: 32_768, ..IrCacheLimits::default() },
+                &guard_rec,
+            ).unwrap();
+            let loaded = db_reopen.load_snapshot_v3().unwrap().unwrap();
+            assert_eq!(loaded.meta.legacy.last_generation_id, 3);
+            let st_after = db_reopen.write_snapshot_v3_with_stats(&snap5, &guard_rec).unwrap();
+            assert_eq!(st_after.wal_checkpoint_busy, 0);
+        }
+        assert_eq!(
+            std::fs::metadata(layout_rec.worktree_dir.join(WAL_FILE_NAME))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            0
+        );
+
+        // 3. Sub-case 3: Mid-transaction cache spill VFS denial + rollback.
+        let tmp_spill = tempfile::tempdir().unwrap();
+        let layout_spill = GraphWorktreeLayout::new(tmp_spill.path(), "wt_spill").unwrap();
+        layout_spill.ensure_dirs().unwrap();
+        let mut lock_spill = WorktreeCacheBuildLock::open(&layout_spill).unwrap();
+        let guard_spill = lock_spill.acquire().unwrap();
+        let mut base_s1 = make_valid_v2_snapshot("wt_spill", 1);
+        base_s1.meta.legacy.last_generation_id = 1;
+        let spill_s1 = IrCacheSnapshotV3 {
+            meta: base_s1.meta.clone(),
+            manifests: vec![],
+            files: (0..24).map(|i| mk_file(i, 1, 1800)).collect(),
+            file_deps: vec![],
+            dep_groups: vec![],
+            unresolved_waiters: vec![],
+        };
+        {
+            let mut db = IrCacheDb::open_or_create(&layout_spill, IrCacheLimits::default(), &guard_spill).unwrap();
+            db.write_snapshot_v3_with_stats(&spill_s1, &guard_spill).unwrap();
+        }
+        let mut spill_s2 = spill_s1.clone();
+        spill_s2.meta.legacy.last_generation_id = 2;
+        for i in 0..24 {
+            spill_s2.files[i] = mk_file(i, 2, 1800);
+        }
+        {
+            let mut db_spill = IrCacheDb::open_or_create(
+                &layout_spill,
+                IrCacheLimits { max_wal_bytes: 20_000, ..IrCacheLimits::default() },
+                &guard_spill,
+            ).unwrap();
+            // Force tiny page cache so SQLite spills dirty pages mid-transaction BEFORE COMMIT.
+            db_spill.conn.as_ref().unwrap().execute_batch("PRAGMA cache_size = 2;").unwrap();
+            let err = db_spill.write_snapshot_v3_with_stats(&spill_s2, &guard_spill).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    IrCacheDbError::CapExceeded(ref msg)
+                        if msg.contains("IR cache WAL quota exceeded during transaction")
+                ),
+                "expected VFS CapExceeded on cache spill, got {err:?}"
+            );
+        }
+        let spill_wal = std::fs::metadata(layout_spill.worktree_dir.join(WAL_FILE_NAME))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        eprintln!("[S4_WAL_214KB] spill_deny wal_bytes={spill_wal}");
+        assert!(spill_wal <= 20_000);
+        {
+            let reader = Connection::open_with_flags(&layout_spill.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let (g, ic, _) = read_gen_ic_and_blob(&reader);
+            assert_eq!((g, ic.as_str()), (1, "ok"));
+        }
+
+        // 4. Sub-case 4: PRAGMA max_page_count clamp hazard when WAL extends logical pages past lowered max_db_bytes.
+        let tmp_clamp = tempfile::tempdir().unwrap();
+        let layout_clamp = GraphWorktreeLayout::new(tmp_clamp.path(), "wt_clamp").unwrap();
+        layout_clamp.ensure_dirs().unwrap();
+        let mut lock_clamp = WorktreeCacheBuildLock::open(&layout_clamp).unwrap();
+        let guard_clamp = lock_clamp.acquire().unwrap();
+        let mut clamp_s1 = make_valid_v2_snapshot("wt_clamp", 1);
+        clamp_s1.meta.legacy.last_generation_id = 1;
+        let clamp_snap1 = IrCacheSnapshotV3 {
+            meta: clamp_s1.meta.clone(),
+            manifests: vec![],
+            files: (0..2).map(|i| mk_file(i, 1, 512)).collect(),
+            file_deps: vec![],
+            dep_groups: vec![],
+            unresolved_waiters: vec![],
+        };
+        {
+            let mut db = IrCacheDb::open_or_create(&layout_clamp, IrCacheLimits::default(), &guard_clamp).unwrap();
+            db.write_snapshot_v3_with_stats(&clamp_snap1, &guard_clamp).unwrap();
+        }
+        let db_disk_bytes = std::fs::metadata(&layout_clamp.ir_cache_file).unwrap().len();
+        assert!(db_disk_bytes <= 65_536, "initial DB {db_disk_bytes} should be <= 65536");
+        // Pin reader at gen 1 so gen 2 logical growth stays in WAL without backfilling main DB.
+        let clamp_pin = Connection::open_with_flags(&layout_clamp.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        clamp_pin.execute_batch("BEGIN;").unwrap();
+        assert_eq!(read_gen_ic_and_blob(&clamp_pin).0, 1);
+
+        let mut clamp_snap2 = clamp_snap1;
+        clamp_snap2.meta.legacy.last_generation_id = 2;
+        clamp_snap2.files = (0..24).map(|i| mk_file(i, 2, 1800)).collect();
+        {
+            let mut db = IrCacheDb::open_or_create(&layout_clamp, IrCacheLimits::default(), &guard_clamp).unwrap();
+            let st2 = db.write_snapshot_v3_with_stats(&clamp_snap2, &guard_clamp).unwrap();
+            assert_eq!(st2.wal_checkpoint_busy, 1);
+        }
+        // Main DB file on disk is still <= 65,536, while logical DB in WAL > 16 pages!
+        assert!(std::fs::metadata(&layout_clamp.ir_cache_file).unwrap().len() <= 65_536);
+        let err_clamp = IrCacheDb::open_or_create(
+            &layout_clamp,
+            IrCacheLimits { max_db_bytes: 65_536, ..IrCacheLimits::default() },
+            &guard_clamp,
+        )
+        .err()
+        .expect("opening with max_db_bytes below logical WAL page count must fail closed");
+        assert!(
+            matches!(err_clamp, IrCacheDbError::CapExceeded(ref msg) if msg.contains("max_page_count")),
+            "expected max_page_count CapExceeded, got {err_clamp:?}"
+        );
+        clamp_pin.execute_batch("COMMIT;").unwrap();
     }
 }
