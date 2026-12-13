@@ -82,6 +82,18 @@ pub struct PublishCacheStats {
     pub community_recomputed: bool,
     pub community_edge_delta: u64,
     pub community_baseline_edges: u64,
+    pub wal_checkpoint_busy: i64,
+    pub wal_checkpoint_log: i64,
+    pub wal_checkpoint_checkpointed: i64,
+    pub wal_checkpoint_error: Option<String>,
+}
+
+impl PublishCacheStats {
+    pub fn wal_checkpoint_completed(&self) -> bool {
+        self.write_status == CacheWriteStatus::Written
+            && self.wal_checkpoint_busy == 0
+            && self.wal_checkpoint_error.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2135,13 +2147,44 @@ impl IrCache {
         limits: IrCacheLimits,
         already_reset: bool,
     ) -> Result<CacheWriteStatus, StorageError> {
+        Self::persist_v2_rows_with_stats(
+            layout,
+            guard,
+            compat_key,
+            exported,
+            manifest_inputs,
+            generation_id,
+            dirty_sig_hex,
+            community_state,
+            limits,
+            already_reset,
+        )
+        .map(|(status, _)| status)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_v2_rows_with_stats(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        compat_key: &IrCacheCompatKey,
+        exported: impl IntoIterator<Item = ExportedPartitionFile>,
+        manifest_inputs: &BTreeMap<String, Vec<u8>>,
+        generation_id: u64,
+        dirty_sig_hex: &str,
+        community_state: Option<&crate::leiden::CommunityCacheState>,
+        limits: IrCacheLimits,
+        already_reset: bool,
+    ) -> Result<(CacheWriteStatus, Option<priornoesis_storage::IrCacheDeltaWriteStats>), StorageError> {
         if limits.max_db_bytes < 4096 {
-            return Ok(CacheWriteStatus::QuotaExceededSkipped {
-                reason: format!(
-                    "ir_cache.sqlite minimum SQLite page size 4096 exceeds max_db_bytes {}",
-                    limits.max_db_bytes
-                ),
-            });
+            return Ok((
+                CacheWriteStatus::QuotaExceededSkipped {
+                    reason: format!(
+                        "ir_cache.sqlite minimum SQLite page size 4096 exceeds max_db_bytes {}",
+                        limits.max_db_bytes
+                    ),
+                },
+                None,
+            ));
         }
         let existed_before = ir_cache_exists_nofollow(layout).unwrap_or(false);
 
@@ -2268,46 +2311,55 @@ impl IrCache {
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 return Err(e.into_storage_error());
             }
-            Err(e) if e.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+            Err(e) if e.is_busy() => return Ok((CacheWriteStatus::BusySkipped, None)),
             Err(IrCacheDbError::CapExceeded(reason)) => {
-                return Ok(CacheWriteStatus::QuotaExceededSkipped { reason });
+                return Ok((CacheWriteStatus::QuotaExceededSkipped { reason }, None));
             }
             Err(e) if e.is_corrupt_or_incompatible() && !already_reset => {
                 match IrCacheDb::try_safe_reset_under_lock(layout, guard, None, limits) {
                     Ok(IrCacheResetOutcome::Reset) => match IrCacheDb::open_or_create(layout, limits, guard) {
                         Ok(db2) => db2,
-                        Err(e2) if e2.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+                        Err(e2) if e2.is_busy() => return Ok((CacheWriteStatus::BusySkipped, None)),
                         Err(IrCacheDbError::CapExceeded(reason)) => {
-                            return Ok(CacheWriteStatus::QuotaExceededSkipped { reason });
+                            return Ok((CacheWriteStatus::QuotaExceededSkipped { reason }, None));
                         }
                         Err(e2) => {
-                            return Ok(CacheWriteStatus::FailedSkipped {
-                                reason: e2.to_string(),
-                            });
+                            return Ok((
+                                CacheWriteStatus::FailedSkipped {
+                                    reason: e2.to_string(),
+                                },
+                                None,
+                            ));
                         }
                     },
                     Ok(IrCacheResetOutcome::Bypassed { reason }) => {
-                        return Ok(CacheWriteStatus::FailedSkipped { reason });
+                        return Ok((CacheWriteStatus::FailedSkipped { reason }, None));
                     }
                     Err(e2) if e2.is_unsafe_path() => return Err(e2.into_storage_error()),
                     Err(e2) => {
-                        return Ok(CacheWriteStatus::FailedSkipped {
-                            reason: e2.to_string(),
-                        });
+                        return Ok((
+                            CacheWriteStatus::FailedSkipped {
+                                reason: e2.to_string(),
+                            },
+                            None,
+                        ));
                     }
                 }
             }
             Err(e) => {
-                return Ok(CacheWriteStatus::FailedSkipped {
-                    reason: e.to_string(),
-                });
+                return Ok((
+                    CacheWriteStatus::FailedSkipped {
+                        reason: e.to_string(),
+                    },
+                    None,
+                ));
             }
         };
 
         match db.write_snapshot_v3_with_stats(&snap, guard) {
-            Ok(_stats) => Ok(CacheWriteStatus::Written),
+            Ok(stats) => Ok((CacheWriteStatus::Written, Some(stats))),
             Err(e) if e.is_unsafe_path() => Err(e.into_storage_error()),
-            Err(e) if e.is_busy() => Ok(CacheWriteStatus::BusySkipped),
+            Err(e) if e.is_busy() => Ok((CacheWriteStatus::BusySkipped, None)),
             Err(IrCacheDbError::CapExceeded(reason)) => {
                 drop(db);
                 if !existed_before {
@@ -2319,11 +2371,14 @@ impl IrCache {
                     };
                     let _ = IrCacheDb::try_safe_reset_under_lock(layout, guard, None, cleanup_limits);
                 }
-                Ok(CacheWriteStatus::QuotaExceededSkipped { reason })
+                Ok((CacheWriteStatus::QuotaExceededSkipped { reason }, None))
             }
-            Err(e) => Ok(CacheWriteStatus::FailedSkipped {
-                reason: e.to_string(),
-            }),
+            Err(e) => Ok((
+                CacheWriteStatus::FailedSkipped {
+                    reason: e.to_string(),
+                },
+                None,
+            )),
         }
     }
 

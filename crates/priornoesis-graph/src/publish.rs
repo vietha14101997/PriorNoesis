@@ -1296,17 +1296,39 @@ impl GraphPublisher {
                             reason: reason.to_string(),
                         };
                     } else if let Some(cache_source) = cache_source {
-                        let write = match cache_source {
-                            Ok(mut source) => IrCache::persist_v2_rows(
-                                &layout, &_guard, &compat_key, std::iter::from_fn(|| source.rows.files.pop()),
-                                &source.manifests, next_gen, &manifest.dirty_sig_hex,
-                                Some(&source.communities), cache_limits, cache_stats.reset_count > 0,
-                            ),
-                            Err(skip) => Ok(skip.into_write_status()),
-                        };
-                        cache_stats.write_status = write.unwrap_or_else(|error| {
-                            CacheWriteStatus::FailedSkipped { reason: error.to_string() }
-                        });
+                        match cache_source {
+                            Ok(mut source) => match IrCache::persist_v2_rows_with_stats(
+                                &layout,
+                                &_guard,
+                                &compat_key,
+                                std::iter::from_fn(|| source.rows.files.pop()),
+                                &source.manifests,
+                                next_gen,
+                                &manifest.dirty_sig_hex,
+                                Some(&source.communities),
+                                cache_limits,
+                                cache_stats.reset_count > 0,
+                            ) {
+                                Ok((write_status, delta_stats)) => {
+                                    cache_stats.write_status = write_status;
+                                    if let Some(st) = delta_stats {
+                                        cache_stats.wal_checkpoint_busy = st.wal_checkpoint_busy;
+                                        cache_stats.wal_checkpoint_log = st.wal_checkpoint_log;
+                                        cache_stats.wal_checkpoint_checkpointed =
+                                            st.wal_checkpoint_checkpointed;
+                                        cache_stats.wal_checkpoint_error = st.wal_checkpoint_error;
+                                    }
+                                }
+                                Err(error) => {
+                                    cache_stats.write_status = CacheWriteStatus::FailedSkipped {
+                                        reason: error.to_string(),
+                                    };
+                                }
+                            },
+                            Err(skip) => {
+                                cache_stats.write_status = skip.into_write_status();
+                            }
+                        }
                     } else {
                         cache_stats.write_status = CacheWriteStatus::Bypassed;
                     }
@@ -2503,6 +2525,8 @@ for line in sys.stdin:
             "expected VFS QuotaExceededSkipped, got {:?}",
             r_deny.cache_stats.write_status
         );
+        assert!(r_deny.cache_stats.wal_checkpoint_error.is_none());
+        assert!(!r_deny.cache_stats.wal_checkpoint_completed());
         let wal_after_deny = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         eprintln!("[S4_WAL_CONTROL] deny_16384 write_status={:?} wal_bytes={wal_after_deny}", r_deny.cache_stats.write_status);
         assert!(
@@ -2536,6 +2560,9 @@ for line in sys.stdin:
         assert!(matches!(r_admit.outcome, PublishOutcome::Published { generation_id: 5, .. }));
         assert_eq!(r_admit.durability, DurabilityStatus::Confirmed);
         assert_eq!(r_admit.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r_admit.cache_stats.wal_checkpoint_busy, 1);
+        assert!(r_admit.cache_stats.wal_checkpoint_error.is_none());
+        assert!(!r_admit.cache_stats.wal_checkpoint_completed());
         let wal_after_admit = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         eprintln!("[S4_WAL_CONTROL] admit_32768 write_status={:?} wal_bytes={wal_after_admit}", r_admit.cache_stats.write_status);
         assert!(
@@ -2586,6 +2613,9 @@ for line in sys.stdin:
         .unwrap();
         assert!(matches!(r_quiescent.outcome, PublishOutcome::Published { generation_id: 7, .. }));
         assert_eq!(r_quiescent.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r_quiescent.cache_stats.wal_checkpoint_busy, 0);
+        assert!(r_quiescent.cache_stats.wal_checkpoint_error.is_none());
+        assert!(r_quiescent.cache_stats.wal_checkpoint_completed());
         assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
         assert_eq!(py_read_new_gen_and_ic(&layout.ir_cache_file), (7, "ok".to_string()));
     }
@@ -2760,6 +2790,8 @@ for line in sys.stdin:
             "expected VFS QuotaExceededSkipped, got {:?}",
             r_deny.cache_stats.write_status
         );
+        assert!(r_deny.cache_stats.wal_checkpoint_error.is_none());
+        assert!(!r_deny.cache_stats.wal_checkpoint_completed());
         let wal_deny = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         eprintln!("[S4_JAVA_WAL_CONTROL] deny_16384 wal_bytes={wal_deny} comm_len={comm_len}");
         assert!(wal_deny > 0 && wal_deny <= 16_384);
@@ -2791,6 +2823,9 @@ for line in sys.stdin:
         assert_eq!(r_admit.durability, DurabilityStatus::Confirmed);
         assert!(crate::csr::validate_framed_snapshot(&fs::read(layout.snapshot_path(5)).unwrap(), None).is_ok());
         assert_eq!(r_admit.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r_admit.cache_stats.wal_checkpoint_busy, 1);
+        assert!(r_admit.cache_stats.wal_checkpoint_error.is_none());
+        assert!(!r_admit.cache_stats.wal_checkpoint_completed());
         let wal_admit = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
         eprintln!("[S4_JAVA_WAL_CONTROL] admit_32768 wal_bytes={wal_admit} comm_len={comm_len}");
         assert!(wal_admit > 16_384 && wal_admit <= 32_768);
@@ -2821,6 +2856,9 @@ for line in sys.stdin:
         )
         .unwrap();
         assert_eq!(r_quiescent.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r_quiescent.cache_stats.wal_checkpoint_busy, 0);
+        assert!(r_quiescent.cache_stats.wal_checkpoint_error.is_none());
+        assert!(r_quiescent.cache_stats.wal_checkpoint_completed());
         assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
 
         // Close/reopen recovery branch starting from clean WAL = 0:
@@ -2906,5 +2944,228 @@ print('RELEASED', flush=True)",
         assert_eq!(r_rec.cache_stats.write_status, CacheWriteStatus::Written);
         assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
         assert_eq!(py_read_state(&layout.ir_cache_file), (8, "ok".to_string(), comm_len, comm_sha));
+    }
+
+    #[cfg(all(feature = "lang-java", feature = "compact-test-support"))]
+    #[test]
+    fn s4_post_commit_checkpoint_rlimit_fsize_java800_reports_written_and_recovers() {
+        use std::process::Command;
+
+        if let (Ok(wt_arg), Ok(graphs_arg), Ok(fsize_s)) = (
+            std::env::var("S4_POST_COMMIT_PUB_WT"),
+            std::env::var("S4_POST_COMMIT_PUB_GRAPHS"),
+            std::env::var("S4_POST_COMMIT_PUB_FSIZE"),
+        ) {
+            let fsize: u64 = fsize_s.parse().unwrap();
+            let wt = Path::new(&wt_arg);
+            let graphs = Path::new(&graphs_arg);
+            let layout = GraphPublisher::layout_for_worktree(wt, graphs).unwrap();
+            let lim = IrCacheLimits {
+                max_wal_bytes: 1_048_576,
+                ..Default::default()
+            };
+
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let rl = libc::rlimit {
+                    rlim_cur: fsize as libc::rlim_t,
+                    rlim_max: fsize as libc::rlim_t,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &rl), 0);
+            }
+
+            let res = GraphPublisher::publish_worktree_with_cache_options(
+                wt,
+                graphs,
+                &PublishOptions::default(),
+                &mut PublishHooks::default(),
+                ScanOptions::default(),
+                CachePolicy::Enabled,
+                lim,
+            )
+            .unwrap();
+            assert!(
+                matches!(res.outcome, PublishOutcome::Published { generation_id: 2, .. }),
+                "expected Published(gen=2), got {:?}",
+                res.outcome
+            );
+            assert_eq!(res.durability, DurabilityStatus::Confirmed);
+            assert!(
+                crate::csr::validate_framed_snapshot(
+                    &fs::read(layout.snapshot_path(2)).unwrap(),
+                    None
+                )
+                .is_ok()
+            );
+            assert_eq!(
+                res.cache_stats.write_status,
+                CacheWriteStatus::Written,
+                "committed WAL update must NOT be reported as FailedSkipped or QuotaExceededSkipped"
+            );
+            assert_eq!(res.cache_stats.wal_checkpoint_busy, 1);
+            assert_eq!(res.cache_stats.wal_checkpoint_log, -1);
+            assert_eq!(res.cache_stats.wal_checkpoint_checkpointed, -1);
+            assert!(!res.cache_stats.wal_checkpoint_completed());
+            let ckpt_err = res
+                .cache_stats
+                .wal_checkpoint_error
+                .as_deref()
+                .expect("post-COMMIT checkpoint failure must retain error diagnostic");
+            let wal_bytes = fs::metadata(layout.worktree_dir.join("ir_cache.sqlite-wal"))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let db_bytes = fs::metadata(&layout.ir_cache_file).unwrap().len();
+            eprintln!(
+                "[S4_PUB_RLIMIT_FSIZE] write_status={:?} busy={} log={} ckpt={} err={ckpt_err:?} wal_bytes={wal_bytes} db_bytes={db_bytes}",
+                res.cache_stats.write_status,
+                res.cache_stats.wal_checkpoint_busy,
+                res.cache_stats.wal_checkpoint_log,
+                res.cache_stats.wal_checkpoint_checkpointed,
+            );
+            assert!(wal_bytes > 0 && wal_bytes <= 1_048_576);
+            assert!(db_bytes <= fsize);
+            return;
+        }
+
+        // A. Normal java-single-800 cold publication (package fixture.p0, C0000..C0799).
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let pkg_dir = root.path().join("app/src/main/java/fixture/p0");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("C0000.java"),
+            "package fixture.p0;\npublic class C0000 { public int value() { return 1; } }\n",
+        )
+        .unwrap();
+        for i in 1..800 {
+            fs::write(
+                pkg_dir.join(format!("C{i:04}.java")),
+                format!(
+                    "package fixture.p0;\npublic class C{i:04} extends C0000 {{ public int value() {{ return new C0000().value(); }} }}\n"
+                ),
+            )
+            .unwrap();
+        }
+
+        let r1 = GraphPublisher::publish_worktree(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        let PublishOutcome::Published { generation_id: 1, .. } = r1.outcome else {
+            panic!("expected gen 1 publish, got {:?}", r1.outcome);
+        };
+        assert_eq!(r1.durability, DurabilityStatus::Confirmed);
+        assert_eq!(r1.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r1.cache_stats.wal_checkpoint_busy, 0);
+        assert!(r1.cache_stats.wal_checkpoint_error.is_none());
+        assert!(r1.cache_stats.wal_checkpoint_completed());
+
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        let wal_path = layout.worktree_dir.join("ir_cache.sqlite-wal");
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        let db_size_gen1 = fs::metadata(&layout.ir_cache_file).unwrap().len();
+        eprintln!("[S4_PUB_RLIMIT_FSIZE] gen1 db_bytes={db_size_gen1}");
+
+        // B. One-file body edit in child with RLIMIT_FSIZE = db_size_gen1.
+        let victim = pkg_dir.join("C0400.java");
+        fs::write(
+            &victim,
+            "package fixture.p0;\npublic class C0400 extends C0000 { public int value() { int v = new C0000().value(); return v + 1; } }\n",
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let child = Command::new(exe)
+            .args([
+                "--exact",
+                "publish::tests::s4_post_commit_checkpoint_rlimit_fsize_java800_reports_written_and_recovers",
+                "--nocapture",
+            ])
+            .env("S4_POST_COMMIT_PUB_WT", root.path())
+            .env("S4_POST_COMMIT_PUB_GRAPHS", graphs.path())
+            .env("S4_POST_COMMIT_PUB_FSIZE", db_size_gen1.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let wal_after_fault = fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let db_after_fault = fs::metadata(&layout.ir_cache_file).unwrap().len();
+        assert!(wal_after_fault > 0 && wal_after_fault <= 1_048_576);
+        assert!(db_after_fault <= db_size_gen1);
+
+        let manifest2 = priornoesis_storage::GraphManifest::from_validated_json_bytes(
+            &fs::read(&layout.manifest_file).unwrap(),
+        )
+        .unwrap();
+        let py_out = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+g, sig = c.execute('SELECT last_generation_id, last_dirty_sig_hex FROM cache_meta WHERE id=1').fetchone()
+ic = c.execute('PRAGMA integrity_check;').fetchone()[0]
+c.close()
+print(f'{g}:{sig}:{ic}')",
+            ])
+            .arg(&layout.ir_cache_file)
+            .output()
+            .unwrap();
+        assert!(py_out.status.success());
+        let py_s = String::from_utf8_lossy(&py_out.stdout).trim().to_string();
+        assert_eq!(py_s, format!("2:{}:ok", manifest2.dirty_sig_hex));
+
+        // C. Recovery without RLIMIT_FSIZE: reuse unchanged gen 2 cleanly, then edit again -> checkpoint completes.
+        let r_reuse = GraphPublisher::publish_worktree(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r_reuse.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));
+
+        fs::write(
+            &victim,
+            "package fixture.p0;\npublic class C0400 extends C0000 { public int value() { int v = new C0000().value(); return v + 2; } }\n",
+        )
+        .unwrap();
+        let r3 = GraphPublisher::publish_worktree(
+            root.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+        )
+        .unwrap();
+        assert!(matches!(r3.outcome, PublishOutcome::Published { generation_id: 3, .. }));
+        assert_eq!(r3.durability, DurabilityStatus::Confirmed);
+        assert_eq!(r3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(r3.cache_stats.cache_hits, 799);
+        assert_eq!(r3.cache_stats.files_reparsed, 1);
+        assert_eq!(r3.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(r3.cache_stats.wal_checkpoint_busy, 0);
+        assert!(r3.cache_stats.wal_checkpoint_error.is_none());
+        assert!(r3.cache_stats.wal_checkpoint_completed());
+        assert_eq!(fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        assert!(fs::metadata(&layout.ir_cache_file).unwrap().len() > db_size_gen1);
+
+        let py_out3 = Command::new("python3")
+            .args([
+                "-c",
+                "import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], timeout=5, isolation_level=None)
+g = c.execute('SELECT last_generation_id FROM cache_meta WHERE id=1').fetchone()[0]
+ic = c.execute('PRAGMA integrity_check;').fetchone()[0]
+c.close()
+print(f'{g}:{ic}')",
+            ])
+            .arg(&layout.ir_cache_file)
+            .output()
+            .unwrap();
+        assert!(py_out3.status.success());
+        assert_eq!(String::from_utf8_lossy(&py_out3.stdout).trim(), "3:ok");
     }
 }

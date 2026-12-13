@@ -262,7 +262,7 @@ pub enum IrCacheSnapshotV3Row {
     Waiter(String, String),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IrCacheDeltaWriteStats {
     pub files_inserted: usize,
     pub files_updated: usize,
@@ -281,6 +281,13 @@ pub struct IrCacheDeltaWriteStats {
     pub wal_checkpoint_busy: i64,
     pub wal_checkpoint_log: i64,
     pub wal_checkpoint_checkpointed: i64,
+    pub wal_checkpoint_error: Option<String>,
+}
+
+impl IrCacheDeltaWriteStats {
+    pub fn wal_checkpoint_completed(&self) -> bool {
+        self.wal_checkpoint_busy == 0 && self.wal_checkpoint_error.is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3453,21 +3460,34 @@ impl<'g> IrCacheDb<'g> {
                         stats.wal_checkpoint_checkpointed = ckpt_done;
                     }
                     Err(e) => {
-                        let mapped = map_sqlite_err(e, 0);
-                        if matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
-                            stats.wal_checkpoint_busy = 1;
-                        } else {
-                            return Err(mapped);
+                        let mapped = self
+                            .quota_cap
+                            .take_cap_error()
+                            .unwrap_or_else(|| map_sqlite_err(e, 0));
+                        self.quota_cap.clear_flags();
+                        stats.wal_checkpoint_busy = 1;
+                        stats.wal_checkpoint_log = -1;
+                        stats.wal_checkpoint_checkpointed = -1;
+                        if !matches!(mapped, IrCacheDbError::BusyTimeout { .. }) {
+                            stats.wal_checkpoint_error = Some(mapped.to_string());
                         }
                     }
                 }
             }
 
-            // COMMIT has already succeeded; only verify path security without turning an
-            // already-committed transaction into CapExceeded/QuotaExceededSkipped.
-            let _ = validate_entry_fstatat(wt_fd, DB_FILE_NAME, u64::MAX)?;
-            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, u64::MAX)?;
-            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, u64::MAX)?;
+            // COMMIT has already succeeded; preserve UnsafePath fail-closed behavior while
+            // never turning an already-committed transaction into CapExceeded/FailedSkipped.
+            for name in [DB_FILE_NAME, WAL_FILE_NAME, SHM_FILE_NAME] {
+                if let Err(e) = validate_entry_fstatat(wt_fd, name, u64::MAX) {
+                    if e.is_unsafe_path() {
+                        return Err(e);
+                    }
+                    stats.wal_checkpoint_busy = 1;
+                    if stats.wal_checkpoint_error.is_none() {
+                        stats.wal_checkpoint_error = Some(e.to_string());
+                    }
+                }
+            }
             Ok(stats)
         }
     }
@@ -4907,5 +4927,184 @@ mod reset_probe_classification_tests {
             "expected max_page_count CapExceeded, got {err_clamp:?}"
         );
         clamp_pin.execute_batch("COMMIT;").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_post_commit_checkpoint_rlimit_fsize_preserves_written_status_and_recovers() {
+        use super::*;
+
+        let mk_file = |idx: usize, rev: u8, payload_len: usize| CachedFileRow {
+            rel_path: format!("src/P{idx:04}.java"),
+            partition: "java".to_string(),
+            content_blake3: format!("{rev:02x}").repeat(32),
+            body_fp: format!("{rev:02x}").repeat(32),
+            file_resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_fp: format!("{rev:02x}").repeat(32),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: format!("{rev:02x}").repeat(32),
+            parsed_payload: vec![rev; payload_len],
+            resolved_payload_blake3: format!("{rev:02x}").repeat(32),
+            resolved_payload: vec![rev; payload_len],
+            updated_at_unix: 1_700_000_000,
+        };
+
+        let build_snap = |wt_id: &str, gen: u64, n_files: usize, mutated_from: usize, blob_len: usize| {
+            let mut base = make_valid_v2_snapshot(wt_id, gen);
+            base.meta.legacy.last_generation_id = gen;
+            base.meta.legacy.community_state_blake3 = "dd".repeat(32);
+            base.meta.legacy.community_state_blob = Some(vec![0x5au8; blob_len]);
+            IrCacheSnapshotV3 {
+                meta: base.meta,
+                manifests: vec![],
+                files: (0..n_files)
+                    .map(|i| {
+                        let rev = if i >= mutated_from { gen as u8 } else { 1 };
+                        mk_file(i, rev, 1800)
+                    })
+                    .collect(),
+                file_deps: vec![],
+                dep_groups: vec![],
+                unresolved_waiters: vec![],
+            }
+        };
+
+        if let (Ok(base_dir), Ok(fsize_s)) = (
+            std::env::var("S4_POST_COMMIT_STORAGE_BASE"),
+            std::env::var("S4_POST_COMMIT_STORAGE_FSIZE"),
+        ) {
+            let fsize: u64 = fsize_s.parse().unwrap();
+            let layout =
+                GraphWorktreeLayout::new(Path::new(&base_dir), "wt_post_commit_fsize").unwrap();
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let lim = IrCacheLimits {
+                max_wal_bytes: 1_048_576,
+                ..IrCacheLimits::default()
+            };
+            let mut db = IrCacheDb::open_or_create(&layout, lim, &guard).unwrap();
+            let snap2 = build_snap("wt_post_commit_fsize", 2, 32, 16, 200_000);
+
+            unsafe {
+                libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+                let rl = libc::rlimit {
+                    rlim_cur: fsize as libc::rlim_t,
+                    rlim_max: fsize as libc::rlim_t,
+                };
+                assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &rl), 0);
+            }
+
+            let st2 = db
+                .write_snapshot_v3_with_stats(&snap2, &guard)
+                .expect("committed update must return Ok(stats) even when post-COMMIT checkpoint hits RLIMIT_FSIZE");
+            assert_eq!(st2.wal_checkpoint_busy, 1);
+            assert_eq!(st2.wal_checkpoint_log, -1);
+            assert_eq!(st2.wal_checkpoint_checkpointed, -1);
+            assert!(!st2.wal_checkpoint_completed());
+            let err_msg = st2
+                .wal_checkpoint_error
+                .as_deref()
+                .expect("post-COMMIT checkpoint failure must preserve diagnostic");
+            eprintln!("[S4_STORAGE_RLIMIT_FSIZE] err={err_msg:?}");
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_post_commit_fsize").unwrap();
+        layout.ensure_dirs().unwrap();
+        let wal_path = layout.worktree_dir.join(WAL_FILE_NAME);
+
+        // A. Normal initial write: COMMIT + checkpoint complete cleanly.
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let snap1 = build_snap("wt_post_commit_fsize", 1, 16, 0, 200_000);
+            let st1 = db.write_snapshot_v3_with_stats(&snap1, &guard).unwrap();
+            assert_eq!(st1.wal_checkpoint_busy, 0);
+            assert!(st1.wal_checkpoint_error.is_none());
+            assert!(st1.wal_checkpoint_completed());
+        }
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        let db_size_gen1 = std::fs::metadata(&layout.ir_cache_file).unwrap().len();
+        assert!(db_size_gen1 >= 200_000);
+
+        // B. Child-only RLIMIT_FSIZE = db_size_gen1 blocks main DB backfill AFTER COMMIT succeeds.
+        let exe = std::env::current_exe().unwrap();
+        let child = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "ir_cache_db::reset_probe_classification_tests::s4_post_commit_checkpoint_rlimit_fsize_preserves_written_status_and_recovers",
+                "--nocapture",
+            ])
+            .env("S4_POST_COMMIT_STORAGE_BASE", tmp.path())
+            .env("S4_POST_COMMIT_STORAGE_FSIZE", db_size_gen1.to_string())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let wal_after_fault = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        let db_after_fault = std::fs::metadata(&layout.ir_cache_file).unwrap().len();
+        eprintln!(
+            "[S4_STORAGE_RLIMIT_FSIZE] parent observed db_gen1={db_size_gen1} db_after={db_after_fault} wal_after={wal_after_fault}"
+        );
+        assert!(wal_after_fault > 0 && wal_after_fault <= 1_048_576);
+        assert!(db_after_fault <= db_size_gen1);
+
+        {
+            let reader =
+                Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let gen: i64 = reader
+                .query_row("SELECT last_generation_id FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ic: String = reader
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((gen, ic.as_str()), (2, "ok"));
+        }
+
+        // C. Recovery without RLIMIT_FSIZE: subsequent write checkpoints cleanly and truncates WAL.
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db =
+                IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            let loaded = db.load_snapshot_v3().unwrap().unwrap();
+            assert_eq!(loaded.meta.legacy.last_generation_id, 2);
+            assert_eq!(loaded.files.len(), 32);
+            let snap3 = build_snap("wt_post_commit_fsize", 3, 32, 31, 200_000);
+            let st3 = db.write_snapshot_v3_with_stats(&snap3, &guard).unwrap();
+            assert_eq!(st3.wal_checkpoint_busy, 0);
+            assert!(st3.wal_checkpoint_error.is_none());
+            assert!(st3.wal_checkpoint_completed());
+        }
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        let db_recovered = std::fs::metadata(&layout.ir_cache_file).unwrap().len();
+        assert!(db_recovered > db_size_gen1);
+        {
+            let reader =
+                Connection::open_with_flags(&layout.ir_cache_file, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .unwrap();
+            let gen: i64 = reader
+                .query_row("SELECT last_generation_id FROM cache_meta WHERE id = 1", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            let ic: String = reader
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!((gen, ic.as_str()), (3, "ok"));
+        }
     }
 }
