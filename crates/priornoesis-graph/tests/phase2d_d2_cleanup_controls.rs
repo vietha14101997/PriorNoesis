@@ -724,7 +724,7 @@ fn d2_compat_06_scanner_mask_gating_and_dirty_sig_invariance() {
 fn d2_compat_07_preserved_versions_epochs_and_ast_v2_stability() {
     // 4 Authorized Compatibility Bumps
     assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 9);
-    assert_eq!(IR_CODEC_VERSION, 2);
+    assert_eq!(IR_CODEC_VERSION, 3);
     assert_eq!(JAVA_IR_CACHE_FORMAT_VER, 2);
     assert_eq!(SW_IR_CACHE_FORMAT_VER, 2);
 

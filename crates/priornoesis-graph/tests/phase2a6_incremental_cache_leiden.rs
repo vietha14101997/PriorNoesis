@@ -3744,7 +3744,7 @@ mod checkpoint_d_w3_tests {
             }
             other => panic!("expected Published upgrade from v2->v3, got {other:?}"),
         }
-        assert!(snap_path1.exists(), "old gen-1 must be preserved per keep_recent=2");
+        assert!(!snap_path1.exists(), "old gen-1 must be pruned per R-3 default keep_recent=1");
         let view = OwnedCsrView::open_latest(&layout).unwrap();
         assert!(!view.community_names().is_empty());
     }
@@ -4377,7 +4377,7 @@ mod checkpoint_d_w3_tests {
         assert_eq!(res.cache_stats.reset_count, 1);
         assert_eq!(res.cache_stats.write_status, priornoesis_graph::CacheWriteStatus::Written);
         assert_eq!(res.durability, DurabilityStatus::Confirmed);
-        assert!(layout.snapshot_path(1).exists(), "gen-1 preserved per keep_recent=2");
+        assert!(!layout.snapshot_path(1).exists(), "gen-1 pruned per R-3 default keep_recent=1");
         assert_eq!(
             query_sqlite_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"),
             9

@@ -109,7 +109,7 @@ pub struct FreshnessPolicy {
 impl Default for FreshnessPolicy {
     fn default() -> Self {
         Self {
-            open_mode: OpenViewMode::Owned,
+            open_mode: OpenViewMode::Mmap,
             allow_dirty_overlay: true,
             overlay_budgets: OverlayBudgets::default(),
             max_observed_worktree_files: DEFAULT_MAX_OBSERVED_WORKTREE_FILES,
@@ -2660,4 +2660,23 @@ fn evaluate_dirty_overlay_inputs(
         unsupported_or_rejected_dirty_paths: unsupported_or_rejected,
         captured_manifests: live_snap.manifests.clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FreshnessPolicy, OpenViewMode};
+
+    #[test]
+    fn r4_freshness_policy_defaults_to_mmap_while_preserving_owned() {
+        let default_policy = FreshnessPolicy::default();
+        assert_eq!(default_policy.open_mode, OpenViewMode::Mmap);
+        default_policy.validate().unwrap();
+
+        let owned_policy = FreshnessPolicy {
+            open_mode: OpenViewMode::Owned,
+            ..Default::default()
+        };
+        assert_eq!(owned_policy.open_mode, OpenViewMode::Owned);
+        owned_policy.validate().unwrap();
+    }
 }

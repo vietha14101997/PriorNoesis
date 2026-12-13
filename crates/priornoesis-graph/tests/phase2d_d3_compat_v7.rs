@@ -69,7 +69,7 @@ fn plant_csr(ws: &Path, layout: &GraphWorktreeLayout, ca: &CommunityAssignment, 
 #[test]
 fn d3_compat_01_v6_csr_fast_exit_rejected_v7_recomputed_and_reused() {
     assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 9);
-    assert_eq!(IR_CODEC_VERSION, 2);
+    assert_eq!(IR_CODEC_VERSION, 3);
     let (s, m) = fixture();
     let cfg = LeidenConfig::default();
     let opts = PublishOptions::default();
@@ -234,7 +234,7 @@ fn d3_compat_02_v6_ir_and_community_cache_cannot_survive() {
     assert_ne!(v7.node_communities_vec, stale.node_communities_vec);
     assert_csr_matches(&layout, &v7);
     assert_eq!(query_i64(&layout.ir_cache_file, "SELECT builder_semantics_ver FROM cache_meta WHERE id = 1"), 9);
-    assert!(layout.snapshot_path(1).exists(), "prior generation preserved (keep_recent=2)");
+    assert!(!layout.snapshot_path(1).exists(), "prior generation pruned per R-3 default keep_recent=1");
 
     let r2 = GraphPublisher::publish_worktree(&ws, &graphs, &opts).unwrap();
     assert!(matches!(r2.outcome, PublishOutcome::ReusedExisting { generation_id: 2, .. }));

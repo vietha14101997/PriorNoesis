@@ -7636,6 +7636,7 @@ mod cache_codec {
             parsed_payload: encode_parsed(parsed)?,
             resolved_payload: encode_resolved(resolved, nodes, edges, unresolved)?,
             forward_file_deps: resolved.forward_file_deps.iter_keys().cloned().collect(),
+            dep_group: None,
             unresolved_waiter_keys: resolved.unresolved_module_deps.iter_keys().cloned().collect(),
         })
     }
@@ -8018,7 +8019,9 @@ mod cache_codec {
                 parse_error_count: parsed.extraction.parse_error_count,
                 has_wildcard_import: parsed.has_wildcard_import,
                 parsed_payload: Vec::new(), resolved_payload: Vec::new(),
-                expected_file_deps: BTreeSet::new(), expected_waiter_keys: BTreeSet::new(),
+                expected_file_deps: BTreeSet::new(),
+                expected_dep_group: None,
+                expected_waiter_keys: BTreeSet::new(),
             }));
             parsed.call_sites.clear();
             parsed.ref_sites.clear();
@@ -8173,6 +8176,7 @@ mod cache_codec {
                 parsed_payload: row.parsed_payload,
                 resolved_payload: row.resolved_payload,
                 expected_file_deps: row.forward_file_deps,
+                expected_dep_group: row.dep_group,
                 expected_waiter_keys: row.unresolved_waiter_keys,
             }
         }).collect();

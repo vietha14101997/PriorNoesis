@@ -31,7 +31,7 @@ use std::fs;
 use std::path::Path;
 use thiserror::Error;
 
-pub const DEFAULT_KEEP_RECENT_GENERATIONS: usize = 2;
+pub const DEFAULT_KEEP_RECENT_GENERATIONS: usize = 1;
 pub const DEFAULT_MAX_CONSISTENCY_RETRIES: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +123,21 @@ pub struct GraphPublisher;
 
 type PublicationSnapshot = crate::csr::compact_csr::CompactCsrCompilation;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CacheStagingSkip {
+    QuotaExceeded(String),
+    Failed(String),
+}
+
+impl CacheStagingSkip {
+    fn into_write_status(self) -> CacheWriteStatus {
+        match self {
+            Self::QuotaExceeded(reason) => CacheWriteStatus::QuotaExceededSkipped { reason },
+            Self::Failed(reason) => CacheWriteStatus::FailedSkipped { reason },
+        }
+    }
+}
+
 struct StagedV2Rows {
     files: crate::resource::BudgetedVec<crate::ir_cache::ExportedPartitionFile>,
     retained: crate::resource::AdmissionGuard,
@@ -138,11 +153,15 @@ impl StagedV2Rows {
     // a smaller hydration limit. A bypass may still refresh the disk cache.
     const MAX_STAGED_PAYLOAD_BYTES: usize = priornoesis_storage::MAX_TOTAL_HYDRATED_BYTES;
 
-    fn new(gov: &mut crate::resource::ResourceGovernor) -> Result<Self, crate::resource::ResourceBudgetError> {
+    fn new(gov: &mut crate::resource::ResourceGovernor) -> Result<Self, CacheStagingSkip> {
         use crate::resource::CapacityClass::PersistentGraph;
         Ok(Self {
-            files: gov.budgeted_vec(PersistentGraph, Self::PHASE, Self::ROWS)?,
-            retained: gov.try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, 0)?,
+            files: gov
+                .budgeted_vec(PersistentGraph, Self::PHASE, Self::ROWS)
+                .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?,
+            retained: gov
+                .try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, 0)
+                .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?,
             blob_bytes: 0, file_deps: 0, waiters: 0,
         })
     }
@@ -150,35 +169,50 @@ impl StagedV2Rows {
     fn push(
         &mut self, row: crate::ir_cache::ExportedPartitionFile, limits: IrCacheLimits,
         gov: &mut crate::resource::ResourceGovernor,
-    ) -> Result<(), String> {
+    ) -> Result<(), CacheStagingSkip> {
         use crate::partition_driver::{add_work, mul_work};
         use crate::resource::CapacityClass::PersistentGraph;
         const MEMBERSHIP_ROW: usize = 12 * (std::mem::size_of::<String>() + std::mem::size_of::<usize>()) + 128;
-        let add = |a, b| add_work(a, b, Self::ROWS).map_err(|error| error.to_string());
+        let add = |a, b| add_work(a, b, Self::ROWS).map_err(|error| CacheStagingSkip::Failed(error.to_string()));
         let blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
         let blob_bytes = add(self.blob_bytes, blobs)?;
         let file_deps = add(self.file_deps, row.forward_file_deps.len())?;
         let waiters = add(self.waiters, row.unresolved_waiter_keys.len())?;
-        if self.files.len() >= limits.max_cached_files
+        if limits.max_db_bytes < 4096
+            || (blob_bytes as u64) > limits.max_db_bytes
+            || self.files.len() >= limits.max_cached_files
             || row.parsed_payload.len().max(row.resolved_payload.len()) > limits.max_blob_bytes
             || blob_bytes > Self::MAX_STAGED_PAYLOAD_BYTES
             || file_deps > limits.max_file_deps
             || waiters > limits.max_unresolved_waiters
         {
-            return Err("V2 cache staging exceeds configured cache limits".to_owned());
+            return Err(CacheStagingSkip::QuotaExceeded(
+                "V2 cache staging exceeds configured cache limits".to_owned(),
+            ));
         }
+        let group_strings = row.dep_group.as_ref().map_or(0usize, |g| {
+            g.rel_path
+                .capacity()
+                .saturating_add(g.group_kind.capacity())
+                .saturating_add(g.group_key.capacity())
+                .saturating_add(g.role.capacity())
+                .saturating_add(std::mem::size_of::<priornoesis_storage::CachedDepGroupRow>())
+        });
         let strings = [
             &row.rel_path, &row.content_blake3, &row.body_fp, &row.file_resolution_fp,
             &row.resolution_fp, &row.parse_status,
         ].into_iter().chain(&row.forward_file_deps).chain(&row.unresolved_waiter_keys);
         let membership_count = add(row.forward_file_deps.len(), row.unresolved_waiter_keys.len())?;
         let membership_bytes = mul_work(membership_count, MEMBERSHIP_ROW, Self::ROWS)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?;
         let bytes = add(row.parsed_payload.capacity(), row.resolved_payload.capacity())?;
+        let bytes = add(bytes, group_strings)?;
         let bytes = strings.map(String::capacity).try_fold(add(bytes, membership_bytes)?, add)?;
         let hold = gov.try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, bytes as u64)
-            .map_err(|error| error.to_string())?;
-        self.files.try_push(row).map_err(|error| error.to_string())?;
+            .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?;
+        self.files
+            .try_push(row)
+            .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?;
         self.retained.absorb(hold);
         self.blob_bytes = blob_bytes;
         self.file_deps = file_deps;
@@ -194,7 +228,7 @@ struct CompactCacheSource {
     _community_reservation: crate::resource::AdmissionGuard,
 }
 
-type PublicationCacheSource = Result<CompactCacheSource, String>;
+type PublicationCacheSource = Result<CompactCacheSource, CacheStagingSkip>;
 
 fn collect_v2_manifests(
     root: &Path,
@@ -202,7 +236,7 @@ fn collect_v2_manifests(
     rows: &mut StagedV2Rows,
     limits: IrCacheLimits,
     gov: &mut crate::resource::ResourceGovernor,
-) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, PublishError> {
+) -> Result<Result<BTreeMap<String, Vec<u8>>, CacheStagingSkip>, PublishError> {
     use crate::partition_driver::{add_work, mul_work};
     use crate::resource::{allocate_admitted_vec, CapacityClass};
     const RESOURCE: &str = "v2-cache-manifests";
@@ -214,11 +248,16 @@ fn collect_v2_manifests(
             continue;
         }
         let size = usize::try_from(entry.size_bytes).unwrap_or(usize::MAX);
-        if manifests.len() >= limits.max_cached_manifests
+        if limits.max_db_bytes < 4096
+            || manifests.len() >= limits.max_cached_manifests
             || size > limits.max_blob_bytes
-            || total.checked_add(size).is_none_or(|sum| sum > StagedV2Rows::MAX_STAGED_PAYLOAD_BYTES)
+            || total
+                .checked_add(size)
+                .is_none_or(|sum| sum > StagedV2Rows::MAX_STAGED_PAYLOAD_BYTES || (sum as u64) > limits.max_db_bytes)
         {
-            return Ok(Err("V2 cache manifests exceed configured limits".to_owned()));
+            return Ok(Err(CacheStagingSkip::QuotaExceeded(
+                "V2 cache manifests exceed configured limits".to_owned(),
+            )));
         }
         total += size;
         let capacity = add_work(size, entry.rel_path.len(), RESOURCE)
@@ -230,18 +269,18 @@ fn collect_v2_manifests(
             CapacityClass::PersistentGraph, StagedV2Rows::PHASE, RESOURCE, capacity as u64,
         )) {
             Ok(hold) => hold,
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => return Ok(Err(CacheStagingSkip::Failed(error.to_string()))),
         };
         let path = match allocate_admitted_vec(entry.rel_path.len(), StagedV2Rows::PHASE, RESOURCE) {
             Ok(mut path) => {
                 path.extend_from_slice(entry.rel_path.as_bytes());
                 String::from_utf8(path).expect("inventory paths are UTF-8")
             }
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => return Ok(Err(CacheStagingSkip::Failed(error.to_string()))),
         };
         let mut bytes = match allocate_admitted_vec(size, StagedV2Rows::PHASE, RESOURCE) {
             Ok(bytes) => bytes,
-            Err(error) => return Ok(Err(error.to_string())),
+            Err(error) => return Ok(Err(CacheStagingSkip::Failed(error.to_string()))),
         };
         bytes.resize(size, 0);
         reader.read(entry, &mut bytes)?;
@@ -258,6 +297,36 @@ type PublicationObservation = (&'static str, crate::resource::ResourceLedgerSnap
 thread_local! {
     static PUBLICATION_OBSERVATIONS: std::cell::RefCell<Option<Vec<PublicationObservation>>> =
         const { std::cell::RefCell::new(None) };
+    static HARD_FOOTPRINT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn publication_budget_config() -> crate::resource::ResourceBudgetConfig {
+    let mut cfg = crate::resource::ResourceBudgetConfig::default();
+    #[cfg(feature = "compact-test-support")]
+    HARD_FOOTPRINT_OVERRIDE_FOR_TEST.with(|override_bytes| {
+        if let Some(limit) = override_bytes.get() {
+            cfg.hard_process_footprint_bytes = limit;
+        }
+    });
+    cfg
+}
+
+#[cfg(feature = "compact-test-support")]
+#[doc(hidden)]
+pub fn run_with_hard_process_footprint_limit_for_test<T>(
+    hard_limit_bytes: u64,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct ResetFootprint(Option<u64>);
+    impl Drop for ResetFootprint {
+        fn drop(&mut self) {
+            HARD_FOOTPRINT_OVERRIDE_FOR_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = HARD_FOOTPRINT_OVERRIDE_FOR_TEST.with(|cell| cell.replace(Some(hard_limit_bytes)));
+    let _reset = ResetFootprint(prev);
+    run()
 }
 
 #[cfg(feature = "compact-test-support")]
@@ -309,21 +378,20 @@ fn compile_bounded_publication(
     community_policy: CommunityPolicy,
     cache_stats: &mut PublishCacheStats,
 ) -> Result<(PublicationSnapshot, Option<PublicationCacheSource>), PublishError> {
-    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
-    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+    use crate::resource::ResourceGovernor;
+    let mut governor = ResourceGovernor::new(publication_budget_config());
     sample_compact_publication(&mut governor, "compact-publication-start")?;
 
     let mut staging_governor = governor.for_dirty_overlay();
-    let mut staged = cache_limits.map(|_| {
-        StagedV2Rows::new(&mut staging_governor).map_err(|error| error.to_string())
-    });
+    let mut staged = cache_limits.map(|_| StagedV2Rows::new(&mut staging_governor));
     let store = if let Some(limits) = cache_limits.filter(|_| matches!(staged, Some(Ok(_)))) {
         let mut accept_row = |file: Result<crate::ir_cache::ExportedPartitionFile, crate::ir_cache::IrCacheError>| {
             if let Some(Ok(ref mut rows)) = staged {
-                let added = file.map_err(|error| error.to_string())
+                let added = file
+                    .map_err(|error| CacheStagingSkip::Failed(error.to_string()))
                     .and_then(|file| rows.push(file, limits, &mut staging_governor));
-                if let Err(error) = added {
-                    staged = Some(Err(error));
+                if let Err(skip) = added {
+                    staged = Some(Err(skip));
                 }
             }
             matches!(staged, Some(Ok(_)))
@@ -339,7 +407,7 @@ fn compile_bounded_publication(
             collect_v2_manifests(root, &inventory, &mut rows, limits, &mut staging_governor)?
                 .map(|manifests| (rows, manifests)),
         ),
-        (Some(Err(error)), _) => Some(Err(error)),
+        (Some(Err(skip)), _) => Some(Err(skip)),
         _ => None,
     };
     drop(inventory);
@@ -351,7 +419,7 @@ fn compile_bounded_publication(
     lower_compact_publication(store, &mut governor, meta, staged, None, community_policy, cache_stats)
 }
 
-type CompactV2Staging = Option<Result<(StagedV2Rows, BTreeMap<String, Vec<u8>>), String>>;
+type CompactV2Staging = Option<Result<(StagedV2Rows, BTreeMap<String, Vec<u8>>), CacheStagingSkip>>;
 
 fn lower_compact_publication(
     store: crate::compact_ir::CompactGraphStore,
@@ -545,8 +613,8 @@ fn compile_compact_warm_v2(
     cache_stats: &mut PublishCacheStats,
 ) -> Result<Option<(PublicationSnapshot, Option<PublicationCacheSource>)>, PublishError> {
     use crate::ir_cache::CompactCacheLoadError;
-    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
-    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default()).for_dirty_overlay();
+    use crate::resource::ResourceGovernor;
+    let mut governor = ResourceGovernor::new(publication_budget_config()).for_dirty_overlay();
     sample_compact_publication(&mut governor, "compact-publication-start")?;
     let manifests_changed = verified.manifests_changed(inventory, |_| true);
     let bind_legacy_community = verified.has_legacy_community_state(limits);
@@ -784,7 +852,7 @@ fn compile_compact_warm_v2(
         }
     };
     let (manifests, files) = verified.into_exported_rows();
-    let staged = match StagedV2Rows::new(&mut governor).map_err(|error| error.to_string()) {
+    let staged = match StagedV2Rows::new(&mut governor) {
         Ok(mut rows) => match files.into_iter().try_for_each(|file| rows.push(file, limits, &mut governor)) {
             Ok(()) if manifests_changed => {
                 drop(manifests);
@@ -792,9 +860,9 @@ fn compile_compact_warm_v2(
                     .map(|manifests| (rows, manifests))
             }
             Ok(()) => Ok((rows, manifests)),
-            Err(error) => Err(error),
+            Err(skip) => Err(skip),
         },
-        Err(error) => Err(error),
+        Err(skip) => Err(skip),
     };
     sample_compact_publication(&mut governor, "compact-publication-built")?;
     cache_stats.cache_hits = store.files.len().saturating_sub(parsed) as u64;
@@ -1234,9 +1302,7 @@ impl GraphPublisher {
                                 &source.manifests, next_gen, &manifest.dirty_sig_hex,
                                 Some(&source.communities), cache_limits, cache_stats.reset_count > 0,
                             ),
-                            Err(reason) => {
-                                Ok(CacheWriteStatus::FailedSkipped { reason })
-                            }
+                            Err(skip) => Ok(skip.into_write_status()),
                         };
                         cache_stats.write_status = write.unwrap_or_else(|error| {
                             CacheWriteStatus::FailedSkipped { reason: error.to_string() }
@@ -1376,7 +1442,7 @@ mod tests {
             root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
             ScanOptions::default(), CachePolicy::Enabled, limits,
         ).unwrap();
-        assert!(matches!(publish.cache_stats.write_status, CacheWriteStatus::FailedSkipped { .. }));
+        assert!(matches!(publish.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }));
         let PublishOutcome::Published { manifest, .. } = publish.outcome else {
             panic!("cache cap should preserve graph publication");
         };
@@ -1466,6 +1532,7 @@ mod tests {
         };
         let cold = publish();
         assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let cold = snapshot(cold);
         let (warm, trace) = observe_compact_publication_for_test(publish);
         assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
         assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
@@ -1473,7 +1540,7 @@ mod tests {
         assert_eq!(warm.cache_stats.files_reparsed, 0);
         assert_eq!(warm.cache_stats.files_reresolved, 0);
         assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
-        assert_eq!(snapshot(cold), snapshot(warm));
+        assert_eq!(cold, snapshot(warm));
     }
 
     #[cfg(all(feature = "lang-typescript", feature = "compact-test-support"))]
@@ -1545,6 +1612,7 @@ answer
         };
         let cold = publish();
         assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let cold = snapshot(cold);
         let (warm, trace) = observe_compact_publication_for_test(publish);
         assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
         assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
@@ -1552,7 +1620,7 @@ answer
         assert_eq!(warm.cache_stats.files_reparsed, 0);
         assert_eq!(warm.cache_stats.files_reresolved, 0);
         assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
-        assert_eq!(snapshot(cold), snapshot(warm));
+        assert_eq!(cold, snapshot(warm));
     }
 
     #[cfg(all(feature = "lang-bash", feature = "compact-test-support"))]
@@ -2211,5 +2279,100 @@ answer
         paths_b.extend_from_slice(b"\npub fn ws4_a2_v05_post_recovery_hit() -> i32 { 3 }\n");
         fs::write(wt_b.path().join("src/paths.rs"), &paths_b).unwrap();
         run_child_publish(wt_b.path(), graphs_b.path(), 3, "Hit");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "compact-test-support"))]
+    #[test]
+    fn s4_neg_res_03_process_footprint_watchdog_aborts_fail_closed() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("lib.py"), "def ok():\n    return 1\n").unwrap();
+        let res = super::run_with_hard_process_footprint_limit_for_test(1, || {
+            GraphPublisher::publish_worktree(root.path(), graphs.path(), &PublishOptions::default())
+        });
+        assert!(
+            matches!(
+                res,
+                Err(PublishError::ResourceBudget(
+                    crate::resource::ResourceBudgetError::PhysicalFootprintCeilingExceeded { .. }
+                ))
+            ),
+            "expected PhysicalFootprintCeilingExceeded abort on NEG-RES-03 injection, got {res:?}"
+        );
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        assert!(!layout.manifest_file.exists());
+        assert!(!layout.snapshot_path(1).exists());
+        assert!(!layout.snapshot_tmp_path(1).exists());
+        assert!(!layout.ir_cache_file.exists());
+    }
+
+    #[cfg(all(feature = "lang-python", feature = "compact-test-support"))]
+    #[test]
+    fn s4_r3_keep_recent_generations_defaults_to_1_and_quota_1024_skips_cleanly() {
+        assert_eq!(super::DEFAULT_KEEP_RECENT_GENERATIONS, 1);
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.py"), "def a():\n    return 1\n").unwrap();
+
+        let limits_1024 = IrCacheLimits { max_db_bytes: 1024, ..Default::default() };
+        let r1 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            ScanOptions::default(), CachePolicy::Enabled, limits_1024,
+        ).unwrap();
+        assert!(matches!(r1.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }));
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        assert!(!layout.ir_cache_file.exists(), "quota 1024 must leave zero SQLite file");
+
+        fs::write(root.path().join("a.py"), "def a():\n    return 2\n").unwrap();
+        let r2 = GraphPublisher::publish_worktree(
+            root.path(), graphs.path(), &PublishOptions::default(),
+        ).unwrap();
+        assert_eq!(r2.cache_stats.write_status, CacheWriteStatus::Written);
+        assert!(!layout.snapshot_path(1).exists(), "R-3 keep-recent=1 must prune gen-1");
+        assert!(layout.snapshot_path(2).exists(), "R-3 keep-recent=1 must retain latest gen-2");
+    }
+
+    #[cfg(all(feature = "lang-java", feature = "compact-test-support"))]
+    #[test]
+    fn s4_java_compact_group_persistence_and_role_flip_delta_parity() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let pkg_dir = root.path().join("src/main/java/p");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("A.java"), "package p; public class A { int v() { return new B().v(); } }").unwrap();
+        fs::write(pkg_dir.join("B.java"), "package p; public class B { int v() { return 1; } }").unwrap();
+        fs::write(pkg_dir.join("C.java"), "package p; public class C { }").unwrap();
+
+        let cold = GraphPublisher::publish_worktree(root.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        {
+            let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let db = priornoesis_storage::IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
+            let snap = db.load_snapshot_v3().unwrap().unwrap();
+            assert!(snap.file_deps.is_empty(), "same-package peers must NOT expand into file_deps");
+            assert_eq!(snap.dep_groups.len(), 3, "every Java file gets 1 compact dep_group row");
+        }
+
+        // Flip C.java role (remove class body -> consumer -> then add class back -> provider)
+        fs::write(pkg_dir.join("C.java"), "package p;").unwrap();
+        let edited = GraphPublisher::publish_worktree(root.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert_eq!(edited.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(edited.cache_stats.cache_hits, 2);
+        assert_eq!(edited.cache_stats.files_reparsed, 1);
+        assert_eq!(edited.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let bypass_root = tempfile::tempdir().unwrap();
+        let bypass = GraphPublisher::publish_worktree_with_cache_policy(
+            root.path(), bypass_root.path(), &PublishOptions::default(), CachePolicy::Bypass,
+        ).unwrap();
+        let PublishOutcome::Published { generation_id: g_ed, .. } = edited.outcome else { panic!() };
+        let PublishOutcome::Published { generation_id: g_bp, .. } = bypass.outcome else { panic!() };
+        let l_bp = GraphPublisher::layout_for_worktree(root.path(), bypass_root.path()).unwrap();
+        let v_ed = OwnedCsrView::from_bytes(&fs::read(layout.snapshot_path(g_ed)).unwrap()).unwrap();
+        let v_bp = OwnedCsrView::from_bytes(&fs::read(l_bp.snapshot_path(g_bp)).unwrap()).unwrap();
+        assert_eq!(v_ed.node_count(), v_bp.node_count());
+        assert_eq!(v_ed.edge_count(), v_bp.edge_count());
     }
 }

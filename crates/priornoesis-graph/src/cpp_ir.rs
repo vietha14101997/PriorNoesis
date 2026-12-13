@@ -5027,6 +5027,7 @@ fn encode_cache_row(
         parsed_payload,
         resolved_payload,
         forward_file_deps: res.deps.keys().cloned().collect(),
+        dep_group: None,
         unresolved_waiter_keys: res.waiters.keys().cloned().collect(),
     })
 }

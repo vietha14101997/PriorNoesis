@@ -3752,6 +3752,7 @@ fn encode_cache_row_with_parsed(
         parsed_payload,
         resolved_payload,
         forward_file_deps: res.file_deps.keys().cloned().collect(),
+        dep_group: None,
         unresolved_waiter_keys: res.waiter_keys.keys().cloned().collect(),
     })
 }
@@ -4585,6 +4586,7 @@ mod tests {
                 parsed_payload: e.parsed_payload,
                 resolved_payload: e.resolved_payload,
                 expected_file_deps: e.forward_file_deps,
+                expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
             })
             .collect();
@@ -4654,6 +4656,7 @@ mod tests {
                 parsed_payload: e1.parsed_payload.clone(),
                 resolved_payload: e1.resolved_payload.clone(),
                 expected_file_deps: e1.forward_file_deps.clone(),
+                expected_dep_group: e1.dep_group.clone(),
                 expected_waiter_keys: e1.unresolved_waiter_keys.clone(),
             };
             let refs: Vec<_> = tam.iter().collect();
@@ -4722,6 +4725,7 @@ mod tests {
                 parsed_payload: e.parsed_payload,
                 resolved_payload: e.resolved_payload,
                 expected_file_deps: e.forward_file_deps,
+                expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
             })
             .collect();

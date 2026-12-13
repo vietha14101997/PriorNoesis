@@ -136,69 +136,185 @@ fn node_module_valid(store: &CompactGraphStore, store_idx: u32) -> Result<bool, 
     )
 }
 
-#[derive(Clone, Copy)]
-struct CompactIndexNode<'a> {
-    module_valid: bool,
-    is_module: bool,
-    name: &'a str,
-    container: Option<&'a str>,
+fn admit_empty_posting_offsets(
+    gov: &mut crate::resource::ResourceGovernor,
+    output_reservation: &mut crate::resource::AdmissionGuard,
+    output_upper_bytes: &mut u64,
+    typed_admission: bool,
+) -> Result<Vec<u32>, CompactCsrFailure> {
+    let offset_bytes = std::mem::size_of::<u32>() as u64;
+    let guard = gov
+        .try_admit_guard(
+            crate::resource::CapacityClass::PersistentGraph,
+            "direct-compact-csr",
+            "retained-csr-index-offsets",
+            offset_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "retained-output"))?;
+    output_reservation.absorb(guard);
+    *output_upper_bytes = output_upper_bytes
+        .checked_add(offset_bytes)
+        .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+    let mut offsets = controlled_vec_with_capacity(1, "index_posting_offsets")?;
+    offsets.push(0);
+    Ok(offsets)
 }
 
-fn compact_file_has_valid_module_node(nodes: &[CompactIndexNode<'_>]) -> bool {
+#[derive(Clone, Copy)]
+struct DocTermEntry {
+    off: u32,
+    len: u8,
+    tf: u32,
+}
+
+#[derive(Clone, Copy)]
+struct VocabSpan {
+    off: u32,
+    len: u8,
+}
+
+#[derive(Clone, Copy)]
+struct CompactPosting {
+    term_id: u32,
+    fid: u32,
+    tf: u32,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn map_resource_failure(
+    err: crate::resource::ResourceBudgetError,
+    typed_admission: bool,
+    what: &str,
+) -> CompactCsrFailure {
+    if typed_admission {
+        CompactCsrFailure::Resource(err)
+    } else {
+        invalid_input(format!("CSR {what} admission failed before allocation: {err}")).into()
+    }
+}
+
+fn try_reserve_amortized<T>(
+    buf: &mut crate::resource::BudgetedVec<T>,
+    needed_cap: usize,
+    min_cap: usize,
+    resource: &'static str,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    if needed_cap <= buf.capacity() {
+        return Ok(());
+    }
+    let mut cap = buf.capacity().max(min_cap);
+    while cap < needed_cap {
+        cap = cap.checked_mul(2).ok_or(
+            crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: "direct-compact-csr",
+                resource,
+            },
+        )?;
+    }
+    let additional = cap - buf.len();
+    buf.try_reserve_exact(additional)
+}
+
+fn try_extend_amortized(
+    buf: &mut crate::resource::BudgetedVec<u8>,
+    bytes: &[u8],
+    resource: &'static str,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    let needed = buf.len().checked_add(bytes.len()).ok_or(
+        crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "direct-compact-csr",
+            resource,
+        },
+    )?;
+    try_reserve_amortized(buf, needed, 256, resource)?;
+    buf.try_extend_from_slice(bytes)
+}
+
+fn update_transient_peak(
+    peak: &mut u64,
+    gov: &crate::resource::ResourceGovernor,
+    baseline_transient: u64,
+) {
+    let cur = gov
+        .ledger_snapshot()
+        .transient_working_bytes
+        .saturating_sub(baseline_transient);
+    if cur > *peak {
+        *peak = cur;
+    }
+}
+
+fn file_has_valid_module_node(
+    store: &CompactGraphStore,
+    canonical_order: &[u32],
+    node_range: (u32, u32),
+) -> Result<bool, CsrBuildError> {
     let mut count = 0usize;
-    for n in nodes {
-        if n.is_module {
-            if !n.module_valid {
-                return false;
+    for pos in node_range.0..node_range.1 {
+        let store_idx = canonical_order[pos as usize];
+        let rec = &store.nodes.as_slice()[store_idx as usize];
+        if rec.flags & NODE_FLAG_MODULE != 0 {
+            if !node_module_valid(store, store_idx)? {
+                return Ok(false);
             }
             count += 1;
         }
     }
-    count == 1
+    Ok(count == 1)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct IndexTerm {
-    len: u8,
-    bytes: [u8; MAX_INDEX_TERM_BYTES],
-}
-
-impl IndexTerm {
-    fn new(s: &str) -> Self {
-        debug_assert!(s.len() <= MAX_INDEX_TERM_BYTES);
-        let mut bytes = [0u8; MAX_INDEX_TERM_BYTES];
-        bytes[..s.len()].copy_from_slice(s.as_bytes());
-        Self {
-            len: s.len() as u8,
-            bytes,
+fn lookup_doc_slot(
+    doc_slots: &[u32],
+    doc_terms: &[DocTermEntry],
+    doc_arena: &[u8],
+    tok: &[u8],
+) -> (usize, Option<u32>) {
+    let mask = doc_slots.len() - 1;
+    let mut slot = (fnv1a64(tok) as usize) & mask;
+    loop {
+        let val = doc_slots[slot];
+        if val == 0 {
+            return (slot, None);
         }
-    }
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len as usize]
-    }
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(self.as_bytes())
-            .expect("index terms originate from valid UTF-8 after byte-preserving ASCII folding")
-    }
-}
-
-impl PartialOrd for IndexTerm {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for IndexTerm {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.as_bytes().cmp(other.as_bytes())
+        let idx = val - 1;
+        let entry = doc_terms[idx as usize];
+        let start = entry.off as usize;
+        if &doc_arena[start..start + entry.len as usize] == tok {
+            return (slot, Some(idx));
+        }
+        slot = (slot + 1) & mask;
     }
 }
 
-#[derive(Clone, Copy)]
-struct FlatDocTerm {
-    term: IndexTerm,
-    fid: u32,
-    tf: u32,
-    seq: u32,
+fn lookup_vocab_slot(
+    vocab_slots: &[u32],
+    vocab_spans: &[VocabSpan],
+    vocab_arena: &[u8],
+    tok: &[u8],
+) -> (usize, Option<u32>) {
+    let mask = vocab_slots.len() - 1;
+    let mut slot = (fnv1a64(tok) as usize) & mask;
+    loop {
+        let val = vocab_slots[slot];
+        if val == 0 {
+            return (slot, None);
+        }
+        let tid = val - 1;
+        let span = vocab_spans[tid as usize];
+        let start = span.off as usize;
+        if &vocab_arena[start..start + span.len as usize] == tok {
+            return (slot, Some(tid));
+        }
+        slot = (slot + 1) & mask;
+    }
 }
 
 fn posting_capacity_for_len(len: u64) -> u64 {
@@ -209,203 +325,125 @@ fn posting_capacity_for_len(len: u64) -> u64 {
     }
 }
 
-/// Compact-input counterpart of the accepted inverted-index builder. It uses
-/// flat, admission-covered arrays instead of ungoverned BTreeMap allocations.
+/// Compact-input counterpart of the accepted inverted-index builder. It uses a
+/// single streaming pass over documents with reusable per-doc hash scratch and
+/// governed `BudgetedVec` tables instead of materializing corpus-wide token arrays.
 /// Token occurrence order, per-document lexicographic term merge order, global
 /// vocabulary identity/order, posting order, scoring arithmetic, and the exact
 /// incremental limit/error precedence of the legacy builder are preserved.
-fn build_inverted_index_compact<'a>(
-    file_rows: &[(&'a str, Vec<CompactIndexNode<'a>>)],
+#[allow(clippy::too_many_arguments)]
+fn build_inverted_index_compact(
+    store: &CompactGraphStore,
+    files: &[FileRecord],
+    canonical_order: &[u32],
+    max_field_bytes: usize,
     string_arena: &mut Vec<u8>,
     limits: IndexBuildLimits,
-) -> Result<(Vec<(u32, u16)>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u16>), CsrBuildError> {
-    if file_rows.is_empty() {
-        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
+    gov: &mut crate::resource::ResourceGovernor,
+    output_reservation: &mut crate::resource::AdmissionGuard,
+    output_upper_bytes: &mut u64,
+    baseline_transient: u64,
+    peak_scratch_upper_bytes: &mut u64,
+    typed_admission: bool,
+) -> Result<(Vec<(u32, u16)>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u16>), CompactCsrFailure> {
+    use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError};
+    const PHASE: &str = "direct-compact-csr";
+
+    if files.is_empty() {
+        let posting_offsets = admit_empty_posting_offsets(
+            gov,
+            output_reservation,
+            output_upper_bytes,
+            typed_admission,
+        )?;
+        return Ok((Vec::new(), Vec::new(), posting_offsets, Vec::new(), Vec::new()));
     }
-    let file_count = file_rows.len() as u64;
+    let file_count = files.len() as u64;
     check_index_budget(limits, file_count, 0, 0, 0, 0, 0, 0, 0)?;
 
-    let mut max_field_bytes = 0usize;
-    for (path, nodes) in file_rows {
-        max_field_bytes = max_field_bytes.max(path.len());
-        for node in nodes {
-            max_field_bytes = max_field_bytes.max(node.name.len());
-            if let Some(container) = node.container {
-                max_field_bytes = max_field_bytes.max(container.len());
-            }
-        }
-    }
+    let scratch_elem_bytes = (max_field_bytes as u64)
+        .checked_mul(std::mem::size_of::<(usize, char)>() as u64)
+        .ok_or_else(|| limit_err("index_tokenizer_scratch", u64::MAX, u64::MAX))?;
+    let token_scratch_guard = gov
+        .try_admit_guard(
+            CapacityClass::TransientWorking,
+            PHASE,
+            "index-tokenizer-scratch",
+            scratch_elem_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
     let mut token_scratch =
-        controlled_vec_with_capacity(max_field_bytes, "index_tokenizer_scratch")?;
-    let mut dl_by_fid = controlled_vec_with_capacity(file_rows.len(), "index_document_lengths")?;
-    dl_by_fid.resize(file_rows.len(), 0u32);
+        controlled_vec_with_capacity::<(usize, char)>(max_field_bytes, "index_tokenizer_scratch")?;
 
-    // First pass: exact token cardinality without applying budget failures. The
-    // authoritative failures are replayed below in legacy document/merge order;
-    // counting all tokens here is semantic-neutral scratch sizing work.
-    let mut total_token_count = 0u64;
-    for (rel_path, nodes) in file_rows.iter() {
-        if !compact_file_has_valid_module_node(nodes) {
-            continue;
-        }
-        let mut count_token = |_tok: &str| -> Result<(), CsrBuildError> {
-            total_token_count = total_token_count
-                .checked_add(1)
-                .ok_or_else(|| limit_err("total_tokens", u64::MAX, limits.max_total_tokens))?;
-            Ok(())
-        };
-        tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut count_token)?;
-        for node in nodes {
-            if node.is_module {
-                continue;
-            }
-            tokenize_field_with_scratch(node.name, &mut token_scratch, &mut count_token)?;
-            if let Some(container) = node.container {
-                tokenize_field_with_scratch(container, &mut token_scratch, &mut count_token)?;
-            }
-        }
-    }
-    if total_token_count == 0 {
-        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
-    }
-    let occurrence_len = usize::try_from(total_token_count)
-        .map_err(|_| limit_err("total_tokens", total_token_count, usize::MAX as u64))?;
+    let mut dl_by_fid: BudgetedVec<u32> = gov
+        .budgeted_vec_with_capacity(files.len(), CapacityClass::TransientWorking, PHASE, "index-document-lengths")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    dl_by_fid
+        .try_resize(files.len(), 0u32)
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
 
-    // Second pass: retain exact fixed-size occurrences in original token order.
-    let mut occurrences: Vec<FlatDocTerm> =
-        controlled_vec_with_capacity(occurrence_len, "index_token_occurrences")?;
-    let mut doc_ranges: Vec<(usize, usize)> =
-        controlled_vec_with_capacity(file_rows.len(), "index_document_ranges")?;
-    doc_ranges.resize(file_rows.len(), (0usize, 0usize));
-    for (file_idx, (rel_path, nodes)) in file_rows.iter().enumerate() {
-        if !compact_file_has_valid_module_node(nodes) {
-            continue;
-        }
-        let fid = checked_u32(file_idx, "files")?;
-        let start = occurrences.len();
-        let mut record_flat = |tok: &str| -> Result<(), CsrBuildError> {
-            let seq = checked_u32(occurrences.len(), "total_tokens")?;
-            occurrences.push(FlatDocTerm {
-                term: IndexTerm::new(tok),
-                fid,
-                tf: 0,
-                seq,
-            });
-            Ok(())
-        };
-        tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut record_flat)?;
-        for node in nodes {
-            if node.is_module {
-                continue;
-            }
-            tokenize_field_with_scratch(node.name, &mut token_scratch, &mut record_flat)?;
-            if let Some(container) = node.container {
-                tokenize_field_with_scratch(container, &mut token_scratch, &mut record_flat)?;
-            }
-        }
-        doc_ranges[file_idx] = (start, occurrences.len());
-    }
-    drop(token_scratch);
-    debug_assert_eq!(occurrences.len(), occurrence_len);
+    let mut doc_arena: BudgetedVec<u8> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-doc-arena")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut doc_terms: BudgetedVec<DocTermEntry> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-doc-terms")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut doc_slots: BudgetedVec<u32> = gov
+        .budgeted_vec_with_capacity(64, CapacityClass::TransientWorking, PHASE, "index-doc-slots")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    doc_slots
+        .try_resize(64, 0u32)
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut doc_touched: BudgetedVec<u32> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-doc-touched")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut doc_order: BudgetedVec<u32> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-doc-order")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
 
-    // Frequency-compact a controlled copy in (file, term) order. This reproduces
-    // the lexicographic iteration order of the legacy per-document BTreeMap
-    // without using a map. first_unique marks the original token position at
-    // which each document-local term first appeared.
-    let mut ordered: Vec<FlatDocTerm> =
-        controlled_vec_with_capacity(occurrences.len(), "index_ordered_occurrences")?;
-    ordered.extend_from_slice(&occurrences);
-    ordered.sort_unstable_by(|a, b| (a.fid, a.term, a.seq).cmp(&(b.fid, b.term, b.seq)));
-    let mut first_unique =
-        controlled_vec_with_capacity(occurrences.len(), "index_first_unique_flags")?;
-    first_unique.resize(occurrences.len(), false);
-    let mut unique: Vec<FlatDocTerm> =
-        controlled_vec_with_capacity(ordered.len(), "index_unique_postings")?;
-    let mut unique_ranges: Vec<(usize, usize)> =
-        controlled_vec_with_capacity(file_rows.len(), "index_unique_ranges")?;
-    unique_ranges.resize(file_rows.len(), (0usize, 0usize));
-    let mut read = 0usize;
-    while read < ordered.len() {
-        let fid = ordered[read].fid;
-        let term = ordered[read].term;
-        let first_seq = ordered[read].seq;
-        let mut count = 1u32;
-        read += 1;
-        while read < ordered.len() && ordered[read].fid == fid && ordered[read].term == term {
-            count = count.checked_add(1).ok_or_else(|| {
-                limit_err("doc_tokens", u64::from(count) + 1, u64::from(u32::MAX))
-            })?;
-            read += 1;
-        }
-        first_unique[first_seq as usize] = true;
-        let pos = unique.len();
-        unique.push(FlatDocTerm {
-            term,
-            fid,
-            tf: count,
-            seq: first_seq,
-        });
-        let (start, end) = unique_ranges[fid as usize];
-        unique_ranges[fid as usize] = (if end == 0 { pos } else { start }, pos + 1);
-    }
-    drop(ordered);
+    let mut vocab_arena: BudgetedVec<u8> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-vocab-arena")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut vocab_spans: BudgetedVec<VocabSpan> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-vocab-spans")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut vocab_slots: BudgetedVec<u32> = gov
+        .budgeted_vec_with_capacity(256, CapacityClass::TransientWorking, PHASE, "index-vocab-slots")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    vocab_slots
+        .try_resize(256, 0u32)
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut term_len: BudgetedVec<u64> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-term-lengths")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut term_cap: BudgetedVec<u64> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-term-capacities")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let mut postings: BudgetedVec<CompactPosting> = gov
+        .budgeted_vec(CapacityClass::TransientWorking, PHASE, "index-postings")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
 
-    // Establish global vocabulary order once from immutable input. The replay
-    // below uses these IDs only to simulate per-term posting vector state; it
-    // does not alter the legacy error ordering.
-    let mut order: Vec<usize> =
-        controlled_vec_with_capacity(unique.len(), "index_vocabulary_order")?;
-    order.extend(0..unique.len());
-    order.sort_unstable_by(|&a, &b| unique[a].term.cmp(&unique[b].term));
-    let mut term_id_by_unique = controlled_vec_with_capacity(unique.len(), "index_term_ids")?;
-    term_id_by_unique.resize(unique.len(), 0u32);
-    let mut vocabulary: Vec<IndexTerm> =
-        controlled_vec_with_capacity(unique.len(), "index_vocabulary_scratch")?;
-    let mut vocab_bytes_total = 0u64;
-    for unique_idx in order.iter().copied() {
-        let term = unique[unique_idx].term;
-        let id = if vocabulary.last().is_some_and(|&last| last == term) {
-            vocabulary.len() - 1
-        } else {
-            vocabulary.push(term);
-            vocab_bytes_total = vocab_bytes_total
-                .checked_add(term.as_bytes().len() as u64)
-                .ok_or_else(|| {
-                    limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
-                })?;
-            vocabulary.len() - 1
-        };
-        term_id_by_unique[unique_idx] = checked_u32(id, "vocab")?;
-    }
-    let vocab_capacity = vocabulary.len();
-    let mut term_len = controlled_vec_with_capacity(vocab_capacity, "index_term_posting_lengths")?;
-    term_len.resize(vocab_capacity, 0u64);
-    let mut term_cap =
-        controlled_vec_with_capacity(vocab_capacity, "index_term_posting_capacities")?;
-    term_cap.resize(vocab_capacity, 0u64);
-
-    // Exact logical replay of the legacy builder. Token failures are evaluated
-    // while scanning each document; vocabulary/posting/capacity failures are
-    // evaluated only after that document's token map is complete, in the same
-    // lexicographic term order and global document order as the authority.
     let mut doc_count: u32 = 0;
     let mut t_total: u64 = 0;
     let mut vocab_count: u64 = 0;
     let mut vocab_bytes: u64 = 0;
     let mut posting_count: u64 = 0;
     let mut posting_cap_total: u64 = 0;
-    for (file_idx, (_rel_path, nodes)) in file_rows.iter().enumerate() {
-        if !compact_file_has_valid_module_node(nodes) {
+
+    for (file_idx, file_rec) in files.iter().enumerate() {
+        if !file_has_valid_module_node(store, canonical_order, file_rec.node_range)? {
             continue;
         }
+        let fid = checked_u32(file_idx, "files")?;
         doc_count = doc_count
             .checked_add(1)
             .ok_or_else(|| limit_err("documents", u64::from(doc_count) + 1, u64::from(u32::MAX)))?;
         let mut doc_dl: u32 = 0;
         let mut doc_unique_terms: u64 = 0;
         let mut doc_term_bytes: u64 = 0;
-        let (doc_start, doc_end) = doc_ranges[file_idx];
-        for pos in doc_start..doc_end {
+        let mut resource_err: Option<ResourceBudgetError> = None;
+
+        let mut ingest_doc_token = |tok: &str| -> Result<(), CsrBuildError> {
             if doc_dl >= limits.max_doc_tokens {
                 return Err(limit_err(
                     "doc_tokens",
@@ -420,8 +458,20 @@ fn build_inverted_index_compact<'a>(
                     limits.max_total_tokens,
                 ));
             }
-            if first_unique[pos] {
-                let tok_len = occurrences[pos].term.as_bytes().len() as u64;
+            let tok_bytes = tok.as_bytes();
+            let (slot, existing) = lookup_doc_slot(
+                doc_slots.as_slice(),
+                doc_terms.as_slice(),
+                doc_arena.as_slice(),
+                tok_bytes,
+            );
+            if let Some(entry_idx) = existing {
+                let entry = &mut doc_terms.as_mut_slice()[entry_idx as usize];
+                entry.tf = entry.tf.checked_add(1).ok_or_else(|| {
+                    limit_err("doc_tokens", u64::from(entry.tf) + 1, u64::from(u32::MAX))
+                })?;
+            } else {
+                let tok_len = tok_bytes.len() as u64;
                 let next_du = doc_unique_terms + 1;
                 let next_db = doc_term_bytes.checked_add(tok_len).ok_or_else(|| {
                     limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
@@ -437,6 +487,42 @@ fn build_inverted_index_compact<'a>(
                     posting_cap_total,
                     vocab_bytes,
                 )?;
+                let res = (|| -> Result<(), ResourceBudgetError> {
+                    let entry_idx = doc_terms.len() as u32;
+                    let off = doc_arena.len() as u32;
+                    let len = tok_bytes.len() as u8;
+                    try_extend_amortized(&mut doc_arena, tok_bytes, "index-doc-arena")?;
+                    doc_terms.try_push(DocTermEntry { off, len, tf: 1 })?;
+                    doc_slots.as_mut_slice()[slot] = entry_idx + 1;
+                    doc_touched.try_push(slot as u32)?;
+                    if doc_terms.len() * 2 > doc_slots.len() {
+                        let new_cap = doc_slots.len().checked_mul(2).ok_or(
+                            ResourceBudgetError::CapacityArithmeticOverflow {
+                                phase: PHASE,
+                                resource: "index-doc-slots",
+                            },
+                        )?;
+                        doc_slots.clear();
+                        doc_slots.try_resize(new_cap, 0)?;
+                        doc_touched.clear();
+                        let mask = new_cap - 1;
+                        for (idx, item) in doc_terms.as_slice().iter().enumerate() {
+                            let bytes =
+                                &doc_arena.as_slice()[item.off as usize..item.off as usize + item.len as usize];
+                            let mut s = (fnv1a64(bytes) as usize) & mask;
+                            while doc_slots.as_slice()[s] != 0 {
+                                s = (s + 1) & mask;
+                            }
+                            doc_slots.as_mut_slice()[s] = (idx as u32) + 1;
+                            doc_touched.try_push(s as u32)?;
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e) = res {
+                    resource_err = Some(e);
+                    return Err(limit_err("csr_transient_working", 0, 0));
+                }
                 doc_unique_terms = next_du;
                 doc_term_bytes = next_db;
             }
@@ -446,23 +532,71 @@ fn build_inverted_index_compact<'a>(
             t_total = t_total
                 .checked_add(1)
                 .ok_or_else(|| limit_err("total_tokens", u64::MAX, limits.max_total_tokens))?;
-        }
-        dl_by_fid[file_idx] = doc_dl;
+            Ok(())
+        };
 
-        let (ustart, uend) = unique_ranges[file_idx];
-        for uidx in ustart..uend {
-            let rec = unique[uidx];
-            if posting_count >= limits.max_postings {
-                return Err(limit_err(
-                    "postings",
-                    posting_count + 1,
-                    limits.max_postings,
-                ));
+        let rel_path = store.file_path(file_idx as u32).ok_or_else(compact_err)?;
+        let tok_res = (|| -> Result<(), CsrBuildError> {
+            tokenize_field_with_scratch(rel_path, &mut token_scratch, &mut ingest_doc_token)?;
+            for pos in file_rec.node_range.0..file_rec.node_range.1 {
+                let store_idx = canonical_order[pos as usize];
+                let rec = &store.nodes.as_slice()[store_idx as usize];
+                if rec.flags & NODE_FLAG_MODULE != 0 {
+                    continue;
+                }
+                let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
+                tokenize_field_with_scratch(name, &mut token_scratch, &mut ingest_doc_token)?;
+                if let Some(container_id) = rec.container {
+                    let container = store.interner_str(container_id).ok_or_else(compact_err)?;
+                    tokenize_field_with_scratch(container, &mut token_scratch, &mut ingest_doc_token)?;
+                }
             }
-            let tid = term_id_by_unique[uidx] as usize;
-            if term_len[tid] > 0 {
-                let old_cap = term_cap[tid];
-                let len = term_len[tid];
+            Ok(())
+        })();
+        if let Some(e) = resource_err.take() {
+            return Err(map_resource_failure(e, typed_admission, "scratch"));
+        }
+        tok_res?;
+
+        dl_by_fid.as_mut_slice()[file_idx] = doc_dl;
+
+        doc_order.clear();
+        try_reserve_amortized(&mut doc_order, doc_terms.len(), 64, "index-doc-order")
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        for idx in 0..doc_terms.len() {
+            doc_order
+                .try_push(idx as u32)
+                .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        }
+        {
+            let terms_slice = doc_terms.as_slice();
+            let arena_slice = doc_arena.as_slice();
+            doc_order.sort_unstable_by(|&a, &b| {
+                let ea = terms_slice[a as usize];
+                let eb = terms_slice[b as usize];
+                let sa = &arena_slice[ea.off as usize..ea.off as usize + ea.len as usize];
+                let sb = &arena_slice[eb.off as usize..eb.off as usize + eb.len as usize];
+                sa.cmp(sb)
+            });
+        }
+
+        for &entry_idx in doc_order.as_slice() {
+            let entry = doc_terms.as_slice()[entry_idx as usize];
+            let tok_bytes =
+                &doc_arena.as_slice()[entry.off as usize..entry.off as usize + entry.len as usize];
+            if posting_count >= limits.max_postings {
+                return Err(limit_err("postings", posting_count + 1, limits.max_postings).into());
+            }
+            let (vslot, existing_tid) = lookup_vocab_slot(
+                vocab_slots.as_slice(),
+                vocab_spans.as_slice(),
+                vocab_arena.as_slice(),
+                tok_bytes,
+            );
+            let tid_u32 = if let Some(tid) = existing_tid {
+                let tid_usize = tid as usize;
+                let old_cap = term_cap.as_slice()[tid_usize];
+                let len = term_len.as_slice()[tid_usize];
                 let prospective_cap_total = if len == old_cap {
                     let grow_to = old_cap.max(4).max(old_cap.saturating_mul(2));
                     posting_cap_total
@@ -484,8 +618,8 @@ fn build_inverted_index_compact<'a>(
                 )?;
                 let new_len = len + 1;
                 let new_cap = posting_capacity_for_len(new_len).max(old_cap);
-                term_len[tid] = new_len;
-                term_cap[tid] = new_cap;
+                term_len.as_mut_slice()[tid_usize] = new_len;
+                term_cap.as_mut_slice()[tid_usize] = new_cap;
                 posting_cap_total = posting_cap_total
                     .saturating_sub(old_cap)
                     .saturating_add(new_cap);
@@ -501,13 +635,14 @@ fn build_inverted_index_compact<'a>(
                     posting_cap_total,
                     vocab_bytes,
                 )?;
+                tid
             } else {
                 if vocab_count >= limits.max_vocab {
-                    return Err(limit_err("vocab", vocab_count + 1, limits.max_vocab));
+                    return Err(limit_err("vocab", vocab_count + 1, limits.max_vocab).into());
                 }
                 let next_v = vocab_count + 1;
                 let next_vb = vocab_bytes
-                    .checked_add(rec.term.as_bytes().len() as u64)
+                    .checked_add(tok_bytes.len() as u64)
                     .ok_or_else(|| {
                         limit_err("index_build_bytes", u64::MAX, limits.max_index_build_bytes)
                     })?;
@@ -526,12 +661,52 @@ fn build_inverted_index_compact<'a>(
                     prospective_cap_total,
                     next_vb,
                 )?;
-                term_len[tid] = 1;
-                term_cap[tid] = 4;
+                let new_tid = checked_u32(vocab_spans.len(), "vocab")?;
+                let voff = checked_u32(vocab_arena.len(), "vocab")?;
+                let vlen = u8::try_from(tok_bytes.len())
+                    .map_err(|_| limit_err("vocab", tok_bytes.len() as u64, MAX_INDEX_TERM_BYTES as u64))?;
+                try_extend_amortized(&mut vocab_arena, tok_bytes, "index-vocab-arena")
+                    .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+                vocab_spans
+                    .try_push(VocabSpan { off: voff, len: vlen })
+                    .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+                vocab_slots.as_mut_slice()[vslot] = new_tid + 1;
+                if vocab_spans.len() * 2 > vocab_slots.len() {
+                    let new_cap = vocab_slots.len().checked_mul(2).ok_or_else(|| {
+                        map_resource_failure(
+                            ResourceBudgetError::CapacityArithmeticOverflow {
+                                phase: PHASE,
+                                resource: "index-vocab-slots",
+                            },
+                            typed_admission,
+                            "scratch",
+                        )
+                    })?;
+                    vocab_slots.clear();
+                    vocab_slots
+                        .try_resize(new_cap, 0)
+                        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+                    let mask = new_cap - 1;
+                    for (idx, span) in vocab_spans.as_slice().iter().enumerate() {
+                        let bytes = &vocab_arena.as_slice()
+                            [span.off as usize..span.off as usize + span.len as usize];
+                        let mut s = (fnv1a64(bytes) as usize) & mask;
+                        while vocab_slots.as_slice()[s] != 0 {
+                            s = (s + 1) & mask;
+                        }
+                        vocab_slots.as_mut_slice()[s] = (idx as u32) + 1;
+                    }
+                }
+                term_len
+                    .try_push(1)
+                    .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+                term_cap
+                    .try_push(4)
+                    .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
                 vocab_count = next_v;
                 vocab_bytes = next_vb;
                 posting_count = next_p;
-                posting_cap_total = posting_cap_total.saturating_add(4);
+                posting_cap_total = prospective_cap_total;
                 check_index_budget(
                     limits,
                     file_count,
@@ -543,18 +718,48 @@ fn build_inverted_index_compact<'a>(
                     posting_cap_total,
                     vocab_bytes,
                 )?;
-            }
+                new_tid
+            };
+            postings
+                .try_push(CompactPosting {
+                    term_id: tid_u32,
+                    fid,
+                    tf: entry.tf,
+                })
+                .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
         }
+
+        for &slot_idx in doc_touched.as_slice() {
+            doc_slots.as_mut_slice()[slot_idx as usize] = 0;
+        }
+        doc_touched.clear();
+        doc_terms.clear();
+        doc_arena.clear();
+        doc_order.clear();
+        update_transient_peak(peak_scratch_upper_bytes, gov, baseline_transient);
     }
+
+    drop(doc_order);
+    drop(doc_touched);
+    drop(doc_slots);
+    drop(doc_terms);
+    drop(doc_arena);
+    drop(token_scratch);
+    drop(token_scratch_guard);
+    drop(vocab_slots);
+    drop(term_len);
+    drop(term_cap);
 
     if t_total == 0 || vocab_count == 0 || posting_count == 0 {
-        return Ok((Vec::new(), Vec::new(), vec![0], Vec::new(), Vec::new()));
+        let posting_offsets = admit_empty_posting_offsets(
+            gov,
+            output_reservation,
+            output_upper_bytes,
+            typed_admission,
+        )?;
+        return Ok((Vec::new(), Vec::new(), posting_offsets, Vec::new(), Vec::new()));
     }
-    debug_assert_eq!(vocab_bytes, vocab_bytes_total);
 
-    // Final output uses global vocabulary order and per-term file-ascending
-    // posting order, exactly as the legacy BTreeMap population order produces.
-    unique.sort_unstable_by(|a, b| (a.term, a.fid).cmp(&(b.term, b.fid)));
     check_index_budget(
         limits,
         file_count,
@@ -571,7 +776,7 @@ fn build_inverted_index_compact<'a>(
         .checked_add(vocab_bytes)
         .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
     if arena_end > u64::from(u32::MAX) {
-        return Err(limit_err("string_arena", arena_end, u64::from(u32::MAX)));
+        return Err(limit_err("string_arena", arena_end, u64::from(u32::MAX)).into());
     }
     let v_usize = usize::try_from(vocab_count)
         .map_err(|_| limit_err("vocab", vocab_count, u64::from(u32::MAX)))?;
@@ -582,35 +787,162 @@ fn build_inverted_index_compact<'a>(
         .ok_or_else(|| limit_err("posting_offsets", vocab_count + 1, u64::from(u32::MAX)))?;
     let vb_usize = usize::try_from(vocab_bytes)
         .map_err(|_| limit_err("string_arena", vocab_bytes, u64::from(u32::MAX)))?;
+
+    let mut vocab_order: BudgetedVec<u32> = gov
+        .budgeted_vec_with_capacity(v_usize, CapacityClass::TransientWorking, PHASE, "index-vocab-order")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    for tid in 0..v_usize {
+        vocab_order
+            .try_push(tid as u32)
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    }
+    {
+        let spans = vocab_spans.as_slice();
+        let varena = vocab_arena.as_slice();
+        vocab_order.sort_unstable_by(|&a, &b| {
+            let sa = spans[a as usize];
+            let sb = spans[b as usize];
+            let ta = &varena[sa.off as usize..sa.off as usize + sa.len as usize];
+            let tb = &varena[sb.off as usize..sb.off as usize + sb.len as usize];
+            ta.cmp(tb)
+        });
+    }
+    let mut rank_by_raw_tid: BudgetedVec<u32> = gov
+        .budgeted_vec_with_capacity(v_usize, CapacityClass::TransientWorking, PHASE, "index-vocab-ranks")
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    rank_by_raw_tid
+        .try_resize(v_usize, 0u32)
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    for (rank, &raw_tid) in vocab_order.as_slice().iter().enumerate() {
+        rank_by_raw_tid.as_mut_slice()[raw_tid as usize] = rank as u32;
+    }
+    update_transient_peak(peak_scratch_upper_bytes, gov, baseline_transient);
+
+    for p in postings.as_mut_slice() {
+        p.term_id = rank_by_raw_tid.as_slice()[p.term_id as usize];
+    }
+    drop(rank_by_raw_tid);
+    postings.sort_unstable_by(|a, b| (a.term_id, a.fid).cmp(&(b.term_id, b.fid)));
+
+    let old_arena_cap = string_arena.capacity();
+    let needed_arena_cap = string_arena
+        .len()
+        .checked_add(vb_usize)
+        .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
+    if needed_arena_cap > old_arena_cap {
+        let delta_bytes = (needed_arena_cap - old_arena_cap) as u64;
+        let guard = gov
+            .try_admit_guard(
+                CapacityClass::PersistentGraph,
+                PHASE,
+                "retained-csr-arena-terms",
+                delta_bytes,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "retained-output"))?;
+        output_reservation.absorb(guard);
+        *output_upper_bytes = output_upper_bytes
+            .checked_add(delta_bytes)
+            .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+
+        let overlap_guard = if old_arena_cap > 0 {
+            Some(
+                gov.try_admit_guard(
+                    CapacityClass::TransientWorking,
+                    PHASE,
+                    "string-arena-realloc-overlap",
+                    old_arena_cap as u64,
+                )
+                .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?,
+            )
+        } else {
+            None
+        };
+        update_transient_peak(peak_scratch_upper_bytes, gov, baseline_transient);
+        string_arena.try_reserve_exact(vb_usize).map_err(|_| {
+            limit_err(
+                "index_build_bytes",
+                vocab_bytes,
+                limits.max_index_build_bytes,
+            )
+        })?;
+        drop(overlap_guard);
+
+        let actual_arena_cap = string_arena.capacity();
+        if actual_arena_cap > needed_arena_cap {
+            let slack_bytes = (actual_arena_cap - needed_arena_cap) as u64;
+            let slack_guard = gov
+                .try_admit_guard(
+                    CapacityClass::PersistentGraph,
+                    PHASE,
+                    "retained-csr-arena-slack",
+                    slack_bytes,
+                )
+                .map_err(|e| map_resource_failure(e, typed_admission, "retained-output"))?;
+            output_reservation.absorb(slack_guard);
+            *output_upper_bytes = output_upper_bytes
+                .checked_add(slack_bytes)
+                .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+        }
+    }
+
+    let index_out_bytes = (v_usize as u64)
+        .checked_mul(std::mem::size_of::<(u32, u16)>() as u64 + std::mem::size_of::<u32>() as u64)
+        .and_then(|v| {
+            v.checked_add(
+                (offsets_usize as u64)
+                    .checked_mul(std::mem::size_of::<u32>() as u64)?
+                    .checked_add((p_usize as u64).checked_mul(
+                        std::mem::size_of::<u32>() as u64 + std::mem::size_of::<u16>() as u64,
+                    )?)?,
+            )
+        })
+        .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+    let index_guard = gov
+        .try_admit_guard(
+            CapacityClass::PersistentGraph,
+            PHASE,
+            "retained-csr-index-arrays",
+            index_out_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "retained-output"))?;
+    output_reservation.absorb(index_guard);
+    *output_upper_bytes = output_upper_bytes
+        .checked_add(index_out_bytes)
+        .ok_or_else(|| limit_err("csr_retained_output", u64::MAX, u64::MAX))?;
+
     let mut terms = controlled_vec_with_capacity(v_usize, "index_terms")?;
     let mut term_idf_q16 = controlled_vec_with_capacity(v_usize, "index_term_idf")?;
     let mut posting_offsets = controlled_vec_with_capacity(offsets_usize, "index_posting_offsets")?;
     let mut posting_file_ids = controlled_vec_with_capacity(p_usize, "index_posting_file_ids")?;
     let mut posting_scores_q16 = controlled_vec_with_capacity(p_usize, "index_posting_scores")?;
-    string_arena.try_reserve_exact(vb_usize).map_err(|_| {
-        limit_err(
-            "index_build_bytes",
-            vocab_bytes,
-            limits.max_index_build_bytes,
-        )
-    })?;
+
     let ln2_192 = atanh2_enclosure::<4>(1, 3, ATANH_K_192);
     let mut cur_offset = 0u32;
     posting_offsets.push(0);
+    let postings_slice = postings.as_slice();
+    let vorder_slice = vocab_order.as_slice();
+    let vspans_slice = vocab_spans.as_slice();
+    let varena_slice = vocab_arena.as_slice();
+    let dl_slice = dl_by_fid.as_slice();
     let mut idx = 0usize;
-    while idx < unique.len() {
-        let term = unique[idx].term;
+    while idx < postings_slice.len() {
+        let term_id = postings_slice[idx].term_id;
         let start = idx;
-        while idx < unique.len() && unique[idx].term == term {
+        while idx < postings_slice.len() && postings_slice[idx].term_id == term_id {
             idx += 1;
         }
+        let raw_tid = vorder_slice[term_id as usize];
+        let span = vspans_slice[raw_tid as usize];
+        let term_bytes = &varena_slice[span.off as usize..span.off as usize + span.len as usize];
+        let term_str = std::str::from_utf8(term_bytes)
+            .expect("index terms originate from valid UTF-8 after byte-preserving ASCII folding");
         let df = checked_u32(idx - start, "postings")?;
-        let (term_off, term_len) = append_string_checked(string_arena, term.as_str(), "term")?;
+        let (term_off, term_len_u16) = append_string_checked(string_arena, term_str, "term")?;
         let (idf_q16, _) = compute_idf_q16_with_ln2(doc_count, df, &ln2_192)?;
-        terms.push((term_off, term_len));
+        terms.push((term_off, term_len_u16));
         term_idf_q16.push(idf_q16);
-        for rec in &unique[start..idx] {
-            let dl = dl_by_fid[rec.fid as usize];
+        for rec in &postings_slice[start..idx] {
+            let dl = dl_slice[rec.fid as usize];
             let q = compute_posting_score_q16(doc_count, t_total, dl, rec.tf)?;
             posting_file_ids.push(rec.fid);
             posting_scores_q16.push(q);
@@ -620,6 +952,7 @@ fn build_inverted_index_compact<'a>(
         }
         posting_offsets.push(cur_offset);
     }
+
     Ok((
         terms,
         term_idf_q16,
@@ -639,7 +972,7 @@ struct LoweredEdge {
 }
 
 fn build_flat_adjacency(
-    mut edges: Vec<LoweredEdge>,
+    edges: &mut [LoweredEdge],
     node_count: usize,
     forward: bool,
 ) -> Result<(Vec<u32>, Vec<CompactEdge>), CsrBuildError> {
@@ -651,14 +984,8 @@ fn build_flat_adjacency(
     let mut counts = controlled_vec_with_capacity(node_count, "adjacency_counts")?;
     counts.resize(node_count, 0u32);
     let mut prev: Option<LoweredEdge> = None;
-    for e in &edges {
-        let key = LoweredEdge {
-            src: e.src,
-            dst: e.dst,
-            rel: e.rel,
-            conf: e.conf,
-            line: e.line,
-        };
+    for e in edges.iter() {
+        let key = *e;
         let duplicate = prev.is_some_and(|p| {
             if forward {
                 (p.src, p.dst, p.rel, p.conf, p.line)
@@ -690,7 +1017,7 @@ fn build_flat_adjacency(
     }
     let mut out = controlled_vec_with_capacity(total as usize, "adjacency_edges")?;
     prev = None;
-    for e in edges {
+    for e in edges.iter().copied() {
         let duplicate = prev.is_some_and(|p| {
             if forward {
                 (p.src, p.dst, p.rel, p.conf, p.line) == (e.src, e.dst, e.rel, e.conf, e.line)
@@ -879,34 +1206,31 @@ fn retained_output_bytes(snapshot: &CsrGraphSnapshot) -> Result<u64, CsrBuildErr
     Ok(total)
 }
 
-struct CompileInputBounds {
-    max_token_field_bytes: u64,
+struct FixedOutputBounds {
+    max_token_field_bytes: usize,
     fixed_arena_bytes: u64,
-    arena_upper_bytes: u64,
-    token_count_upper: u64,
+    fixed_output_bytes: u64,
 }
 
-fn compile_input_bounds(
+fn fixed_output_bounds(
     store: &CompactGraphStore,
     assignment: &CompactCommunityAssignment,
-) -> Result<CompileInputBounds, CsrBuildError> {
+) -> Result<FixedOutputBounds, CsrBuildError> {
     let mut fixed_arena = 0u64;
-    let mut token_input = 0u64;
-    let mut max_field = 0u64;
-    let add = |acc: &mut u64, n: usize, what: &'static str| -> Result<(), CsrBuildError> {
+    let mut max_field = 0usize;
+    let add_arena = |acc: &mut u64, n: usize| -> Result<(), CsrBuildError> {
         *acc = acc
             .checked_add(n as u64)
-            .ok_or_else(|| limit_err(what, u64::MAX, u64::from(u32::MAX)))?;
+            .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
         Ok(())
     };
     for name in assignment.community_names() {
-        add(&mut fixed_arena, name.len(), "string_arena")?;
+        add_arena(&mut fixed_arena, name.len())?;
     }
     for file in store.files.as_slice() {
         let path = store.interner_str(file.path).ok_or_else(compact_err)?;
-        add(&mut fixed_arena, path.len(), "string_arena")?;
-        add(&mut token_input, path.len(), "index_input")?;
-        max_field = max_field.max(path.len() as u64);
+        add_arena(&mut fixed_arena, path.len())?;
+        max_field = max_field.max(path.len());
     }
     let mut canonical_bytes = 0u64;
     for idx in 0..store.nodes.len() as u32 {
@@ -919,190 +1243,53 @@ fn compile_input_bounds(
         .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
     for rec in store.nodes.as_slice() {
         let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
-        add(&mut fixed_arena, name.len(), "string_arena")?;
+        add_arena(&mut fixed_arena, name.len())?;
         if let Some(doc_id) = rec.docstring {
             let doc = store.blob_str(doc_id).ok_or_else(compact_err)?;
             if !doc.is_empty() {
-                add(
+                add_arena(
                     &mut fixed_arena,
                     super::truncate_utf8_max_bytes(doc, u16::MAX as usize).len(),
-                    "string_arena",
                 )?;
             }
         }
         if rec.flags & NODE_FLAG_MODULE == 0 {
-            add(&mut token_input, name.len(), "index_input")?;
-            max_field = max_field.max(name.len() as u64);
+            max_field = max_field.max(name.len());
             if let Some(container_id) = rec.container {
                 let container = store.interner_str(container_id).ok_or_else(compact_err)?;
-                add(&mut token_input, container.len(), "index_input")?;
-                max_field = max_field.max(container.len() as u64);
+                max_field = max_field.max(container.len());
             }
         }
     }
-    // Tokenization emits the pieces of each alphanumeric run and, when a run is
-    // camel-broken, the complete run once more. Every emitted token is a byte
-    // slice of the input after ASCII-only case folding, so both token count and
-    // emitted token bytes are conservatively bounded by twice the input bytes.
-    let token_bytes_upper = token_input
-        .checked_mul(2)
-        .ok_or_else(|| limit_err("index_input", u64::MAX, u64::MAX))?;
-    let token_count_upper = token_bytes_upper;
-    let arena_upper_bytes = fixed_arena
-        .checked_add(token_bytes_upper)
-        .ok_or_else(|| limit_err("string_arena", u64::MAX, u64::from(u32::MAX)))?;
-    Ok(CompileInputBounds {
-        max_token_field_bytes: max_field,
-        fixed_arena_bytes: fixed_arena,
-        arena_upper_bytes,
-        token_count_upper,
-    })
-}
 
-struct ConstructionEnvelopes {
-    output_upper_bytes: u64,
-    scratch_upper_bytes: u64,
-}
-
-fn construction_envelopes(
-    store: &CompactGraphStore,
-    handoff: &CompactLeidenHandoff,
-    assignment: &CompactCommunityAssignment,
-    bounds: &CompileInputBounds,
-) -> Result<ConstructionEnvelopes, CsrBuildError> {
-    fn add(total: &mut u64, n: u64) -> Result<(), CsrBuildError> {
-        *total = total
-            .checked_add(n)
-            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-        Ok(())
-    }
-    fn mul(n: u64, size: usize) -> Result<u64, CsrBuildError> {
-        n.checked_mul(size as u64)
-            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))
-    }
     let nodes = store.nodes.len() as u64;
     let files = store.files.len() as u64;
     let edges = store.edges.len() as u64;
     let comms = assignment.community_count() as u64;
-    let pairs = (handoff.struct_pairs().len() as u64)
-        .checked_add(edges)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    let p = bounds.token_count_upper;
-    let mut output = 0u64;
-    let mut scratch = 0u64;
-
-    // Retained output upper bounds. Record cardinalities are exact; token-derived
-    // index cardinalities and vocabulary bytes use the demonstrated input-bound.
-    add(&mut output, mul(files, std::mem::size_of::<FileRecord>())?)?;
-    add(
-        &mut output,
+    let mul = |n: u64, size: usize| -> Result<u64, CsrBuildError> {
+        n.checked_mul(size as u64)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))
+    };
+    let mut output = fixed_arena;
+    let terms = [
+        mul(files, std::mem::size_of::<FileRecord>())?,
         mul(files, std::mem::size_of::<CompactFileCapability>())?,
-    )?;
-    add(&mut output, mul(nodes, std::mem::size_of::<NodeRecord>())?)?;
-    add(&mut output, mul(comms, std::mem::size_of::<(u32, u16)>())?)?;
-    add(&mut output, mul(nodes + 1, std::mem::size_of::<u32>())?)?;
-    add(&mut output, mul(nodes + 1, std::mem::size_of::<u32>())?)?;
-    add(&mut output, mul(edges, std::mem::size_of::<CompactEdge>())?)?;
-    add(&mut output, mul(edges, std::mem::size_of::<CompactEdge>())?)?;
-    add(&mut output, mul(p, std::mem::size_of::<(u32, u16)>())?)?;
-    add(&mut output, mul(p, std::mem::size_of::<u32>())?)?;
-    add(&mut output, mul(p + 1, std::mem::size_of::<u32>())?)?;
-    add(&mut output, mul(p, std::mem::size_of::<u32>())?)?;
-    add(&mut output, mul(p, std::mem::size_of::<u16>())?)?;
-    add(&mut output, mul(bounds.arena_upper_bytes, 2)?)?;
-
-    // Canonical remap, per-file rows, vote scratch, lowered edges, counting,
-    // connectivity and BFS scratch. Factors are explicit worst-case simultaneous
-    // lifetimes, not merely final retained lengths.
-    add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // inverse
-    add(
-        &mut scratch,
-        mul(files, std::mem::size_of::<Vec<(u32, u32)>>())?,
-    )?;
-    add(&mut scratch, mul(nodes, std::mem::size_of::<(u32, u32)>())?)?;
-    add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // lowered cids
-    add(
-        &mut scratch,
-        mul(
-            files,
-            std::mem::size_of::<(&str, Vec<CompactIndexNode<'_>>)>(),
-        )?,
-    )?;
-    add(
-        &mut scratch,
-        mul(nodes, std::mem::size_of::<CompactIndexNode<'_>>())?,
-    )?;
-    add(&mut scratch, mul(comms, std::mem::size_of::<usize>())?)?; // member counts
-    add(&mut scratch, mul(comms, std::mem::size_of::<usize>())?)?; // vote tally scratch
-    add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // touched vote scratch
-    let double_edges = edges
-        .checked_mul(2)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(
-        &mut scratch,
-        mul(double_edges, std::mem::size_of::<LoweredEdge>())?,
-    )?; // logical + working copy
-    add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // adjacency counts
-    add(&mut scratch, mul(pairs, std::mem::size_of::<u64>())?)?; // packed connectivity pairs
-    add(&mut scratch, mul(nodes + 1, std::mem::size_of::<u32>())?)?; // connectivity offsets
-    let double_pairs = pairs
-        .checked_mul(2)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(&mut scratch, mul(double_pairs, std::mem::size_of::<u32>())?)?; // undirected neighbors
-    let double_nodes = nodes
-        .checked_mul(2)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(&mut scratch, mul(double_nodes, std::mem::size_of::<u32>())?)?; // connectivity cursor + BFS queue
-    add(&mut scratch, mul(comms + 1, std::mem::size_of::<u32>())?)?; // member offsets
-    add(&mut scratch, mul(nodes, std::mem::size_of::<u32>())?)?; // members
-    add(&mut scratch, mul(comms, std::mem::size_of::<u32>())?)?; // member cursor
-    add(&mut scratch, nodes)?; // visited bytes
-
-    // Inverted-index construction uses exact flat token occurrences, per-file
-    // accounting arrays, and reusable tokenizer scratch. Capacity is bounded by
-    // the demonstrated token-count input bound before any allocation.
-    add(&mut scratch, mul(files, std::mem::size_of::<u32>())?)?; // document lengths
-    let triple_p = p
-        .checked_mul(3)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(
-        &mut scratch,
-        mul(triple_p, std::mem::size_of::<FlatDocTerm>())?,
-    )?; // original, ordered-copy and unique token rows
-    add(
-        &mut scratch,
-        mul(
-            p,
-            std::mem::size_of::<bool>()
-                + std::mem::size_of::<usize>()
-                + std::mem::size_of::<u32>()
-                + std::mem::size_of::<IndexTerm>()
-                + 16,
-        )?,
-    )?; // first-token flags, vocabulary order/IDs, term state
-    let range_pair_bytes = std::mem::size_of::<(usize, usize)>()
-        .checked_mul(2)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(&mut scratch, mul(files, range_pair_bytes)?)?; // occurrence and unique ranges per file
-    let six_files = files
-        .checked_mul(6)
-        .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-    add(&mut scratch, mul(six_files, std::mem::size_of::<u64>())?)?; // per-file index accounting arrays
-    add(
-        &mut scratch,
-        mul(
-            bounds.max_token_field_bytes,
-            std::mem::size_of::<(usize, char)>(),
-        )?,
-    )?; // reusable tokenizer run scratch
-
-    // String-arena growth old/new reallocation overlap beyond final retained
-    // capacity. Three additional final-upper copies cover the conservative
-    // doubling sequence while the output guard covers one final-upper copy.
-    add(&mut scratch, mul(bounds.arena_upper_bytes, 3)?)?;
-    Ok(ConstructionEnvelopes {
-        output_upper_bytes: output,
-        scratch_upper_bytes: scratch,
+        mul(nodes, std::mem::size_of::<NodeRecord>())?,
+        mul(comms, std::mem::size_of::<(u32, u16)>())?,
+        mul(nodes + 1, std::mem::size_of::<u32>())?,
+        mul(nodes + 1, std::mem::size_of::<u32>())?,
+        mul(edges, std::mem::size_of::<CompactEdge>())?,
+        mul(edges, std::mem::size_of::<CompactEdge>())?,
+    ];
+    for t in terms {
+        output = output
+            .checked_add(t)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+    }
+    Ok(FixedOutputBounds {
+        max_token_field_bytes: max_field,
+        fixed_arena_bytes: fixed_arena,
+        fixed_output_bytes: output,
     })
 }
 
@@ -1198,38 +1385,82 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             "non-empty compact store cannot have community_count == 0",
         ).into());
     }
-    let input_bounds = compile_input_bounds(store, assignment)?;
-    let envelopes = construction_envelopes(store, handoff, assignment, &input_bounds)?;
+    let input_bounds = fixed_output_bounds(store, assignment)?;
+    let mut output_upper_bytes = input_bounds.fixed_output_bytes;
     let mut output_reservation = gov
         .try_admit_guard(
             crate::resource::CapacityClass::PersistentGraph,
             "direct-compact-csr",
             "retained-csr-output-upper",
-            envelopes.output_upper_bytes,
+            output_upper_bytes,
         )
-        .map_err(|e| {
-            if typed_admission {
-                return CompactCsrFailure::Resource(e);
-            }
-            invalid_input(format!(
-                "CSR retained-output admission failed before allocation: {e}"
-            )).into()
-        })?;
-    let construction_reservation = gov
+        .map_err(|e| map_resource_failure(e, typed_admission, "retained-output"))?;
+
+    let node_count = store.nodes.len();
+    let file_count = store.files.len();
+    if handoff.canonical_order().len() != node_count {
+        return Err(invalid_input("handoff canonical order length mismatch").into());
+    }
+    let baseline_transient = gov.ledger_snapshot().transient_working_bytes;
+    let mut peak_scratch_upper_bytes = 0u64;
+
+    let mul_u64 = |n: usize, size: usize| -> Result<u64, CsrBuildError> {
+        (n as u64)
+            .checked_mul(size as u64)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))
+    };
+    let add_u64 = |total: &mut u64, v: u64| -> Result<(), CsrBuildError> {
+        *total = total
+            .checked_add(v)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        Ok(())
+    };
+
+    // Disjoint Stage 1: canonical node remap, vote scratch, and emitted node/file tables.
+    let inverse_bytes = mul_u64(node_count, std::mem::size_of::<u32>())?;
+    let lowered_cids_bytes = if node_count != 0 && !zero_community_mode {
+        mul_u64(node_count, std::mem::size_of::<u32>())?
+    } else {
+        0
+    };
+    let mut stage1_bytes = 0u64;
+    add_u64(&mut stage1_bytes, mul_u64(file_count, std::mem::size_of::<Vec<(u32, u32)>>())?)?;
+    add_u64(&mut stage1_bytes, mul_u64(node_count, std::mem::size_of::<(u32, u32)>())?)?;
+    add_u64(&mut stage1_bytes, mul_u64(expected_comm_count as usize, std::mem::size_of::<usize>())?)?;
+    add_u64(&mut stage1_bytes, mul_u64(expected_comm_count as usize, std::mem::size_of::<usize>())?)?;
+    add_u64(&mut stage1_bytes, mul_u64(node_count, std::mem::size_of::<u32>())?)?;
+
+    let inverse_guard = gov
         .try_admit_guard(
             crate::resource::CapacityClass::TransientWorking,
             "direct-compact-csr",
-            "construction-scratch-envelope",
-            envelopes.scratch_upper_bytes,
+            "stage1-canonical-inverse",
+            inverse_bytes,
         )
-        .map_err(|e| {
-            if typed_admission {
-                return CompactCsrFailure::Resource(e);
-            }
-            invalid_input(format!(
-                "CSR scratch admission failed before allocation: {e}"
-            )).into()
-        })?;
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    let lowered_cids_guard = if lowered_cids_bytes > 0 {
+        Some(
+            gov.try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "direct-compact-csr",
+                "lowered-node-cids",
+                lowered_cids_bytes,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?,
+        )
+    } else {
+        None
+    };
+    let stage1_guard = gov
+        .try_admit_guard(
+            crate::resource::CapacityClass::TransientWorking,
+            "direct-compact-csr",
+            "stage1-node-vote-scratch",
+            stage1_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
+
     let fixed_arena_usize = usize::try_from(input_bounds.fixed_arena_bytes).map_err(|_| {
         limit_err(
             "string_arena",
@@ -1253,11 +1484,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         )?);
     }
 
-    let node_count = store.nodes.len();
-    let file_count = store.files.len();
-    if handoff.canonical_order().len() != node_count {
-        return Err(invalid_input("handoff canonical order length mismatch").into());
-    }
     let mut inverse = controlled_vec_with_capacity(node_count, "canonical_inverse")?;
     inverse.resize(node_count, u32::MAX);
     let mut positions_by_file: Vec<Vec<(u32, u32)>> =
@@ -1310,16 +1536,17 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     let mut file_capabilities: Vec<CompactFileCapability> =
         controlled_vec_with_capacity(file_count, "file_capabilities")?;
     let mut nodes: Vec<NodeRecord> = controlled_vec_with_capacity(node_count, "nodes")?;
-    let mut lowered_node_cids: Vec<u32> =
-        controlled_vec_with_capacity(node_count, "lowered_node_cids")?;
+    let mut lowered_node_cids: Vec<u32> = if lowered_cids_bytes > 0 {
+        controlled_vec_with_capacity(node_count, "lowered_node_cids")?
+    } else {
+        Vec::new()
+    };
     let mut comm_member_counts =
         controlled_vec_with_capacity(expected_comm_count as usize, "community_member_counts")?;
     comm_member_counts.resize(expected_comm_count as usize, 0usize);
     let mut vote_tally = controlled_vec_with_capacity(expected_comm_count as usize, "vote_tally")?;
     vote_tally.resize(expected_comm_count as usize, 0usize);
     let mut vote_touched: Vec<u32> = controlled_vec_with_capacity(node_count, "vote_touched")?;
-    let mut index_rows: Vec<(&str, Vec<CompactIndexNode<'_>>)> =
-        controlled_vec_with_capacity(file_count, "index_rows")?;
     let mut clean_ast_files = 0u64;
 
     for (file_idx, file_rec) in store.files.as_slice().iter().enumerate() {
@@ -1350,8 +1577,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         for touched in vote_touched.drain(..) {
             vote_tally[(touched - 1) as usize] = 0;
         }
-        let mut index_nodes =
-            controlled_vec_with_capacity(positions_by_file[file_idx].len(), "index_file_nodes")?;
 
         for &(canonical_pos, store_idx) in &positions_by_file[file_idx] {
             if canonical_pos as usize != nodes.len() {
@@ -1362,17 +1587,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             let rec = &store.nodes.as_slice()[store_idx as usize];
             let name = store.interner_str(rec.name).ok_or_else(compact_err)?;
             let is_module = rec.flags & NODE_FLAG_MODULE != 0;
-            let module_valid = node_module_valid(store, store_idx)?;
-            let container = match rec.container {
-                Some(id) => Some(store.interner_str(id).ok_or_else(compact_err)?),
-                None => None,
-            };
-            index_nodes.push(CompactIndexNode {
-                module_valid,
-                is_module,
-                name,
-                container,
-            });
             let nid = checked_u32(nodes.len(), "nodes")?;
             let projected_ck_end = string_arena
                 .len()
@@ -1423,7 +1637,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                         cid
                     )).into());
                 }
-                lowered_node_cids.push(0);
             } else {
                 if cid == 0 || cid > expected_comm_count {
                     return Err(invalid_input(format!(
@@ -1465,7 +1678,6 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 return Err(invalid_input("internal CSR node position mismatch").into());
             }
         }
-        index_rows.push((rel_path, index_nodes));
         let end_node = checked_u32(nodes.len(), "nodes")?;
         let assigned_file_cid = assignment
             .file_communities()
@@ -1544,6 +1756,23 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             )).into());
         }
     }
+    drop(vote_touched);
+    drop(vote_tally);
+    drop(comm_member_counts);
+    drop(positions_by_file);
+    drop(stage1_guard);
+
+    // Disjoint Stage 2: edge lowering + in-place forward/reverse adjacency build.
+    let lowered_edges_bytes = mul_u64(store.edges.len(), std::mem::size_of::<LoweredEdge>())?;
+    let lowered_edges_guard = gov
+        .try_admit_guard(
+            crate::resource::CapacityClass::TransientWorking,
+            "direct-compact-csr",
+            "stage2-lowered-edges",
+            lowered_edges_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
 
     let mut lowered_edges = controlled_vec_with_capacity(store.edges.len(), "lowered_edges")?;
     for rec in store.edges.as_slice() {
@@ -1558,24 +1787,105 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             line: rec.site_line,
         });
     }
-    let forward_edges = controlled_clone_slice(&lowered_edges, "forward_edge_scratch")?;
-    let (out_offsets, out_edges) = build_flat_adjacency(forward_edges, node_count, true)?;
-    let reverse_edges = controlled_clone_slice(&lowered_edges, "reverse_edge_scratch")?;
-    let (in_offsets, in_edges) = build_flat_adjacency(reverse_edges, node_count, false)?;
+    drop(inverse);
+    drop(inverse_guard);
 
+    let counts_bytes = mul_u64(node_count, std::mem::size_of::<u32>())?;
+    let counts_guard = gov
+        .try_admit_guard(
+            crate::resource::CapacityClass::TransientWorking,
+            "direct-compact-csr",
+            "stage2-adjacency-counts",
+            counts_bytes,
+        )
+        .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+    update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
+    let (out_offsets, out_edges) = build_flat_adjacency(&mut lowered_edges, node_count, true)?;
+    let (in_offsets, in_edges) = build_flat_adjacency(&mut lowered_edges, node_count, false)?;
+    drop(counts_guard);
+
+    // Disjoint Stage 3: community connectivity verification.
     if node_count != 0 && !zero_community_mode {
-        let mut connectivity_pairs = controlled_vec_with_capacity(
-            handoff.struct_pairs().len() + lowered_edges.len(),
-            "connectivity_pairs",
-        )?;
+        let pair_upper = handoff
+            .struct_pairs()
+            .len()
+            .checked_add(lowered_edges.len())
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let pairs_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "direct-compact-csr",
+                "stage3-connectivity-pairs",
+                mul_u64(pair_upper, std::mem::size_of::<u64>())?,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
+
+        let mut connectivity_pairs =
+            controlled_vec_with_capacity(pair_upper, "connectivity_pairs")?;
         connectivity_pairs.extend_from_slice(handoff.struct_pairs());
         for edge in &lowered_edges {
             if edge.src != edge.dst {
                 connectivity_pairs.push(packed_pair(edge.src, edge.dst));
             }
         }
+        drop(lowered_edges);
+        drop(lowered_edges_guard);
+
+        let pair_doubled = pair_upper
+            .checked_mul(2)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let retained_adj_bytes = mul_u64(node_count + 1, std::mem::size_of::<u32>())?
+            .checked_add(mul_u64(pair_doubled, std::mem::size_of::<u32>())?)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let part_a_extra = mul_u64(node_count, std::mem::size_of::<u32>())?
+            .checked_add(mul_u64(node_count + 1, std::mem::size_of::<u32>())?)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let part_b_extra = [
+            mul_u64(expected_comm_count as usize + 1, std::mem::size_of::<u32>())?,
+            mul_u64(expected_comm_count as usize + 1, std::mem::size_of::<u32>())?,
+            mul_u64(node_count, std::mem::size_of::<u32>())?,
+            mul_u64(node_count, 1)?,
+            mul_u64(node_count, std::mem::size_of::<u32>())?,
+        ]
+        .into_iter()
+        .try_fold(0u64, |acc, v| {
+            acc.checked_add(v)
+                .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))
+        })?;
+        let adj_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "direct-compact-csr",
+                "stage3-connectivity-adj",
+                retained_adj_bytes,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        let part_a_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "direct-compact-csr",
+                "stage3-connectivity-build",
+                part_a_extra,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
+
         let (adj_offsets, adj_neighbors) =
             build_flat_undirected_adjacency(connectivity_pairs, node_count)?;
+        drop(part_a_guard);
+        drop(pairs_guard);
+
+        let part_b_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "direct-compact-csr",
+                "stage3-connectivity-bfs",
+                part_b_extra,
+            )
+            .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+        update_transient_peak(&mut peak_scratch_upper_bytes, gov, baseline_transient);
+
         let (member_offsets, members) =
             build_community_members(&lowered_node_cids, expected_comm_count)?;
         let mut visited = controlled_vec_with_capacity(node_count, "connectivity_visited")?;
@@ -1618,17 +1928,37 @@ fn compile_compact_store_to_csr_with_handoff_impl(
                 ).into());
             }
         }
+        drop(queue);
+        drop(visited);
+        drop(members);
+        drop(member_offsets);
+        drop(adj_neighbors);
+        drop(adj_offsets);
+        drop(part_b_guard);
+        drop(adj_guard);
+    } else {
+        drop(lowered_edges);
+        drop(lowered_edges_guard);
     }
-
-    drop(vote_touched);
-    drop(vote_tally);
-    drop(positions_by_file);
-    drop(inverse);
-    let (terms, term_idf_q16, posting_offsets, posting_file_ids, posting_scores_q16) =
-        build_inverted_index_compact(&index_rows, &mut string_arena, index_limits)?;
-    drop(index_rows);
     drop(lowered_node_cids);
-    drop(lowered_edges);
+    drop(lowered_cids_guard);
+
+    // Disjoint Stage 4: single-pass governed compact inverted index construction.
+    let (terms, term_idf_q16, posting_offsets, posting_file_ids, posting_scores_q16) =
+        build_inverted_index_compact(
+            store,
+            &files,
+            handoff.canonical_order(),
+            input_bounds.max_token_field_bytes,
+            &mut string_arena,
+            index_limits,
+            gov,
+            &mut output_reservation,
+            &mut output_upper_bytes,
+            baseline_transient,
+            &mut peak_scratch_upper_bytes,
+            typed_admission,
+        )?;
     let ast_coverage_bps = if files.is_empty() {
         0
     } else {
@@ -1665,19 +1995,18 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         community_names,
     };
     let output_bytes = retained_output_bytes(&snapshot)?;
-    if output_bytes > envelopes.output_upper_bytes {
+    if output_bytes > output_upper_bytes {
         return Err(invalid_input(format!(
             "CSR retained-output envelope {} was smaller than actual retained capacity {}; envelope proof is incomplete",
-            envelopes.output_upper_bytes, output_bytes
+            output_upper_bytes, output_bytes
         )).into());
     }
-    drop(construction_reservation);
-    output_reservation.release_part(envelopes.output_upper_bytes - output_bytes);
+    output_reservation.release_part(output_upper_bytes - output_bytes);
     Ok(CompactCsrCompilation {
         snapshot,
         retained_output_bytes: output_bytes,
-        output_upper_bytes: envelopes.output_upper_bytes,
-        construction_scratch_upper_bytes: envelopes.scratch_upper_bytes,
+        output_upper_bytes,
+        construction_scratch_upper_bytes: peak_scratch_upper_bytes,
         output_reservation,
     })
 }

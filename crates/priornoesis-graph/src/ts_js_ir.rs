@@ -1093,6 +1093,146 @@ fn collect_local_bindings_in_block(block: Node<'_>, src: &[u8], out: &mut BTreeM
     }
 }
 
+fn checked_vec_growth_plan<T>(vec: &Vec<T>) -> Result<(usize, usize), ResourceBudgetError> {
+    if vec.len() < vec.capacity() {
+        return Ok((0, 0));
+    }
+    let old_cap = vec.capacity();
+    let next_cap = if old_cap == 0 {
+        4
+    } else {
+        old_cap.checked_mul(2).ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
+            phase: "compact-builder",
+            resource: "parser-collections",
+        })?
+    };
+    Ok((old_cap, next_cap - old_cap))
+}
+
+fn push_call_site(
+    calls: &mut Vec<CallSite>,
+    scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>,
+    enclosing_key: &str,
+    callee_expr: &str,
+    line: u32,
+    local_types: &BTreeMap<String, String>,
+    project_receiver: bool,
+) -> Result<(), ResourceBudgetError> {
+    let mut receiver_map_bytes = 0usize;
+    let projected_entry = if project_receiver {
+        callee_expr.rsplit_once('.').and_then(|(receiver, _)| {
+            local_types.get_key_value(receiver).map(|(name, hint)| {
+                receiver_map_bytes = 2 * std::mem::size_of::<(String, String)>()
+                    + 256
+                    + name.len()
+                    + hint.len();
+                (name, hint)
+            })
+        })
+    } else {
+        for (name, hint) in local_types {
+            receiver_map_bytes = receiver_map_bytes.saturating_add(
+                2 * std::mem::size_of::<(String, String)>() + 64 + name.len() + hint.len(),
+            );
+        }
+        if !local_types.is_empty() {
+            receiver_map_bytes = receiver_map_bytes.saturating_add(128);
+        }
+        None
+    };
+
+    let (old_cap, cap_delta_elems) = checked_vec_growth_plan(calls)?;
+    let owned_strings = enclosing_key.len().saturating_add(callee_expr.len());
+    let mut _overlap_guard = None;
+    if let Some(scratch) = scratch.as_deref_mut() {
+        scratch.admit_extraction_payload(
+            "parser-collections",
+            &[
+                (cap_delta_elems, std::mem::size_of::<CallSite>()),
+                (1, owned_strings.saturating_add(receiver_map_bytes)),
+            ],
+        )?;
+        if old_cap > 0 && cap_delta_elems > 0 {
+            _overlap_guard = Some(scratch.admit_transient_guard(
+                "parser-collections",
+                &[(old_cap, std::mem::size_of::<CallSite>())],
+            )?);
+        }
+    }
+    if cap_delta_elems > 0 {
+        calls.try_reserve_exact(cap_delta_elems).map_err(|_| {
+            ResourceBudgetError::AllocatorReserveFailed {
+                phase: "compact-builder",
+                resource: "parser-collections",
+                requested_bytes: cap_delta_elems.saturating_mul(std::mem::size_of::<CallSite>()) as u64,
+            }
+        })?;
+    }
+    drop(_overlap_guard);
+
+    let receiver_types = if project_receiver {
+        if let Some((name, hint)) = projected_entry {
+            let mut map = BTreeMap::new();
+            map.insert(name.clone(), hint.clone());
+            map
+        } else {
+            BTreeMap::new()
+        }
+    } else {
+        local_types.clone()
+    };
+    calls.push(CallSite {
+        enclosing_key: enclosing_key.to_string(),
+        callee_expr: callee_expr.to_string(),
+        line,
+        local_types: receiver_types,
+    });
+    Ok(())
+}
+
+fn push_dynamic_site(
+    dynamics: &mut Vec<DynamicSite>,
+    scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>,
+    enclosing_key: &str,
+    raw_target: &str,
+    line: u32,
+) -> Result<(), ResourceBudgetError> {
+    let (old_cap, cap_delta_elems) = checked_vec_growth_plan(dynamics)?;
+    let owned_strings = enclosing_key.len().saturating_add(raw_target.len());
+    let mut _overlap_guard = None;
+    if let Some(scratch) = scratch.as_deref_mut() {
+        scratch.admit_extraction_payload(
+            "parser-collections",
+            &[
+                (cap_delta_elems, std::mem::size_of::<DynamicSite>()),
+                (1, owned_strings),
+            ],
+        )?;
+        if old_cap > 0 && cap_delta_elems > 0 {
+            _overlap_guard = Some(scratch.admit_transient_guard(
+                "parser-collections",
+                &[(old_cap, std::mem::size_of::<DynamicSite>())],
+            )?);
+        }
+    }
+    if cap_delta_elems > 0 {
+        dynamics.try_reserve_exact(cap_delta_elems).map_err(|_| {
+            ResourceBudgetError::AllocatorReserveFailed {
+                phase: "compact-builder",
+                resource: "parser-collections",
+                requested_bytes: cap_delta_elems.saturating_mul(std::mem::size_of::<DynamicSite>()) as u64,
+            }
+        })?;
+    }
+    drop(_overlap_guard);
+    dynamics.push(DynamicSite {
+        enclosing_key: enclosing_key.to_string(),
+        raw_target: raw_target.to_string(),
+        line,
+    });
+    Ok(())
+}
+
 fn collect_calls_in_subtree(
     node: Node<'_>,
     src: &[u8],
@@ -1101,17 +1241,20 @@ fn collect_calls_in_subtree(
     calls: &mut Vec<CallSite>,
     dynamics: &mut Vec<DynamicSite>,
     project_receiver: bool,
-) {
+    scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<(), ResourceBudgetError> {
     if node.kind() == "call_expression" {
         if let Some(func) = node.child_by_field_name("function") {
-            let ftxt = node_str(func, src).trim().to_string();
+            let ftxt = node_str(func, src).trim();
             let line = node.start_position().row as u32 + 1;
             if func.kind() == "import" {
-                dynamics.push(DynamicSite {
-                    enclosing_key: enclosing_key.to_string(),
-                    raw_target: node_str(node, src).trim().to_string(),
+                push_dynamic_site(
+                    dynamics,
+                    scratch,
+                    enclosing_key,
+                    node_str(node, src).trim(),
                     line,
-                });
+                )?;
             } else if ftxt == "require" {
                 // Static require handled as import; dynamic require recorded if arg isn't string literal
                 let mut is_static = false;
@@ -1123,30 +1266,24 @@ fn collect_calls_in_subtree(
                     }
                 }
                 if !is_static {
-                    dynamics.push(DynamicSite {
-                        enclosing_key: enclosing_key.to_string(),
-                        raw_target: node_str(node, src).trim().to_string(),
+                    push_dynamic_site(
+                        dynamics,
+                        scratch,
+                        enclosing_key,
+                        node_str(node, src).trim(),
                         line,
-                    });
+                    )?;
                 }
             } else {
-                let receiver_types = if project_receiver {
-                    ftxt.rsplit_once('.')
-                        .and_then(|(receiver, _)| {
-                            local_types.get_key_value(receiver)
-                        })
-                        .map(|(name, hint)| (name.clone(), hint.clone()))
-                        .into_iter()
-                        .collect()
-                } else {
-                    local_types.clone()
-                };
-                calls.push(CallSite {
-                    enclosing_key: enclosing_key.to_string(),
-                    callee_expr: ftxt,
+                push_call_site(
+                    calls,
+                    scratch,
+                    enclosing_key,
+                    ftxt,
                     line,
-                    local_types: receiver_types,
-                });
+                    local_types,
+                    project_receiver,
+                )?;
             }
         }
     }
@@ -1162,8 +1299,9 @@ fn collect_calls_in_subtree(
         ) {
             continue;
         }
-        collect_calls_in_subtree(ch, src, enclosing_key, local_types, calls, dynamics, project_receiver);
+        collect_calls_in_subtree(ch, src, enclosing_key, local_types, calls, dynamics, project_receiver, scratch)?;
     }
+    Ok(())
 }
 
 fn collect_param_type_bindings(fn_node: Node<'_>, bytes: &[u8], out: &mut BTreeMap<String, String>) {
@@ -1373,12 +1511,17 @@ fn parse_ts_js_file_with_syntax(
     bytes: &[u8],
     parser_cache: &mut crate::ts_js::TsJsParserCache,
     project_receiver: bool,
-    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    mut scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
     admit_syntax: impl FnOnce(&tree_sitter::Tree, &mut crate::partition_driver::RustBatchScratch)
         -> Result<(), ResourceBudgetError>,
 ) -> Result<ParsedTsJsFile, ResourceBudgetError> {
-    let (extraction, tree) =
-        crate::ts_js::extract_ts_js_file_with_syntax(rel_path, bytes, parser_cache, scratch, admit_syntax)?;
+    let (extraction, tree) = crate::ts_js::extract_ts_js_file_with_syntax(
+        rel_path,
+        bytes,
+        parser_cache,
+        scratch.as_deref_mut(),
+        admit_syntax,
+    )?;
     let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
     let mut imports = Vec::new();
     let mut side_effect_imports = Vec::new();
@@ -1619,11 +1762,13 @@ fn parse_ts_js_file_with_syntax(
                                                     }
                                                 }
                                             } else {
-                                                dynamics.push(DynamicSite {
-                                                    enclosing_key: module_ck.clone(),
-                                                    raw_target: node_str(val, bytes).trim().to_string(),
+                                                push_dynamic_site(
+                                                    &mut dynamics,
+                                                    &mut scratch,
+                                                    &module_ck,
+                                                    node_str(val, bytes).trim(),
                                                     line,
-                                                });
+                                                )?;
                                             }
                                         }
                                     }
@@ -1743,7 +1888,9 @@ fn parse_ts_js_file_with_syntax(
 
                     let mut walk_callable = |fn_node: Node<'_>,
                                              calls: &mut Vec<CallSite>,
-                                             dynamics: &mut Vec<DynamicSite>| {
+                                             dynamics: &mut Vec<DynamicSite>,
+                                             scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>|
+                     -> Result<(), ResourceBudgetError> {
                         if let Some(sym) = extraction.symbols.iter().find(|s| {
                             s.container.is_none()
                                 && s.kind != "overload_decl"
@@ -1764,7 +1911,8 @@ fn parse_ts_js_file_with_syntax(
                                     calls,
                                     dynamics,
                                     project_receiver,
-                                );
+                                    scratch,
+                                )?;
                                 if fn_node.child_by_field_name("return_type").is_none() {
                                     let (ret, trans) = infer_return_type_for_body(body, bytes);
                                     if let Some(rt) = ret {
@@ -1774,19 +1922,22 @@ fn parse_ts_js_file_with_syntax(
                                 }
                             }
                         }
+                        Ok(())
                     };
 
                     let walk_class = |decl: Node<'_>,
                                       cname: &str,
                                       heritage: &mut Vec<HeritageSite>,
                                       calls: &mut Vec<CallSite>,
-                                      dynamics: &mut Vec<DynamicSite>| {
+                                      dynamics: &mut Vec<DynamicSite>,
+                                      scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>|
+                     -> Result<(), ResourceBudgetError> {
                         let Some(csym) = extraction.symbols.iter().find(|s| {
                             s.container.is_none()
                                 && s.kind != "overload_decl"
                                 && s.decl_start_byte == decl.start_byte()
                         }) else {
-                            return;
+                            return Ok(());
                         };
                         let ckey = csym.key.to_canonical_string();
                         let mut hc = decl.walk();
@@ -1863,13 +2014,15 @@ fn parse_ts_js_file_with_syntax(
                                                 &mlocals,
                                                 calls,
                                                 dynamics,
-                                    project_receiver,
-                                            );
+                                                project_receiver,
+                                                scratch,
+                                            )?;
                                         }
                                     }
                                 }
                             }
                         }
+                        Ok(())
                     };
 
                     if let Some(decl) = inner {
@@ -1877,7 +2030,7 @@ fn parse_ts_js_file_with_syntax(
                             "function_declaration"
                             | "generator_function_declaration"
                             | "function_expression" => {
-                                walk_callable(decl, &mut calls, &mut dynamics);
+                                walk_callable(decl, &mut calls, &mut dynamics, &mut scratch)?;
                             }
                             "class_declaration" | "abstract_class_declaration" | "class" => {
                                 let cname = decl
@@ -1890,7 +2043,8 @@ fn parse_ts_js_file_with_syntax(
                                     &mut heritage,
                                     &mut calls,
                                     &mut dynamics,
-                                );
+                                    &mut scratch,
+                                )?;
                             }
                             "lexical_declaration" | "variable_declaration" => {
                                 let mut vc = decl.walk();
@@ -1914,7 +2068,7 @@ fn parse_ts_js_file_with_syntax(
                                             | "function_expression"
                                             | "generator_function"
                                     ) {
-                                        walk_callable(val, &mut calls, &mut dynamics);
+                                        walk_callable(val, &mut calls, &mut dynamics, &mut scratch)?;
                                     } else if val.kind() == "class" {
                                         walk_class(
                                             val,
@@ -1922,7 +2076,8 @@ fn parse_ts_js_file_with_syntax(
                                             &mut heritage,
                                             &mut calls,
                                             &mut dynamics,
-                                        );
+                                            &mut scratch,
+                                        )?;
                                     } else if !(val.kind() == "call_expression"
                                         && val
                                             .child_by_field_name("function")
@@ -1935,8 +2090,9 @@ fn parse_ts_js_file_with_syntax(
                                             &module_locals,
                                             &mut calls,
                                             &mut dynamics,
-                                    project_receiver,
-                                        );
+                                            project_receiver,
+                                            &mut scratch,
+                                        )?;
                                     }
                                 }
                             }
@@ -1989,8 +2145,9 @@ fn parse_ts_js_file_with_syntax(
                             &module_locals,
                             &mut calls,
                             &mut dynamics,
-                                    project_receiver,
-                        );
+                            project_receiver,
+                            &mut scratch,
+                        )?;
                     }
                 }
     }
@@ -4159,6 +4316,7 @@ mod cache_codec {
             parsed_payload: encode_parsed(p)?,
             resolved_payload: encode_resolved(r)?,
             forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            dep_group: None,
             unresolved_waiter_keys: r.unresolved_waiters.iter_rows().cloned().collect(),
         })
     }
@@ -4499,27 +4657,309 @@ mod compact_driver {
             configs })
     }
 
+    fn admit_ts_js_syntax(
+        root: Node<'_>,
+        path_bytes: usize,
+        scratch: &mut RustBatchScratch,
+    ) -> Result<(), ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "parser-collections";
+
+        #[derive(Default)]
+        struct ScopeCensus {
+            decls: usize,
+            comments_and_decos: usize,
+            imports: usize,
+            reexports: usize,
+            heritage: usize,
+            locals_and_params: usize,
+            decl_text_bytes: usize,
+            qualified_prefixes: usize,
+            header_text_bytes: usize,
+        }
+
+        fn node_len(n: Node<'_>) -> usize {
+            n.end_byte().saturating_sub(n.start_byte())
+        }
+
+        fn count_block_locals(block: Node<'_>, out: &mut ScopeCensus) -> Result<(), ResourceBudgetError> {
+            let mut c = block.walk();
+            for ch in block.children(&mut c) {
+                if matches!(ch.kind(), "lexical_declaration" | "variable_declaration") {
+                    let mut vc = ch.walk();
+                    for vd in ch.named_children(&mut vc) {
+                        if vd.kind() == "variable_declarator" {
+                            out.locals_and_params = add_work(out.locals_and_params, 1, RESOURCE)?;
+                            out.header_text_bytes = add_work(out.header_text_bytes, node_len(vd), RESOURCE)?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn count_params(fn_node: Node<'_>, out: &mut ScopeCensus) -> Result<(), ResourceBudgetError> {
+            if let Some(params) = fn_node.child_by_field_name("parameters") {
+                let mut pc = params.walk();
+                for p in params.named_children(&mut pc) {
+                    out.locals_and_params = add_work(out.locals_and_params, 1, RESOURCE)?;
+                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(p), RESOURCE)?;
+                }
+            }
+            if let Some(body) = fn_node.child_by_field_name("body") {
+                if body.kind() == "statement_block" {
+                    count_block_locals(body, out)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn count_class_members(
+            body: Node<'_>,
+            container_bytes: usize,
+            is_top_level_class: bool,
+            out: &mut ScopeCensus,
+        ) -> Result<(), ResourceBudgetError> {
+            let mut c = body.walk();
+            for ch in body.children(&mut c) {
+                match ch.kind() {
+                    "comment" | "decorator" => {
+                        out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(ch), RESOURCE)?;
+                    }
+                    "method_definition" | "method_signature" | "abstract_method_signature" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, container_bytes, RESOURCE)?;
+                        if let Some(nn) = ch.child_by_field_name("name") {
+                            out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(nn), RESOURCE)?;
+                        }
+                        if is_top_level_class && ch.kind() == "method_definition" {
+                            count_params(ch, out)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        fn walk_statement_list(
+            container_node: Node<'_>,
+            ancestor_bytes: usize,
+            is_root: bool,
+            out: &mut ScopeCensus,
+        ) -> Result<(), ResourceBudgetError> {
+            let mut c = container_node.walk();
+            for ch in container_node.children(&mut c) {
+                match ch.kind() {
+                    "comment" | "decorator" => {
+                        out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(ch), RESOURCE)?;
+                        continue;
+                    }
+                    "import_statement" if is_root => {
+                        out.imports = add_work(out.imports, ch.named_child_count().max(1), RESOURCE)?;
+                        out.header_text_bytes = add_work(out.header_text_bytes, node_len(ch), RESOURCE)?;
+                        continue;
+                    }
+                    _ => {}
+                }
+                let mut stmt_node = ch;
+                if ch.kind() == "export_statement" {
+                    if is_root {
+                        out.reexports = add_work(out.reexports, ch.named_child_count().max(1), RESOURCE)?;
+                        out.header_text_bytes = add_work(out.header_text_bytes, node_len(ch), RESOURCE)?;
+                    }
+                    let mut ec = ch.walk();
+                    let mut decl_child = None;
+                    for ech in ch.children(&mut ec) {
+                        match ech.kind() {
+                            "decorator" => {
+                                out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                            }
+                            "class_declaration"
+                            | "abstract_class_declaration"
+                            | "class"
+                            | "interface_declaration"
+                            | "type_alias_declaration"
+                            | "enum_declaration"
+                            | "function_declaration"
+                            | "generator_function_declaration"
+                            | "function_signature"
+                            | "function_expression"
+                            | "lexical_declaration"
+                            | "variable_declaration"
+                            | "internal_module"
+                            | "module"
+                            | "ambient_declaration" => decl_child = Some(ech),
+                            _ => {}
+                        }
+                    }
+                    let Some(dc) = decl_child else {
+                        continue;
+                    };
+                    stmt_node = dc;
+                }
+                if stmt_node.kind() == "ambient_declaration" {
+                    let inner_opt = {
+                        let mut ac = stmt_node.walk();
+                        let found = stmt_node.named_children(&mut ac).find(|n| n.kind() != "comment");
+                        found
+                    };
+                    if let Some(inner) = inner_opt {
+                        stmt_node = inner;
+                    }
+                }
+                match stmt_node.kind() {
+                    "class_declaration" | "abstract_class_declaration" | "class" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                        let name_len = stmt_node.child_by_field_name("name").map_or(10, node_len);
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                        if is_root {
+                            let mut hc = stmt_node.walk();
+                            for hch in stmt_node.named_children(&mut hc) {
+                                if hch.kind() == "class_heritage" {
+                                    out.heritage = add_work(out.heritage, hch.named_child_count().max(1), RESOURCE)?;
+                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(hch), RESOURCE)?;
+                                }
+                            }
+                        }
+                        if let Some(body) = stmt_node.child_by_field_name("body") {
+                            let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
+                            count_class_members(body, next_c, is_root, out)?;
+                        }
+                    }
+                    "interface_declaration" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                        let name_len = stmt_node.child_by_field_name("name").map_or(0, node_len);
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                        if is_root {
+                            let mut ic = stmt_node.walk();
+                            for ich in stmt_node.named_children(&mut ic) {
+                                if ich.kind() == "extends_type_clause" {
+                                    out.heritage = add_work(out.heritage, ich.named_child_count().max(1), RESOURCE)?;
+                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(ich), RESOURCE)?;
+                                }
+                            }
+                        }
+                        if let Some(body) = stmt_node.child_by_field_name("body") {
+                            let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
+                            count_class_members(body, next_c, false, out)?;
+                        }
+                    }
+                    "type_alias_declaration" | "enum_declaration" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                        let name_len = stmt_node.child_by_field_name("name").map_or(0, node_len);
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                    }
+                    "function_declaration"
+                    | "generator_function_declaration"
+                    | "function_expression"
+                    | "function_signature" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                        let name_len = stmt_node.child_by_field_name("name").map_or(10, node_len);
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                        if is_root {
+                            count_params(stmt_node, out)?;
+                        }
+                    }
+                    "lexical_declaration" | "variable_declaration" => {
+                        let mut vc = stmt_node.walk();
+                        for vd in stmt_node.named_children(&mut vc) {
+                            if vd.kind() != "variable_declarator" {
+                                continue;
+                            }
+                            out.decls = add_work(out.decls, 1, RESOURCE)?;
+                            out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                            let name_len = vd.child_by_field_name("name").map_or(0, node_len);
+                            out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                            if is_root {
+                                out.locals_and_params = add_work(out.locals_and_params, 1, RESOURCE)?;
+                                out.header_text_bytes = add_work(out.header_text_bytes, node_len(vd), RESOURCE)?;
+                            }
+                            if let Some(val) = vd.child_by_field_name("value") {
+                                if is_root && matches!(val.kind(), "arrow_function" | "function_expression" | "generator_function") {
+                                    count_params(val, out)?;
+                                } else if val.kind() == "class" {
+                                    if let Some(body) = val.child_by_field_name("body") {
+                                        let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
+                                        count_class_members(body, next_c, is_root, out)?;
+                                    }
+                                } else if is_root && val.kind() == "call_expression" {
+                                    let import_count = vd
+                                        .child_by_field_name("name")
+                                        .map_or(1, |n| n.named_child_count().max(1));
+                                    out.imports = add_work(out.imports, import_count, RESOURCE)?;
+                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(vd), RESOURCE)?;
+                                }
+                            }
+                        }
+                    }
+                    "internal_module" | "module" => {
+                        out.decls = add_work(out.decls, 1, RESOURCE)?;
+                        out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
+                        let name_len = stmt_node.child_by_field_name("name").map_or(0, node_len);
+                        out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
+                        if let Some(body) = stmt_node.child_by_field_name("body") {
+                            let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
+                            walk_statement_list(body, next_c, false, out)?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+
+        let mut max_depth = 0usize;
+        let mut cursor = root.walk();
+        loop {
+            max_depth = max_depth.max(cursor.depth() as usize);
+            if cursor.goto_first_child() {
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    let mut census = ScopeCensus::default();
+                    walk_statement_list(root, 0, true, &mut census)?;
+                    let decl_row_bytes = crate::ts_js::TS_JS_PENDING_DECL_UPPER_BYTES
+                        + size_of::<crate::ts_js::TsJsSymbol>()
+                        + size_of::<crate::compact_ir::CompactNodeFields<'_>>()
+                        + size_of::<crate::ts_js::UnrepresentableTsJsSymbol>()
+                        + tree_row::<String, String>();
+                    let decl_text = add_work(census.decl_text_bytes, census.qualified_prefixes, RESOURCE)?;
+                    let terms = [
+                        (max_depth, 4 * size_of::<tree_sitter::Node<'_>>()),
+                        (2, crate::ast_v2::BOUNDED_HASH_BUF_CAP),
+                        (census.comments_and_decos, 2 * size_of::<tree_sitter::Node<'_>>()),
+                        (census.decls, mul_work(2, decl_row_bytes, RESOURCE)?),
+                        (census.decls, mul_work(4, path_bytes, RESOURCE)?),
+                        (4, decl_text),
+                        (census.imports, 2 * size_of::<ImportBinding>()),
+                        (census.reexports, 2 * size_of::<ReExportDecl>() + 2 * size_of::<(String, String)>()),
+                        (census.heritage, 2 * size_of::<HeritageSite>()),
+                        (census.locals_and_params, tree_row::<String, String>()),
+                        (4, census.header_text_bytes),
+                        (1, 4096),
+                    ];
+                    return scratch.admit_syntax_terms(&terms);
+                }
+            }
+        }
+    }
+
     impl TsJsPartitionDriver {
         fn parse(
             &mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch, compact_receiver_types: bool,
         ) -> Result<ParsedTsJsFile, ResourceBudgetError> {
-            parse_ts_js_file_with_syntax(&batch.entry.rel_path, batch.bytes(), &mut self.parser, compact_receiver_types, Some(scratch), |tree, scratch| {
-                scratch.admit_syntax(tree.root_node(), |site| match site.kind() {
-                    "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration"
-                    | "type_alias_declaration" | "enum_declaration" | "function_declaration"
-                    | "generator_function_declaration" | "function_expression" | "function_signature"
-                    | "variable_declarator" | "internal_module" | "module" | "method_definition"
-                    | "method_signature" | "abstract_method_signature" =>
-                        size_of::<crate::ts_js::TsJsSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>() + 2 * size_of::<String>(),
-                    "import_statement" | "import_specifier" => size_of::<ImportBinding>(),
-                    "export_statement" | "export_specifier" => size_of::<ReExportDecl>() + size_of::<(String, String)>(),
-                    "call_expression" => size_of::<CallSite>() + size_of::<DynamicSite>() + tree_row::<String, String>(),
-                    "required_parameter" | "optional_parameter" => size_of::<(String, String)>(),
-                    "extends_clause" | "implements_clause" | "extends_type_clause" =>
-                        site.named_child_count().max(1) * size_of::<HeritageSite>(),
-                    _ => 0,
-                }, |kind| matches!(kind, "member_expression" | "subscript_expression"
-                    | "type_annotation" | "generic_type" | "string"))
+            let path_bytes = batch.entry.rel_path.len();
+            let bytes = batch.bytes();
+            parse_ts_js_file_with_syntax(&batch.entry.rel_path, bytes, &mut self.parser, compact_receiver_types, Some(scratch), |tree, scratch| {
+                admit_ts_js_syntax(tree.root_node(), path_bytes, scratch)
             })
         }
     }

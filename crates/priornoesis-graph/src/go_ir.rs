@@ -5311,7 +5311,52 @@ impl GoGraphBuilder {
     }
 
     pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-        self.files.values().map(|entry| encode_cache_row(&entry.parsed, &entry.resolved)).collect()
+        let mut by_group: BTreeMap<(&str, &str), Vec<(&str, CachedGoRole)>> = BTreeMap::new();
+        for entry in self.files.values() {
+            if !entry.parsed.extraction.package_name.is_empty() {
+                let dir = entry
+                    .parsed
+                    .extraction
+                    .rel_path
+                    .rsplit_once('/')
+                    .map_or("", |(d, _)| d);
+                let role = CachedGoRole::from_metadata(&entry.parsed.extraction.build_meta);
+                by_group
+                    .entry((dir, entry.parsed.extraction.package_name.as_str()))
+                    .or_default()
+                    .push((entry.parsed.extraction.rel_path.as_str(), role));
+            }
+        }
+        self.files
+            .values()
+            .map(|entry| {
+                let peers: Option<BTreeSet<&str>> = if !entry.parsed.extraction.package_name.is_empty()
+                {
+                    let dir = entry
+                        .parsed
+                        .extraction
+                        .rel_path
+                        .rsplit_once('/')
+                        .map_or("", |(d, _)| d);
+                    let role = CachedGoRole::from_metadata(&entry.parsed.extraction.build_meta);
+                    by_group
+                        .get(&(dir, entry.parsed.extraction.package_name.as_str()))
+                        .map(|members| {
+                            members
+                                .iter()
+                                .filter(|(rel, r)| {
+                                    *rel != entry.parsed.extraction.rel_path.as_str()
+                                        && role.sees(*r)
+                                })
+                                .map(|(rel, _)| *rel)
+                                .collect()
+                        })
+                } else {
+                    None
+                };
+                encode_cache_row_with_peer_filter(&entry.parsed, &entry.resolved, peers.as_ref())
+            })
+            .collect()
     }
 
     pub(crate) fn from_hydrated_entries(
@@ -5330,9 +5375,38 @@ impl GoGraphBuilder {
         }
         let ws_model = GoWorkspaceModel::from_manifests(&norm_manifests);
         let mut files = BTreeMap::new();
+        let mut by_group: BTreeMap<(String, String), Vec<(String, CachedGoRole)>> = BTreeMap::new();
         for h in entries {
             let (parsed, resolved) = decode_verified_go_file(h, max_blob, max_total, decoded_acc)?;
+            if !parsed.extraction.package_name.is_empty() {
+                let dir = parsed
+                    .extraction
+                    .rel_path
+                    .rsplit_once('/')
+                    .map_or("", |(d, _)| d)
+                    .to_string();
+                let role = CachedGoRole::from_metadata(&parsed.extraction.build_meta);
+                by_group
+                    .entry((dir, parsed.extraction.package_name.clone()))
+                    .or_default()
+                    .push((h.rel_path.clone(), role));
+            }
             files.insert(h.rel_path.clone(), GoFileCacheEntry { parsed, resolved });
+        }
+        for (rel, entry) in &mut files {
+            if !entry.parsed.extraction.package_name.is_empty() {
+                let dir = rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+                let role = CachedGoRole::from_metadata(&entry.parsed.extraction.build_meta);
+                if let Some(members) =
+                    by_group.get(&(dir, entry.parsed.extraction.package_name.clone()))
+                {
+                    for (peer, peer_role) in members {
+                        if peer != rel && role.sees(*peer_role) {
+                            entry.resolved.forward_file_deps.insert(peer.clone());
+                        }
+                    }
+                }
+            }
         }
         let graph = assemble_go_graph_ir(&files)?;
         Ok(Self {
@@ -5342,6 +5416,24 @@ impl GoGraphBuilder {
             graph,
         })
     }
+}
+
+fn go_dep_group(parsed: &GoParsedFile) -> Option<priornoesis_storage::CachedDepGroupRow> {
+    if parsed.extraction.package_name.is_empty() {
+        return None;
+    }
+    let dir = parsed
+        .extraction
+        .rel_path
+        .rsplit_once('/')
+        .map_or("", |(d, _)| d);
+    let role = CachedGoRole::from_metadata(&parsed.extraction.build_meta).as_str();
+    Some(priornoesis_storage::CachedDepGroupRow {
+        rel_path: parsed.extraction.rel_path.clone(),
+        group_kind: "go_pkg".to_string(),
+        group_key: format!("{dir}\0{}", parsed.extraction.package_name),
+        role: role.to_string(),
+    })
 }
 
 fn decode_verified_go_file(
@@ -5499,6 +5591,7 @@ fn decode_verified_go_file(
         )?;
         let parsed = parsed_dto.try_into_parsed()?;
         let resolved: GoResolvedFile = resolved_dto.into();
+        let expected_group = go_dep_group(&parsed);
         if parsed.extraction.rel_path != h.rel_path
             || resolved.summary.rel_path != h.rel_path
             || parsed.content_blake3 != h.content_blake3
@@ -5506,6 +5599,7 @@ fn decode_verified_go_file(
             || parsed.file_resolution_fp != h.file_resolution_fp
             || resolved.summary.resolution_fp != h.resolution_fp
             || resolved.forward_file_deps != h.expected_file_deps
+            || h.expected_dep_group != expected_group
             || resolved.unresolved_waiters != h.expected_waiter_keys
         {
             return Err(IrCacheError::Integrity(format!(
@@ -7307,10 +7401,27 @@ mod overlay_waiter_admission_tests {
     }
 }
 
-fn encode_cache_row(p: &GoParsedFile, r: &GoResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>) -> Result<ExportedPartitionFile, IrCacheError> {
+fn encode_cache_row(
+    p: &GoParsedFile,
+    r: &GoResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    encode_cache_row_with_peer_filter(p, r, None)
+}
+
+fn encode_cache_row_with_peer_filter(
+    p: &GoParsedFile,
+    r: &GoResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    same_group_peers: Option<&BTreeSet<&str>>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
     let has_dot = p.extraction.imports.iter().any(|i| i.is_dot);
     let parsed_dto = GoParsedFileDto::from(p);
-    let resolved_dto = GoResolvedFileDto::from(r);
+    let mut resolved_dto = GoResolvedFileDto::from(r);
+    if let Some(peers) = same_group_peers {
+        resolved_dto
+            .forward_file_deps
+            .retain(|dep| !peers.contains(dep.as_str()));
+    }
+    let explicit_deps: BTreeSet<String> = resolved_dto.forward_file_deps.iter().cloned().collect();
     Ok(ExportedPartitionFile {
         rel_path: p.extraction.rel_path.clone(),
         partition: "go",
@@ -7324,7 +7435,8 @@ fn encode_cache_row(p: &GoParsedFile, r: &GoResolvedFile<impl AsRef<[PartitionEd
         has_wildcard_import: has_dot,
         parsed_payload: frame_go_payload(encode_rkyv(&parsed_dto)?),
         resolved_payload: frame_go_payload(encode_rkyv(&resolved_dto)?),
-        forward_file_deps: r.forward_file_deps.keys().cloned().collect(),
+        forward_file_deps: explicit_deps,
+        dep_group: go_dep_group(p),
         unresolved_waiter_keys: r.unresolved_waiters.clone(),
     })
 }
@@ -7597,22 +7709,15 @@ mod compact_driver {
     }
 
     fn add_go_cache_relationships(
-        parsed: &GoParsedFile, catalog: &GoPackageCatalog, waiters: &BudgetedWaiterSink<'_>,
+        parsed: &GoParsedFile, waiters: &BudgetedWaiterSink<'_>,
         resolved: &mut CompactGoResolution,
     ) -> Result<(), ResourceBudgetError> {
-        let path = &parsed.extraction.rel_path;
-        // The V2 codec stores per-file peer rows and unprefixed
-        // waiter keys. Keep the compact sink's grouping intact.
         resolved.nodes = go_declaration_nodes(parsed).collect();
         let _order = admit_working_set(
             &mut waiters.governor.clone(), "go-cache-node-order",
             &[(resolved.nodes.len(), std::mem::size_of::<IrNodeDto>())],
         )?;
-        // Legacy resolution uses stable canonical order in the V2 payload.
         resolved.nodes.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
-        for peer in catalog.visible_same_package_files(parsed).into_iter().filter(|peer| peer != path) {
-            resolved.forward_file_deps.record(&[&peer])?;
-        }
         for key in waiters.keys.iter() {
             let key = std::str::from_utf8(key.as_slice()).expect("validated waiter fragments");
             let raw = key.strip_prefix("go:").expect("workspace waiter prefix");
@@ -7875,7 +7980,7 @@ mod compact_driver {
                 {
                     approximate.insert(shared);
                 }
-                add_go_cache_relationships(&parsed, &catalog, &resolver.waiters, &mut next)?;
+                add_go_cache_relationships(&parsed, &resolver.waiters, &mut next)?;
                 *row = encode_cache_row(&parsed, &next)?.into_hydrated();
             }
             resolved.extend(wave);
@@ -7976,7 +8081,7 @@ mod compact_driver {
                     deps.emit_prefixed_waiter(sink, file, key, gov)?;
                 }
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    add_go_cache_relationships(&parsed, &catalog, &resolver.waiters, &mut resolved)?;
+                    add_go_cache_relationships(&parsed, &resolver.waiters, &mut resolved)?;
                     if !capture(encode_cache_row(&parsed, &resolved)) {
                         cache_rows = None;
                     }
@@ -8061,6 +8166,14 @@ impl CachedGoRole {
             Self::BlackBox => other == Self::BlackBox,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NonTest => "non_test",
+            Self::WhiteBox => "white_box",
+            Self::BlackBox => "black_box",
+        }
+    }
 }
 
 pub(crate) struct CachedGoGroups {
@@ -8124,10 +8237,13 @@ fn install_cached_go_groups(
     membership.try_resize(rows.len(), None::<usize>)?;
     let mut ids = gov.budgeted_vec::<crate::dep_store::CompactFileId>(TransientWorking, PHASE, "group-file-ids")?;
     for (group_index, group) in order.as_slice().chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
+        let (dir, package, _, _) = group[0];
         if !group.iter().all(|entry| {
-            let row = &rows[entry.3];
-            group.iter().all(|peer| entry.3 == peer.3 || !entry.2.sees(peer.2)
-                || row.expected_file_deps.contains(&rows[peer.3].rel_path))
+            rows[entry.3].expected_dep_group.as_ref().is_some_and(|grp| {
+                grp.group_kind == "go_pkg"
+                    && grp.group_key.split_once('\0') == Some((dir, package))
+                    && grp.role == entry.2.as_str()
+            })
         }) {
             continue;
         }
@@ -8140,7 +8256,6 @@ fn install_cached_go_groups(
         let black = group.partition_point(|entry| entry.2 < CachedGoRole::BlackBox);
         let (non_test, tests) = ids.as_slice().split_at(white);
         let (white_box, black_box) = tests.split_at(black - white);
-        let (dir, package, _, _) = group[0];
         sink.install_go_group(dir, package, non_test, white_box, black_box, gov).map_err(compact_error)?;
     }
 

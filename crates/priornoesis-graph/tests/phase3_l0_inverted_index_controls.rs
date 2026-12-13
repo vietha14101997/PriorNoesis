@@ -994,7 +994,7 @@ fn c07_w1_stale_v7_rejected() {
         ),
         (2, 9)
     );
-    assert!(layout.snapshot_path(1).exists());
+    assert!(!layout.snapshot_path(1).exists());
     assert_eq!(
         read_validated_index(&layout.snapshot_path(2)),
         fx_a_expected_index()

@@ -23,16 +23,10 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-swift"
 ))]
 use priornoesis_storage::{
-    CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
-    IrCacheResetOutcome, IrCacheSnapshotV2, StorageError, WorktreeCacheBuildGuard,
+    ir_cache_exists_nofollow, CachedDepGroupRow, CachedFileRow, CachedManifestRow, IrCacheDb,
+    IrCacheDbError, IrCacheLimits, IrCacheResetOutcome, IrCacheSnapshotV3, IrCacheSnapshotV3Row,
+    StorageError, WorktreeCacheBuildGuard,
 };
-#[cfg(any(
-    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
-    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
-    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
-    feature = "lang-swift"
-))]
-use priornoesis_storage::ir_cache_db::IrCacheSnapshotV2Row;
 use priornoesis_storage::{
     compute_grammar_epochs_blake3, encode_canonical_grammar_epochs, GraphWorktreeLayout,
     IrCacheMetaRow, IrCacheMetaV2,
@@ -43,7 +37,7 @@ use rkyv::util::AlignedVec;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
-pub const IR_CODEC_VERSION: u32 = 2;
+pub const IR_CODEC_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CachePolicy {
@@ -69,6 +63,7 @@ pub enum CacheLoadOutcome {
 pub enum CacheWriteStatus {
     Written,
     BusySkipped,
+    QuotaExceededSkipped { reason: String },
     FailedSkipped { reason: String },
     #[default]
     Bypassed,
@@ -1393,6 +1388,7 @@ pub(crate) struct ExportedPartitionFile {
     pub parsed_payload: Vec<u8>,
     pub resolved_payload: Vec<u8>,
     pub forward_file_deps: BTreeSet<String>,
+    pub dep_group: Option<CachedDepGroupRow>,
     pub unresolved_waiter_keys: BTreeSet<String>,
 }
 
@@ -1415,6 +1411,7 @@ pub(crate) struct HydratedPartitionFile {
     pub parsed_payload: Vec<u8>,
     pub resolved_payload: Vec<u8>,
     pub expected_file_deps: BTreeSet<String>,
+    pub expected_dep_group: Option<CachedDepGroupRow>,
     pub expected_waiter_keys: BTreeSet<String>,
 }
 
@@ -1435,6 +1432,7 @@ impl HydratedPartitionFile {
             parsed_payload: Vec::new(),
             resolved_payload: Vec::new(),
             expected_file_deps: BTreeSet::new(),
+            expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
         }
     }
@@ -1461,6 +1459,7 @@ impl ExportedPartitionFile {
             parsed_payload: self.parsed_payload,
             resolved_payload: self.resolved_payload,
             expected_file_deps: self.forward_file_deps,
+            expected_dep_group: self.dep_group,
             expected_waiter_keys: self.unresolved_waiter_keys,
         }
     }
@@ -1581,6 +1580,7 @@ impl VerifiedV2Cache {
             parsed_payload: row.parsed_payload,
             resolved_payload: row.resolved_payload,
             forward_file_deps: row.expected_file_deps,
+            dep_group: row.expected_dep_group,
             unresolved_waiter_keys: row.expected_waiter_keys,
         });
         (self.rows.manifests, rows)
@@ -1909,8 +1909,8 @@ impl IrCache {
         db: &IrCacheDb, compat_key: &IrCacheCompatKey,
     ) -> Result<Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>, IrCacheDbError> {
         let mut staged = None;
-        db.visit_snapshot_v2(|event| {
-            if let IrCacheSnapshotV2Row::Metadata(meta, counts) = event {
+        db.visit_snapshot_v3(|event| {
+            if let IrCacheSnapshotV3Row::Metadata(meta, counts) = event {
                 // An incompatible cache still completes the checked read so
                 // storage errors keep their existing precedence over graph checks.
                 let rows = compat_key.matches_meta_v2(&meta).then(|| Ok(ValidatedCacheRows {
@@ -1934,7 +1934,7 @@ impl IrCache {
 
     #[cfg(test)]
     fn validate_and_hydrate_snapshot(
-        mut snap: IrCacheSnapshotV2,
+        mut snap: IrCacheSnapshotV3,
         limits: IrCacheLimits,
     ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
         let mut rows = ValidatedCacheRows {
@@ -1942,10 +1942,11 @@ impl IrCache {
             orphan_membership: false,
         };
         snap.files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
-        for event in snap.manifests.into_iter().map(IrCacheSnapshotV2Row::Manifest)
-            .chain(snap.files.into_iter().map(IrCacheSnapshotV2Row::File))
-            .chain(snap.file_deps.into_iter().map(|(s, d)| IrCacheSnapshotV2Row::Dependency(s, d)))
-            .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV2Row::Waiter(k, f)))
+        for event in snap.manifests.into_iter().map(IrCacheSnapshotV3Row::Manifest)
+            .chain(snap.files.into_iter().map(IrCacheSnapshotV3Row::File))
+            .chain(snap.file_deps.into_iter().map(|(s, d)| IrCacheSnapshotV3Row::Dependency(s, d)))
+            .chain(snap.dep_groups.into_iter().map(IrCacheSnapshotV3Row::DepGroup))
+            .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV3Row::Waiter(k, f)))
         {
             Self::accept_cache_row(&mut rows, event)?;
         }
@@ -1965,11 +1966,11 @@ impl IrCache {
     }
 
     fn accept_cache_row(
-        rows: &mut ValidatedCacheRows, event: IrCacheSnapshotV2Row,
+        rows: &mut ValidatedCacheRows, event: IrCacheSnapshotV3Row,
     ) -> Result<(), IrCacheError> {
         match event {
-            IrCacheSnapshotV2Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
-            IrCacheSnapshotV2Row::Manifest(m) => {
+            IrCacheSnapshotV3Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
+            IrCacheSnapshotV3Row::Manifest(m) => {
                 let actual_b3 = hex::encode(blake3::hash(&m.raw_bytes).as_bytes());
                 if actual_b3 != m.content_blake3 {
                     return Err(IrCacheError::Integrity(format!(
@@ -1978,15 +1979,26 @@ impl IrCache {
                 }
                 rows.manifests.insert(m.rel_path, m.raw_bytes);
             }
-            IrCacheSnapshotV2Row::File(file) => rows.files.push(Self::verify_file_row(file)?),
-            IrCacheSnapshotV2Row::Dependency(src, dst) => {
+            IrCacheSnapshotV3Row::File(file) => rows.files.push(Self::verify_file_row(file)?),
+            IrCacheSnapshotV3Row::Dependency(src, dst) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &src) {
                     rows.files[file].expected_file_deps.insert(dst);
                 } else {
                     rows.orphan_membership = true;
                 }
             }
-            IrCacheSnapshotV2Row::Waiter(key, path) => {
+            IrCacheSnapshotV3Row::DepGroup(grp) => {
+                if let Some(file) = Self::cache_file_row(&rows.files, &grp.rel_path) {
+                    if rows.files[file].expected_dep_group.is_some() {
+                        rows.orphan_membership = true;
+                    } else {
+                        rows.files[file].expected_dep_group = Some(grp);
+                    }
+                } else {
+                    rows.orphan_membership = true;
+                }
+            }
+            IrCacheSnapshotV3Row::Waiter(key, path) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &path) {
                     rows.files[file].expected_waiter_keys.insert(key);
                 } else {
@@ -2053,6 +2065,7 @@ impl IrCache {
             parsed_payload: f.parsed_payload,
             resolved_payload: f.resolved_payload,
             expected_file_deps: BTreeSet::new(),
+            expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
         })
     }
@@ -2122,6 +2135,16 @@ impl IrCache {
         limits: IrCacheLimits,
         already_reset: bool,
     ) -> Result<CacheWriteStatus, StorageError> {
+        if limits.max_db_bytes < 4096 {
+            return Ok(CacheWriteStatus::QuotaExceededSkipped {
+                reason: format!(
+                    "ir_cache.sqlite minimum SQLite page size 4096 exceeds max_db_bytes {}",
+                    limits.max_db_bytes
+                ),
+            });
+        }
+        let existed_before = ir_cache_exists_nofollow(layout).unwrap_or(false);
+
         let mut manifests = Vec::new();
         for (rel_path, raw_bytes) in manifest_inputs {
             let Some(partition) = crate::workspace_ir::partition_name_for_manifest(rel_path) else {
@@ -2138,10 +2161,14 @@ impl IrCache {
         let exported = exported.into_iter();
         let mut files = Vec::with_capacity(exported.size_hint().0);
         let mut file_deps = Vec::new();
+        let mut dep_groups = Vec::new();
         let mut unresolved_waiters = Vec::new();
         for ef in exported {
             for dst in ef.forward_file_deps {
                 file_deps.push((ef.rel_path.clone(), dst));
+            }
+            if let Some(grp) = ef.dep_group {
+                dep_groups.push(grp);
             }
             for wk in ef.unresolved_waiter_keys {
                 unresolved_waiters.push((wk, ef.rel_path.clone()));
@@ -2206,7 +2233,7 @@ impl IrCache {
             (String::new(), None)
         };
 
-        let snap = IrCacheSnapshotV2 {
+        let snap = IrCacheSnapshotV3 {
             meta: IrCacheMetaV2 {
                 legacy: IrCacheMetaRow {
                     worktree_id: compat_key.worktree_id.clone(),
@@ -2232,6 +2259,7 @@ impl IrCache {
             manifests,
             files,
             file_deps,
+            dep_groups,
             unresolved_waiters,
         };
 
@@ -2241,11 +2269,17 @@ impl IrCache {
                 return Err(e.into_storage_error());
             }
             Err(e) if e.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+            Err(IrCacheDbError::CapExceeded(reason)) => {
+                return Ok(CacheWriteStatus::QuotaExceededSkipped { reason });
+            }
             Err(e) if e.is_corrupt_or_incompatible() && !already_reset => {
                 match IrCacheDb::try_safe_reset_under_lock(layout, guard, None, limits) {
                     Ok(IrCacheResetOutcome::Reset) => match IrCacheDb::open_or_create(layout, limits, guard) {
                         Ok(db2) => db2,
                         Err(e2) if e2.is_busy() => return Ok(CacheWriteStatus::BusySkipped),
+                        Err(IrCacheDbError::CapExceeded(reason)) => {
+                            return Ok(CacheWriteStatus::QuotaExceededSkipped { reason });
+                        }
                         Err(e2) => {
                             return Ok(CacheWriteStatus::FailedSkipped {
                                 reason: e2.to_string(),
@@ -2270,10 +2304,23 @@ impl IrCache {
             }
         };
 
-        match db.write_snapshot_v2(&snap, guard) {
-            Ok(()) => Ok(CacheWriteStatus::Written),
+        match db.write_snapshot_v3_with_stats(&snap, guard) {
+            Ok(_stats) => Ok(CacheWriteStatus::Written),
             Err(e) if e.is_unsafe_path() => Err(e.into_storage_error()),
             Err(e) if e.is_busy() => Ok(CacheWriteStatus::BusySkipped),
+            Err(IrCacheDbError::CapExceeded(reason)) => {
+                drop(db);
+                if !existed_before {
+                    let cleanup_limits = IrCacheLimits {
+                        max_db_bytes: u64::MAX,
+                        max_wal_bytes: u64::MAX,
+                        max_shm_bytes: u64::MAX,
+                        ..limits
+                    };
+                    let _ = IrCacheDb::try_safe_reset_under_lock(layout, guard, None, cleanup_limits);
+                }
+                Ok(CacheWriteStatus::QuotaExceededSkipped { reason })
+            }
             Err(e) => Ok(CacheWriteStatus::FailedSkipped {
                 reason: e.to_string(),
             }),
@@ -2723,7 +2770,7 @@ mod schema_v2_hydration_tests {
             let mut db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             snap.meta.legacy.py_grammar_epoch = 99;
             snap.meta.grammar_epochs.insert("python".to_string(), 99);
             snap.meta.grammar_epochs_json =
@@ -2732,10 +2779,10 @@ mod schema_v2_hydration_tests {
                 &layout.worktree_id,
                 &snap.meta.grammar_epochs_json,
             );
-            db.write_snapshot_v2(&snap, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
 
             // Must pass storage integrity validation cleanly.
-            let reloaded = db.load_snapshot_v2().unwrap().unwrap();
+            let reloaded = db.load_snapshot_v3().unwrap().unwrap();
             let compat = IrCacheCompatKey::current_default_for_layout(&layout);
             assert!(!compat.matches_meta_v2(&reloaded.meta));
         }
@@ -2910,7 +2957,7 @@ mod go_hydrated_observation_tests {
         let db = IrCacheDb::open_existing(layout, IrCacheLimits::default(), guard)
             .ok()
             .flatten()?;
-        let snap = db.load_snapshot_v2().ok().flatten()?;
+        let snap = db.load_snapshot_v3().ok().flatten()?;
         drop(db);
 
         let mut h = blake3::Hasher::new();
@@ -4320,7 +4367,7 @@ mod go_hydrated_observation_tests {
         let rewrite_db_with_recomputed_b3 =
             |layout: &GraphWorktreeLayout,
              guard: &WorktreeCacheBuildGuard<'_>,
-             mut snap: IrCacheSnapshotV2| {
+             mut snap: IrCacheSnapshotV3| {
                 for f in &mut snap.files {
                     f.parsed_payload_blake3 = compute_framed_blob_blake3(
                         b"PARSED",
@@ -4348,7 +4395,7 @@ mod go_hydrated_observation_tests {
                     );
                 }
                 let mut db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), guard).unwrap();
-                db.write_snapshot_v2(&snap, guard).unwrap();
+                db.write_snapshot_v3_with_stats(&snap, guard).unwrap();
             };
 
         let setup_v4 = |ws: &Path, graphs: &Path| {
@@ -4396,7 +4443,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             let mut total_assertions = 0usize;
             for f in &mut snap.files {
@@ -4424,7 +4471,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
 
             let mut total_assertions = 0usize;
@@ -4491,7 +4538,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
 
             let mut total_assertions = 0usize;
@@ -4524,7 +4571,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for (idx, f) in snap.files.iter_mut().enumerate() {
                 let (mut blob, _) = encode_hist_v1_unframed(f, &scan.sources[&f.rel_path]);
@@ -4551,7 +4598,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             let f = &mut snap.files[0];
             let (mut blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], None);
@@ -4575,7 +4622,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             let f = &mut snap.files[0];
             let (blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], Some("tampered/other.go"));
@@ -4598,7 +4645,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 if f.rel_path == "main.go" {
@@ -4634,7 +4681,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             let f = &mut snap.files[0];
             let (blob, _) = encode_hist_v2_framed(f, &scan.sources[&f.rel_path], None);
@@ -4676,7 +4723,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 if f.rel_path == "main.go" {
@@ -4704,7 +4751,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 if f.rel_path == "main.go" {
@@ -4807,7 +4854,7 @@ mod go_hydrated_observation_tests {
         let rewrite_db_b3 =
             |layout: &GraphWorktreeLayout,
              guard: &WorktreeCacheBuildLock,
-             mut snap: IrCacheSnapshotV2| {
+             mut snap: IrCacheSnapshotV3| {
                 let _ = guard;
                 let g = WorktreeCacheBuildLock::open(layout).unwrap();
                 drop(g);
@@ -4840,7 +4887,7 @@ mod go_hydrated_observation_tests {
                 let mut l2 = WorktreeCacheBuildLock::open(layout).unwrap();
                 let g2 = l2.acquire().unwrap();
                 let mut db = IrCacheDb::open_or_create(layout, IrCacheLimits::default(), &g2).unwrap();
-                db.write_snapshot_v2(&snap, &g2).unwrap();
+                db.write_snapshot_v3_with_stats(&snap, &g2).unwrap();
             };
         let _ = rewrite_db_b3;
 
@@ -4885,7 +4932,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 f.parsed_payload[8..12].copy_from_slice(&4u32.to_le_bytes());
@@ -4900,7 +4947,7 @@ mod go_hydrated_observation_tests {
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
@@ -4919,7 +4966,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 if f.rel_path == "pkg/methods.go" {
@@ -4941,7 +4988,7 @@ mod go_hydrated_observation_tests {
                 }
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (_, _, out, rst) = IrCache::load_and_hydrate(
                 &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
@@ -4982,7 +5029,7 @@ mod go_hydrated_observation_tests {
 
             // Rewrite community_state_blob with (a) unknown framed version 99, (b) unframed V1 DTO on Go
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
 
             // (a) Unknown framed community version 99 -> IR Hit, comm None
@@ -4992,7 +5039,7 @@ mod go_hydrated_observation_tests {
                 compute_community_state_blake3(&compat.worktree_id, &bad_ver_blob);
             snap.meta.legacy.community_state_blob = Some(bad_ver_blob);
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (h2, c2, o2, _) = IrCache::load_and_hydrate(
                 &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
@@ -5012,7 +5059,7 @@ mod go_hydrated_observation_tests {
                 compute_community_state_blake3(&compat.worktree_id, &v1_bytes);
             snap.meta.legacy.community_state_blob = Some(v1_bytes);
             let mut db3 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db3.write_snapshot_v2(&snap, &guard).unwrap();
+            db3.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db3);
             let (h3, c3, o3, _) = IrCache::load_and_hydrate(
                 &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
@@ -5047,7 +5094,7 @@ mod go_hydrated_observation_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
 
             // Convert current V2 community state to unframed V1 legacy DTO
@@ -5065,7 +5112,7 @@ mod go_hydrated_observation_tests {
                 compute_community_state_blake3(&compat.worktree_id, &v1_bytes);
             snap.meta.legacy.community_state_blob = Some(v1_bytes);
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
 
             let (hyd_py, comm_py, out_py, rst_py) = IrCache::load_and_hydrate(
@@ -5182,7 +5229,7 @@ mod go_hydrated_observation_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 f.parsed_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
@@ -5213,7 +5260,7 @@ mod go_hydrated_observation_tests {
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5239,7 +5286,7 @@ mod go_hydrated_observation_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             if let Some(f) = snap.files.first_mut() {
                 for b in &mut f.parsed_payload[12..] {
@@ -5259,7 +5306,7 @@ mod go_hydrated_observation_tests {
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5460,7 +5507,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 let mut v1_p = b"CSIRV\0\0\0".to_vec();
@@ -5497,7 +5544,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5524,7 +5571,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 f.parsed_payload[8..12].copy_from_slice(&99u32.to_le_bytes());
@@ -5555,7 +5602,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5582,7 +5629,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             if let Some(f) = snap.files.first_mut() {
                 f.parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
@@ -5600,7 +5647,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5627,7 +5674,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             if let Some(f) = snap.files.first_mut() {
                 for b in &mut f.parsed_payload[12..] {
@@ -5647,7 +5694,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -5674,7 +5721,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             if let Some(f) = snap.files.first_mut() {
                 f.parsed_payload[0..5].copy_from_slice(b"BADMG");
@@ -5692,7 +5739,7 @@ public partial class Coll { public void M(out int x) { x = 0; } }
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -6046,7 +6093,7 @@ mod bash_hydrated_observation_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 f.parsed_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
@@ -6077,7 +6124,7 @@ mod bash_hydrated_observation_tests {
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -6103,7 +6150,7 @@ mod bash_hydrated_observation_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+            let mut snap = db.load_snapshot_v3().unwrap().unwrap();
             drop(db);
             for f in &mut snap.files {
                 match case_idx {
@@ -6140,7 +6187,7 @@ mod bash_hydrated_observation_tests {
                 );
             }
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
             drop(db2);
             let (b_opt, _, out, rst) = IrCache::load_and_hydrate(
                 &layout,
@@ -6381,7 +6428,7 @@ helper
         let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
             .unwrap()
             .unwrap();
-        let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+        let mut snap = db.load_snapshot_v3().unwrap().unwrap();
         drop(db);
         for f in &mut snap.files {
             if f.rel_path == "prov.bash" {
@@ -6416,7 +6463,7 @@ helper
             }
         }
         let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-        db2.write_snapshot_v2(&snap, &guard).unwrap();
+        db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
         drop(db2);
         let (b_opt, _, out_legacy, rst_legacy) = IrCache::load_and_hydrate(
             &layout,
@@ -6629,7 +6676,7 @@ outer_fn
         let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
             .unwrap()
             .unwrap();
-        let mut snap = db.load_snapshot_v2().unwrap().unwrap();
+        let mut snap = db.load_snapshot_v3().unwrap().unwrap();
         drop(db);
         for f in &mut snap.files {
             if f.rel_path == "main.bash" {
@@ -6664,7 +6711,7 @@ outer_fn
             }
         }
         let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-        db2.write_snapshot_v2(&snap, &guard).unwrap();
+        db2.write_snapshot_v3_with_stats(&snap, &guard).unwrap();
         drop(db2);
         crate::bash_lang::reset_bash_thread_parse_stats();
         let (b_opt, _, out_res, rst_res) = IrCache::load_and_hydrate(
@@ -6770,7 +6817,7 @@ mod c_cache_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            db.load_snapshot_v2().unwrap().unwrap()
+            db.load_snapshot_v3().unwrap().unwrap()
         };
         {
             let legacy_api_parsed = hex::decode(
@@ -6838,7 +6885,7 @@ mod c_cache_tests {
             let guard = lock.acquire().unwrap();
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&legacy_v1_snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&legacy_v1_snap, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_v1, _, out_v1, rst_v1) = {
@@ -6928,7 +6975,7 @@ mod c_cache_tests {
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&legacy_v2_snap, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&legacy_v2_snap, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_v2_leg, _, out_v2_leg, rst_v2_leg) = {
@@ -6983,7 +7030,7 @@ mod c_cache_tests {
             }
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&bad_v4, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&bad_v4, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_v4, _, out_v4, rst_v4) = {
@@ -7025,7 +7072,7 @@ mod c_cache_tests {
             }
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&mixed, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&mixed, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_mix, _, out_mix, rst_mix) = {
@@ -7080,7 +7127,7 @@ mod c_cache_tests {
             }
             let mut db2 =
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db2.write_snapshot_v2(&cross_mix, &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&cross_mix, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_cmix, _, out_cmix, rst_cmix) = {
@@ -7108,7 +7155,7 @@ mod c_cache_tests {
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
             let mut bad_corrupt = orig_snap.clone();
             bad_corrupt.files[0].parsed_payload[12] ^= 0xFF;
-            db.write_snapshot_v2(&bad_corrupt, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&bad_corrupt, &guard).unwrap();
         }
         crate::c_lang::reset_c_thread_parse_stats();
         let (b_cor, _, out_cor, rst_cor) = {
@@ -7171,7 +7218,7 @@ mod c_cache_tests {
                     );
                 }
             }
-            db.write_snapshot_v2(&bad, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&bad, &guard).unwrap();
             drop(db);
             crate::c_lang::reset_c_thread_parse_stats();
             let (b_tamp, _, out_tamp, rst_tamp) = IrCache::load_and_hydrate(
@@ -7816,7 +7863,7 @@ mod c_cache_tests {
             assert!(b.graph().nodes.is_empty());
             assert!(b.graph().edges.is_empty());
             let db = IrCacheDb::open_existing(&layout2, IrCacheLimits::default(), &guard).unwrap().unwrap();
-            assert!(db.load_snapshot_v2().unwrap().unwrap().files.is_empty());
+            assert!(db.load_snapshot_v3().unwrap().unwrap().files.is_empty());
             b
         };
         let err = hyd_empty
@@ -7977,7 +8024,7 @@ mod cpp_cache_tests {
             let db = IrCacheDb::open_existing(layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let snap = db.load_snapshot_v2().unwrap().unwrap();
+            let snap = db.load_snapshot_v3().unwrap().unwrap();
             assert_eq!(snap.meta.legacy.last_generation_id, manifest.generation_id);
             assert_eq!(snap.meta.legacy.last_dirty_sig_hex, manifest.dirty_sig_hex);
         }
@@ -8066,7 +8113,7 @@ mod cpp_cache_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let snap = db.load_snapshot_v2().unwrap().unwrap();
+            let snap = db.load_snapshot_v3().unwrap().unwrap();
             assert_eq!(snap.files.len(), 2);
             for f in &snap.files {
                 assert_eq!(&f.parsed_payload[0..8], b"CPPIRV\0\0");
@@ -8131,7 +8178,7 @@ mod cpp_cache_tests {
                 let guard = lock.acquire().unwrap();
                 let mut db =
                     IrCacheDb::open_or_create(&layout_v1, IrCacheLimits::default(), &guard).unwrap();
-                let mut v1_snap = db.load_snapshot_v2().unwrap().unwrap();
+                let mut v1_snap = db.load_snapshot_v3().unwrap().unwrap();
                 v1_snap.file_deps = vec![("main.cpp".to_string(), "api.hpp".to_string())];
                 v1_snap.unresolved_waiters.clear();
                 v1_snap.files = vec![
@@ -8170,7 +8217,7 @@ mod cpp_cache_tests {
                         updated_at_unix: 0,
                     },
                 ];
-                db.write_snapshot_v2(&v1_snap, &guard).unwrap();
+                db.write_snapshot_v3_with_stats(&v1_snap, &guard).unwrap();
             }
 
             reset_cpp_thread_parse_stats();
@@ -8180,7 +8227,7 @@ mod cpp_cache_tests {
                 let db_chk = IrCacheDb::open_existing(&layout_v1, IrCacheLimits::default(), &guard)
                     .unwrap()
                     .unwrap();
-                let snap_chk = db_chk.load_snapshot_v2().unwrap().unwrap();
+                let snap_chk = db_chk.load_snapshot_v3().unwrap().unwrap();
                 let err_chk = IrCache::validate_and_hydrate_snapshot(snap_chk, IrCacheLimits::default())
                     .expect_err("expected v1 hydration error");
                 assert!(
@@ -8280,7 +8327,7 @@ mod cpp_cache_tests {
                 let guard = lock.acquire().unwrap();
                 let mut db =
                     IrCacheDb::open_or_create(&layout_a4, IrCacheLimits::default(), &guard).unwrap();
-                let mut a4_snap = db.load_snapshot_v2().unwrap().unwrap();
+                let mut a4_snap = db.load_snapshot_v3().unwrap().unwrap();
                 a4_snap.file_deps.clear();
                 a4_snap.unresolved_waiters.clear();
                 a4_snap.files = vec![
@@ -8319,7 +8366,7 @@ mod cpp_cache_tests {
                         updated_at_unix: 0,
                     },
                 ];
-                db.write_snapshot_v2(&a4_snap, &guard).unwrap();
+                db.write_snapshot_v3_with_stats(&a4_snap, &guard).unwrap();
             }
 
             reset_cpp_thread_parse_stats();
@@ -8398,7 +8445,7 @@ mod cpp_cache_tests {
                 IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
             let mut bad_corrupt = orig_snap.clone();
             bad_corrupt.files[0].parsed_payload[12] ^= 0xFF;
-            db.write_snapshot_v2(&bad_corrupt, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&bad_corrupt, &guard).unwrap();
         }
         reset_cpp_thread_parse_stats();
         {
@@ -8425,7 +8472,7 @@ mod cpp_cache_tests {
             let mut bad_trunc = orig_snap.clone();
             bad_trunc.files[0].parsed_payload.truncate(20);
             rehash_cpp_file_entry(&mut bad_trunc.files[0]);
-            db.write_snapshot_v2(&bad_trunc, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&bad_trunc, &guard).unwrap();
         }
         reset_cpp_thread_parse_stats();
         {
@@ -8458,7 +8505,7 @@ mod cpp_cache_tests {
                     f.resolved_payload[8..12].copy_from_slice(&bad_ver.to_le_bytes());
                     rehash_cpp_file_entry(f);
                 }
-                db.write_snapshot_v2(&bad, &guard).unwrap();
+                db.write_snapshot_v3_with_stats(&bad, &guard).unwrap();
             }
             reset_cpp_thread_parse_stats();
             let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
@@ -8487,7 +8534,7 @@ mod cpp_cache_tests {
             mixed.files[0].parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
             mixed.files[0].resolved_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
             rehash_cpp_file_entry(&mut mixed.files[0]);
-            db.write_snapshot_v2(&mixed, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&mixed, &guard).unwrap();
         }
         reset_cpp_thread_parse_stats();
         {
@@ -8516,7 +8563,7 @@ mod cpp_cache_tests {
             let mut mixed = orig_snap.clone();
             mixed.files[0].parsed_payload[8..12].copy_from_slice(&1u32.to_le_bytes());
             rehash_cpp_file_entry(&mut mixed.files[0]);
-            db.write_snapshot_v2(&mixed, &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&mixed, &guard).unwrap();
         }
         reset_cpp_thread_parse_stats();
         {
@@ -8588,7 +8635,7 @@ mod cpp_cache_tests {
             let db_mix = IrCacheDb::open_existing(&layout_mix, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            let snap_mix = db_mix.load_snapshot_v2().unwrap().unwrap();
+            let snap_mix = db_mix.load_snapshot_v3().unwrap().unwrap();
             let c_rows: Vec<_> = snap_mix.files.iter().filter(|f| f.partition == "c").collect();
             let cpp_rows: Vec<_> = snap_mix.files.iter().filter(|f| f.partition == "cpp").collect();
             assert_eq!(c_rows.len(), 2);
@@ -9044,7 +9091,7 @@ mod cpp_cache_tests {
             let db = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
                 .unwrap()
                 .unwrap();
-            assert!(db.load_snapshot_v2().unwrap().unwrap().files.is_empty());
+            assert!(db.load_snapshot_v3().unwrap().unwrap().files.is_empty());
             b
         };
         let err = hyd_b

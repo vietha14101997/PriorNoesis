@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 
-pub const IR_CACHE_SCHEMA_VERSION: i64 = 2;
+pub const IR_CACHE_SCHEMA_VERSION: i64 = 3;
 pub const IR_CACHE_BUSY_TIMEOUT_MS: u64 = 25;
 
 pub const MAX_IR_CACHE_DB_BYTES: u64 = 512 * 1024 * 1024;
@@ -28,7 +28,7 @@ const SHM_FILE_NAME: &str = "ir_cache.sqlite-shm";
 const LOCK_FILE_NAME: &str = "build.lock";
 const MAX_BUILD_LOCK_BYTES: u64 = 1024 * 1024;
 
-const IR_CACHE_SCHEMA_V2: &str = r#"
+const IR_CACHE_SCHEMA_V3: &str = r#"
 CREATE TABLE IF NOT EXISTS cache_meta (
     id                      INTEGER PRIMARY KEY CHECK (id = 1),
     worktree_id             TEXT NOT NULL,
@@ -82,6 +82,15 @@ CREATE TABLE IF NOT EXISTS file_deps (
     PRIMARY KEY (src_file, dst_file)
 );
 CREATE INDEX IF NOT EXISTS idx_file_deps_dst ON file_deps(dst_file, src_file);
+
+CREATE TABLE IF NOT EXISTS cached_dep_groups (
+    rel_path                TEXT NOT NULL REFERENCES cached_files(rel_path) ON DELETE CASCADE,
+    group_kind              TEXT NOT NULL,
+    group_key               TEXT NOT NULL,
+    role                    TEXT NOT NULL,
+    PRIMARY KEY (rel_path, group_kind)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_cached_dep_groups_lookup ON cached_dep_groups(group_kind, group_key, role);
 
 CREATE TABLE IF NOT EXISTS unresolved_waiters (
     waiter_key              TEXT NOT NULL,
@@ -210,6 +219,77 @@ pub struct IrCacheSnapshotV2Counts {
     pub files: usize,
     pub file_deps: usize,
     pub unresolved_waiters: usize,
+}
+
+/// Compact dependency group membership row (Schema V3).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CachedDepGroupRow {
+    pub rel_path: String,
+    pub group_kind: String,
+    pub group_key: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrCacheSnapshotV3 {
+    pub meta: IrCacheMetaV2,
+    pub manifests: Vec<CachedManifestRow>,
+    pub files: Vec<CachedFileRow>,
+    pub file_deps: Vec<(String, String)>,
+    pub dep_groups: Vec<CachedDepGroupRow>,
+    pub unresolved_waiters: Vec<(String, String)>,
+}
+
+/// Row counts from the checked V3 read transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrCacheSnapshotV3Counts {
+    pub manifests: usize,
+    pub files: usize,
+    pub file_deps: usize,
+    pub dep_groups: usize,
+    pub unresolved_waiters: usize,
+}
+
+/// A V3 read yields metadata first, then each table in its canonical order.
+pub enum IrCacheSnapshotV3Row {
+    Metadata(IrCacheMetaV2, IrCacheSnapshotV3Counts),
+    Manifest(CachedManifestRow),
+    File(CachedFileRow),
+    Dependency(String, String),
+    DepGroup(CachedDepGroupRow),
+    Waiter(String, String),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IrCacheDeltaWriteStats {
+    pub files_inserted: usize,
+    pub files_updated: usize,
+    pub files_deleted: usize,
+    pub files_unchanged: usize,
+    pub dep_rows_inserted: usize,
+    pub dep_rows_deleted: usize,
+    pub group_rows_inserted: usize,
+    pub group_rows_updated: usize,
+    pub group_rows_deleted: usize,
+    pub waiter_rows_inserted: usize,
+    pub waiter_rows_deleted: usize,
+    pub manifests_inserted: usize,
+    pub manifests_updated: usize,
+    pub manifests_deleted: usize,
+    pub wal_checkpoint_busy: i64,
+    pub wal_checkpoint_log: i64,
+    pub wal_checkpoint_checkpointed: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrCacheConnectionPragmas {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: i64,
+    pub cache_size: i64,
+    pub mmap_size: i64,
+    pub journal_size_limit: i64,
+    pub max_page_count: i64,
 }
 
 /// A V2 read yields metadata first, then each table in its canonical order.
@@ -428,6 +508,9 @@ fn map_sqlite_err(err: rusqlite::Error, budget_ms: u64) -> IrCacheDbError {
             }
             rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt => {
                 IrCacheDbError::Corrupt(err.to_string())
+            }
+            rusqlite::ErrorCode::DiskFull | rusqlite::ErrorCode::TooBig => {
+                IrCacheDbError::CapExceeded(err.to_string())
             }
             rusqlite::ErrorCode::ReadOnly
             | rusqlite::ErrorCode::CannotOpen
@@ -1020,6 +1103,7 @@ impl<'g> IrCacheDb<'g> {
             }
             let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
 
+            let mut created_fresh = false;
             let pre_stat = match validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)? {
                 Some(st) => {
                     if st.size == 0 && !create_if_missing {
@@ -1033,71 +1117,105 @@ impl<'g> IrCacheDb<'g> {
                     if !create_if_missing {
                         return Ok(None);
                     }
+                    if limits.max_db_bytes < 4096 {
+                        return Err(IrCacheDbError::CapExceeded(format!(
+                            "ir_cache.sqlite minimum SQLite page size 4096 exceeds max_db_bytes {}",
+                            limits.max_db_bytes
+                        )));
+                    }
+                    created_fresh = true;
                     create_db_exclusive_and_close(wt_fd, limits.max_db_bytes)?
                 }
             };
 
-            let conn = Connection::open_with_flags(
-                &db_path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-
-            conn.busy_timeout(Duration::from_millis(IR_CACHE_BUSY_TIMEOUT_MS))
+            let init_res = (|| -> Result<Connection, IrCacheDbError> {
+                let conn = Connection::open_with_flags(
+                    &db_path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
-            // Post-open verification: fstatat inode match + SQLITE_FCNTL_HAS_MOVED == 0.
-            let post_stat =
-                validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
-                    || IrCacheDbError::UnsafePath("ir_cache.sqlite disappeared during open".to_string()),
-                )?;
-            if post_stat.dev != pre_stat.dev || post_stat.ino != pre_stat.ino {
-                drop(conn);
-                return Err(IrCacheDbError::UnsafePath(
-                    "ir_cache.sqlite inode changed across open".to_string(),
-                ));
-            }
-            if let Err(e) = check_sqlite_has_moved(&conn) {
-                drop(conn);
-                return Err(e);
-            }
-
-            // Initialize WAL / pragmas cleanly without unnecessary write locks if already WAL.
-            let current_mode: String = conn
-                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-            if !current_mode.eq_ignore_ascii_case("wal") {
-                let new_mode: String = conn
-                    .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                conn.busy_timeout(Duration::from_millis(IR_CACHE_BUSY_TIMEOUT_MS))
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                if !new_mode.eq_ignore_ascii_case("wal") {
-                    drop(conn);
-                    return Err(IrCacheDbError::TransientIo(format!(
-                        "failed to enable WAL mode (got '{new_mode}')"
-                    )));
+
+                // Post-open verification: fstatat inode match + SQLITE_FCNTL_HAS_MOVED == 0.
+                let post_stat =
+                    validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
+                        || IrCacheDbError::UnsafePath("ir_cache.sqlite disappeared during open".to_string()),
+                    )?;
+                if post_stat.dev != pre_stat.dev || post_stat.ino != pre_stat.ino {
+                    return Err(IrCacheDbError::UnsafePath(
+                        "ir_cache.sqlite inode changed across open".to_string(),
+                    ));
                 }
-            }
-            conn.execute_batch(
-                "PRAGMA synchronous = NORMAL;
-                 PRAGMA foreign_keys = ON;",
-            )
-            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                check_sqlite_has_moved(&conn)?;
 
-            // Post-WAL sidecar re-validation via fstatat (zero openat+close).
-            let post_wal_db =
-                validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
-                    || IrCacheDbError::UnsafePath("ir_cache.sqlite missing post-WAL".to_string()),
-                )?;
-            if post_wal_db.dev != pre_stat.dev || post_wal_db.ino != pre_stat.ino {
-                drop(conn);
-                return Err(IrCacheDbError::UnsafePath(
-                    "ir_cache.sqlite inode changed during WAL init".to_string(),
-                ));
-            }
-            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
-            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+                // Initialize WAL / pragmas cleanly without unnecessary write locks if already WAL.
+                let current_mode: String = conn
+                    .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                if !current_mode.eq_ignore_ascii_case("wal") {
+                    let new_mode: String = conn
+                        .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    if !new_mode.eq_ignore_ascii_case("wal") {
+                        return Err(IrCacheDbError::TransientIo(format!(
+                            "failed to enable WAL mode (got '{new_mode}')"
+                        )));
+                    }
+                }
+                let wal_limit_i64 =
+                    i64::try_from(limits.max_wal_bytes.min(33_554_432)).unwrap_or(33_554_432);
+                let max_pages_i64 =
+                    i64::try_from((limits.max_db_bytes / 4096).max(1)).unwrap_or(i64::MAX);
+                conn.execute_batch(
+                    "PRAGMA synchronous = NORMAL;
+                     PRAGMA foreign_keys = ON;
+                     PRAGMA cache_size = -16384;
+                     PRAGMA mmap_size = 0;",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let _: i64 = conn
+                    .query_row(&format!("PRAGMA journal_size_limit = {wal_limit_i64}"), [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let _: i64 = conn
+                    .query_row(&format!("PRAGMA max_page_count = {max_pages_i64}"), [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
-            Self::validate_or_init_schema(&conn, create_if_missing)?;
+                // Post-WAL sidecar re-validation via fstatat (zero openat+close).
+                let post_wal_db =
+                    validate_entry_fstatat(wt_fd, DB_FILE_NAME, limits.max_db_bytes)?.ok_or_else(
+                        || IrCacheDbError::UnsafePath("ir_cache.sqlite missing post-WAL".to_string()),
+                    )?;
+                if post_wal_db.dev != pre_stat.dev || post_wal_db.ino != pre_stat.ino {
+                    return Err(IrCacheDbError::UnsafePath(
+                        "ir_cache.sqlite inode changed during WAL init".to_string(),
+                    ));
+                }
+                let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, limits.max_wal_bytes)?;
+                let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, limits.max_shm_bytes)?;
+
+                Self::validate_or_init_schema(&conn, create_if_missing)?;
+                Ok(conn)
+            })();
+
+            let conn = match init_res {
+                Ok(conn) => conn,
+                Err(e) => {
+                    if created_fresh && matches!(e, IrCacheDbError::CapExceeded(_)) {
+                        for name in [WAL_FILE_NAME, SHM_FILE_NAME, DB_FILE_NAME] {
+                            if let Ok(name_c) = std::ffi::CString::new(name) {
+                                let _ = unsafe { libc::unlinkat(wt_fd, name_c.as_ptr(), 0) };
+                            }
+                        }
+                    }
+                    return Err(e);
+                }
+            };
 
             Ok(Some(Self {
                 conn: Some(conn),
@@ -1121,7 +1239,7 @@ impl<'g> IrCacheDb<'g> {
         if user_ver == 0 {
             let table_count: i64 = conn
                 .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','unresolved_waiters')",
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','cached_dep_groups','unresolved_waiters')",
                     [],
                     |r| r.get(0),
                 )
@@ -1130,9 +1248,9 @@ impl<'g> IrCacheDb<'g> {
                 conn.execute_batch("BEGIN IMMEDIATE;")
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                 let res = (|| -> Result<(), IrCacheDbError> {
-                    conn.execute_batch(IR_CACHE_SCHEMA_V2)
+                    conn.execute_batch(IR_CACHE_SCHEMA_V3)
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    conn.execute_batch("PRAGMA user_version = 2;")
+                    conn.execute_batch("PRAGMA user_version = 3;")
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
                     Ok(())
                 })();
@@ -1160,17 +1278,63 @@ impl<'g> IrCacheDb<'g> {
 
         let present_tables: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','unresolved_waiters')",
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('cache_meta','cached_manifests','cached_files','file_deps','cached_dep_groups','unresolved_waiters')",
                 [],
                 |r| r.get(0),
             )
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-        if present_tables != 5 {
+        if present_tables != 6 {
             return Err(IrCacheDbError::Corrupt(format!(
-                "IR cache missing required tables (found {present_tables}/5)"
+                "IR cache missing required tables (found {present_tables}/6)"
             )));
         }
         Ok(())
+    }
+
+    pub fn query_connection_pragmas(&self) -> Result<IrCacheConnectionPragmas, IrCacheDbError> {
+        #[cfg(not(unix))]
+        {
+            Err(IrCacheDbError::UnsupportedPlatform(
+                "IR cache requires Unix".to_string(),
+            ))
+        }
+        #[cfg(unix)]
+        {
+            let conn = self
+                .conn
+                .as_ref()
+                .ok_or_else(|| IrCacheDbError::TransientIo("connection closed".to_string()))?;
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let foreign_keys: i64 = conn
+                .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let cache_size: i64 = conn
+                .query_row("PRAGMA cache_size", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mmap_size: i64 = conn
+                .query_row("PRAGMA mmap_size", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let journal_size_limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let max_page_count: i64 = conn
+                .query_row("PRAGMA max_page_count", [], |r| r.get(0))
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            Ok(IrCacheConnectionPragmas {
+                journal_mode,
+                synchronous,
+                foreign_keys,
+                cache_size,
+                mmap_size,
+                journal_size_limit,
+                max_page_count,
+            })
+        }
     }
 
     /// Legacy compatibility projection returning `IrCacheSnapshotData` for existing callers/tests.
@@ -1213,12 +1377,65 @@ impl<'g> IrCacheDb<'g> {
         Ok(snapshot)
     }
 
+    pub fn load_snapshot_v3(&self) -> Result<Option<IrCacheSnapshotV3>, IrCacheDbError> {
+        let mut snapshot = None;
+        self.visit_snapshot_v3(|row| {
+            let Some(snap) = &mut snapshot else {
+                let IrCacheSnapshotV3Row::Metadata(meta, counts) = row else {
+                    unreachable!("V3 metadata precedes all data rows");
+                };
+                snapshot = Some(IrCacheSnapshotV3 {
+                    meta,
+                    manifests: Vec::with_capacity(counts.manifests),
+                    files: Vec::with_capacity(counts.files),
+                    file_deps: Vec::with_capacity(counts.file_deps),
+                    dep_groups: Vec::with_capacity(counts.dep_groups),
+                    unresolved_waiters: Vec::with_capacity(counts.unresolved_waiters),
+                });
+                return Ok(());
+            };
+            match row {
+                IrCacheSnapshotV3Row::Metadata(..) => unreachable!("V3 metadata is unique"),
+                IrCacheSnapshotV3Row::Manifest(row) => snap.manifests.push(row),
+                IrCacheSnapshotV3Row::File(row) => snap.files.push(row),
+                IrCacheSnapshotV3Row::Dependency(src, dst) => snap.file_deps.push((src, dst)),
+                IrCacheSnapshotV3Row::DepGroup(grp) => snap.dep_groups.push(grp),
+                IrCacheSnapshotV3Row::Waiter(key, file) => snap.unresolved_waiters.push((key, file)),
+            }
+            Ok(())
+        })?;
+        Ok(snapshot)
+    }
+
     /// Visit rows from one read transaction after the existing V2 cap checks.
     /// A missing metadata row yields no events. Callers own their staging and
     /// commit it only after the full visit succeeds.
     pub fn visit_snapshot_v2(
         &self,
-        visit: impl FnMut(IrCacheSnapshotV2Row) -> Result<(), IrCacheDbError>,
+        mut visit: impl FnMut(IrCacheSnapshotV2Row) -> Result<(), IrCacheDbError>,
+    ) -> Result<(), IrCacheDbError> {
+        self.visit_snapshot_v3(|row| match row {
+            IrCacheSnapshotV3Row::Metadata(meta, counts) => visit(IrCacheSnapshotV2Row::Metadata(
+                meta,
+                IrCacheSnapshotV2Counts {
+                    manifests: counts.manifests,
+                    files: counts.files,
+                    file_deps: counts.file_deps,
+                    unresolved_waiters: counts.unresolved_waiters,
+                },
+            )),
+            IrCacheSnapshotV3Row::Manifest(m) => visit(IrCacheSnapshotV2Row::Manifest(m)),
+            IrCacheSnapshotV3Row::File(f) => visit(IrCacheSnapshotV2Row::File(f)),
+            IrCacheSnapshotV3Row::Dependency(s, d) => visit(IrCacheSnapshotV2Row::Dependency(s, d)),
+            IrCacheSnapshotV3Row::DepGroup(_) => Ok(()),
+            IrCacheSnapshotV3Row::Waiter(k, f) => visit(IrCacheSnapshotV2Row::Waiter(k, f)),
+        })
+    }
+
+    /// Visit rows from one checked V3 read transaction (including `cached_dep_groups`).
+    pub fn visit_snapshot_v3(
+        &self,
+        visit: impl FnMut(IrCacheSnapshotV3Row) -> Result<(), IrCacheDbError>,
     ) -> Result<(), IrCacheDbError> {
         #[cfg(not(unix))]
         {
@@ -1236,17 +1453,17 @@ impl<'g> IrCacheDb<'g> {
 
             conn.execute_batch("BEGIN DEFERRED;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-            let res = self.visit_snapshot_tx(conn, visit);
+            let res = self.visit_snapshot_v3_tx(conn, visit);
             let _ = conn.execute_batch("ROLLBACK;");
             res
         }
     }
 
     #[cfg(unix)]
-    fn visit_snapshot_tx(
+    fn visit_snapshot_v3_tx(
         &self,
         conn: &Connection,
-        mut visit: impl FnMut(IrCacheSnapshotV2Row) -> Result<(), IrCacheDbError>,
+        mut visit: impl FnMut(IrCacheSnapshotV3Row) -> Result<(), IrCacheDbError>,
     ) -> Result<(), IrCacheDbError> {
         let mut meta_stmt = conn
             .prepare(
@@ -1458,6 +1675,21 @@ impl<'g> IrCacheDb<'g> {
                     self.limits.max_unresolved_waiters
                 ))
             })?;
+        let grp_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM cached_dep_groups", [], |r| r.get(0))
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+        let max_groups = self
+            .limits
+            .max_file_deps
+            .max(self.limits.max_cached_files.saturating_mul(4));
+        let grp_cnt_usize = usize::try_from(grp_cnt)
+            .ok()
+            .filter(|&c| c <= max_groups)
+            .ok_or_else(|| {
+                IrCacheDbError::CapExceeded(format!(
+                    "cached_dep_groups count {grp_cnt} exceeds {max_groups}"
+                ))
+            })?;
 
         let (max_parsed, max_resolved, sum_file_blobs): (i64, i64, i64) = conn
             .query_row(
@@ -1505,12 +1737,16 @@ impl<'g> IrCacheDb<'g> {
             )));
         }
 
-        visit(IrCacheSnapshotV2Row::Metadata(meta_v2, IrCacheSnapshotV2Counts {
-            manifests: man_cnt_usize,
-            files: file_cnt_usize,
-            file_deps: dep_cnt_usize,
-            unresolved_waiters: wait_cnt_usize,
-        }))?;
+        visit(IrCacheSnapshotV3Row::Metadata(
+            meta_v2,
+            IrCacheSnapshotV3Counts {
+                manifests: man_cnt_usize,
+                files: file_cnt_usize,
+                file_deps: dep_cnt_usize,
+                dep_groups: grp_cnt_usize,
+                unresolved_waiters: wait_cnt_usize,
+            },
+        ))?;
         {
             let mut stmt = conn
                 .prepare(
@@ -1525,7 +1761,7 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                visit(IrCacheSnapshotV2Row::Manifest(CachedManifestRow {
+                visit(IrCacheSnapshotV3Row::Manifest(CachedManifestRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     content_blake3: r
@@ -1554,7 +1790,7 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                visit(IrCacheSnapshotV2Row::File(CachedFileRow {
+                visit(IrCacheSnapshotV3Row::File(CachedFileRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     content_blake3: r
@@ -1617,10 +1853,33 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                visit(IrCacheSnapshotV2Row::Dependency(
+                visit(IrCacheSnapshotV3Row::Dependency(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                 ))?;
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rel_path, group_kind, group_key, role
+                     FROM cached_dep_groups ORDER BY rel_path, group_kind",
+                )
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            while let Some(r) = rows
+                .next()
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+            {
+                visit(IrCacheSnapshotV3Row::DepGroup(CachedDepGroupRow {
+                    rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    group_kind: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    group_key: r.get(2).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                    role: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                }))?;
             }
         }
 
@@ -1637,7 +1896,7 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                visit(IrCacheSnapshotV2Row::Waiter(
+                visit(IrCacheSnapshotV3Row::Waiter(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                 ))?;
@@ -1677,6 +1936,22 @@ impl<'g> IrCacheDb<'g> {
         snap: &IrCacheSnapshotV2,
         guard: &WorktreeCacheBuildGuard<'_>,
     ) -> Result<(), IrCacheDbError> {
+        let v3 = IrCacheSnapshotV3 {
+            meta: snap.meta.clone(),
+            manifests: snap.manifests.clone(),
+            files: snap.files.clone(),
+            file_deps: snap.file_deps.clone(),
+            dep_groups: Vec::new(),
+            unresolved_waiters: snap.unresolved_waiters.clone(),
+        };
+        self.write_snapshot_v3_with_stats(&v3, guard).map(|_| ())
+    }
+
+    pub fn write_snapshot_v3_with_stats(
+        &mut self,
+        snap: &IrCacheSnapshotV3,
+        guard: &WorktreeCacheBuildGuard<'_>,
+    ) -> Result<IrCacheDeltaWriteStats, IrCacheDbError> {
         #[cfg(not(unix))]
         {
             let _ = (snap, guard);
@@ -1686,6 +1961,8 @@ impl<'g> IrCacheDb<'g> {
         }
         #[cfg(unix)]
         {
+            use std::collections::{BTreeSet, HashSet};
+
             let canonical_json = encode_canonical_grammar_epochs(&snap.meta.grammar_epochs)?;
             if canonical_json != snap.meta.grammar_epochs_json {
                 return Err(IrCacheDbError::InvalidMetadata(
@@ -1699,6 +1976,93 @@ impl<'g> IrCacheDb<'g> {
                 &snap.meta.grammar_epochs_blake3,
                 "IrCacheMetaV2.grammar_epochs_blake3",
             )?;
+
+            if snap.files.len() > self.limits.max_cached_files {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "cached_files count {} exceeds {}",
+                    snap.files.len(),
+                    self.limits.max_cached_files
+                )));
+            }
+            if snap.manifests.len() > self.limits.max_cached_manifests {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "cached_manifests count {} exceeds {}",
+                    snap.manifests.len(),
+                    self.limits.max_cached_manifests
+                )));
+            }
+            if snap.file_deps.len() > self.limits.max_file_deps {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "file_deps count {} exceeds {}",
+                    snap.file_deps.len(),
+                    self.limits.max_file_deps
+                )));
+            }
+            if snap.unresolved_waiters.len() > self.limits.max_unresolved_waiters {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "unresolved_waiters count {} exceeds {}",
+                    snap.unresolved_waiters.len(),
+                    self.limits.max_unresolved_waiters
+                )));
+            }
+            let max_groups = self
+                .limits
+                .max_file_deps
+                .max(self.limits.max_cached_files.saturating_mul(4));
+            if snap.dep_groups.len() > max_groups {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "cached_dep_groups count {} exceeds {max_groups}",
+                    snap.dep_groups.len()
+                )));
+            }
+            let comm_len = snap
+                .meta
+                .legacy
+                .community_state_blob
+                .as_ref()
+                .map_or(0, Vec::len);
+            if comm_len > self.limits.max_blob_bytes {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "community_state_blob size {comm_len} exceeds {}",
+                    self.limits.max_blob_bytes
+                )));
+            }
+            let mut total_blobs = comm_len;
+            for m in &snap.manifests {
+                if m.raw_bytes.len() > self.limits.max_blob_bytes {
+                    return Err(IrCacheDbError::CapExceeded(format!(
+                        "manifest '{}' size {} exceeds {}",
+                        m.rel_path,
+                        m.raw_bytes.len(),
+                        self.limits.max_blob_bytes
+                    )));
+                }
+                total_blobs = total_blobs.saturating_add(m.raw_bytes.len());
+            }
+            for f in &snap.files {
+                if f.parsed_payload.len() > self.limits.max_blob_bytes
+                    || f.resolved_payload.len() > self.limits.max_blob_bytes
+                {
+                    return Err(IrCacheDbError::CapExceeded(format!(
+                        "file '{}' blob size exceeds {}",
+                        f.rel_path, self.limits.max_blob_bytes
+                    )));
+                }
+                total_blobs = total_blobs
+                    .saturating_add(f.parsed_payload.len())
+                    .saturating_add(f.resolved_payload.len());
+            }
+            if (total_blobs as u64) > self.limits.max_db_bytes {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "total payload blob bytes {total_blobs} exceeds max_db_bytes {}",
+                    self.limits.max_db_bytes
+                )));
+            }
+            if total_blobs > MAX_TOTAL_HYDRATED_BYTES {
+                return Err(IrCacheDbError::CapExceeded(format!(
+                    "total payload blob bytes {total_blobs} exceeds MAX_TOTAL_HYDRATED_BYTES {MAX_TOTAL_HYDRATED_BYTES}"
+                )));
+            }
 
             verify_guard_worktree(guard, self.wt.dev_ino())?;
             let wt_fd = self.wt.as_raw_fd();
@@ -1722,16 +2086,8 @@ impl<'g> IrCacheDb<'g> {
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
+            let mut stats = IrCacheDeltaWriteStats::default();
             let write_res = (|| -> Result<(), IrCacheDbError> {
-                conn.execute_batch(
-                    "DELETE FROM unresolved_waiters;
-                     DELETE FROM file_deps;
-                     DELETE FROM cached_files;
-                     DELETE FROM cached_manifests;
-                     DELETE FROM cache_meta;",
-                )
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-
                 let ts = if snap.meta.legacy.updated_at_unix == 0 {
                     now_unix_secs() as i64
                 } else {
@@ -1742,20 +2098,484 @@ impl<'g> IrCacheDb<'g> {
                         ))
                     })?
                 };
-                let last_gen_i64 = i64::try_from(snap.meta.legacy.last_generation_id).map_err(|_| {
-                    IrCacheDbError::InvalidMetadata(format!(
-                        "last_generation_id {} exceeds i64::MAX",
-                        snap.meta.legacy.last_generation_id
-                    ))
-                })?;
-                conn.execute(
+                let last_gen_i64 =
+                    i64::try_from(snap.meta.legacy.last_generation_id).map_err(|_| {
+                        IrCacheDbError::InvalidMetadata(format!(
+                            "last_generation_id {} exceeds i64::MAX",
+                            snap.meta.legacy.last_generation_id
+                        ))
+                    })?;
+
+                // 1. Diff existing child tables BEFORE parent deletions so foreign-key cascades
+                // neither alter counts nor mask orphaned rows.
+                let mut old_waiters: BTreeSet<(String, String)> = BTreeSet::new();
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT waiter_key, waiting_file FROM unresolved_waiters")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    while let Some(r) = rows
+                        .next()
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                    {
+                        old_waiters.insert((
+                            r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        ));
+                    }
+                }
+                let mut old_deps: BTreeSet<(String, String)> = BTreeSet::new();
+                {
+                    let mut stmt = conn
+                        .prepare("SELECT src_file, dst_file FROM file_deps")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    while let Some(r) = rows
+                        .next()
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                    {
+                        old_deps.insert((
+                            r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        ));
+                    }
+                }
+                let mut old_groups: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT rel_path, group_kind, group_key, role FROM cached_dep_groups",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    while let Some(r) = rows
+                        .next()
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                    {
+                        old_groups.insert(
+                            (
+                                r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                                r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            ),
+                            (
+                                r.get(2).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                                r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            ),
+                        );
+                    }
+                }
+
+                let new_waiters: BTreeSet<(&str, &str)> = snap
+                    .unresolved_waiters
+                    .iter()
+                    .map(|(k, f)| (k.as_str(), f.as_str()))
+                    .collect();
+                let new_deps: BTreeSet<(&str, &str)> = snap
+                    .file_deps
+                    .iter()
+                    .map(|(s, d)| (s.as_str(), d.as_str()))
+                    .collect();
+                let new_group_keys: BTreeSet<(&str, &str)> = snap
+                    .dep_groups
+                    .iter()
+                    .map(|g| (g.rel_path.as_str(), g.group_kind.as_str()))
+                    .collect();
+
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "DELETE FROM unresolved_waiters WHERE waiter_key = ?1 AND waiting_file = ?2",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for (wk, wf) in &old_waiters {
+                        if !new_waiters.contains(&(wk.as_str(), wf.as_str())) {
+                            stmt.execute(params![wk, wf])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.waiter_rows_deleted += 1;
+                        }
+                    }
+                }
+                {
+                    let mut stmt = conn
+                        .prepare("DELETE FROM file_deps WHERE src_file = ?1 AND dst_file = ?2")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for (src, dst) in &old_deps {
+                        if !new_deps.contains(&(src.as_str(), dst.as_str())) {
+                            stmt.execute(params![src, dst])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.dep_rows_deleted += 1;
+                        }
+                    }
+                }
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "DELETE FROM cached_dep_groups WHERE rel_path = ?1 AND group_kind = ?2",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for (rel_path, kind) in old_groups.keys() {
+                        if !new_group_keys.contains(&(rel_path.as_str(), kind.as_str())) {
+                            stmt.execute(params![rel_path, kind])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.group_rows_deleted += 1;
+                        }
+                    }
+                }
+
+                // 2. Diff cached_manifests.
+                let mut old_manifests: HashMap<String, CachedManifestRow> = HashMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT rel_path, partition, content_blake3, raw_bytes FROM cached_manifests",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    while let Some(r) = rows
+                        .next()
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                    {
+                        let m = CachedManifestRow {
+                            rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            content_blake3: r
+                                .get(2)
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            raw_bytes: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        };
+                        old_manifests.insert(m.rel_path.clone(), m);
+                    }
+                }
+                let incoming_manifest_keys: HashSet<&str> =
+                    snap.manifests.iter().map(|m| m.rel_path.as_str()).collect();
+                {
+                    let mut stmt = conn
+                        .prepare("DELETE FROM cached_manifests WHERE rel_path = ?1")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for k in old_manifests.keys() {
+                        if !incoming_manifest_keys.contains(k.as_str()) {
+                            stmt.execute(params![k])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.manifests_deleted += 1;
+                        }
+                    }
+                }
+                {
+                    let mut ins = conn
+                        .prepare(
+                            "INSERT INTO cached_manifests (rel_path, partition, content_blake3, raw_bytes)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut upd = conn
+                        .prepare(
+                            "UPDATE cached_manifests
+                             SET partition = ?2, content_blake3 = ?3, raw_bytes = ?4
+                             WHERE rel_path = ?1",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for m in &snap.manifests {
+                        match old_manifests.get(&m.rel_path) {
+                            Some(old) if old == m => {}
+                            Some(_) => {
+                                upd.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
+                                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.manifests_updated += 1;
+                            }
+                            None => {
+                                ins.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
+                                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.manifests_inserted += 1;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Diff cached_files using digests/metadata (never INSERT OR REPLACE).
+                #[derive(PartialEq, Eq)]
+                struct ExistingFileMeta {
+                    partition: String,
+                    content_blake3: String,
+                    body_fp: String,
+                    file_resolution_fp: String,
+                    resolution_fp: String,
+                    resolution_completeness: String,
+                    parse_status: String,
+                    parse_error_count: i64,
+                    has_wildcard_import: i64,
+                    parsed_payload_blake3: String,
+                    parsed_len: i64,
+                    resolved_payload_blake3: String,
+                    resolved_len: i64,
+                }
+                let mut old_files: HashMap<String, ExistingFileMeta> = HashMap::new();
+                {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT rel_path, partition, content_blake3, body_fp, file_resolution_fp,
+                                    resolution_fp, resolution_completeness, parse_status,
+                                    parse_error_count, has_wildcard_import, parsed_payload_blake3,
+                                    length(parsed_payload), resolved_payload_blake3,
+                                    length(resolved_payload)
+                             FROM cached_files",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut rows = stmt
+                        .query([])
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    while let Some(r) = rows
+                        .next()
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+                    {
+                        let rel: String =
+                            r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                        let meta = ExistingFileMeta {
+                            partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            content_blake3: r.get(2).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            body_fp: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            file_resolution_fp: r.get(4).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            resolution_fp: r.get(5).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            resolution_completeness: r.get(6).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            parse_status: r.get(7).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            parse_error_count: r.get(8).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            has_wildcard_import: r.get(9).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            parsed_payload_blake3: r.get(10).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            parsed_len: r.get(11).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            resolved_payload_blake3: r.get(12).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            resolved_len: r.get(13).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                        };
+                        old_files.insert(rel, meta);
+                    }
+                }
+                let incoming_file_keys: HashSet<&str> =
+                    snap.files.iter().map(|f| f.rel_path.as_str()).collect();
+                {
+                    let mut stmt = conn
+                        .prepare("DELETE FROM cached_files WHERE rel_path = ?1")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for k in old_files.keys() {
+                        if !incoming_file_keys.contains(k.as_str()) {
+                            stmt.execute(params![k])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.files_deleted += 1;
+                        }
+                    }
+                }
+                {
+                    let mut ins = conn
+                        .prepare(
+                            "INSERT INTO cached_files (
+                                rel_path, partition, content_blake3, body_fp, file_resolution_fp,
+                                resolution_fp, resolution_completeness, parse_status,
+                                parse_error_count, has_wildcard_import, parsed_payload_blake3,
+                                parsed_payload, resolved_payload_blake3, resolved_payload,
+                                updated_at_unix
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut upd = conn
+                        .prepare(
+                            "UPDATE cached_files SET
+                                partition = ?2, content_blake3 = ?3, body_fp = ?4,
+                                file_resolution_fp = ?5, resolution_fp = ?6,
+                                resolution_completeness = ?7, parse_status = ?8,
+                                parse_error_count = ?9, has_wildcard_import = ?10,
+                                parsed_payload_blake3 = ?11, parsed_payload = ?12,
+                                resolved_payload_blake3 = ?13, resolved_payload = ?14,
+                                updated_at_unix = ?15
+                             WHERE rel_path = ?1",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut cmp_blobs = conn
+                        .prepare(
+                            "SELECT parsed_payload, resolved_payload FROM cached_files WHERE rel_path = ?1",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for f in &snap.files {
+                        let hw = if f.has_wildcard_import { 1i64 } else { 0i64 };
+                        let incoming_meta = ExistingFileMeta {
+                            partition: f.partition.clone(),
+                            content_blake3: f.content_blake3.clone(),
+                            body_fp: f.body_fp.clone(),
+                            file_resolution_fp: f.file_resolution_fp.clone(),
+                            resolution_fp: f.resolution_fp.clone(),
+                            resolution_completeness: f.resolution_completeness.clone(),
+                            parse_status: f.parse_status.clone(),
+                            parse_error_count: f.parse_error_count as i64,
+                            has_wildcard_import: hw,
+                            parsed_payload_blake3: f.parsed_payload_blake3.clone(),
+                            parsed_len: f.parsed_payload.len() as i64,
+                            resolved_payload_blake3: f.resolved_payload_blake3.clone(),
+                            resolved_len: f.resolved_payload.len() as i64,
+                        };
+                        let unchanged = match old_files.get(&f.rel_path) {
+                            Some(old) if *old == incoming_meta => cmp_blobs
+                                .query_row(params![f.rel_path], |r| {
+                                    let p: Vec<u8> = r.get(0)?;
+                                    let res: Vec<u8> = r.get(1)?;
+                                    Ok(p == f.parsed_payload && res == f.resolved_payload)
+                                })
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
+                            _ => false,
+                        };
+                        match (old_files.contains_key(&f.rel_path), unchanged) {
+                            (true, true) => {
+                                stats.files_unchanged += 1;
+                            }
+                            (true, false) => {
+                                upd.execute(params![
+                                    f.rel_path,
+                                    f.partition,
+                                    f.content_blake3,
+                                    f.body_fp,
+                                    f.file_resolution_fp,
+                                    f.resolution_fp,
+                                    f.resolution_completeness,
+                                    f.parse_status,
+                                    f.parse_error_count as i64,
+                                    hw,
+                                    f.parsed_payload_blake3,
+                                    f.parsed_payload,
+                                    f.resolved_payload_blake3,
+                                    f.resolved_payload,
+                                    ts,
+                                ])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.files_updated += 1;
+                            }
+                            (false, _) => {
+                                ins.execute(params![
+                                    f.rel_path,
+                                    f.partition,
+                                    f.content_blake3,
+                                    f.body_fp,
+                                    f.file_resolution_fp,
+                                    f.resolution_fp,
+                                    f.resolution_completeness,
+                                    f.parse_status,
+                                    f.parse_error_count as i64,
+                                    hw,
+                                    f.parsed_payload_blake3,
+                                    f.parsed_payload,
+                                    f.resolved_payload_blake3,
+                                    f.resolved_payload,
+                                    ts,
+                                ])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.files_inserted += 1;
+                            }
+                        }
+                    }
+                }
+
+                // 4. Insert/update child rows AFTER parent files are present.
+                {
+                    let old_groups_ref: HashMap<(&str, &str), (&str, &str)> = old_groups
+                        .iter()
+                        .map(|((p, k), (gk, r))| {
+                            ((p.as_str(), k.as_str()), (gk.as_str(), r.as_str()))
+                        })
+                        .collect();
+                    let mut ins = conn
+                        .prepare(
+                            "INSERT INTO cached_dep_groups (rel_path, group_kind, group_key, role)
+                             VALUES (?1, ?2, ?3, ?4)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    let mut upd = conn
+                        .prepare(
+                            "UPDATE cached_dep_groups
+                             SET group_key = ?3, role = ?4
+                             WHERE rel_path = ?1 AND group_kind = ?2",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for g in &snap.dep_groups {
+                        match old_groups_ref.get(&(g.rel_path.as_str(), g.group_kind.as_str())) {
+                            Some(&(old_key, old_role))
+                                if old_key == g.group_key && old_role == g.role => {}
+                            Some(_) => {
+                                upd.execute(params![g.rel_path, g.group_kind, g.group_key, g.role])
+                                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.group_rows_updated += 1;
+                            }
+                            None => {
+                                ins.execute(params![g.rel_path, g.group_kind, g.group_key, g.role])
+                                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                                stats.group_rows_inserted += 1;
+                            }
+                        }
+                    }
+                }
+                {
+                    let old_deps_ref: HashSet<(&str, &str)> = old_deps
+                        .iter()
+                        .map(|(s, d)| (s.as_str(), d.as_str()))
+                        .collect();
+                    let mut ins = conn
+                        .prepare("INSERT INTO file_deps (src_file, dst_file) VALUES (?1, ?2)")
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for &(src, dst) in &new_deps {
+                        if !old_deps_ref.contains(&(src, dst)) {
+                            ins.execute(params![src, dst])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.dep_rows_inserted += 1;
+                        }
+                    }
+                }
+                {
+                    let old_waiters_ref: HashSet<(&str, &str)> = old_waiters
+                        .iter()
+                        .map(|(k, f)| (k.as_str(), f.as_str()))
+                        .collect();
+                    let mut ins = conn
+                        .prepare(
+                            "INSERT INTO unresolved_waiters (waiter_key, waiting_file) VALUES (?1, ?2)",
+                        )
+                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                    for &(wk, wf) in &new_waiters {
+                        if !old_waiters_ref.contains(&(wk, wf)) {
+                            ins.execute(params![wk, wf])
+                                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                            stats.waiter_rows_inserted += 1;
+                        }
+                    }
+                }
+
+                // 5. Update cache_meta in place (or insert on first write).
+                let has_meta: i64 = conn
+                    .query_row("SELECT EXISTS(SELECT 1 FROM cache_meta WHERE id = 1)", [], |r| {
+                        r.get(0)
+                    })
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+                let meta_sql = if has_meta != 0 {
+                    "UPDATE cache_meta SET
+                        worktree_id = ?1, builder_semantics_ver = ?2, ir_codec_version = ?3,
+                        normalizer_ver = ?4, py_grammar_epoch = ?5, ts_grammar_epoch = ?6,
+                        js_grammar_epoch = ?7, rs_grammar_epoch = ?8, grammar_epochs_json = ?9,
+                        grammar_epochs_blake3 = ?10, enabled_langs_mask = ?11,
+                        resolution_profile_id = ?12, last_generation_id = ?13,
+                        last_dirty_sig_hex = ?14, community_state_blake3 = ?15,
+                        community_state_blob = ?16, updated_at_unix = ?17
+                     WHERE id = 1"
+                } else {
                     "INSERT INTO cache_meta (
                         id, worktree_id, builder_semantics_ver, ir_codec_version, normalizer_ver,
                         py_grammar_epoch, ts_grammar_epoch, js_grammar_epoch, rs_grammar_epoch,
                         grammar_epochs_json, grammar_epochs_blake3,
                         enabled_langs_mask, resolution_profile_id, last_generation_id,
                         last_dirty_sig_hex, community_state_blake3, community_state_blob, updated_at_unix
-                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                     ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+                };
+                conn.execute(
+                    meta_sql,
                     params![
                         snap.meta.legacy.worktree_id,
                         i64::from(snap.meta.legacy.builder_semantics_ver),
@@ -1778,87 +2598,32 @@ impl<'g> IrCacheDb<'g> {
                 )
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "INSERT INTO cached_manifests (rel_path, partition, content_blake3, raw_bytes)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    for m in &snap.manifests {
-                        stmt.execute(params![m.rel_path, m.partition, m.content_blake3, m.raw_bytes])
-                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    }
-                }
-
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "INSERT INTO cached_files (
-                                rel_path, partition, content_blake3, body_fp, file_resolution_fp,
-                                resolution_fp, resolution_completeness, parse_status,
-                                parse_error_count, has_wildcard_import, parsed_payload_blake3,
-                                parsed_payload, resolved_payload_blake3, resolved_payload,
-                                updated_at_unix
-                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-                        )
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    for f in &snap.files {
-                        stmt.execute(params![
-                            f.rel_path,
-                            f.partition,
-                            f.content_blake3,
-                            f.body_fp,
-                            f.file_resolution_fp,
-                            f.resolution_fp,
-                            f.resolution_completeness,
-                            f.parse_status,
-                            f.parse_error_count as i64,
-                            if f.has_wildcard_import { 1i64 } else { 0i64 },
-                            f.parsed_payload_blake3,
-                            f.parsed_payload,
-                            f.resolved_payload_blake3,
-                            f.resolved_payload,
-                            ts,
-                        ])
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    }
-                }
-
-                {
-                    let mut stmt = conn
-                        .prepare("INSERT INTO file_deps (src_file, dst_file) VALUES (?1, ?2)")
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    for (src, dst) in &snap.file_deps {
-                        stmt.execute(params![src, dst])
-                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    }
-                }
-
-                {
-                    let mut stmt = conn
-                        .prepare(
-                            "INSERT INTO unresolved_waiters (waiter_key, waiting_file) VALUES (?1, ?2)",
-                        )
-                        .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    for (wk, wf) in &snap.unresolved_waiters {
-                        stmt.execute(params![wk, wf])
-                            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-                    }
-                }
-
                 Ok(())
             })();
 
             match write_res {
                 Ok(()) => conn
                     .execute_batch("COMMIT;")
-                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS)),
+                    .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK;");
-                    Err(e)
+                    return Err(e);
                 }
             }
+
+            let (ckpt_busy, ckpt_log, ckpt_done): (i64, i64, i64) = conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            stats.wal_checkpoint_busy = ckpt_busy;
+            stats.wal_checkpoint_log = ckpt_log;
+            stats.wal_checkpoint_checkpointed = ckpt_done;
+
+            let _ = validate_entry_fstatat(wt_fd, DB_FILE_NAME, self.limits.max_db_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, WAL_FILE_NAME, self.limits.max_wal_bytes)?;
+            let _ = validate_entry_fstatat(wt_fd, SHM_FILE_NAME, self.limits.max_shm_bytes)?;
+            Ok(stats)
         }
     }
 }
@@ -2269,7 +3034,7 @@ mod reset_probe_classification_tests {
             err,
             IrCacheDbError::SchemaVersionMismatch {
                 actual: 1,
-                expected: 2
+                expected: 3
             }
         ));
     }
@@ -2565,5 +3330,137 @@ mod reset_probe_classification_tests {
                 Err(IrCacheDbError::InvalidMetadata(_))
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn schema_v3_pragmas_delta_writer_wal_checkpoint_and_quota_1024_no_stub() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Quota max_db_bytes = 1024 must fail BEFORE creating a 4096-byte sqlite file.
+        let layout_q = GraphWorktreeLayout::new(tmp.path(), "wt_quota_1024").unwrap();
+        layout_q.ensure_dirs().unwrap();
+        let mut lock_q = WorktreeCacheBuildLock::open(&layout_q).unwrap();
+        let guard_q = lock_q.acquire().unwrap();
+        let tiny_limits = IrCacheLimits {
+            max_db_bytes: 1024,
+            ..IrCacheLimits::default()
+        };
+        let err_q = IrCacheDb::open_or_create(&layout_q, tiny_limits, &guard_q)
+            .err()
+            .unwrap();
+        assert!(matches!(err_q, IrCacheDbError::CapExceeded(_)));
+        assert!(!layout_q.ir_cache_file.exists(), "must not create 4096B stub on 1024B quota");
+        drop(guard_q);
+
+        // 2. V2 DB mismatch -> clean reset -> V3 pragmas & delta writer + pre-close WAL truncation.
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_v3_delta").unwrap();
+        layout.ensure_dirs().unwrap();
+        {
+            let conn = Connection::open(&layout.ir_cache_file).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE cache_meta (id INTEGER PRIMARY KEY);
+                 CREATE TABLE cached_manifests (rel_path TEXT PRIMARY KEY);
+                 CREATE TABLE cached_files (rel_path TEXT PRIMARY KEY);
+                 CREATE TABLE file_deps (src_file TEXT, dst_file TEXT);
+                 CREATE TABLE unresolved_waiters (waiter_key TEXT, waiting_file TEXT);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        std::fs::set_permissions(&layout.ir_cache_file, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        assert!(matches!(
+            IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard).err().unwrap(),
+            IrCacheDbError::SchemaVersionMismatch { actual: 2, expected: 3 }
+        ));
+        assert_eq!(
+            IrCacheDb::try_safe_reset_under_lock(&layout, &guard, None, IrCacheLimits::default()).unwrap(),
+            IrCacheResetOutcome::Reset
+        );
+
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        let pragmas = db.query_connection_pragmas().unwrap();
+        assert_eq!(pragmas.journal_mode.to_ascii_lowercase(), "wal");
+        assert_eq!(pragmas.synchronous, 1);
+        assert_eq!(pragmas.foreign_keys, 1);
+        assert_eq!(pragmas.cache_size, -16384);
+        assert_eq!(pragmas.mmap_size, 0);
+        assert_eq!(pragmas.journal_size_limit, 33_554_432);
+        assert_eq!(pragmas.max_page_count, (MAX_IR_CACHE_DB_BYTES / 4096) as i64);
+
+        let v2_base = make_valid_v2_snapshot("wt_v3_delta", 1);
+        let mk_file = |rel: &str, tag: &str| CachedFileRow {
+            rel_path: rel.to_string(),
+            partition: "java".to_string(),
+            content_blake3: format!("{tag:0<64}"),
+            body_fp: format!("{tag:0<64}"),
+            file_resolution_fp: format!("{tag:0<64}"),
+            resolution_fp: format!("{tag:0<64}"),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: format!("{tag:0<64}"),
+            parsed_payload: tag.as_bytes().to_vec(),
+            resolved_payload_blake3: format!("{tag:0<64}"),
+            resolved_payload: tag.as_bytes().to_vec(),
+            updated_at_unix: 1_700_000_000,
+        };
+        let mut v3 = IrCacheSnapshotV3 {
+            meta: v2_base.meta,
+            manifests: vec![CachedManifestRow {
+                rel_path: "pom.xml".to_string(),
+                partition: "java".to_string(),
+                content_blake3: "aa".repeat(32),
+                raw_bytes: b"<project/>".to_vec(),
+            }],
+            files: vec![mk_file("A.java", "1"), mk_file("B.java", "2")],
+            file_deps: vec![("A.java".to_string(), "B.java".to_string())],
+            dep_groups: vec![
+                CachedDepGroupRow {
+                    rel_path: "A.java".to_string(),
+                    group_kind: "java_pkg".to_string(),
+                    group_key: "\0p".to_string(),
+                    role: "consumer".to_string(),
+                },
+                CachedDepGroupRow {
+                    rel_path: "B.java".to_string(),
+                    group_kind: "java_pkg".to_string(),
+                    group_key: "\0p".to_string(),
+                    role: "provider".to_string(),
+                },
+            ],
+            unresolved_waiters: vec![("waiter:X".to_string(), "A.java".to_string())],
+        };
+        let s1 = db.write_snapshot_v3_with_stats(&v3, &guard).unwrap();
+        assert_eq!(s1.files_inserted, 2);
+        assert_eq!(s1.group_rows_inserted, 2);
+        assert_eq!(s1.wal_checkpoint_busy, 0);
+        let wal_path = layout.worktree_dir.join(WAL_FILE_NAME);
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+
+        // Incremental 1-file edit + role flip: B.java updated, A.java unchanged (FK children preserved!).
+        v3.meta.legacy.last_generation_id = 2;
+        v3.files[1] = mk_file("B.java", "3");
+        v3.dep_groups[0].role = "provider".to_string();
+        let s2 = db.write_snapshot_v3_with_stats(&v3, &guard).unwrap();
+        assert_eq!(s2.files_unchanged, 1);
+        assert_eq!(s2.files_updated, 1);
+        assert_eq!(s2.files_inserted, 0);
+        assert_eq!(s2.files_deleted, 0);
+        assert_eq!(s2.dep_rows_inserted, 0);
+        assert_eq!(s2.dep_rows_deleted, 0);
+        assert_eq!(s2.group_rows_updated, 1);
+        assert_eq!(s2.waiter_rows_inserted, 0);
+        assert_eq!(s2.waiter_rows_deleted, 0);
+        assert_eq!(s2.wal_checkpoint_busy, 0);
+        assert_eq!(std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0), 0);
+        assert_eq!(db.load_snapshot_v3().unwrap().unwrap(), v3);
     }
 }

@@ -4935,6 +4935,7 @@ mod cache_codec {
             parsed_payload: encode_parsed(p)?,
             resolved_payload: encode_resolved(r)?,
             forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            dep_group: None,
             unresolved_waiter_keys: r.unresolved_waiters.iter_rows().cloned().collect(),
         })
     }
@@ -5421,7 +5422,7 @@ mod tests {
 
     #[test]
     fn ws4_a1_body_fp_d_and_m4_calls_match_recursive_oracles() {
-        assert_eq!(IR_CODEC_VERSION, 2);
+        assert_eq!(IR_CODEC_VERSION, 3);
         assert_eq!(CURRENT_BUILDER_SEMANTICS_VER, 9);
         assert_eq!(JEVIDX_FORMAT_VERSION, 2);
 
@@ -6214,6 +6215,7 @@ mod tests {
                 parsed_payload: e.parsed_payload,
                 resolved_payload: e.resolved_payload,
                 expected_file_deps: e.forward_file_deps,
+                expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
             })
             .collect();

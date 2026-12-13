@@ -354,6 +354,10 @@ struct PendingDecl {
     full_sig: String,
 }
 
+pub(crate) const TS_JS_PENDING_DECL_UPPER_BYTES: usize = std::mem::size_of::<PendingDecl>()
+    + std::mem::size_of::<SigCandidate>()
+    + std::mem::size_of::<(Option<String>, bool)>();
+
 #[allow(clippy::too_many_arguments)]
 fn push_symbol_with_context<'a, 'b>(
     out: &mut Vec<PendingDecl>,

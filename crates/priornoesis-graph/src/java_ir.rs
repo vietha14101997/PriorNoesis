@@ -4522,7 +4522,30 @@ impl JavaGraphBuilder {
     }
 
     pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-        self.files.values().map(|entry| encode_cache_row(&entry.parsed, &entry.resolved)).collect()
+        let mut providers_by_group: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+        for entry in self.files.values() {
+            if entry
+                .parsed
+                .ext
+                .symbols
+                .iter()
+                .any(|s| is_package_provider(&s.kind))
+            {
+                let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
+                providers_by_group
+                    .entry((entry.parsed.root.module_root.as_str(), pkg))
+                    .or_default()
+                    .insert(entry.parsed.rel_path.as_str());
+            }
+        }
+        self.files
+            .values()
+            .map(|entry| {
+                let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
+                let peers = providers_by_group.get(&(entry.parsed.root.module_root.as_str(), pkg));
+                encode_cache_row(&entry.parsed, &entry.resolved, peers)
+            })
+            .collect()
     }
 
     pub(crate) fn from_hydrated_entries(
@@ -4533,14 +4556,47 @@ impl JavaGraphBuilder {
         decoded_acc: &mut usize,
     ) -> Result<Self, IrCacheError> {
         let mut files = BTreeMap::new();
+        let mut providers_by_group: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
         for h in entries {
             let (parsed, resolved) = decode_verified_java_file(
                 h, max_blob_bytes, max_total_bytes, decoded_acc,
             )?;
+            if parsed.ext.symbols.iter().any(|s| is_package_provider(&s.kind)) {
+                let pkg = parsed.ext.package_name.as_deref().unwrap_or("").to_string();
+                providers_by_group
+                    .entry((parsed.root.module_root.clone(), pkg))
+                    .or_default()
+                    .push(h.rel_path.clone());
+            }
             files.insert(h.rel_path.clone(), JavaFileCacheEntry { parsed, resolved });
+        }
+        for (rel, entry) in &mut files {
+            let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("").to_string();
+            if let Some(peers) = providers_by_group.get(&(entry.parsed.root.module_root.clone(), pkg)) {
+                for peer in peers {
+                    if peer != rel {
+                        entry.resolved.forward_file_deps.insert(peer.clone());
+                    }
+                }
+            }
         }
         let graph = assemble_java_graph_ir(&files)?;
         Ok(Self { files, graph })
+    }
+}
+
+fn java_dep_group(parsed: &JavaParsedFile) -> priornoesis_storage::CachedDepGroupRow {
+    let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+    let role = if parsed.ext.symbols.iter().any(|s| is_package_provider(&s.kind)) {
+        "provider"
+    } else {
+        "consumer"
+    };
+    priornoesis_storage::CachedDepGroupRow {
+        rel_path: parsed.rel_path.clone(),
+        group_kind: "java_pkg".to_string(),
+        group_key: format!("{}\0{}", parsed.root.module_root, pkg),
+        role: role.to_string(),
     }
 }
 
@@ -4568,6 +4624,7 @@ fn decode_verified_java_file(
         decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let parsed: JavaParsedFile = parsed_dto.into();
     let resolved = JavaResolvedFile::try_from(resolved_dto)?;
+    let expected_group = java_dep_group(&parsed);
     if parsed.rel_path != h.rel_path
         || resolved.summary.rel_path != h.rel_path
         || parsed.content_blake3 != h.content_blake3
@@ -4575,6 +4632,7 @@ fn decode_verified_java_file(
         || parsed.ext.resolution_fp != h.file_resolution_fp
         || resolved.summary.resolution_fp != h.resolution_fp
         || resolved.forward_file_deps != h.expected_file_deps
+        || h.expected_dep_group.as_ref() != Some(&expected_group)
         || resolved.unresolved_waiters != h.expected_waiter_keys
     {
         return Err(IrCacheError::Integrity(format!(
@@ -5701,15 +5759,26 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
 
 
 fn encode_cache_row(
-    parsed: &JavaParsedFile, resolved: &JavaResolvedFile,
+    parsed: &JavaParsedFile,
+    resolved: &JavaResolvedFile,
+    same_group_providers: Option<&BTreeSet<&str>>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
+    let explicit_deps: BTreeSet<String> = resolved
+        .forward_file_deps
+        .iter()
+        .filter(|dep| {
+            dep.as_str() == parsed.rel_path
+                || !same_group_providers.is_some_and(|peers| peers.contains(dep.as_str()))
+        })
+        .cloned()
+        .collect();
     let dto = JavaResolvedFileDto::from_rows(
         &resolved.summary, resolved.nodes.values().map(std::sync::Arc::as_ref),
         resolved.edges.iter().map(std::sync::Arc::as_ref),
         resolved.unresolved.iter().map(std::sync::Arc::as_ref),
-        resolved.forward_file_deps.iter(), resolved.unresolved_waiters.iter(),
+        explicit_deps.iter(), resolved.unresolved_waiters.iter(),
     )?;
-    encode_cache_row_dto(parsed, &resolved.summary, resolved.forward_file_deps.iter(), resolved.unresolved_waiters.iter(), dto)
+    encode_cache_row_dto(parsed, &resolved.summary, explicit_deps.iter(), resolved.unresolved_waiters.iter(), dto)
 }
 
 fn encode_compact_cache_row(
@@ -5752,6 +5821,7 @@ fn encode_cache_row_dto<'a>(
         parsed_payload,
         resolved_payload,
         forward_file_deps: forward_file_deps.cloned().collect(),
+        dep_group: Some(java_dep_group(parsed)),
         unresolved_waiter_keys: unresolved_waiters.cloned().collect(),
     })
 }
@@ -6057,22 +6127,6 @@ mod compact_driver {
         exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.rel_path.as_str()), capacity, gov)
     }
 
-    fn add_java_cache_peers(
-        model: &JavaWorkspaceModel,
-        parsed: &JavaParsedFile,
-        resolved: &mut JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
-    ) -> Result<(), ResourceBudgetError> {
-        let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
-        if let Some(peers) = model.types_by_pkg.get(pkg) {
-            for peer in peers {
-                if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root {
-                    resolved.forward_file_deps.record(&[&peer.file_path])?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     pub(crate) fn resolve_cached_java_edits(
         rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
         limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
@@ -6255,10 +6309,9 @@ mod compact_driver {
             let parsed = dto.into();
             let _query = driver.admit_resolution(&parsed, payload.len(), gov)?;
             let mut output = ResolverOutputAdmission::new(gov)?;
-            let mut result = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
+            let result = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
                 &driver.model, &parsed, true, true, Some(&mut output),
             )?;
-            add_java_cache_peers(&driver.model, &parsed, &mut result)?;
             rows.push(encode_compact_cache_row(&parsed, &result)?.into_hydrated());
         }
 
@@ -6344,7 +6397,7 @@ mod compact_driver {
                 let parsed = self.parse(batch, &mut scratch)?;
                 let _resolution = self.admit_resolution(&parsed, batch.bytes().len(), gov)?;
                 let mut output = ResolverOutputAdmission::new(gov)?;
-                let mut resolved = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
+                let resolved = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
                     &self.model, &parsed, true, cache_rows.is_some(), Some(&mut output),
                 )?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
@@ -6359,7 +6412,6 @@ mod compact_driver {
                     resolved.unresolved_waiters.keys().map(String::as_str), false, gov,
                 )?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    add_java_cache_peers(&self.model, &parsed, &mut resolved)?;
                     if !capture(encode_compact_cache_row(&parsed, &resolved)) {
                         cache_rows = None;
                     }
@@ -6439,13 +6491,14 @@ fn install_cached_java_groups(
     for (group_index, group) in order.as_slice().chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
         let split = group.partition_point(|entry| !entry.2);
         let providers = &group[split..];
+        let (root, package, _, _) = group[0];
         if providers.is_empty() || !group.iter().all(|entry| {
-            let row = &rows[entry.3];
-            providers.iter().all(|provider| entry.3 == provider.3
-                || row.expected_file_deps.contains(&rows[provider.3].rel_path))
+            rows[entry.3].expected_dep_group.as_ref().is_some_and(|grp| {
+                grp.group_kind == "java_pkg"
+                    && grp.group_key.split_once('\0') == Some((root, package))
+                    && grp.role == if entry.2 { "provider" } else { "consumer" }
+            })
         }) {
-            // The group is an encoding of rows already present in V2. A
-            // sparse archived group remains exact through explicit pairs.
             continue;
         }
         ids.clear();
@@ -6454,7 +6507,6 @@ fn install_cached_java_groups(
             membership.as_mut_slice()[entry.3] = Some(group_index);
         }
         let (consumers, providers) = ids.as_slice().split_at(split);
-        let (root, package, _, _) = group[0];
         sink.install_java_group(root, package, providers, consumers, gov).map_err(compact_error)?;
     }
 

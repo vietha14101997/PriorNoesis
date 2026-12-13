@@ -345,7 +345,7 @@ fn seed_tier1a_worktree(ws: &Path) {
 
 #[test]
 fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equiv() {
-    assert_eq!(IR_CACHE_SCHEMA_VERSION, 2);
+    assert_eq!(IR_CACHE_SCHEMA_VERSION, 3);
 
     let files = [
         "py/core.py",
@@ -392,7 +392,10 @@ fn ckpt_2b0_schema_v1_to_v2_incompatible_reset_preserves_gen1_and_cold_warm_equi
     assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
     assert_eq!(r2.cache_stats.reset_count, 1);
     assert_eq!(r2.cache_stats.write_status, CacheWriteStatus::Written);
-    assert_eq!(query_sqlite_i64(&layout.ir_cache_file, "PRAGMA user_version;"), 2);
+    assert_eq!(
+        query_sqlite_i64(&layout.ir_cache_file, "PRAGMA user_version;"),
+        i64::from(priornoesis_storage::IR_CACHE_SCHEMA_VERSION)
+    );
 
     let gen1_meta_after_r2 = fs::metadata(&gen1_path).unwrap();
     assert_eq!((gen1_meta_after_r2.dev(), gen1_meta_after_r2.ino()), gen1_dev_ino);
@@ -720,7 +723,10 @@ while True:
         assert_eq!(res_rec.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
         assert_eq!(res_rec.cache_stats.reset_count, 1);
         assert_eq!(res_rec.cache_stats.write_status, CacheWriteStatus::Written);
-        assert_eq!(query_sqlite_i64(&layout.ir_cache_file, "PRAGMA user_version;"), 2);
+        assert_eq!(
+            query_sqlite_i64(&layout.ir_cache_file, "PRAGMA user_version;"),
+            i64::from(priornoesis_storage::IR_CACHE_SCHEMA_VERSION)
+        );
         assert_eq!(fs::read(&gen1_path).unwrap(), gen1_bytes_before);
 
         // Post-release recovery #2 (S3): subsequent Hit + matched ForceRecompute CSR equivalence

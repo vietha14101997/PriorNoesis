@@ -7270,6 +7270,7 @@ fn encode_csharp_cache_resolution(
         parsed_payload,
         resolved_payload,
         forward_file_deps: rf.forward_file_deps.keys().cloned().collect(),
+        dep_group: None,
         unresolved_waiter_keys: rf.unresolved_waiters.keys().cloned().collect(),
     })
 }

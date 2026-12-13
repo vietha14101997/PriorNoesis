@@ -96,6 +96,21 @@ impl RustBatchScratch {
         Ok(())
     }
 
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    pub(crate) fn admit_transient_guard(
+        &mut self, resource: &'static str, terms: &[(usize, usize)],
+    ) -> Result<AdmissionGuard, ResourceBudgetError> {
+        admit_working_set(&mut self.governor, resource, terms)
+    }
+
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    pub(crate) fn admit_syntax_terms(
+        &mut self, terms: &[(usize, usize)],
+    ) -> Result<(), ResourceBudgetError> {
+        self.syntax = Some(admit_working_set(&mut self.governor, "parser-collections", terms)?);
+        Ok(())
+    }
+
     fn retain_extraction(&mut self, reservation: AdmissionGuard) {
         match &mut self.extraction_rows {
             Some(current) => current.absorb(reservation),

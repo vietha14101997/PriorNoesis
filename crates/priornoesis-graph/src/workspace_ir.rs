@@ -4792,6 +4792,7 @@ mod tests {
                 parsed_payload: ef.parsed_payload,
                 resolved_payload: ef.resolved_payload,
                 expected_file_deps: ef.forward_file_deps,
+                expected_dep_group: ef.dep_group,
                 expected_waiter_keys: ef.unresolved_waiter_keys,
             })
             .collect();
