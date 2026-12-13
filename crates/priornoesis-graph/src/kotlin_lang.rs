@@ -2,10 +2,12 @@
 //! Extracts physical symbols, M-CONV source-root classification, visibility/modality,
 //! supertypes, imports, constructor delegation, call sites, lexical scopes, and smart-cast P1-P4 state.
 
+use crate::partition_driver::{count_extraction_rows, count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::{AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
 use crate::{ast_v2::{compute_kotlin_ast_v2_reusing, BOUNDED_HASH_BUF_CAP}, ir::IrIdentityStability, scanner::is_kotlin_source_admitted};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use tree_sitter::{Node, Parser};
 
 thread_local! {
@@ -308,11 +310,131 @@ struct LocalVarState {
     shadow_kind: KotlinLocalShadow,
 }
 
-#[derive(Debug, Clone, Default)]
-struct ScopeEnv {
-    vars: BTreeMap<String, LocalVarState>,
-    local_funs: BTreeSet<String>,
+struct ScopeBinding {
+    name: String,
+    variable: Option<LocalVarState>,
+    _admission: AdmissionGuard,
+}
+
+enum ScopeTable {
+    Ordinary(BTreeMap<String, Option<LocalVarState>>),
+    Governed(BudgetedVec<ScopeBinding>),
+}
+
+impl ScopeTable {
+    fn new(governor: Option<&ResourceGovernor>, resource: &'static str) -> Result<Self, ResourceBudgetError> {
+        match governor {
+            Some(governor) => Ok(Self::Governed(governor.budgeted_vec(CapacityClass::TransientWorking, "compact-builder", resource)?)),
+            None => Ok(Self::Ordinary(BTreeMap::new())),
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&Option<LocalVarState>> {
+        match self {
+            Self::Ordinary(rows) => rows.get(name),
+            Self::Governed(rows) => rows.as_slice()
+                .binary_search_by(|row| row.name.as_str().cmp(name)).ok()
+                .map(|index| &rows.as_slice()[index].variable),
+        }
+    }
+
+    fn insert(
+        &mut self, name: &str, base_type: Option<&str>, variable: Option<LocalVarState>,
+        governor: Option<&ResourceGovernor>,
+    ) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(rows) => {
+                let value = variable.map(|mut value| {
+                    value.base_type = base_type.map(|base| base.chars().filter(|ch| !ch.is_whitespace()).collect());
+                    value
+                });
+                rows.insert(name.to_owned(), value);
+            }
+            Self::Governed(rows) => {
+                const RESOURCE: &str = "kotlin-lexical-binding-text";
+                let governor = governor.expect("governed scope has a budget");
+                let base_bytes = base_type.map_or(0, |base| base.chars()
+                    .filter(|ch| !ch.is_whitespace()).map(char::len_utf8).sum());
+                let bytes = crate::partition_driver::add_work(name.len(), base_bytes, RESOURCE)?;
+                let admission = crate::partition_driver::admit_working_set(
+                    &mut governor.clone(), RESOURCE, &[(1, bytes)],
+                )?;
+                let mut key = crate::resource::allocate_admitted_vec(name.len(), "compact-builder", RESOURCE)?;
+                key.extend_from_slice(name.as_bytes());
+                let mut variable = variable;
+                if let (Some(base), Some(value)) = (base_type, variable.as_mut()) {
+                    let mut text = crate::resource::allocate_admitted_vec(base_bytes, "compact-builder", RESOURCE)?;
+                    for character in base.chars().filter(|ch| !ch.is_whitespace()) {
+                        text.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+                    }
+                    value.base_type = Some(String::from_utf8(text).expect("copied UTF-8 Kotlin type"));
+                }
+                let row = ScopeBinding {
+                    name: String::from_utf8(key).expect("copied UTF-8 Kotlin binding"),
+                    variable,
+                    _admission: admission,
+                };
+                match rows.as_slice().binary_search_by(|old| old.name.as_str().cmp(name)) {
+                    Ok(index) => rows.as_mut_slice()[index] = row,
+                    Err(index) => rows.try_insert(index, row)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+struct ScopeEnv<'a> {
+    parent: Option<&'a ScopeEnv<'a>>,
+    governor: Option<ResourceGovernor>,
+    vars: ScopeTable,
+    local_funs: ScopeTable,
     has_branch_or_complex_stmt: bool,
+}
+
+impl ScopeEnv<'_> {
+    fn new(governor: Option<&ResourceGovernor>) -> Result<Self, ResourceBudgetError> {
+        Ok(Self {
+            parent: None,
+            governor: governor.cloned(),
+            vars: ScopeTable::new(governor, "kotlin-lexical-variable-rows")?,
+            local_funs: ScopeTable::new(governor, "kotlin-lexical-function-rows")?,
+            has_branch_or_complex_stmt: false,
+        })
+    }
+
+    fn child(&self) -> Result<ScopeEnv<'_>, ResourceBudgetError> {
+        let mut child = ScopeEnv::new(self.governor.as_ref())?;
+        child.parent = Some(self);
+        child.has_branch_or_complex_stmt = true;
+        Ok(child)
+    }
+
+    fn bind(
+        &mut self, name: &str, base_type: Option<&str>, nullable: bool,
+        smart_cast_eligible: bool, shadow_kind: KotlinLocalShadow,
+    ) -> Result<(), ResourceBudgetError> {
+        let state = LocalVarState { base_type: None, nullable, smart_cast_eligible, shadow_kind };
+        self.vars.insert(name, base_type, Some(state), self.governor.as_ref())
+    }
+
+    fn bind_param(&mut self, param: &KotlinParam) -> Result<(), ResourceBudgetError> {
+        self.bind(&param.name, Some(&param.base_type), param.nullable, true, KotlinLocalShadow::Parameter)
+    }
+
+    fn bind_function(&mut self, name: &str) -> Result<(), ResourceBudgetError> {
+        self.local_funs.insert(name, None, None, self.governor.as_ref())
+    }
+
+    fn var(&self, name: &str) -> Option<&LocalVarState> {
+        self.vars.get(name).and_then(Option::as_ref)
+            .or_else(|| self.parent.and_then(|parent| parent.var(name)))
+    }
+
+    fn has_local_function(&self, name: &str) -> bool {
+        self.local_funs.get(name).is_some()
+            || self.parent.is_some_and(|parent| parent.has_local_function(name))
+    }
 }
 
 fn make_failed_kotlin_module_symbol(norm_rel: &str, module_key: &str, byte_len: usize) -> KotlinSymbol {
@@ -377,8 +499,8 @@ impl KotlinParser {
 
     pub(crate) fn extract_with_scratch(
         &mut self, rel_path: &str, source_bytes: &[u8],
-        scratch: &mut crate::partition_driver::RustBatchScratch,
-    ) -> Result<KotlinFileExtraction, crate::resource::ResourceBudgetError> {
+        scratch: &mut RustBatchScratch,
+    ) -> Result<KotlinFileExtraction, ResourceBudgetError> {
         extract_with_parser(rel_path, source_bytes, &mut self.parser, Some(scratch))
     }
 }
@@ -389,8 +511,8 @@ pub fn extract_kotlin_file(rel_path: &str, source_bytes: &[u8]) -> KotlinFileExt
 
 fn extract_with_parser(
     rel_path: &str, source_bytes: &[u8], parser: &mut Option<Parser>,
-    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
-) -> Result<KotlinFileExtraction, crate::resource::ResourceBudgetError> {
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<KotlinFileExtraction, ResourceBudgetError> {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let body_fp = hex::encode(blake3::hash(source_bytes).as_bytes());
     let source_root = KotlinSourceRoot::classify(&norm_rel);
@@ -479,9 +601,9 @@ fn extract_with_parser(
     };
 
     let root = tree.root_node();
-    if let Some(scratch) = scratch {
+    if let Some(scratch) = scratch.as_deref_mut() {
         use std::mem::size_of;
-        let symbol = size_of::<KotlinSymbol>() + size_of::<crate::ir::IrNode>();
+        let symbol = size_of::<KotlinSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>();
         scratch.admit_syntax(root, |node| match node.kind() {
             "class_declaration" => 2 * symbol + size_of::<LocalVarState>(),
             "object_declaration" | "companion_object" | "function_declaration" | "property_declaration" | "enum_entry" =>
@@ -512,7 +634,11 @@ fn extract_with_parser(
 
     let mut package_name = "<module>".to_string();
     let mut poisoned_header = false;
-    let mut imports = Vec::new();
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let import_sites = if exact {
+        count_extraction_sites(root, |kind| kind == "import", "kotlin-extraction-census")?
+    } else { 0 };
+    let mut imports = reserve_extraction_rows(scratch.as_deref_mut(), import_sites, "kotlin-extraction-imports")?;
     let mut has_wildcard_import = false;
 
     let mut cursor = root.walk();
@@ -568,7 +694,16 @@ fn extract_with_parser(
         kind: "module".to_string(),
         sig_hash: None,
     };
-    let mut symbols = Vec::new();
+    let declarations = if exact && !poisoned_header {
+        count_extraction_rows(root, |node| match node.kind() {
+            "class_declaration" | "object_declaration" | "companion_object" => 2,
+            "function_declaration" | "property_declaration" | "class_parameter"
+            | "primary_constructor" | "secondary_constructor" | "enum_entry" => 1,
+            _ => 0,
+        }, "kotlin-extraction-census")?
+    } else { 0 };
+    let symbols_capacity = crate::partition_driver::add_work(declarations, 1, "kotlin-extraction-symbols")?;
+    let mut symbols = reserve_extraction_rows(scratch.as_deref_mut(), symbols_capacity, "kotlin-extraction-symbols")?;
     symbols.push(KotlinSymbol {
         symbol_key: module_symbol_key,
         key: module_key.clone(),
@@ -626,27 +761,38 @@ fn extract_with_parser(
         });
     }
 
+    let (supertype_sites, constructor_sites, call_sites) = if exact {
+        const CENSUS: &str = "kotlin-extraction-census";
+        (
+            count_extraction_sites(root, |kind| kind == "delegation_specifier", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "secondary_constructor", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "call_expression", CENSUS)?,
+        )
+    } else {
+        (0, 0, 0)
+    };
     let (mut supertypes, mut ctor_delegations, mut call_sites, has_kmp_expect_actual) = {
         let mut ctx = ExtractCtx {
             rel_path: &norm_rel,
             source_bytes,
             source_str,
             symbols: &mut symbols,
-            supertypes: Vec::new(),
-            ctor_delegations: Vec::new(),
-            call_sites: Vec::new(),
+            supertypes: reserve_extraction_rows(scratch.as_deref_mut(), supertype_sites, "kotlin-extraction-supertypes")?,
+            ctor_delegations: reserve_extraction_rows(scratch.as_deref_mut(), constructor_sites, "kotlin-extraction-constructors")?,
+            call_sites: reserve_extraction_rows(scratch.as_deref_mut(), call_sites, "kotlin-extraction-calls")?,
             has_kmp_expect_actual: false,
             ast_cursor: root.walk(),
-            ast_buf: Vec::with_capacity(BOUNDED_HASH_BUF_CAP),
+            ast_buf: reserve_extraction_rows(scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "kotlin-extraction-hash")?,
+            scratch: scratch.as_deref_mut(),
         };
 
         let mut top_cur = root.walk();
         for child in root.children(&mut top_cur) {
             match child.kind() {
-                "class_declaration" => ctx.extract_class_or_interface(child, None),
-                "object_declaration" => ctx.extract_object(child, None, false),
+                "class_declaration" => ctx.extract_class_or_interface(child, None)?,
+                "object_declaration" => ctx.extract_object(child, None, false)?,
                 "function_declaration" => {
-                    ctx.extract_function(child, None, false, false, false, None);
+                    ctx.extract_function(child, None, false, false, false, None)?;
                 }
                 "property_declaration" => {
                     ctx.extract_property(child, None, false);
@@ -664,80 +810,79 @@ fn extract_with_parser(
         )
     };
 
-    // P2D-DEF-009.c: Detect colliding canonical keys ONLY and mark SnapshotOrdinalOnly + deterministic suffix + remap refs
-    let mut key_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    for s in &symbols {
-        *key_counts.entry(s.key.clone()).or_insert(0) += 1;
-    }
-    let mut seen_occ: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut colliding_remaps: std::collections::HashMap<String, Vec<(u32, u32, String)>> =
-        std::collections::HashMap::new();
-
-    for s in &mut symbols {
-        if key_counts.get(&s.key).copied().unwrap_or(0) > 1 {
-            let old_key = s.key.clone();
-            let occ = {
-                let c = seen_occ.entry(old_key.clone()).or_insert(0);
-                let cur = *c;
-                *c += 1;
-                cur
-            };
-            s.identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
-            s.sig_hash = Some(match &s.sig_hash {
-                Some(h) => format!("{h}_ord{occ}"),
-                None => format!("ord{occ}"),
-            });
-            s.symbol_key = SymbolKey {
-                rel_path: norm_rel.clone(),
-                container: s.container.clone(),
-                name: s.name.clone(),
-                kind: s.kind.clone(),
-                sig_hash: s.sig_hash.clone(),
-            };
-            s.key = s.symbol_key.to_canonical_string();
-            colliding_remaps
-                .entry(old_key)
-                .or_default()
-                .push((s.start_line, s.end_line, s.key.clone()));
-        } else {
-            s.symbol_key = SymbolKey {
-                rel_path: norm_rel.clone(),
-                container: s.container.clone(),
-                name: s.name.clone(),
-                kind: s.kind.clone(),
-                sig_hash: s.sig_hash.clone(),
-            };
+    // P2D-DEF-009.c: Equal canonical keys receive ordinals in original
+    // declaration order. Keep one old key per collision group for remapping.
+    let mut order = reserve_extraction_rows(scratch.as_deref_mut(), symbols.len(), "kotlin-extraction-ordinal-order")?;
+    order.extend(0..symbols.len());
+    order.sort_unstable_by(|&a, &b| symbols[a].key.cmp(&symbols[b].key).then_with(|| a.cmp(&b)));
+    let collision_groups = order.chunk_by(|&a, &b| symbols[a].key == symbols[b].key)
+        .filter(|group| group.len() > 1).count();
+    let mut remaps = reserve_extraction_rows(scratch.as_deref_mut(), collision_groups, "kotlin-extraction-ordinal-groups")?;
+    let mut start = 0;
+    const TEXT: &str = "kotlin-extraction-ordinal-text";
+    while start < order.len() {
+        let first = order[start];
+        let len = order[start..].partition_point(|&index| symbols[index].key == symbols[first].key);
+        let end = start + len;
+        if len > 1 {
+            remaps.push((std::mem::take(&mut symbols[first].key), start..end));
         }
+        for (ordinal, &index) in order[start..end].iter().enumerate() {
+            let symbol = &mut symbols[index];
+            if len > 1 {
+                symbol.identity_stability = IrIdentityStability::SnapshotOrdinalOnly;
+                let mut digits = [0; 40];
+                let mut writer = std::io::Cursor::new(digits.as_mut_slice());
+                std::io::Write::write_fmt(&mut writer, format_args!("{ordinal}")).expect("ordinal fits stack decimal buffer");
+                let width = writer.position() as usize;
+                let decimal = std::str::from_utf8(&digits[..width]).expect("decimal ordinal");
+                let parts = match symbol.sig_hash.as_deref() {
+                    Some(hash) => [hash, "_ord", decimal],
+                    None => ["", "ord", decimal],
+                };
+                symbol.sig_hash = Some(copy_kotlin_fragments(&parts, scratch.as_deref_mut(), TEXT)?);
+            }
+            symbol.symbol_key = SymbolKey {
+                rel_path: norm_rel.clone(),
+                container: symbol.container.clone(),
+                name: symbol.name.clone(),
+                kind: symbol.kind.clone(),
+                sig_hash: symbol.sig_hash.clone(),
+            };
+            if len > 1 {
+                symbol.key = copy_kotlin_fragments(
+                    &symbol.symbol_key.canonical_parts(), scratch.as_deref_mut(), TEXT,
+                )?;
+            }
+        }
+        start = end;
     }
 
-    if !colliding_remaps.is_empty() {
-        let remap_key = |k: &mut String, line: u32| {
-            if let Some(entries) = colliding_remaps.get(k.as_str()) {
-                let chosen = entries
-                    .iter()
-                    .find(|(sl, el, _)| *sl <= line && line <= *el)
-                    .or_else(|| entries.first());
-                if let Some((_, _, new_k)) = chosen {
-                    *k = new_k.clone();
-                }
+    if !remaps.is_empty() {
+        let mut remap_key = |key: &mut String, line: u32| -> Result<(), ResourceBudgetError> {
+            if let Ok(group) = remaps.binary_search_by(|(old, _)| old.as_str().cmp(key)) {
+                let indices = &order[remaps[group].1.clone()];
+                let chosen = indices.iter().map(|&index| &symbols[index]).find(|symbol| {
+                    symbol.start_line <= line && line <= symbol.end_line
+                }).unwrap_or(&symbols[indices[0]]);
+                *key = copy_kotlin_fragments(&[chosen.key.as_str()], scratch.as_deref_mut(), TEXT)?;
             }
+            Ok(())
         };
         for sup in &mut supertypes {
-            remap_key(&mut sup.owner_class_key, sup.line);
+            remap_key(&mut sup.owner_class_key, sup.line)?;
             if let Some(ref mut ctor_k) = sup.owner_ctor_key {
-                remap_key(ctor_k, sup.line);
+                remap_key(ctor_k, sup.line)?;
             }
         }
-        for d in &mut ctor_delegations {
-            remap_key(&mut d.ctor_key, d.line);
-            remap_key(&mut d.owner_class_key, d.line);
+        for delegation in &mut ctor_delegations {
+            remap_key(&mut delegation.ctor_key, delegation.line)?;
+            remap_key(&mut delegation.owner_class_key, delegation.line)?;
         }
-        for cs in &mut call_sites {
-            remap_key(&mut cs.enclosing_symbol, cs.line);
-            if let Some(ref mut cls_k) = cs.enclosing_class_key {
-                remap_key(cls_k, cs.line);
+        for site in &mut call_sites {
+            remap_key(&mut site.enclosing_symbol, site.line)?;
+            if let Some(ref mut class_key) = site.enclosing_class_key {
+                remap_key(class_key, site.line)?;
             }
         }
     }
@@ -762,7 +907,7 @@ fn extract_with_parser(
     })
 }
 
-struct ExtractCtx<'a> {
+struct ExtractCtx<'a, 's> {
     rel_path: &'a str,
     source_bytes: &'a [u8],
     source_str: &'a str,
@@ -773,14 +918,19 @@ struct ExtractCtx<'a> {
     has_kmp_expect_actual: bool,
     ast_cursor: tree_sitter::TreeCursor<'a>,
     ast_buf: Vec<u8>,
+    scratch: Option<&'s mut RustBatchScratch>,
 }
 
-impl<'a> ExtractCtx<'a> {
+impl<'a> ExtractCtx<'a, '_> {
+    fn scope(&self) -> Result<ScopeEnv<'static>, ResourceBudgetError> {
+        ScopeEnv::new(self.scratch.as_deref().and_then(RustBatchScratch::exact_extraction_governor))
+    }
+
     fn compute_ast_v2(&mut self, node: Node<'a>) -> Option<Fingerprint> {
         compute_kotlin_ast_v2_reusing(node, self.source_bytes, &mut self.ast_cursor, &mut self.ast_buf).ok()
     }
 
-    fn extract_class_or_interface(&mut self, node: Node<'a>, container: Option<&str>) {
+    fn extract_class_or_interface(&mut self, node: Node<'a>, container: Option<&str>) -> Result<(), ResourceBudgetError> {
         let mods = parse_modifiers(node, self.source_str);
         if mods.is_expect || mods.is_actual {
             self.has_kmp_expect_actual = true;
@@ -788,11 +938,11 @@ impl<'a> ExtractCtx<'a> {
         let is_interface = has_anon_token(node, "interface");
         let name_node = node.child_by_field_name("name").or_else(|| find_first_kind(node, "identifier"));
         let Some(name_node) = name_node else {
-            return;
+            return Ok(());
         };
         let name = node_text(name_node, self.source_str).trim().to_string();
         if name.is_empty() {
-            return;
+            return Ok(());
         }
         let qualified = match container {
             Some(c) => format!("{c}.{name}"),
@@ -840,22 +990,14 @@ impl<'a> ExtractCtx<'a> {
         });
 
         let mut primary_ctor_key: Option<String> = None;
-        let mut primary_ctor_env = ScopeEnv::default();
+        let mut primary_ctor_env = self.scope()?;
         let mut cur = node.walk();
         for child in node.children(&mut cur) {
             if child.kind() == "primary_constructor" {
                 let (ckey, params) = self.extract_primary_constructor(child, &qualified, &name);
                 primary_ctor_key = Some(ckey);
-                for p in params {
-                    primary_ctor_env.vars.insert(
-                        p.name,
-                        LocalVarState {
-                            base_type: Some(p.base_type),
-                            nullable: p.nullable,
-                            smart_cast_eligible: true,
-                            shadow_kind: KotlinLocalShadow::Parameter,
-                        },
-                    );
+                for param in &params {
+                    primary_ctor_env.bind_param(param)?;
                 }
             }
         }
@@ -868,7 +1010,7 @@ impl<'a> ExtractCtx<'a> {
                     &class_key,
                     primary_ctor_key.as_deref(),
                     &primary_ctor_env,
-                );
+                )?;
             }
         }
 
@@ -882,9 +1024,10 @@ impl<'a> ExtractCtx<'a> {
                     is_interface,
                     mods.is_inner,
                     false,
-                );
+                )?;
             }
         }
+        Ok(())
     }
 
     fn extract_object(
@@ -892,7 +1035,7 @@ impl<'a> ExtractCtx<'a> {
         node: Node<'a>,
         container: Option<&str>,
         is_companion: bool,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mods = parse_modifiers(node, self.source_str);
         if mods.is_expect || mods.is_actual {
             self.has_kmp_expect_actual = true;
@@ -906,10 +1049,10 @@ impl<'a> ExtractCtx<'a> {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Companion".to_string())
         } else {
-            let Some(nn) = name_node else { return };
+            let Some(nn) = name_node else { return Ok(()) };
             let s = node_text(nn, self.source_str).trim().to_string();
             if s.is_empty() {
-                return;
+                return Ok(());
             }
             s
         };
@@ -965,13 +1108,15 @@ impl<'a> ExtractCtx<'a> {
         let mut sup_cur = node.walk();
         for child in node.children(&mut sup_cur) {
             if child.kind() == "delegation_specifiers" {
-                self.extract_delegation_specifiers(child, &obj_key, None, &ScopeEnv::default());
+                let scope = self.scope()?;
+                self.extract_delegation_specifiers(child, &obj_key, None, &scope)?;
             }
         }
 
         if let Some(body) = find_first_kind(node, "class_body") {
-            self.extract_class_body(body, &qualified, &obj_key, false, false, is_companion);
+            self.extract_class_body(body, &qualified, &obj_key, false, false, is_companion)?;
         }
+        Ok(())
     }
 
     fn extract_class_body(
@@ -982,7 +1127,7 @@ impl<'a> ExtractCtx<'a> {
         is_interface: bool,
         is_inner: bool,
         is_companion: bool,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mut cur = body.walk();
         for child in body.children(&mut cur) {
             match child.kind() {
@@ -994,22 +1139,22 @@ impl<'a> ExtractCtx<'a> {
                         is_interface,
                         is_inner,
                         Some((class_key, is_companion)),
-                    );
+                    )?;
                 }
                 "property_declaration" => {
                     self.extract_property(child, Some(container_qual), true);
                 }
                 "secondary_constructor" => {
-                    self.extract_secondary_constructor(child, container_qual, class_key);
+                    self.extract_secondary_constructor(child, container_qual, class_key)?;
                 }
                 "companion_object" => {
-                    self.extract_object(child, Some(container_qual), true);
+                    self.extract_object(child, Some(container_qual), true)?;
                 }
                 "object_declaration" => {
-                    self.extract_object(child, Some(container_qual), false);
+                    self.extract_object(child, Some(container_qual), false)?;
                 }
                 "class_declaration" => {
-                    self.extract_class_or_interface(child, Some(container_qual));
+                    self.extract_class_or_interface(child, Some(container_qual))?;
                 }
                 "enum_entry" => {
                     if let Some(id_node) = find_first_kind(child, "identifier") {
@@ -1064,11 +1209,12 @@ impl<'a> ExtractCtx<'a> {
                             is_interface,
                             is_inner,
                             is_companion,
-                        );
+                        )?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn extract_primary_constructor(
@@ -1185,7 +1331,7 @@ impl<'a> ExtractCtx<'a> {
         node: Node<'a>,
         class_qual: &str,
         class_key: &str,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mods = parse_modifiers(node, self.source_str);
         let class_simple = class_qual.rsplit('.').next().unwrap_or(class_qual);
         let params = find_first_kind(node, "function_value_parameters")
@@ -1235,21 +1381,11 @@ impl<'a> ExtractCtx<'a> {
 
         if let Some(deleg) = find_first_kind(node, "constructor_delegation_call") {
             let is_this = has_anon_token(deleg, "this");
-            let mut env = ScopeEnv::default();
-            for p in &params {
-                env.vars.insert(
-                    p.name.clone(),
-                    LocalVarState {
-                        base_type: Some(p.base_type.clone()),
-                        nullable: p.nullable,
-                        smart_cast_eligible: true,
-                        shadow_kind: KotlinLocalShadow::Parameter,
-                    },
-                );
+            let mut env = self.scope()?;
+            for param in &params {
+                env.bind_param(param)?;
             }
-            let args = find_first_kind(deleg, "value_arguments")
-                .map(|va| extract_call_args(va, self.source_str, &env))
-                .unwrap_or_default();
+            let args = extract_call_args(deleg, self.source_str, &env, self.scratch.as_deref_mut())?;
             self.ctor_delegations.push(KotlinCtorDelegation {
                 owner_class_key: class_key.to_string(),
                 ctor_key: ctor_key.clone(),
@@ -1258,6 +1394,7 @@ impl<'a> ExtractCtx<'a> {
                 line: deleg.start_position().row as u32 + 1,
             });
         }
+        Ok(())
     }
 
     fn extract_delegation_specifiers(
@@ -1266,7 +1403,7 @@ impl<'a> ExtractCtx<'a> {
         owner_class_key: &str,
         owner_ctor_key: Option<&str>,
         ctor_env: &ScopeEnv,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mut cur = node.walk();
         for child in node.children(&mut cur) {
             if child.kind() != "delegation_specifier" {
@@ -1279,9 +1416,7 @@ impl<'a> ExtractCtx<'a> {
                 if let Some(ut) = find_first_kind(ci, "user_type") {
                     let raw = clean_type_name(node_text(ut, self.source_str));
                     let simple = raw.rsplit('.').next().unwrap_or(&raw).to_string();
-                    let args = find_first_kind(ci, "value_arguments")
-                        .map(|va| extract_call_args(va, self.source_str, ctor_env))
-                        .unwrap_or_default();
+                    let args = extract_call_args(ci, self.source_str, ctor_env, self.scratch.as_deref_mut())?;
                     self.supertypes.push(KotlinSupertypeRef {
                         owner_class_key: owner_class_key.to_string(),
                         owner_ctor_key: owner_ctor_key.map(|s| s.to_string()),
@@ -1313,6 +1448,7 @@ impl<'a> ExtractCtx<'a> {
                 });
             }
         }
+        Ok(())
     }
 
     fn extract_property(&mut self, node: Node<'a>, container: Option<&str>, is_member: bool) {
@@ -1382,7 +1518,7 @@ impl<'a> ExtractCtx<'a> {
         enclosing_is_interface: bool,
         enclosing_is_inner: bool,
         enclosing_class: Option<(&str, bool)>,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mods = parse_modifiers(node, self.source_str);
         if mods.is_expect || mods.is_actual {
             self.has_kmp_expect_actual = true;
@@ -1390,20 +1526,20 @@ impl<'a> ExtractCtx<'a> {
         let name_node = node
             .child_by_field_name("name")
             .or_else(|| find_first_kind(node, "identifier"));
-        let Some(name_node) = name_node else { return };
+        let Some(name_node) = name_node else { return Ok(()) };
         let name = node_text(name_node, self.source_str).trim().to_string();
         if name.is_empty() {
-            return;
+            return Ok(());
         }
         let Some(params_node) = find_first_kind(node, "function_value_parameters") else {
-            return;
+            return Ok(());
         };
         let mut sig_cur = node.walk();
         let has_sig_error = node.children(&mut sig_cur).any(|ch| {
             ch.kind() != "function_body" && (ch.is_error() || ch.is_missing() || ch.has_error())
         });
         if has_sig_error {
-            return;
+            return Ok(());
         }
         let qual = match container {
             Some(c) => format!("{c}.{name}"),
@@ -1463,17 +1599,9 @@ impl<'a> ExtractCtx<'a> {
             fingerprint: fp,
         });
 
-        let mut env = ScopeEnv::default();
-        for p in &params {
-            env.vars.insert(
-                p.name.clone(),
-                LocalVarState {
-                    base_type: Some(p.base_type.clone()),
-                    nullable: p.nullable,
-                    smart_cast_eligible: true,
-                    shadow_kind: KotlinLocalShadow::Parameter,
-                },
-            );
+        let mut env = self.scope()?;
+        for param in &params {
+            env.bind_param(param)?;
         }
 
         if let Some(body) = find_first_kind(node, "function_body") {
@@ -1489,7 +1617,7 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         &mut env,
                         true,
-                    );
+                    )?;
                 } else {
                     self.walk_expr(
                         child,
@@ -1500,10 +1628,11 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         &env,
                         true,
-                    );
+                    )?;
                 }
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1517,7 +1646,7 @@ impl<'a> ExtractCtx<'a> {
         enclosing_is_inner: bool,
         env: &mut ScopeEnv,
         is_root_block: bool,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let mut cur = block.walk();
         for stmt in block.children(&mut cur) {
             if !stmt.is_named() {
@@ -1529,9 +1658,9 @@ impl<'a> ExtractCtx<'a> {
                         .child_by_field_name("name")
                         .or_else(|| find_first_kind(stmt, "identifier"))
                     {
-                        let lname = node_text(id_n, self.source_str).trim().to_string();
-                        if !lname.is_empty() {
-                            env.local_funs.insert(lname);
+                        let name = node_text(id_n, self.source_str).trim();
+                        if !name.is_empty() {
+                            env.bind_function(name)?;
                         }
                     }
                     env.has_branch_or_complex_stmt = true;
@@ -1541,11 +1670,11 @@ impl<'a> ExtractCtx<'a> {
                     let var_decl = find_first_kind(stmt, "variable_declaration");
                     let vname = var_decl
                         .and_then(|v| find_first_kind(v, "identifier"))
-                        .map(|n| node_text(n, self.source_str).trim().to_string());
+                        .map(|n| node_text(n, self.source_str).trim());
                     let explicit_type = var_decl.and_then(|v| {
                         find_first_kind(v, "user_type")
                             .or_else(|| find_first_kind(v, "nullable_type"))
-                            .map(|t| parse_type_ref(node_text(t, self.source_str)))
+                            .map(|t| scope_type_parts(node_text(t, self.source_str)))
                     });
                     // Check initializer
                     let init_node = find_property_initializer(stmt);
@@ -1563,7 +1692,7 @@ impl<'a> ExtractCtx<'a> {
                         } else {
                             let inferred = init_node.and_then(|n| {
                                 if is_pure_int_literal(n) {
-                                    Some(("Int".to_string(), false))
+                                    Some(("Int", false))
                                 } else {
                                     None
                                 }
@@ -1573,15 +1702,7 @@ impl<'a> ExtractCtx<'a> {
                                 None => (None, false, false),
                             }
                         };
-                        env.vars.insert(
-                            vn,
-                            LocalVarState {
-                                base_type: base_t,
-                                nullable,
-                                smart_cast_eligible: sc_elig,
-                                shadow_kind: KotlinLocalShadow::LocalProperty,
-                            },
-                        );
+                        env.bind(vn, base_t, nullable, sc_elig, KotlinLocalShadow::LocalProperty)?;
                     }
                     if let Some(init_n) = init_node {
                         self.walk_expr(
@@ -1593,7 +1714,7 @@ impl<'a> ExtractCtx<'a> {
                             enclosing_is_inner,
                             env,
                             is_root_block && !env.has_branch_or_complex_stmt,
-                        );
+                        )?;
                     }
                 }
                 "if_expression" | "when_expression" | "for_statement" | "while_statement"
@@ -1608,7 +1729,7 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         env,
                         false,
-                    );
+                    )?;
                 }
                 _ => {
                     let is_pure_call = stmt.kind() == "call_expression"
@@ -1623,12 +1744,13 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         env,
                         sc_ok,
-                    );
+                    )?;
                     // P3: any statement other than a pure primitive-literal val invalidates smart-cast eligibility for subsequent statements
                     env.has_branch_or_complex_stmt = true;
                 }
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1642,11 +1764,10 @@ impl<'a> ExtractCtx<'a> {
         enclosing_is_inner: bool,
         env: &ScopeEnv,
         p1_p4_eligible: bool,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         match node.kind() {
             "lambda_literal" => {
-                let mut sub_env = env.clone();
-                sub_env.has_branch_or_complex_stmt = true;
+                let mut sub_env = env.child()?;
                 if let Some(lp) = find_first_kind(node, "lambda_parameters") {
                     let mut lcur = lp.walk();
                     for ch in lp.children(&mut lcur) {
@@ -1657,17 +1778,9 @@ impl<'a> ExtractCtx<'a> {
                                 None
                             }
                         }) {
-                            let pname = node_text(id_n, self.source_str).trim().to_string();
-                            if !pname.is_empty() {
-                                sub_env.vars.insert(
-                                    pname,
-                                    LocalVarState {
-                                        base_type: None,
-                                        nullable: false,
-                                        smart_cast_eligible: false,
-                                        shadow_kind: KotlinLocalShadow::LambdaParameter,
-                                    },
-                                );
+                            let name = node_text(id_n, self.source_str).trim();
+                            if !name.is_empty() {
+                                sub_env.bind(name, None, false, false, KotlinLocalShadow::LambdaParameter)?;
                             }
                         }
                     }
@@ -1682,7 +1795,7 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         &mut sub_env,
                         false,
-                    );
+                    )?;
                 } else {
                     let mut ccur = node.walk();
                     for ch in node.children(&mut ccur) {
@@ -1696,15 +1809,14 @@ impl<'a> ExtractCtx<'a> {
                                 enclosing_is_inner,
                                 &sub_env,
                                 false,
-                            );
+                            )?;
                         }
                     }
                 }
-                return;
+                return Ok(());
             }
             "block" => {
-                let mut sub_env = env.clone();
-                sub_env.has_branch_or_complex_stmt = true;
+                let mut sub_env = env.child()?;
                 self.walk_block(
                     node,
                     enclosing_symbol,
@@ -1714,8 +1826,8 @@ impl<'a> ExtractCtx<'a> {
                     enclosing_is_inner,
                     &mut sub_env,
                     false,
-                );
-                return;
+                )?;
+                return Ok(());
             }
             "call_expression" => {
                 self.record_call_expression(
@@ -1727,7 +1839,7 @@ impl<'a> ExtractCtx<'a> {
                     enclosing_is_inner,
                     env,
                     p1_p4_eligible,
-                );
+                )?;
                 // Also inspect nested calls inside value_arguments
                 if let Some(va) = find_first_kind(node, "value_arguments") {
                     self.walk_expr(
@@ -1739,9 +1851,9 @@ impl<'a> ExtractCtx<'a> {
                         enclosing_is_inner,
                         env,
                         false,
-                    );
+                    )?;
                 }
-                return;
+                return Ok(());
             }
             _ => {}
         }
@@ -1757,8 +1869,9 @@ impl<'a> ExtractCtx<'a> {
                 enclosing_is_inner,
                 env,
                 p1_p4_eligible,
-            );
+            )?;
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1772,12 +1885,13 @@ impl<'a> ExtractCtx<'a> {
         enclosing_is_inner: bool,
         env: &ScopeEnv,
         p1_p4_eligible: bool,
-    ) {
+    ) -> Result<(), ResourceBudgetError> {
         let line = node.start_position().row as u32 + 1;
         let has_type_args = find_first_kind(node, "type_arguments").is_some();
-        let mut args = find_first_kind(node, "value_arguments")
-            .map(|va| extract_call_args(va, self.source_str, env))
-            .unwrap_or_default();
+        let Some(callee_node) = node.named_child(0) else {
+            return Ok(());
+        };
+        let mut args = extract_call_args(node, self.source_str, env, self.scratch.as_deref_mut())?;
         if !p1_p4_eligible {
             for a in &mut args {
                 if let KotlinArgKind::TypedVar { .. } = a.kind {
@@ -1786,16 +1900,13 @@ impl<'a> ExtractCtx<'a> {
             }
         }
 
-        let Some(callee_node) = node.named_child(0) else {
-            return;
-        };
         let form = match callee_node.kind() {
             "identifier" => {
                 let cname = node_text(callee_node, self.source_str).trim().to_string();
-                let local_shadow = if env.local_funs.contains(&cname) {
+                let local_shadow = if env.has_local_function(&cname) {
                     Some(KotlinLocalShadow::LocalFunction)
                 } else {
-                    env.vars.get(&cname).map(|v| v.shadow_kind.clone())
+                    env.var(&cname).map(|v| v.shadow_kind.clone())
                 };
                 self.call_sites.push(KotlinCallSite {
                     enclosing_symbol: enclosing_symbol.to_string(),
@@ -1812,21 +1923,12 @@ impl<'a> ExtractCtx<'a> {
                     receiver_shadow: None,
                     line,
                 });
-                return;
+                return Ok(());
             }
             "navigation_expression" => {
                 let mut nav_cur = callee_node.walk();
-                let named_parts: Vec<Node<'a>> = callee_node
-                    .named_children(&mut nav_cur)
-                    .collect();
-                if named_parts.len() < 2 {
-                    KotlinCallForm::Dynamic {
-                        raw_target: node_text(callee_node, self.source_str).trim().to_string(),
-                        is_receiver_dynamic: true,
-                    }
-                } else {
-                    let recv = named_parts[0];
-                    let member = named_parts[named_parts.len() - 1];
+                let mut parts = callee_node.named_children(&mut nav_cur);
+                if let (Some(recv), Some(member)) = (parts.next(), parts.last()) {
                     let callee_name = node_text(member, self.source_str).trim().to_string();
                     let full_txt = node_text(callee_node, self.source_str).trim().to_string();
                     let is_safe_call = full_txt.contains("?.");
@@ -1839,7 +1941,7 @@ impl<'a> ExtractCtx<'a> {
                         None
                     };
                     let receiver_binding = if recv.kind() == "identifier" {
-                        env.vars.get(&receiver_expr).and_then(|v| {
+                        env.var(&receiver_expr).and_then(|v| {
                             v.base_type.as_ref().map(|bt| KotlinReceiverBinding {
                                 var_name: receiver_expr.clone(),
                                 base_type: bt.clone(),
@@ -1851,7 +1953,7 @@ impl<'a> ExtractCtx<'a> {
                         None
                     };
                     let receiver_shadow = if recv.kind() == "identifier" {
-                        env.vars.get(&receiver_expr).map(|v| v.shadow_kind.clone())
+                        env.var(&receiver_expr).map(|v| v.shadow_kind.clone())
                     } else {
                         None
                     };
@@ -1875,7 +1977,11 @@ impl<'a> ExtractCtx<'a> {
                         receiver_shadow,
                         line,
                     });
-                    return;
+                    return Ok(());
+                }
+                KotlinCallForm::Dynamic {
+                    raw_target: node_text(callee_node, self.source_str).trim().to_string(),
+                    is_receiver_dynamic: true,
                 }
             }
             _ => KotlinCallForm::Dynamic {
@@ -1896,6 +2002,7 @@ impl<'a> ExtractCtx<'a> {
             receiver_shadow: None,
             line,
         });
+        Ok(())
     }
 }
 
@@ -2051,6 +2158,20 @@ fn clean_type_name(raw: &str) -> String {
     } else {
         trimmed
     }
+}
+
+fn scope_type_parts(raw: &str) -> (&str, bool) {
+    let raw = raw.trim_end();
+    let base = if let Some((prefix, _)) = raw.split_once('<') {
+        let prefix = prefix.trim_end();
+        if raw.ends_with('?') {
+            return (prefix, true);
+        }
+        prefix
+    } else {
+        raw
+    };
+    base.strip_suffix('?').map_or((base, false), |trimmed| (trimmed, true))
 }
 
 fn parse_type_ref(raw: &str) -> (String, bool) {
@@ -2292,14 +2413,17 @@ fn is_clean_call_expr(node: Node<'_>, source: &str) -> bool {
     true
 }
 
-fn extract_call_args(va: Node<'_>, source: &str, env: &ScopeEnv) -> Vec<KotlinCallArg> {
-    let mut out = Vec::new();
+fn extract_call_args(
+    site: Node<'_>, source: &str, env: &ScopeEnv<'_>, mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<Vec<KotlinCallArg>, ResourceBudgetError> {
+    let Some(va) = find_first_kind(site, "value_arguments") else { return Ok(Vec::new()) };
+    let count = va.children(&mut va.walk()).filter(|child| child.kind() == "value_argument").count();
+    let mut out = reserve_extraction_rows(scratch.as_deref_mut(), count, "kotlin-extraction-argument-rows")?;
     let mut cur = va.walk();
     for ch in va.children(&mut cur) {
         if ch.kind() != "value_argument" {
             continue;
         }
-        let raw_arg = node_text(ch, source).trim();
         let is_named = has_anon_token(ch, "=") && find_first_kind(ch, "identifier").is_some();
         if is_named {
             out.push(KotlinCallArg {
@@ -2311,7 +2435,7 @@ fn extract_call_args(va: Node<'_>, source: &str, env: &ScopeEnv) -> Vec<KotlinCa
         }
         let expr = ch.named_child(0);
         let kind = match expr {
-            Some(e) => classify_arg_expr(e, raw_arg, source, env),
+            Some(e) => classify_arg_expr(e, source, env, scratch.as_deref_mut())?,
             None => KotlinArgKind::ComplexExpr,
         };
         out.push(KotlinCallArg {
@@ -2320,18 +2444,60 @@ fn extract_call_args(va: Node<'_>, source: &str, env: &ScopeEnv) -> Vec<KotlinCa
             smart_cast_failed: false,
         });
     }
-    out
+    Ok(out)
 }
 
-fn classify_arg_expr(expr: Node<'_>, raw: &str, source: &str, env: &ScopeEnv) -> KotlinArgKind {
-    match expr.kind() {
+fn copy_kotlin_fragments(
+    parts: &[&str], scratch: Option<&mut RustBatchScratch>, resource: &'static str,
+) -> Result<String, ResourceBudgetError> {
+    let capacity = parts.iter().try_fold(0, |len, text| {
+        crate::partition_driver::add_work(len, text.len(), resource)
+    })?;
+    let mut bytes = reserve_extraction_rows(scratch, capacity, resource)?;
+    for part in parts {
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    Ok(String::from_utf8(bytes).expect("copied UTF-8 Kotlin text"))
+}
+
+fn parse_argument_integer(
+    text: &str, negative: bool, governor: Option<&ResourceGovernor>,
+) -> Result<Option<i128>, ResourceBudgetError> {
+    if !negative && !text.contains('_') {
+        return Ok(text.parse().ok());
+    }
+    const RESOURCE: &str = "kotlin-extraction-integer-text";
+    let Some(governor) = governor else {
+        let normalized = text.replace('_', "");
+        return Ok(if negative { format!("-{normalized}").parse().ok() } else { normalized.parse().ok() });
+    };
+    let digits = text.bytes().filter(|&byte| byte != b'_');
+    let width = crate::partition_driver::add_work(digits.clone().count(), usize::from(negative), RESOURCE)?;
+    let mut normalized = governor.budgeted_vec_with_capacity(
+        width, CapacityClass::TransientWorking, "compact-builder", RESOURCE,
+    )?;
+    if negative {
+        normalized.try_push(b'-')?;
+    }
+    for digit in digits {
+        normalized.try_push(digit)?;
+    }
+    let text = std::str::from_utf8(normalized.as_slice()).expect("removing ASCII underscores preserves UTF-8");
+    Ok(text.parse().ok())
+}
+
+fn classify_arg_expr(
+    expr: Node<'_>, source: &str, env: &ScopeEnv<'_>, scratch: Option<&mut RustBatchScratch>,
+) -> Result<KotlinArgKind, ResourceBudgetError> {
+    let governor = scratch.as_deref().and_then(RustBatchScratch::exact_extraction_governor);
+    Ok(match expr.kind() {
         "number_literal" | "integer_literal" => {
             let txt = node_text(expr, source).trim();
             if txt.ends_with('u') || txt.ends_with('U') {
                 KotlinArgKind::UnsignedLiteral
             } else if txt.ends_with('L') || txt.ends_with('l') {
                 KotlinArgKind::LongLiteral
-            } else if let Ok(v) = txt.replace('_', "").parse::<i128>() {
+            } else if let Some(v) = parse_argument_integer(txt, false, governor)? {
                 KotlinArgKind::IntLiteral(v)
             } else {
                 KotlinArgKind::ComplexExpr
@@ -2345,15 +2511,15 @@ fn classify_arg_expr(expr: Node<'_>, raw: &str, source: &str, env: &ScopeEnv) ->
                 let inner = expr.named_child(0);
                 if let Some(in_n) = inner {
                     if in_n.kind() == "parenthesized_expression" {
-                        return KotlinArgKind::ParenthesizedLiteral;
+                        return Ok(KotlinArgKind::ParenthesizedLiteral);
                     }
                     if matches!(in_n.kind(), "number_literal" | "integer_literal") {
                         let itxt = node_text(in_n, source).trim();
                         if itxt.ends_with('L') {
-                            return KotlinArgKind::LongLiteral;
+                            return Ok(KotlinArgKind::LongLiteral);
                         }
-                        if let Ok(v) = format!("-{}", itxt.replace('_', "")).parse::<i128>() {
-                            return KotlinArgKind::IntLiteral(v);
+                        if let Some(v) = parse_argument_integer(itxt, true, governor)? {
+                            return Ok(KotlinArgKind::IntLiteral(v));
                         }
                     }
                 }
@@ -2369,19 +2535,18 @@ fn classify_arg_expr(expr: Node<'_>, raw: &str, source: &str, env: &ScopeEnv) ->
         "identifier" => {
             let name = node_text(expr, source).trim();
             if name == "null" {
-                return KotlinArgKind::NullLiteral;
+                return Ok(KotlinArgKind::NullLiteral);
             }
-            if let Some(st) = env.vars.get(name) {
+            if let Some(st) = env.var(name) {
                 if let Some(ref bt) = st.base_type {
-                    return KotlinArgKind::TypedVar {
-                        base_type: bt.clone(),
+                    return Ok(KotlinArgKind::TypedVar {
+                        base_type: copy_kotlin_fragments(&[bt], scratch, "kotlin-extraction-argument-text")?,
                         nullable: st.nullable,
-                    };
+                    });
                 }
             }
-            let _ = raw;
             KotlinArgKind::ComplexExpr
         }
         _ => KotlinArgKind::ComplexExpr,
-    }
+    })
 }

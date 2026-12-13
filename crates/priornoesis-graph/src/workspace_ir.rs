@@ -1,35 +1,52 @@
 #[cfg(feature = "lang-bash")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::bash_ir::BashGraphBuilder;
 #[cfg(feature = "lang-c")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::c_ir::CGraphBuilder;
 #[cfg(feature = "lang-cpp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::cpp_ir::CppGraphBuilder;
 #[cfg(feature = "lang-csharp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::go_ir::{is_go_manifest as is_go_manifest_file, GoGraphBuilder};
 #[cfg(feature = "lang-java")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::java_ir::JavaGraphBuilder;
 #[cfg(feature = "lang-kotlin")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::kotlin_ir::KotlinGraphBuilder;
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::scanner::KotlinPhysicalInventory;
 #[cfg(feature = "lang-swift")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::swift_ir::SwiftGraphBuilder;
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::scanner::SwiftPhysicalInventory;
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::ir::{
     FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
     IrEdge, IrInvariantError, IrNode, UnresolvedReference,
 };
 #[cfg(feature = "lang-python")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::python_ir::PythonGraphBuilder;
 #[cfg(feature = "lang-rust")]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::rust_ir::RustGraphBuilder;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 use crate::ts_js::TsJsDialect;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::ts_js_ir::TsJsGraphBuilder;
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::{Confidence, IrIdentityStability};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(any(test, feature = "compact-test-support"))]
+use std::collections::BTreeSet;
 use std::path::Path;
 
 fn normalize_ws_rel_path(rel: &str) -> String {
@@ -67,6 +84,7 @@ pub(crate) fn is_ts_js_manifest(rel: &str) -> bool {
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[cfg(any(test, feature = "compact-test-support"))]
 fn project_ts_js_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     manifests
         .iter()
@@ -83,6 +101,7 @@ pub(crate) fn is_go_manifest(rel: &str) -> bool {
 }
 
 #[cfg(feature = "lang-go")]
+#[cfg(any(test, feature = "compact-test-support"))]
 fn project_go_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     manifests
         .iter()
@@ -92,6 +111,7 @@ fn project_go_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Strin
 }
 
 #[cfg(feature = "lang-rust")]
+#[cfg(any(test, feature = "compact-test-support"))]
 fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     manifests
         .iter()
@@ -102,6 +122,7 @@ fn project_rust_manifests(manifests: &BTreeMap<String, Vec<u8>>) -> BTreeMap<Str
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub enum FastDeltaOutcome {
     #[default]
     NotAttempted,
@@ -112,6 +133,7 @@ pub enum FastDeltaOutcome {
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub enum FullMergeOutcome {
     #[default]
     NotExecuted,
@@ -187,6 +209,7 @@ impl PartitionKind {
         }
     }
 
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub const fn sets_conservative_fallback_on_initial_create(self) -> bool {
         matches!(
             self,
@@ -323,6 +346,7 @@ pub(crate) fn partition_name_for_manifest(rel_path: &str) -> Option<&'static str
 }
 
 #[allow(dead_code)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) trait LanguagePartition {
     fn graph(&self) -> &GraphIr;
     fn apply_changes_with_staged_check<F>(
@@ -348,6 +372,7 @@ pub(crate) trait LanguagePartition {
 }
 
 #[cfg(feature = "lang-python")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for PythonGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -385,6 +410,7 @@ impl LanguagePartition for PythonGraphBuilder {
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for TsJsGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -435,6 +461,7 @@ impl LanguagePartition for TsJsGraphBuilder {
 }
 
 #[cfg(feature = "lang-rust")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for RustGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -485,6 +512,7 @@ impl LanguagePartition for RustGraphBuilder {
 }
 
 #[cfg(feature = "lang-go")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for GoGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -535,6 +563,7 @@ impl LanguagePartition for GoGraphBuilder {
 }
 
 #[cfg(feature = "lang-java")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for JavaGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -585,6 +614,7 @@ impl LanguagePartition for JavaGraphBuilder {
 }
 
 #[cfg(feature = "lang-csharp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for CSharpGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -635,6 +665,7 @@ impl LanguagePartition for CSharpGraphBuilder {
 }
 
 #[cfg(feature = "lang-bash")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for BashGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -672,6 +703,7 @@ impl LanguagePartition for BashGraphBuilder {
 }
 
 #[cfg(feature = "lang-c")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for CGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -709,6 +741,7 @@ impl LanguagePartition for CGraphBuilder {
 }
 
 #[cfg(feature = "lang-cpp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for CppGraphBuilder {
     fn graph(&self) -> &GraphIr {
         Self::graph(self)
@@ -747,6 +780,7 @@ impl LanguagePartition for CppGraphBuilder {
 
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
+#[cfg(any(test, feature = "compact-test-support"))]
 enum PartitionInstance {
     #[cfg(feature = "lang-python")]
     Python(PythonGraphBuilder),
@@ -772,6 +806,7 @@ enum PartitionInstance {
     Swift(Box<SwiftGraphBuilder>),
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for PartitionInstance {
     fn graph(&self) -> &GraphIr {
         match self {
@@ -1043,6 +1078,7 @@ impl LanguagePartition for PartitionInstance {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn build_partition_from_sources_with_inventories(
     kind: PartitionKind,
     sources: &BTreeMap<String, Vec<u8>>,
@@ -1051,8 +1087,7 @@ fn build_partition_from_sources_with_inventories(
     cpp_rejected_header_paths: &BTreeSet<String>,
     kotlin_inventory: &KotlinPhysicalInventory,
     swift_inventory: &SwiftPhysicalInventory,
-    #[allow(unused_variables)] dirty_overlay: bool,
-) -> Result<Option<PartitionInstance>, DirtyWorkspaceError> {
+) -> Result<Option<PartitionInstance>, IrInvariantError> {
     if sources.is_empty() {
         return Ok(None);
     }
@@ -1076,11 +1111,7 @@ fn build_partition_from_sources_with_inventories(
                 if !has_enabled {
                     return Ok(None);
                 }
-                let ts_manifests = if dirty_overlay {
-                    copy_overlay_manifest_projection(all_manifests, is_ts_js_manifest)?
-                } else {
-                    project_ts_js_manifests(all_manifests)
-                };
+                let ts_manifests = project_ts_js_manifests(all_manifests);
                 Ok(Some(PartitionInstance::TsJs(
                     TsJsGraphBuilder::build_full_from_map_with_manifests(sources, &ts_manifests)?,
                 )))
@@ -1094,11 +1125,7 @@ fn build_partition_from_sources_with_inventories(
         PartitionKind::Rust => {
             #[cfg(feature = "lang-rust")]
             {
-                let rs_manifests = if dirty_overlay {
-                    copy_overlay_manifest_projection(all_manifests, is_rust_manifest)?
-                } else {
-                    project_rust_manifests(all_manifests)
-                };
+                let rs_manifests = project_rust_manifests(all_manifests);
                 Ok(Some(PartitionInstance::Rust(
                     RustGraphBuilder::build_full_from_map_with_manifests(sources, &rs_manifests)?,
                 )))
@@ -1112,11 +1139,7 @@ fn build_partition_from_sources_with_inventories(
         PartitionKind::Go => {
             #[cfg(feature = "lang-go")]
             {
-                let go_manifests = if dirty_overlay {
-                    copy_overlay_manifest_projection(all_manifests, is_go_manifest_file)?
-                } else {
-                    project_go_manifests(all_manifests)
-                };
+                let go_manifests = project_go_manifests(all_manifests);
                 Ok(Some(PartitionInstance::Go(Box::new(
                     GoGraphBuilder::build_full_from_map_with_manifests(sources, &go_manifests)?,
                 ))))
@@ -1249,6 +1272,7 @@ fn build_partition_from_sources_with_inventories(
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn hydrate_partition_from_entries(
     kind: PartitionKind,
     entries: &[&crate::ir_cache::HydratedPartitionFile],
@@ -1499,6 +1523,7 @@ fn hydrate_partition_from_entries(
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct WorkspaceGraphBuilder {
     graph: GraphIr,
     manifests: BTreeMap<String, Vec<u8>>,
@@ -1515,41 +1540,26 @@ pub struct WorkspaceGraphBuilder {
     last_apply_full_merge_outcome: FullMergeOutcome,
 }
 
+pub(crate) fn workspace_waiter_prefix<'a>(ns: &'a str, raw_key: &str) -> Option<&'a str> {
+    let already_prefixed = match ns {
+        "tsjs" => raw_key.starts_with("tsjs:"),
+        "rs" => raw_key.starts_with("rs:"),
+        "kt" => raw_key.starts_with("kt:"),
+        "sw" => raw_key.starts_with("sw:"),
+        _ => false,
+    };
+    (!already_prefixed).then_some(ns)
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn workspace_waiter_key(ns: &str, raw_key: &str) -> String {
-    match ns {
-        "py" => format!("py:{raw_key}"),
-        "tsjs" => {
-            if raw_key.starts_with("tsjs:") {
-                raw_key.to_string()
-            } else {
-                format!("tsjs:{raw_key}")
-            }
-        }
-        "rs" => {
-            if raw_key.starts_with("rs:") {
-                raw_key.to_string()
-            } else {
-                format!("rs:{raw_key}")
-            }
-        }
-        "kt" => {
-            if raw_key.starts_with("kt:") {
-                raw_key.to_string()
-            } else {
-                format!("kt:{raw_key}")
-            }
-        }
-        "sw" => {
-            if raw_key.starts_with("sw:") {
-                raw_key.to_string()
-            } else {
-                format!("sw:{raw_key}")
-            }
-        }
-        _ => format!("{ns}:{raw_key}"),
+    match workspace_waiter_prefix(ns, raw_key) {
+        Some(prefix) => format!("{prefix}:{raw_key}"),
+        None => raw_key.to_owned(),
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvariantError> {
     let mut merged = GraphIr::default();
     for (ns, part) in parts {
@@ -1606,6 +1616,7 @@ pub fn merge_graph_irs(parts: &[(&str, &GraphIr)]) -> Result<GraphIr, IrInvarian
     Ok(merged)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn edge_range_lower(prefix: &str) -> crate::ir::IrEdge {
     crate::ir::IrEdge {
         src: prefix.to_string(),
@@ -1623,6 +1634,7 @@ fn edge_range_lower(prefix: &str) -> crate::ir::IrEdge {
 
 const FAST_DELTA_MAX_TOUCHED: usize = 32;
 
+#[cfg(any(test, feature = "compact-test-support"))]
 struct GraphDeltaUndoLog {
     old_files: BTreeMap<String, FileIrSummary>,
     old_go_ownership_meta: BTreeMap<String, crate::ir::GoFileOwnershipMeta>,
@@ -1640,6 +1652,7 @@ struct GraphDeltaUndoLog {
     inserted_unresolved_refs: Vec<std::sync::Arc<UnresolvedReference>>,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl GraphDeltaUndoLog {
     fn rollback(self, graph: &mut GraphIr) {
         for f in &self.inserted_files {
@@ -1700,6 +1713,7 @@ impl GraphDeltaUndoLog {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn stage_partition_delta_with_undo(
     graph: &mut GraphIr,
     ns: &str,
@@ -1917,6 +1931,7 @@ fn stage_partition_delta_with_undo(
     (undo, ownership_ok)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn validate_touched_slice_invariants(
     graph: &GraphIr,
     touched: &BTreeSet<String>,
@@ -2090,6 +2105,7 @@ fn validate_touched_slice_invariants(
     true
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn fast_delta_preconditions_met(
     ws_graph: &GraphIr,
     ns: &str,
@@ -2231,6 +2247,7 @@ fn fast_delta_preconditions_met(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(any(test, feature = "compact-test-support"))]
 fn stage_and_verify_single_partition_delta<F>(
     ws_graph: &mut GraphIr,
     ns: &str,
@@ -2327,68 +2344,7 @@ where
     Ok(())
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum DirtyWorkspaceError {
-    #[error(transparent)]
-    Invariant(#[from] IrInvariantError),
-    #[error(transparent)]
-    Resource(#[from] crate::resource::ResourceBudgetError),
-}
-
-struct OverlayBuild<'a> {
-    #[cfg(feature = "lang-python")]
-    python_output: Option<crate::resource::AdmissionGuard>,
-    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
-    governor: &'a crate::resource::ResourceGovernor,
-    #[cfg(not(any(feature = "lang-go", feature = "lang-python")))]
-    _governor: &'a crate::resource::ResourceGovernor,
-    #[cfg(feature = "lang-go")]
-    go_waiters: Option<crate::go_ir::GoPartitionWaiters>,
-}
-
-#[allow(dead_code)]
-pub(crate) struct DirtyWorkspace {
-    pub(crate) ir: GraphIr,
-    #[cfg(feature = "lang-python")]
-    pub(crate) python_output: Option<crate::resource::AdmissionGuard>,
-    #[cfg(feature = "lang-go")]
-    pub(crate) go_waiters: Option<crate::go_ir::GoWorkspaceWaiters>,
-}
-
-#[allow(dead_code)] // Only TS/JS, Rust and Go project workspace manifests here.
-fn copy_overlay_manifest_projection(
-    manifests: &BTreeMap<String, Vec<u8>>,
-    includes: fn(&str) -> bool,
-) -> Result<BTreeMap<String, Vec<u8>>, crate::resource::ResourceBudgetError> {
-    let mut selected = BTreeMap::new();
-    for (path, content) in manifests {
-        if includes(path) {
-            let (path, content) = copy_overlay_workspace_input(
-                path, content, "manifest-projection-path", "manifest-projection-content",
-            )?;
-            selected.insert(path, content);
-        }
-    }
-    Ok(selected)
-}
-
-/// Exact path and content copies in the overlay's pre-admitted routing
-/// stage. The map blocks are still covered by the legacy builder plan.
-fn copy_overlay_workspace_input(
-    path: &str, bytes: &[u8], key_site: &'static str, bytes_site: &'static str,
-) -> Result<(String, Vec<u8>), crate::resource::ResourceBudgetError> {
-    use crate::resource::allocate_admitted_vec;
-    const PHASE: &str = "dirty-overlay";
-    let mut key = allocate_admitted_vec(path.len(), PHASE, key_site)?;
-    key.extend(path.bytes().map(|byte| if byte == b'\\' { b'/' } else { byte }));
-    let mut key = String::from_utf8(key).expect("ASCII separator normalization preserves UTF-8");
-    let leading = key.len() - key.trim_start_matches("./").len();
-    key.drain(..leading);
-    let mut value = allocate_admitted_vec(bytes.len(), PHASE, bytes_site)?;
-    value.extend_from_slice(bytes);
-    Ok((key, value))
-}
-
+#[cfg(any(test, feature = "compact-test-support"))]
 impl WorkspaceGraphBuilder {
     pub fn graph(&self) -> &GraphIr {
         &self.graph
@@ -2677,55 +2633,10 @@ impl WorkspaceGraphBuilder {
         kotlin_inventory: &KotlinPhysicalInventory,
         swift_inventory: &SwiftPhysicalInventory,
     ) -> Result<Self, IrInvariantError> {
-        let result = Self::build_workspace(
-            sources,
-            manifests,
-            c_rejected_header_paths,
-            cpp_rejected_header_paths,
-            kotlin_inventory,
-            swift_inventory,
-            None,
-        );
-        result.map_err(|error| match error {
-            DirtyWorkspaceError::Invariant(error) => error,
-            DirtyWorkspaceError::Resource(_) => unreachable!("ordinary workspace has no overlay admission"),
-        })
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn build_dirty_workspace(
-        sources: &BTreeMap<String, Vec<u8>>,
-        manifests: &BTreeMap<String, Vec<u8>>,
-        governor: &crate::resource::ResourceGovernor,
-    ) -> Result<DirtyWorkspace, DirtyWorkspaceError> {
-        let mut overlay = OverlayBuild {
-            #[cfg(any(feature = "lang-go", feature = "lang-python"))]
-            governor,
-            #[cfg(not(any(feature = "lang-go", feature = "lang-python")))]
-            _governor: governor,
-            #[cfg(feature = "lang-python")]
-            python_output: None,
-            #[cfg(feature = "lang-go")]
-            go_waiters: None,
-        };
-        let ir = Self::build_workspace(
-            sources,
-            manifests,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            &KotlinPhysicalInventory::default(),
-            &SwiftPhysicalInventory::default(),
-            Some(&mut overlay),
-        )?.into_graph();
-        #[cfg(feature = "lang-go")]
-        let go_waiters = overlay.go_waiters.map(|rows| rows.into_workspace(&ir, governor)).transpose()?;
-        Ok(DirtyWorkspace {
-            ir,
-            #[cfg(feature = "lang-python")]
-            python_output: overlay.python_output,
-            #[cfg(feature = "lang-go")]
-            go_waiters,
-        })
+        Self::build_workspace(
+            sources, manifests, c_rejected_header_paths, cpp_rejected_header_paths,
+            kotlin_inventory, swift_inventory,
+        )
     }
 
     fn build_workspace(
@@ -2735,34 +2646,17 @@ impl WorkspaceGraphBuilder {
         cpp_rejected_header_paths: &BTreeSet<String>,
         kotlin_inventory: &KotlinPhysicalInventory,
         swift_inventory: &SwiftPhysicalInventory,
-        #[allow(unused_mut)] mut overlay: Option<&mut OverlayBuild<'_>>,
-    ) -> Result<Self, DirtyWorkspaceError> {
+    ) -> Result<Self, IrInvariantError> {
         let mut norm_manifests = BTreeMap::new();
         for (rel, bytes) in manifests {
-            let (path, content) = if overlay.is_some() {
-                copy_overlay_workspace_input(rel, bytes, "manifest-path", "manifest-content")?
-            } else {
-                (normalize_ws_rel_path(rel), bytes.clone())
-            };
-            norm_manifests.insert(path, content);
+            norm_manifests.insert(normalize_ws_rel_path(rel), bytes.clone());
         }
 
         let mut per_part_sources: [BTreeMap<String, Vec<u8>>; PARTITION_SLOTS] = Default::default();
         for (raw_rel, bytes) in sources {
-            if overlay.is_some() {
-                // Dirty changes already carry normalized paths. Classify
-                // before copying so unsupported input does not allocate.
-                if let Some(kind) = PartitionKind::for_source(raw_rel) {
-                    let (path, content) = copy_overlay_workspace_input(
-                        raw_rel, bytes, "routed-source-path", "routed-source-content",
-                    )?;
-                    per_part_sources[kind.slot_idx()].insert(path, content);
-                }
-            } else {
-                let rel = normalize_ws_rel_path(raw_rel);
-                if let Some(kind) = PartitionKind::for_source(&rel) {
-                    per_part_sources[kind.slot_idx()].insert(rel, bytes.clone());
-                }
+            let rel = normalize_ws_rel_path(raw_rel);
+            if let Some(kind) = PartitionKind::for_source(&rel) {
+                per_part_sources[kind.slot_idx()].insert(rel, bytes.clone());
             }
         }
 
@@ -2880,35 +2774,6 @@ impl WorkspaceGraphBuilder {
         let mut slots: [Option<PartitionInstance>; PARTITION_SLOTS] = Default::default();
         for kind in PartitionKind::ALL {
             let idx = kind.slot_idx();
-            #[cfg(feature = "lang-go")]
-            if let Some(overlay) = overlay.as_deref_mut()
-                .filter(|_| kind == PartitionKind::Go && !per_part_sources[idx].is_empty())
-            {
-                let manifests = copy_overlay_manifest_projection(&norm_manifests, is_go_manifest_file)?;
-                let (builder, waiters) = GoGraphBuilder::build_dirty_partition(
-                    &per_part_sources[idx], &manifests, overlay.governor,
-                ).map_err(|error| match error {
-                    crate::go_ir::GoOverlayBuildError::Invariant(error) => DirtyWorkspaceError::Invariant(error),
-                    crate::go_ir::GoOverlayBuildError::Resource(error) => DirtyWorkspaceError::Resource(error),
-                })?;
-                slots[idx] = Some(PartitionInstance::Go(Box::new(builder)));
-                overlay.go_waiters = Some(waiters);
-                continue;
-            }
-            #[cfg(feature = "lang-python")]
-            if let Some(overlay) = overlay.as_deref_mut()
-                .filter(|_| kind == PartitionKind::Python && !per_part_sources[idx].is_empty())
-            {
-                let (builder, python_output) = PythonGraphBuilder::build_dirty_partition(
-                    &per_part_sources[idx], overlay.governor,
-                ).map_err(|error| match error {
-                    crate::python_ir::PythonOverlayBuildError::Invariant(error) => DirtyWorkspaceError::Invariant(error),
-                    crate::python_ir::PythonOverlayBuildError::Resource(error) => DirtyWorkspaceError::Resource(error),
-                })?;
-                slots[idx] = Some(PartitionInstance::Python(builder));
-                overlay.python_output = python_output;
-                continue;
-            }
             slots[idx] = build_partition_from_sources_with_inventories(
                 kind,
                 &per_part_sources[idx],
@@ -2917,7 +2782,6 @@ impl WorkspaceGraphBuilder {
                 &norm_cpp_rejected,
                 &norm_kotlin_inventory,
                 &norm_swift_inventory,
-                overlay.is_some(),
             )?;
         }
 
@@ -3817,11 +3681,7 @@ impl WorkspaceGraphBuilder {
                         &next_cpp_rej,
                         &next_kt_inv,
                         &next_swift_inv,
-                        false,
-                    ).map_err(|error| match error {
-                        DirtyWorkspaceError::Invariant(error) => error,
-                        DirtyWorkspaceError::Resource(_) => unreachable!("incremental workspace has no overlay admission"),
-                    })? {
+                    )? {
                         let n = b.graph().files.len() as u64;
                         combined.parsed_file_count += n;
                         combined.resolved_file_count += n;
@@ -4993,160 +4853,166 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "compact-test-support"))]
 impl WorkspaceGraphBuilder {
-    /// Full publication path for the bounded drivers. The retained workspace
-    /// builder continues to support V2 cache hydration and dirty transactions.
+    /// Compile the worktree inventory using the same drivers as dirty subsets.
     pub(crate) fn build_compact_for_publish(
         worktree_root: &Path,
         inventory: &crate::scanner::WorktreeInventory,
         enabled_langs_mask: u32,
         governor: &mut crate::resource::ResourceGovernor,
     ) -> Result<crate::compact_ir::CompactGraphStore, crate::publish::PublishError> {
-        use crate::compact_ir::{CompactGraphSink, CompactValidationError};
-        use crate::partition_driver::{
-            compact_error, sample_boundary, DependencySink, LanguagePartitionDriver,
-            LegacyPartitionDrainAdapter, SourceBatches,
-        };
-        use crate::resource::{allocate_admitted_vec, CapacityClass, ResourceBudgetError};
-
-        let mut exact = governor.for_dirty_overlay();
-        let governor = &mut exact;
-        let batches = SourceBatches::open(worktree_root, inventory, enabled_langs_mask)?;
-        let mut sink = CompactGraphSink::new(governor).map_err(compact_error)?;
-        let mut deps = DependencySink::new(governor)?;
-        let mut legacy = LegacyPartitionDrainAdapter::new(governor)?;
-
-        #[cfg(feature = "lang-swift")]
-        let mut swift_driver = crate::swift_ir::SwiftPartitionDriver::default();
-        #[cfg(feature = "lang-swift")]
-        let mut swift: Option<&mut dyn LanguagePartitionDriver> = Some(&mut swift_driver);
-        #[cfg(not(feature = "lang-swift"))]
-        let mut swift: Option<&mut dyn LanguagePartitionDriver> = None;
-        #[cfg(feature = "lang-java")]
-        let mut java_driver = crate::java_ir::JavaPartitionDriver::default();
-        #[cfg(feature = "lang-java")]
-        let mut java: Option<&mut dyn LanguagePartitionDriver> = Some(&mut java_driver);
-        #[cfg(not(feature = "lang-java"))]
-        let mut java: Option<&mut dyn LanguagePartitionDriver> = None;
-        #[cfg(feature = "lang-kotlin")]
-        let mut kotlin_driver = crate::kotlin_ir::KotlinPartitionDriver::default();
-        #[cfg(feature = "lang-kotlin")]
-        let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = Some(&mut kotlin_driver);
-        #[cfg(not(feature = "lang-kotlin"))]
-        let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        #[cfg(feature = "lang-go")]
-        let mut go_driver = crate::go_ir::GoPartitionDriver::default();
-        #[cfg(feature = "lang-go")]
-        let mut go: Option<&mut dyn LanguagePartitionDriver> = Some(&mut go_driver);
-        #[cfg(not(feature = "lang-go"))]
-        let mut go: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        #[cfg(feature = "lang-bash")]
-        let mut bash_driver = crate::bash_ir::BashPartitionDriver::default();
-        #[cfg(feature = "lang-bash")]
-        let mut bash: Option<&mut dyn LanguagePartitionDriver> = Some(&mut bash_driver);
-        #[cfg(not(feature = "lang-bash"))]
-        let mut bash: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        #[cfg(feature = "lang-csharp")]
-        let mut csharp_driver = crate::csharp_ir::CSharpPartitionDriver::default();
-        #[cfg(feature = "lang-csharp")]
-        let mut csharp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut csharp_driver);
-        #[cfg(not(feature = "lang-csharp"))]
-        let mut csharp: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        #[cfg(feature = "lang-c")]
-        let mut c_driver = crate::c_ir::CPartitionDriver::default();
-        #[cfg(feature = "lang-c")]
-        let mut c: Option<&mut dyn LanguagePartitionDriver> = Some(&mut c_driver);
-        #[cfg(not(feature = "lang-c"))]
-        let mut c: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        #[cfg(feature = "lang-cpp")]
-        let mut cpp_driver = crate::cpp_ir::CppPartitionDriver::default();
-        #[cfg(feature = "lang-cpp")]
-        let mut cpp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut cpp_driver);
-        #[cfg(not(feature = "lang-cpp"))]
-        let mut cpp: Option<&mut dyn LanguagePartitionDriver> = None;
-
-        for driver in [&mut swift, &mut java, &mut kotlin, &mut go, &mut bash, &mut csharp, &mut c, &mut cpp].into_iter().flatten() {
-            driver.extract_partition(&batches, &mut sink, governor)?;
-        }
-        let mut manifests = BTreeMap::new();
-        let mut manifest_reservations = Vec::new();
-        for entry in &inventory.manifest_entries {
-            let batch = batches.read_batch(entry, governor)?;
-            let admission = governor.try_admit_guard(
-                CapacityClass::TransientWorking, "compact-builder", "legacy-manifests", entry.size_bytes,
-            )?;
-            let mut bytes = allocate_admitted_vec(
-                batch.bytes().len(), "compact-builder", "legacy-manifests",
-            )?;
-            bytes.extend_from_slice(batch.bytes());
-            manifests.insert(entry.rel_path.clone(), bytes);
-            manifest_reservations.push(admission);
-        }
-        for kind in PartitionKind::ALL {
-            if !kind.is_compiled()
-                || matches!(kind, PartitionKind::Java | PartitionKind::Kotlin | PartitionKind::Swift | PartitionKind::Go | PartitionKind::Bash | PartitionKind::CSharp | PartitionKind::C | PartitionKind::Cpp)
-                || batches.entries(kind).next().is_none()
-            {
-                continue;
-            }
-
-            sample_boundary(governor, "before-legacy-partition")?;
-            let mut sources = BTreeMap::new();
-            let mut reservations = Vec::new();
-            for entry in batches.entries(kind) {
-                let batch = batches.read_batch(entry, governor)?;
-                let estimate = entry.size_bytes.checked_mul(12).and_then(|n| n.checked_add(4096))
-                    .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
-                        phase: "compact-builder", resource: "legacy-partition",
-                    })?;
-                let admission = governor.try_admit_guard(
-                    CapacityClass::TransientWorking, "compact-builder", "legacy-partition", estimate,
-                )?;
-                let mut bytes = allocate_admitted_vec(
-                    batch.bytes().len(), "compact-builder", "legacy-partition-source",
-                )?;
-                bytes.extend_from_slice(batch.bytes());
-                sources.insert(entry.rel_path.clone(), bytes);
-                reservations.push(admission);
-            }
-            let partition = build_partition_from_sources_with_inventories(
-                kind, &sources, &manifests, &inventory.c_rejected_header_paths,
-                &inventory.cpp_rejected_header_paths, &inventory.kotlin_inventory,
-                &inventory.swift_inventory, false,
-            ).map_err(|error| match error {
-                DirtyWorkspaceError::Invariant(error) => crate::publish::PublishError::IrInvariant(error),
-                DirtyWorkspaceError::Resource(error) => crate::publish::PublishError::ResourceBudget(error),
-            })?;
-            if let Some(partition) = partition {
-                legacy.drain(kind, partition.graph(), &mut sink, governor)?;
-            }
-            drop(sources);
-            drop(reservations);
-            sample_boundary(governor, "after-legacy-partition")?;
-        }
-        drop(manifests);
-        drop(manifest_reservations);
-
-        sink.finalize_nodes(governor).map_err(compact_error)?;
-        legacy.finalize(&sink, &mut deps)?;
-        for driver in [swift, java, kotlin, go, bash, csharp, c, cpp].into_iter().flatten() {
-            driver.resolve_partition(&batches, &mut sink, &mut deps, governor)?;
-        }
-        let store = deps.finish(sink)?;
-        store.validate_invariants_direct(governor).map_err(|error| match error {
-            CompactValidationError::Legacy(error) => crate::publish::PublishError::IrInvariant(error),
-            CompactValidationError::Resource(error) => crate::publish::PublishError::ResourceBudget(error),
-            CompactValidationError::InvalidReference =>
-                compact_error(crate::compact_ir::CompactIrError::InvalidReference),
-        })?;
-        sample_boundary(governor, "after-compact-build")?;
-        Ok(store)
+        build_compact_for_worktree(worktree_root, inventory, enabled_langs_mask, governor, None)
     }
+
+    pub(crate) fn build_compact_for_publish_with_cache(
+        worktree_root: &Path,
+        inventory: &crate::scanner::WorktreeInventory,
+        enabled_langs_mask: u32,
+        governor: &mut crate::resource::ResourceGovernor,
+        cache_rows: Option<crate::ir_cache::CacheRowVisitor<'_>>,
+    ) -> Result<crate::compact_ir::CompactGraphStore, crate::publish::PublishError> {
+        build_compact_for_worktree(worktree_root, inventory, enabled_langs_mask, governor, cache_rows)
+    }
+}
+
+/// Compile the worktree inventory using the same drivers as dirty subsets.
+pub(crate) fn build_compact_for_worktree(
+    worktree_root: &Path,
+    inventory: &crate::scanner::WorktreeInventory,
+    enabled_langs_mask: u32,
+    governor: &mut crate::resource::ResourceGovernor,
+    cache_rows: Option<crate::ir_cache::CacheRowVisitor<'_>>,
+) -> Result<crate::compact_ir::CompactGraphStore, crate::publish::PublishError> {
+    let mut exact = governor.for_dirty_overlay();
+    let batches = crate::partition_driver::SourceBatches::open(worktree_root, inventory, enabled_langs_mask)?;
+    build_compact_partitions(&batches, &mut exact, cache_rows)
+}
+
+pub(crate) fn build_compact_for_overlay(
+    changes: &crate::delta_view::DirtyChangeSet,
+    manifests: &BTreeMap<String, Vec<u8>>,
+    governor: &mut crate::resource::ResourceGovernor,
+) -> Result<(crate::compact_ir::CompactGraphStore, u64), crate::publish::PublishError> {
+    use crate::partition_driver::{CapturedInventory, SourceBatches};
+    let catalog = CapturedInventory::new(changes, manifests, governor)?;
+    let batches = SourceBatches::captured(&catalog);
+    let store = build_compact_partitions(&batches, governor, None)?;
+    Ok((store, catalog.admitted_bytes()))
+}
+
+fn build_compact_partitions(
+    batches: &crate::partition_driver::SourceBatches<'_>,
+    governor: &mut crate::resource::ResourceGovernor,
+    mut cache_rows: Option<crate::ir_cache::CacheRowVisitor<'_>>,
+) -> Result<crate::compact_ir::CompactGraphStore, crate::publish::PublishError> {
+    use crate::compact_ir::{CompactGraphSink, CompactValidationError};
+    use crate::partition_driver::{compact_error, sample_boundary, DependencySink, LanguagePartitionDriver};
+
+    let mut sink = CompactGraphSink::new(governor).map_err(compact_error)?;
+    let mut deps = DependencySink::new(governor)?;
+
+    #[cfg(feature = "lang-swift")]
+    let mut swift_driver = crate::swift_ir::SwiftPartitionDriver::default();
+    #[cfg(feature = "lang-swift")]
+    let mut swift: Option<&mut dyn LanguagePartitionDriver> = Some(&mut swift_driver);
+    #[cfg(not(feature = "lang-swift"))]
+    let mut swift: Option<&mut dyn LanguagePartitionDriver> = None;
+    #[cfg(feature = "lang-java")]
+    let mut java_driver = crate::java_ir::JavaPartitionDriver::default();
+    #[cfg(feature = "lang-java")]
+    let mut java: Option<&mut dyn LanguagePartitionDriver> = Some(&mut java_driver);
+    #[cfg(not(feature = "lang-java"))]
+    let mut java: Option<&mut dyn LanguagePartitionDriver> = None;
+    #[cfg(feature = "lang-kotlin")]
+    let mut kotlin_driver = crate::kotlin_ir::KotlinPartitionDriver::with_cache_capture(cache_rows.is_some());
+    #[cfg(feature = "lang-kotlin")]
+    let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = Some(&mut kotlin_driver);
+    #[cfg(not(feature = "lang-kotlin"))]
+    let mut kotlin: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-go")]
+    let mut go_driver = crate::go_ir::GoPartitionDriver::default();
+    #[cfg(feature = "lang-go")]
+    let mut go: Option<&mut dyn LanguagePartitionDriver> = Some(&mut go_driver);
+    #[cfg(not(feature = "lang-go"))]
+    let mut go: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-bash")]
+    let mut bash_driver = crate::bash_ir::BashPartitionDriver::default();
+    #[cfg(feature = "lang-bash")]
+    let mut bash: Option<&mut dyn LanguagePartitionDriver> = Some(&mut bash_driver);
+    #[cfg(not(feature = "lang-bash"))]
+    let mut bash: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-csharp")]
+    let mut csharp_driver = crate::csharp_ir::CSharpPartitionDriver::default();
+    #[cfg(feature = "lang-csharp")]
+    let mut csharp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut csharp_driver);
+    #[cfg(not(feature = "lang-csharp"))]
+    let mut csharp: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-c")]
+    let mut c_driver = crate::c_ir::CPartitionDriver::default();
+    #[cfg(feature = "lang-c")]
+    let mut c: Option<&mut dyn LanguagePartitionDriver> = Some(&mut c_driver);
+    #[cfg(not(feature = "lang-c"))]
+    let mut c: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-cpp")]
+    let mut cpp_driver = crate::cpp_ir::CppPartitionDriver::default();
+    #[cfg(feature = "lang-cpp")]
+    let mut cpp: Option<&mut dyn LanguagePartitionDriver> = Some(&mut cpp_driver);
+    #[cfg(not(feature = "lang-cpp"))]
+    let mut cpp: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-python")]
+    let mut python_driver = crate::python_ir::PythonPartitionDriver::default();
+    #[cfg(feature = "lang-python")]
+    let mut python: Option<&mut dyn LanguagePartitionDriver> = Some(&mut python_driver);
+    #[cfg(not(feature = "lang-python"))]
+    let mut python: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut ts_js_driver = crate::ts_js_ir::TsJsPartitionDriver::default();
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    let mut ts_js: Option<&mut dyn LanguagePartitionDriver> = Some(&mut ts_js_driver);
+    #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
+    let mut ts_js: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    #[cfg(feature = "lang-rust")]
+    let mut rust_driver = crate::rust_ir::RustPartitionDriver::default();
+    #[cfg(feature = "lang-rust")]
+    let mut rust: Option<&mut dyn LanguagePartitionDriver> = Some(&mut rust_driver);
+    #[cfg(not(feature = "lang-rust"))]
+    let mut rust: Option<&mut dyn LanguagePartitionDriver> = None;
+
+    for driver in [&mut swift, &mut java, &mut kotlin, &mut go, &mut bash, &mut csharp, &mut c, &mut cpp, &mut python, &mut ts_js, &mut rust].into_iter().flatten() {
+        driver.extract_partition(batches, &mut sink, governor)?;
+    }
+    sink.finalize_nodes(governor).map_err(compact_error)?;
+    let mut cache_active = cache_rows.is_some();
+    for driver in [swift, java, kotlin, go, bash, csharp, c, cpp, python, ts_js, rust].into_iter().flatten() {
+        if cache_active {
+            let visit = cache_rows.as_deref_mut().expect("active cache has a visitor");
+            let mut retain = |row| {
+                cache_active = visit(row);
+                cache_active
+            };
+            driver.resolve_partition(batches, &mut sink, &mut deps, governor, Some(&mut retain))?;
+        } else {
+            driver.resolve_partition(batches, &mut sink, &mut deps, governor, None)?;
+        }
+    }
+    let store = deps.finish(sink)?;
+    store.validate_invariants_direct(governor).map_err(|error| match error {
+        CompactValidationError::Legacy(error) => crate::publish::PublishError::IrInvariant(error),
+        CompactValidationError::Resource(error) => crate::publish::PublishError::ResourceBudget(error),
+        CompactValidationError::InvalidReference =>
+            compact_error(crate::compact_ir::CompactIrError::InvalidReference),
+    })?;
+    sample_boundary(governor, "after-compact-build")?;
+    Ok(store)
 }
 
 #[cfg(all(test, feature = "compact-test-support", feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift"))]
@@ -5156,6 +5022,39 @@ mod s3a_compact_builder_tests {
     use crate::scanner::{
         scan_workspace_inventory_with_options, scan_workspace_worktree_with_options, ScanHooks, ScanOptions,
     };
+
+    #[test]
+    fn s3d_jvm_cache_rows_keep_legacy_group_membership() {
+        let root = tempfile::tempdir().unwrap();
+        let sources = BTreeMap::from([
+            ("src/main/java/p/Provider.java", "package p; public class Provider { static int get() { return 1; } }"),
+            ("src/main/java/p/Caller.java", "package p; public class Caller { int run() { return Provider.get(); } }"),
+            ("src/main/java/p/package-info.java", "package p;"),
+            ("src/main/kotlin/p/Provider.kt", "package p\nfun provider() = 1\n"),
+            ("src/main/kotlin/p/Caller.kt", "package p\nfun caller() = provider()\n"),
+        ]).into_iter().map(|(path, text)| (path.to_owned(), text.as_bytes().to_vec())).collect();
+        for (path, source) in &sources {
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, source).unwrap();
+        }
+        let opts = ScanOptions::default();
+        let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), opts).unwrap();
+        let legacy = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
+            &sources, &BTreeMap::new(), &inventory.c_rejected_header_paths,
+            &inventory.cpp_rejected_header_paths, &inventory.kotlin_inventory, &inventory.swift_inventory,
+        ).unwrap();
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let mut actual = Vec::new();
+        let graph = WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+            root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
+            Some(&mut |row| { actual.push(row.unwrap()); true }),
+        ).unwrap();
+        assert_eq!(actual, legacy.export_cache_snapshot().unwrap());
+        assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+        drop(graph);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
 
     #[cfg(any(feature = "lang-go", feature = "lang-python"))]
     #[test]

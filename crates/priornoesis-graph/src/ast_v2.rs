@@ -108,6 +108,85 @@ where
     out
 }
 
+#[cfg(any(
+    feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-java", feature = "lang-go", feature = "lang-c",
+    feature = "lang-cpp", feature = "lang-csharp",
+))]
+pub(crate) fn assign_sig_hashes_admitted(
+    items: &[SigCandidate], scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<Vec<(Option<String>, bool)>, crate::resource::ResourceBudgetError> {
+    let Some(scratch) = scratch.filter(|scratch| scratch.uses_exact_extraction_layouts()) else {
+        return Ok(assign_sig_hashes(items));
+    };
+    assign_packed_sig_hashes(items, scratch, |signature| {
+        let digest = blake3::hash(signature.as_bytes());
+        digest.as_bytes()[..16].try_into().expect("128-bit BLAKE3 prefix")
+    })
+}
+
+#[cfg(any(
+    feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-java", feature = "lang-go", feature = "lang-c",
+    feature = "lang-cpp", feature = "lang-csharp",
+))]
+fn assign_packed_sig_hashes(
+    items: &[SigCandidate],
+    scratch: &mut crate::partition_driver::RustBatchScratch,
+    digest: impl Fn(&str) -> [u8; 16],
+) -> Result<Vec<(Option<String>, bool)>, crate::resource::ResourceBudgetError> {
+    use std::io::Write;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = scratch.preallocate_extraction(items.len(), "signature-assignment-output")?;
+    out.resize_with(items.len(), || (None, false));
+    let mut order = scratch.extraction_order(items.len(), "signature-assignment-order")?;
+    for index in 0..items.len() {
+        order.try_push((index, [0u8; 16]))?;
+    }
+    order.sort_unstable_by(|left, right| items[left.0].group_key.cmp(&items[right.0].group_key));
+
+    for group in order.as_mut_slice().chunk_by_mut(|left, right| items[left.0].group_key == items[right.0].group_key) {
+        if group.len() == 1 && !items[group[0].0].always_hash {
+            continue;
+        }
+        for (index, hash) in group.iter_mut() {
+            *hash = digest(&items[*index].full_sig);
+        }
+        group.sort_unstable_by(|left, right| {
+            (&left.1[..8], &items[left.0].full_sig, left.0)
+                .cmp(&(&right.1[..8], &items[right.0].full_sig, right.0))
+        });
+        for prefix in group.chunk_by(|left, right| left.1[..8] == right.1[..8]) {
+            // Signature spelling and input ordinal are sorted within each
+            // prefix. Distinct spellings with the same prefix use all 128 bits.
+            let last = prefix.last().expect("nonempty signature prefix group");
+            let use_full_hash = items[prefix[0].0].full_sig != items[last.0].full_sig;
+            let hash_len = if use_full_hash { 16 } else { 8 };
+            for matching in prefix.chunk_by(|left, right| items[left.0].full_sig == items[right.0].full_sig) {
+                let has_ordinal = matching.len() > 1;
+                for (ordinal, (index, hash)) in matching.iter().enumerate() {
+                    let mut suffix = [0u8; 40];
+                    let suffix_len = if has_ordinal {
+                        let mut out = std::io::Cursor::new(suffix.as_mut_slice());
+                        write!(out, "_{}", ordinal + 1).expect("usize suffix fits in 40 bytes");
+                        out.position() as usize
+                    } else {
+                        0
+                    };
+                    let mut text = scratch.preallocate_extraction(2 * hash_len + suffix_len, "signature-assignment-text")?;
+                    for &byte in &hash[..hash_len] {
+                        text.push(HEX[(byte >> 4) as usize]);
+                        text.push(HEX[(byte & 0xf) as usize]);
+                    }
+                    text.extend_from_slice(&suffix[..suffix_len]);
+                    out[*index] = (Some(String::from_utf8(text).expect("hexadecimal signature hash")), has_ordinal);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(feature = "lang-python")]
 fn is_python_enclosing_scope_kind(kind: &str) -> bool {
     matches!(
@@ -758,6 +837,9 @@ pub fn compute_ts_js_ast_v2(
 }
 
 #[cfg(any(
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
     feature = "lang-rust",
     feature = "lang-go",
     feature = "lang-java",
@@ -1142,6 +1224,11 @@ pub struct GoAstContext<'a> {
 /// return `None`. Preserves exact trimmed payload bytes without collapsing internal whitespace.
 #[cfg(feature = "lang-go")]
 pub fn is_allowlisted_go_directive(comment_text: &str) -> Option<String> {
+    allowlisted_go_directive(comment_text).map(str::to_owned)
+}
+
+#[cfg(feature = "lang-go")]
+pub(crate) fn allowlisted_go_directive(comment_text: &str) -> Option<&str> {
     let trimmed = comment_text.trim();
     if !trimmed.starts_with("//go:") {
         return None;
@@ -1167,7 +1254,7 @@ pub fn is_allowlisted_go_directive(comment_text: &str) -> Option<String> {
             | "//go:cgo_unsafe_args"
             | "//go:generate"
     ) {
-        Some(trimmed.to_string())
+        Some(trimmed)
     } else {
         None
     }
@@ -2521,15 +2608,51 @@ mod tests {
             },
         ];
         // Synthetic hasher where sig_alpha and sig_beta share the exact same 16-hex prefix
-        let res = assign_sig_hashes_with_hasher(&items, |sig| match sig {
-            "sig_alpha" => "1111222233334444aaaaaaaaaaaaaaaa".to_string(),
-            "sig_beta" => "1111222233334444bbbbbbbbbbbbbbbb".to_string(),
-            _ => "9999888877776666cccccccccccccccc".to_string(),
-        });
+        fn synthetic_digest(signature: &str) -> &'static str {
+            match signature {
+                "sig_alpha" => "1111222233334444aaaaaaaaaaaaaaaa",
+                "sig_beta" => "1111222233334444bbbbbbbbbbbbbbbb",
+                _ => "9999888877776666cccccccccccccccc",
+            }
+        }
+        let res = assign_sig_hashes_with_hasher(&items, |sig| synthetic_digest(sig).to_string());
         assert_eq!(res[0], (Some("1111222233334444aaaaaaaaaaaaaaaa".to_string()), false));
         assert_eq!(res[1], (Some("1111222233334444bbbbbbbbbbbbbbbb".to_string()), false));
         assert_eq!(res[2], (Some("9999888877776666_1".to_string()), true));
         assert_eq!(res[3], (Some("9999888877776666_2".to_string()), true));
+
+        #[cfg(any(
+            feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript",
+            feature = "lang-swift", feature = "lang-java", feature = "lang-go", feature = "lang-c",
+            feature = "lang-cpp", feature = "lang-csharp",
+        ))]
+        {
+            use crate::partition_driver::RustBatchScratch;
+            use crate::resource::{ResourceBudgetConfig, ResourceBudgetError, ResourceGovernor};
+            let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default()).for_dirty_overlay();
+            let test_digest = |signature: &str| {
+                let mut bytes = [0u8; 16];
+                hex::decode_to_slice(synthetic_digest(signature), &mut bytes).unwrap();
+                bytes
+            };
+            {
+                let mut scratch = RustBatchScratch::admit_for_path(0, &mut gov).unwrap();
+                let packed = assign_packed_sig_hashes(&items, &mut scratch, test_digest).unwrap();
+                assert_eq!(packed, res);
+            }
+            assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+            for resource in ["signature-assignment-order", "signature-assignment-output", "signature-assignment-text"] {
+                let failure = crate::resource::with_test_exact_allocation_failure("compact-builder", resource, || {
+                    let mut scratch = RustBatchScratch::admit_for_path(0, &mut gov).unwrap();
+                    assign_packed_sig_hashes(&items, &mut scratch, test_digest)
+                });
+                assert!(matches!(failure,
+                    Err(ResourceBudgetError::AllocatorReserveFailed { resource: denied, .. })
+                    if denied == resource
+                ), "{resource}");
+                assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+            }
+        }
     }
 
     #[cfg(feature = "lang-rust")]

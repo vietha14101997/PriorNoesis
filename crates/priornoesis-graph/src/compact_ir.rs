@@ -1,11 +1,13 @@
 use crate::arena::{CompactInternIndex, StringId, TextBlobArena};
 use crate::dep_store::{CompactFileId, DependencyStore};
 use crate::ir::{
-    FileIrSummary, IrEdge, IrNode, UnresolvedReference, EdgeProvenanceKind, GraphIr, IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
+    FileIrSummary, UnresolvedReference, EdgeProvenanceKind, IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
     NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
 };
 #[cfg(feature = "compact-test-support")]
-use crate::ir::GoFileOwnershipMeta;
+use crate::ir::{GoFileOwnershipMeta, GraphIr};
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::{IrEdge, IrNode};
 use crate::resource::{BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor};
 #[cfg(feature = "compact-test-support")]
 use crate::FileCapability;
@@ -1134,29 +1136,10 @@ impl CompactGraphStore {
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
     ) -> Result<Self, CompactIrError> {
-        Self::from_legacy_graph_ir_impl(
-            ir, gov,
-            #[cfg(feature = "lang-go")]
-            None,
-        )
+        Self::from_legacy_graph_ir_impl(ir, gov)
     }
 
-    /// Temporary internal construction boundary authorized only for the S2D
-    /// ephemeral dirty-overlay adapter. This is not a general production
-    /// conversion API and is not exported outside the crate. S3 must retire it
-    /// when language builders emit compact records directly.
-    pub(crate) fn from_legacy_dirty_overlay_subset_for_overlay(
-        ir: &GraphIr,
-        gov: &mut ResourceGovernor,
-        #[cfg(feature = "lang-go")] go_waiters: Option<&crate::go_ir::GoWorkspaceWaiters>,
-    ) -> Result<Self, CompactIrError> {
-        Self::from_legacy_graph_ir_impl(
-            ir, gov,
-            #[cfg(feature = "lang-go")]
-            go_waiters,
-        )
-    }
-
+    #[cfg(feature = "compact-test-support")]
     fn copy_legacy_waiters(
         ir: &GraphIr,
         interner: &mut CompactInternIndex,
@@ -1176,10 +1159,10 @@ impl CompactGraphStore {
         Ok(dependencies.replace_waiters(&waiter_rows)?)
     }
 
+    #[cfg(feature = "compact-test-support")]
     fn from_legacy_graph_ir_impl(
         ir: &GraphIr,
         gov: &mut ResourceGovernor,
-        #[cfg(feature = "lang-go")] go_waiters: Option<&crate::go_ir::GoWorkspaceWaiters>,
     ) -> Result<Self, CompactIrError> {
         let mut interner = CompactInternIndex::new(gov)?;
         let blobs = TextBlobArena::new(gov)?;
@@ -1501,48 +1484,6 @@ impl CompactGraphStore {
             }
         }
         dependencies.replace_explicit(&fwd_pairs, &rev_pairs, &empty_fwd, &empty_rev)?;
-        #[cfg(feature = "lang-go")]
-        if let Some(go_waiters) = go_waiters {
-            let checked_sum = |legacy: usize, go: usize| legacy.checked_add(go)
-                .ok_or(ResourceBudgetError::CapacityArithmeticOverflow {
-                    phase: "compact-ir", resource: "overlay-waiter-merge",
-                });
-            let mut go = go_waiters.groups().peekable();
-            let mut legacy = ir.dependencies.unresolved_module_waiters.iter().peekable();
-            dependencies.replace_waiters_with::<CompactIrError>(
-                checked_sum(waiter_key_count, go_waiters.groups().count())?,
-                checked_sum(waiter_file_count, go_waiters.len())?,
-                |writer| {
-                    while let Some((key, _)) = go.peek() {
-                        if legacy.peek().is_some_and(|(legacy_key, _)| legacy_key.as_str() <= *key) {
-                            let (key, files) = legacy.next().expect("peeked legacy waiter");
-                            writer.begin(interner.intern_str(key, gov)?)?;
-                            for file in files {
-                                let id = file_index_in_ir(ir, file).ok_or(CompactIrError::InvalidReference)?;
-                                writer.push(CompactFileId(id))?;
-                            }
-                        } else {
-                            let (key, members) = go.next().expect("peeked Go waiter");
-                            writer.begin(interner.intern_str(key, gov)?)?;
-                            for id in members {
-                                writer.push(id)?;
-                            }
-                        }
-                    }
-                    for (key, files) in legacy {
-                        writer.begin(interner.intern_str(key, gov)?)?;
-                        for file in files {
-                            let id = file_index_in_ir(ir, file).ok_or(CompactIrError::InvalidReference)?;
-                            writer.push(CompactFileId(id))?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-        } else {
-            Self::copy_legacy_waiters(ir, &mut interner, &mut dependencies, gov)?;
-        }
-        #[cfg(not(feature = "lang-go"))]
         Self::copy_legacy_waiters(ir, &mut interner, &mut dependencies, gov)?;
         drop(fwd_pairs);
         drop(rev_pairs);
@@ -1804,28 +1745,193 @@ impl CompactGraphStore {
     }
 }
 
+/// Borrowed declaration fields consumed by the compact sink. The sink's
+/// file ID identifies the owner; a separate source path copy is unnecessary.
+pub(crate) struct CompactNodeFields<'a> {
+    pub(crate) canonical_key: &'a str,
+    pub(crate) module_name: &'a str,
+    pub(crate) container: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) qualified_name: &'a str,
+    pub(crate) kind: &'a str,
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) identity_kind: NodeIdentityKind,
+    pub(crate) identity_stability: IrIdentityStability,
+    pub(crate) has_parse_error: bool,
+    pub(crate) ast_v2_fp: Option<&'a str>,
+    pub(crate) resolution_fp: &'a str,
+    pub(crate) docstring: Option<&'a str>,
+}
+
+#[cfg(all(any(test, feature = "compact-test-support"), any(
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-java",
+    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-csharp",
+)))]
+impl CompactNodeFields<'_> {
+    pub(crate) fn to_legacy_node(self, file_path: &str) -> IrNode {
+        IrNode {
+            canonical_key: self.canonical_key.to_owned(),
+            file_path: file_path.to_owned(),
+            module_name: self.module_name.to_owned(),
+            container: self.container.map(str::to_owned),
+            name: self.name.to_owned(),
+            qualified_name: self.qualified_name.to_owned(),
+            kind: self.kind.to_owned(),
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: self.identity_kind,
+            identity_stability: self.identity_stability,
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.map(str::to_owned),
+            resolution_fp: self.resolution_fp.to_owned(),
+            docstring: self.docstring.map(str::to_owned),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<&'a IrNode> for CompactNodeFields<'a> {
+    fn from(node: &'a IrNode) -> Self {
+        Self {
+            canonical_key: &node.canonical_key,
+            module_name: &node.module_name,
+            container: node.container.as_deref(),
+            name: &node.name,
+            qualified_name: &node.qualified_name,
+            kind: &node.kind,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            identity_kind: node.identity_kind,
+            identity_stability: node.identity_stability,
+            has_parse_error: node.has_parse_error,
+            ast_v2_fp: node.ast_v2_fp.as_deref(),
+            resolution_fp: &node.resolution_fp,
+            docstring: node.docstring.as_deref(),
+        }
+    }
+}
+
+pub(crate) struct CompactEdgeFields<'a> {
+    pub(crate) src: &'a str,
+    pub(crate) dst: &'a str,
+    pub(crate) relation: RelationKind,
+    pub(crate) confidence: Confidence,
+    pub(crate) kind: EdgeProvenanceKind,
+    pub(crate) site_file: &'a str,
+    pub(crate) site_line: u32,
+    pub(crate) evidence: &'a [String],
+}
+
+/// A resolved edge whose endpoints have not been lowered to workspace node
+/// IDs. The compact metadata word can be carried unchanged into the sink.
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+    feature = "lang-bash", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp",
+))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PartitionEdge {
+    pub(crate) src: String,
+    pub(crate) dst: String,
+    metadata: u32,
+    pub(crate) site_file: String,
+    pub(crate) site_line: u32,
+    pub(crate) evidence: Vec<String>,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+    feature = "lang-bash", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp",
+))]
+impl PartitionEdge {
+    pub(crate) fn new(
+        src: impl Into<String>, dst: impl Into<String>, relation: RelationKind, kind: EdgeProvenanceKind,
+        site_file: impl Into<String>, site_line: u32, evidence: Vec<String>,
+    ) -> Self {
+        let metadata = pack_edge_meta(relation, kind.expected_confidence(), kind, !evidence.is_empty());
+        Self { src: src.into(), dst: dst.into(), metadata, site_file: site_file.into(), site_line, evidence }
+    }
+
+    pub(crate) fn fields(&self) -> CompactEdgeFields<'_> {
+        CompactEdgeFields {
+            src: &self.src,
+            dst: &self.dst,
+            relation: relation_from_tag(self.metadata as u8).expect("packed edge relation"),
+            confidence: if self.metadata & (1 << 8) == 0 { Confidence::Extracted } else { Confidence::Inferred },
+            kind: provenance_from_tag((self.metadata >> 10 & 0xff) as u8).expect("packed edge provenance"),
+            site_file: &self.site_file,
+            site_line: self.site_line,
+            evidence: &self.evidence,
+        }
+    }
+
+    pub(crate) fn with_confidence(mut self, confidence: Confidence) -> Self {
+        self.metadata = (self.metadata & !(1 << 8)) | (u32::from(confidence == Confidence::Inferred) << 8);
+        self
+    }
+
+    #[cfg(all(test, feature = "lang-rust"))]
+    pub(crate) fn set_classification(
+        &mut self, relation: RelationKind, kind: EdgeProvenanceKind, confidence: Confidence,
+    ) {
+        self.metadata = pack_edge_meta(relation, confidence, kind, !self.evidence.is_empty());
+    }
+
+    #[cfg(any(test, feature = "compact-test-support"))]
+    pub(crate) fn to_legacy_edge(&self) -> IrEdge {
+        let fields = self.fields();
+        IrEdge {
+            src: self.src.clone(),
+            dst: self.dst.clone(),
+            relation: fields.relation,
+            confidence: fields.confidence,
+            provenance: crate::ir::EdgeProvenance {
+                kind: fields.kind,
+                site_file: self.site_file.clone(),
+                site_line: self.site_line,
+                evidence: self.evidence.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+    feature = "lang-bash", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp",
+))]
+impl Ord for PartitionEdge {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let left = self.fields();
+        let right = other.fields();
+        // V2 preserves the order of the legacy relation and provenance fields.
+        (left.src, left.dst, left.relation, left.confidence, left.kind, left.site_file, left.site_line, left.evidence)
+            .cmp(&(right.src, right.dst, right.relation, right.confidence, right.kind, right.site_file, right.site_line, right.evidence))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+    feature = "lang-bash", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp",
+))]
+impl PartialOrd for PartitionEdge {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// Direct construction for the staged language drivers. File IDs and endpoint
 /// IDs become stable when declaration extraction is complete.
 pub(crate) struct CompactGraphSink {
     store: CompactGraphStore,
     exceptional_node_keys: BudgetedVec<(StringId, u32)>,
-    pending_edges: BudgetedVec<PendingEdge>,
-    pending_unresolved: BudgetedVec<PendingUnresolved>,
-}
-
-#[derive(Clone, Copy)]
-struct PendingEdge {
-    index: usize,
-    src: StringId,
-    dst: StringId,
-    site: StringId,
-}
-
-#[derive(Clone, Copy)]
-struct PendingUnresolved {
-    index: usize,
-    file: StringId,
-    enclosing: Option<StringId>,
 }
 
 impl CompactGraphSink {
@@ -1853,12 +1959,6 @@ impl CompactGraphSink {
             },
             exceptional_node_keys: gov.budgeted_vec(
                 CapacityClass::TransientWorking, "compact-builder", "exceptional-node-keys",
-            )?,
-            pending_edges: gov.budgeted_vec(
-                CapacityClass::TransientWorking, "compact-builder", "pending-edges",
-            )?,
-            pending_unresolved: gov.budgeted_vec(
-                CapacityClass::TransientWorking, "compact-builder", "pending-unresolved",
             )?,
         })
     }
@@ -1932,11 +2032,22 @@ impl CompactGraphSink {
         Ok(id)
     }
 
+    #[cfg(test)]
     pub(crate) fn emit_node(
         &mut self,
         file_id: u32,
         map_key: &str,
         node: &IrNode,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        self.emit_node_fields(file_id, map_key, node.into(), gov)
+    }
+
+    pub(crate) fn emit_node_fields(
+        &mut self,
+        file_id: u32,
+        map_key: &str,
+        node: CompactNodeFields<'_>,
         gov: &mut ResourceGovernor,
     ) -> Result<(), CompactIrError> {
         Self::checked_index(self.store.nodes.len(), "compact-node-count")?;
@@ -1951,37 +2062,38 @@ impl CompactGraphSink {
             None => (map_key, true),
         };
         let key_suffix = interner.intern_str(suffix_raw, gov)?;
-        let name = interner.intern_str(&node.name, gov)?;
-        let container = match &node.container {
+        let name = interner.intern_str(node.name, gov)?;
+        let container = match node.container {
             Some(v) => Some(interner.intern_str(v, gov)?),
             None => None,
         };
-        let derived_qname = match &node.container {
-            Some(c) if !c.is_empty() => format!("{c}.{}", node.name),
-            _ => node.name.clone(),
+        let matches_derived_qname = match node.container.filter(|name| !name.is_empty()) {
+            Some(container) => node.qualified_name.strip_prefix(container)
+                .and_then(|suffix| suffix.strip_prefix('.')) == Some(node.name),
+            None => node.qualified_name == node.name,
         };
-        let qname_override = if node.qualified_name == derived_qname {
+        let qname_override = if matches_derived_qname {
             None
         } else {
-            Some(interner.intern_str(&node.qualified_name, gov)?)
+            Some(interner.intern_str(node.qualified_name, gov)?)
         };
         let module_override = if node.module_name == interner.get_str(file_rec.module_name).unwrap_or("") {
             None
         } else {
-            Some(interner.intern_str(&node.module_name, gov)?)
+            Some(interner.intern_str(node.module_name, gov)?)
         };
-        let kind_id = CompactGraphStore::kind_id(kind_vocab, interner, &node.kind, gov)?;
-        let ast_fp = match &node.ast_v2_fp {
+        let kind_id = CompactGraphStore::kind_id(kind_vocab, interner, node.kind, gov)?;
+        let ast_fp = match node.ast_v2_fp {
             Some(v) => Some(interner.intern_str(v, gov)?),
             None => None,
         };
-        let resolution_fp = interner.intern_str(&node.resolution_fp, gov)?;
-        let docstring = match &node.docstring {
+        let resolution_fp = interner.intern_str(node.resolution_fp, gov)?;
+        let docstring = match node.docstring {
             Some(v) => Some(blob_store.append(v.as_bytes(), gov)?),
             None => None,
         };
         let canonical_override = if node.canonical_key != map_key {
-            Some(interner.intern_str(&node.canonical_key, gov)?)
+            Some(interner.intern_str(node.canonical_key, gov)?)
         } else {
             None
         };
@@ -2061,35 +2173,6 @@ impl CompactGraphSink {
             crate::dep_store::GenerationReconcileError::Resource(e) => CompactIrError::Resource(e),
             _ => CompactIrError::InvalidReference,
         })?;
-        for i in 0..self.pending_edges.len() {
-            let pending = self.pending_edges.as_slice()[i];
-            let txt = |id| self.store.interner_str(id).ok_or(CompactIrError::InvalidReference);
-            let src = self.node_id(txt(pending.src)?)?;
-            let dst = self.node_id(txt(pending.dst)?)?;
-            let site_file_id = self.file_id(txt(pending.site)?)?.0;
-            let edge = &mut self.store.edges.as_mut_slice()[pending.index];
-            edge.src = src;
-            edge.dst = dst;
-            edge.site_file_id = site_file_id;
-        }
-        for i in 0..self.pending_unresolved.len() {
-            let pending = self.pending_unresolved.as_slice()[i];
-            let txt = |id| self.store.interner_str(id).ok_or(CompactIrError::InvalidReference);
-            let file_id = self.file_id(txt(pending.file)?)?.0;
-            let enclosing_symbol_idx = match pending.enclosing {
-                Some(key) => self.node_id(txt(key)?)?,
-                None => u32::MAX,
-            };
-            let unresolved = &mut self.store.unresolved.as_mut_slice()[pending.index];
-            unresolved.file_id = file_id;
-            unresolved.enclosing_symbol_idx = enclosing_symbol_idx;
-        }
-        self.pending_edges = gov.budgeted_vec(
-            CapacityClass::TransientWorking, "compact-builder", "pending-edges",
-        )?;
-        self.pending_unresolved = gov.budgeted_vec(
-            CapacityClass::TransientWorking, "compact-builder", "pending-unresolved",
-        )?;
         Ok(())
     }
 
@@ -2118,11 +2201,6 @@ impl CompactGraphSink {
             .map_err(|_| CompactIrError::MissingNode(key.to_owned()))
     }
 
-    pub(crate) fn unfinalized_file_id(&self, path: &str) -> Result<u32, CompactIrError> {
-        self.store.files.iter().rposition(|file| self.store.interner_str(file.path) == Some(path))
-            .map(|i| i as u32).ok_or_else(|| CompactIrError::MissingFile(path.to_owned()))
-    }
-
     fn find_file_id(&self, path: &str) -> Option<CompactFileId> {
         self.store.files.as_slice().binary_search_by(|file| {
             self.store.interner_str(file.path).unwrap_or("").cmp(path)
@@ -2131,10 +2209,6 @@ impl CompactGraphSink {
 
     pub(crate) fn file_id(&self, path: &str) -> Result<CompactFileId, CompactIrError> {
         self.find_file_id(path).ok_or_else(|| CompactIrError::MissingFile(path.to_owned()))
-    }
-
-    pub(crate) fn interned_file_id(&self, path: StringId) -> Result<CompactFileId, CompactIrError> {
-        self.file_id(self.store.interner_str(path).ok_or(CompactIrError::InvalidReference)?)
     }
 
     pub(crate) fn update_file(
@@ -2149,51 +2223,57 @@ impl CompactGraphSink {
         Ok(())
     }
 
-    pub(crate) fn emit_edge(
-        &mut self, edge: &IrEdge, gov: &mut ResourceGovernor,
+    #[cfg(feature = "lang-python")]
+    pub(crate) fn emit_edge_fields(
+        &mut self, edge: CompactEdgeFields<'_>, gov: &mut ResourceGovernor,
     ) -> Result<(), CompactIrError> {
-        let src = self.node_id(&edge.src)?;
-        let dst = self.node_id(&edge.dst)?;
-        let site_file_id = self.file_id(&edge.provenance.site_file)?.0;
+        let src = self.node_id(edge.src)?;
+        let dst = self.node_id(edge.dst)?;
+        let site_file_id = self.file_id(edge.site_file)?.0;
         self.encode_edge(edge, src, dst, site_file_id, gov)
     }
 
-    pub(crate) fn defer_edge(
-        &mut self, edge: &IrEdge, gov: &mut ResourceGovernor,
+    #[cfg(any(
+        feature = "lang-python", feature = "lang-rust",
+        feature = "lang-typescript", feature = "lang-javascript",
+        feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+        feature = "lang-bash", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp",
+    ))]
+    pub(crate) fn emit_partition_edge(
+        &mut self, edge: &PartitionEdge, gov: &mut ResourceGovernor,
     ) -> Result<(), CompactIrError> {
-        let pending = PendingEdge {
-            index: self.store.edges.len(),
-            src: self.intern(&edge.src, gov)?,
-            dst: self.intern(&edge.dst, gov)?,
-            site: self.intern(&edge.provenance.site_file, gov)?,
-        };
-        self.pending_edges.try_push(pending)?;
-        self.encode_edge(edge, 0, 0, 0, gov)
+        let src = self.node_id(&edge.src)?;
+        let dst = self.node_id(&edge.dst)?;
+        let file = self.file_id(&edge.site_file)?.0;
+        self.append_edge(src, dst, file, edge.site_line, edge.metadata, &edge.evidence, gov)
     }
 
+    #[cfg(feature = "lang-python")]
     fn encode_edge(
-        &mut self, edge: &IrEdge, src: u32, dst: u32, site_file_id: u32,
+        &mut self, edge: CompactEdgeFields<'_>, src: u32, dst: u32, site_file_id: u32,
         gov: &mut ResourceGovernor,
+    ) -> Result<(), CompactIrError> {
+        let metadata = pack_edge_meta(edge.relation, edge.confidence, edge.kind, !edge.evidence.is_empty());
+        self.append_edge(src, dst, site_file_id, edge.site_line, metadata, edge.evidence, gov)
+    }
+
+    fn append_edge(
+        &mut self, src: u32, dst: u32, site_file_id: u32, site_line: u32,
+        meta_packed: u32, evidence: &[String], gov: &mut ResourceGovernor,
     ) -> Result<(), CompactIrError> {
         let CompactGraphStore { blobs: blob_store, edge_aux, edge_evidence, edges, .. } =
             &mut self.store;
         let mut evidence_handle = 0u32;
-        if !edge.provenance.evidence.is_empty() {
+        if !evidence.is_empty() {
             let start = edge_evidence.len() as u32;
-            for ev in &edge.provenance.evidence {
-                edge_evidence.try_push(blob_store.append(ev.as_bytes(), gov)?)?;
+            for text in evidence {
+                edge_evidence.try_push(blob_store.append(text.as_bytes(), gov)?)?;
             }
             evidence_handle = edge_aux.len() as u32 + 1;
-            edge_aux.try_push(EdgeAuxRec { start, len: edge.provenance.evidence.len() as u32 })?;
+            edge_aux.try_push(EdgeAuxRec { start, len: evidence.len() as u32 })?;
         }
-        let meta = pack_edge_meta(edge.relation, edge.confidence, edge.provenance.kind, !edge.provenance.evidence.is_empty());
         edges.try_push(CompactEdgeRec {
-            src,
-            dst,
-            meta_packed: meta,
-            site_file_id,
-            site_line: edge.provenance.site_line,
-            evidence_aux: evidence_handle,
+            src, dst, meta_packed, site_file_id, site_line, evidence_aux: evidence_handle,
         })?;
         Ok(())
     }
@@ -2207,21 +2287,6 @@ impl CompactGraphSink {
             None => u32::MAX,
         };
         self.encode_unresolved(u, file_id, enclosing, gov)
-    }
-
-    pub(crate) fn defer_unresolved(
-        &mut self, unresolved: &UnresolvedReference, gov: &mut ResourceGovernor,
-    ) -> Result<(), CompactIrError> {
-        let pending = PendingUnresolved {
-            index: self.store.unresolved.len(),
-            file: self.intern(&unresolved.file, gov)?,
-            enclosing: match &unresolved.enclosing_symbol {
-                Some(key) => Some(self.intern(key, gov)?),
-                None => None,
-            },
-        };
-        self.pending_unresolved.try_push(pending)?;
-        self.encode_unresolved(unresolved, 0, u32::MAX, gov)
     }
 
     fn encode_unresolved(
@@ -2311,10 +2376,12 @@ impl CompactGraphSink {
     }
 }
 
+#[cfg(feature = "compact-test-support")]
 fn summary_module_name(ir: &GraphIr, path: &str) -> Option<String> {
     ir.files.get(path).map(|f| f.module_name.clone())
 }
 
+#[cfg(feature = "compact-test-support")]
 fn file_index_in_ir(ir: &GraphIr, path: &str) -> Option<u32> {
     ir.files.keys().position(|p| p == path).map(|v| v as u32)
 }

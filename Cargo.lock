@@ -1381,6 +1381,7 @@ dependencies = [
  "libc",
  "memmap2",
  "priornoesis-core",
+ "priornoesis-graph",
  "priornoesis-storage",
  "priornoesis-symbol",
  "rkyv",

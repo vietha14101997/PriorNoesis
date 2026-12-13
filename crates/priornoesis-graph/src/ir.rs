@@ -55,6 +55,7 @@ pub struct GoFileOwnershipMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct IrNode {
     pub canonical_key: String,
     pub file_path: String,
@@ -188,6 +189,7 @@ pub struct EdgeProvenance {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct IrEdge {
     pub src: String,
     pub dst: String,
@@ -196,6 +198,7 @@ pub struct IrEdge {
     pub provenance: EdgeProvenance,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl IrEdge {
     pub fn new(
         src: impl Into<String>,
@@ -557,6 +560,7 @@ pub enum IrInvariantError {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct GraphIr {
     pub files: BTreeMap<String, FileIrSummary>,
     pub nodes: BTreeMap<String, Arc<IrNode>>,
@@ -567,6 +571,7 @@ pub struct GraphIr {
     pub go_file_ownership_meta: BTreeMap<String, GoFileOwnershipMeta>,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl GraphIr {
     pub fn node(&self, canonical_key: &str) -> Option<&IrNode> {
         self.nodes.get(canonical_key).map(AsRef::as_ref)

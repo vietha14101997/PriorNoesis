@@ -2,13 +2,18 @@
 //! `SW-S5a`, `SW-S6`, `SW-S8`), zero closed-world heuristics (`SW-B-F01`), and lossless `SWIRV` v1
 //! per-file cache codec.
 
+use crate::compact_ir::PartitionEdge;
 use crate::ast_v2::SWIFT_GRAMMAR_EPOCH;
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
-    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
-    InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
+    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, IncrementalUpdateReport,
+    InvalidationReason, IrIdentityStability, IrInvariantError,
     IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference,
 };
+use crate::partition_driver::ResolverVec;
+use crate::resource::{ResourceBudgetError, ResourceGovernor};
 use crate::ir_cache::{ExportedPartitionFile, HydratedPartitionFile, IrCacheError};
 use crate::scanner::{
     is_swift_candidate_path, is_swift_source_admitted, SwiftPhysicalInventory,
@@ -20,6 +25,7 @@ use crate::swift_lang::{
     SwiftLexicalBlock, SwiftLocalBinding, SwiftParamSpec, SwiftParseStatus, SwiftSymbol,
     SwiftVisibility,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
 use crate::workspace_ir::LanguagePartition;
 use crate::{FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
@@ -32,10 +38,10 @@ pub const SW_ADMISSION_POLICY_VER: u32 = 1;
 const SW_HEADER_LEN: usize = 24;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileResolutionOutput {
-    nodes: Vec<IrNode>,
-    edges: Vec<IrEdge>,
-    unresolved: Vec<UnresolvedReference>,
+struct FileResolutionOutput<E = Vec<PartitionEdge>, U = Vec<UnresolvedReference>> {
+    nodes: Vec<SwIrNodeDto>,
+    edges: E,
+    unresolved: U,
     file_deps: BTreeSet<String>,
     waiter_keys: BTreeSet<String>,
     summary: FileIrSummary,
@@ -44,6 +50,7 @@ struct FileResolutionOutput {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct SwiftGraphBuilder {
     extractions: BTreeMap<String, SwiftFileExtraction>,
     per_file: BTreeMap<String, FileResolutionOutput>,
@@ -51,6 +58,7 @@ pub struct SwiftGraphBuilder {
     graph: GraphIr,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl SwiftGraphBuilder {
     pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
         Self::build_from_sources_with_inventory(sources, &SwiftPhysicalInventory::default())
@@ -354,35 +362,13 @@ impl SwiftGraphBuilder {
             let res = self.per_file.get(rel).ok_or_else(|| {
                 IrCacheError::Integrity(format!("missing resolved output for '{rel}'"))
             })?;
-            let parsed_payload = encode_sw_parsed_v1(ext)?;
-            let resolved_payload = encode_sw_resolved_v1(res, &self.inventory)?;
-            out.push(ExportedPartitionFile {
-                partition: "swift",
-                rel_path: rel.clone(),
-                content_blake3: ext.body_fp.clone(),
-                body_fp: ext.body_fp.clone(),
-                file_resolution_fp: res.file_resolution_fp.clone(),
-                resolution_fp: res.resolution_fp.clone(),
-                parse_status: ext.parse_status.as_str().to_string(),
-                resolution_completeness: if res.summary.resolution_completeness
-                    == IrResolutionCompleteness::Complete
-                {
-                    "complete"
-                } else {
-                    "conservative_approximate"
-                },
-                parse_error_count: ext.parse_error_count,
-                has_wildcard_import: ext.has_wildcard_import,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps: res.file_deps.clone(),
-                unresolved_waiter_keys: res.waiter_keys.clone(),
-            });
+            out.push(encode_cache_row(rel, ext, res, &self.inventory)?);
         }
         Ok(out)
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl LanguagePartition for SwiftGraphBuilder {
     fn graph(&self) -> &GraphIr {
         &self.graph
@@ -435,14 +421,15 @@ fn normalize_inventory(
     out
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn assemble_graph(per_file: &BTreeMap<String, FileResolutionOutput>) -> GraphIr {
     let mut graph = GraphIr::default();
     for (rel, out) in per_file {
         graph.files.insert(rel.clone(), out.summary.clone());
         for node in &out.nodes {
-            graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
+            graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.compact_fields().to_legacy_node(&node.file_path)));
         }
-        graph.edges.extend(out.edges.iter().cloned().map(std::sync::Arc::new));
+        graph.edges.extend(out.edges.iter().map(PartitionEdge::to_legacy_edge).map(std::sync::Arc::new));
         graph
             .unresolved_references
             .extend(out.unresolved.iter().cloned().map(std::sync::Arc::new));
@@ -455,87 +442,140 @@ fn assemble_graph(per_file: &BTreeMap<String, FileResolutionOutput>) -> GraphIr 
 // Per-File Same-File Resolution (`SW-S1`, `SW-S3`, `SW-S4`, `SW-S5a`, `SW-S6`, `SW-S8`)
 // ---------------------------------------------------------------------------
 
+struct SwiftScopeRows<T> {
+    rows: Vec<T>,
+    _admission: Option<crate::resource::AdmissionGuard>,
+}
+
+impl<T> SwiftScopeRows<T> {
+    fn new(
+        governor: Option<&ResourceGovernor>, count: usize, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        if let Some(governor) = governor {
+            let admission = crate::partition_driver::admit_working_set(
+                &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+            )?;
+            let rows = crate::resource::allocate_admitted_vec(count, "compact-builder", resource)?;
+            return Ok(Self { rows, _admission: Some(admission) });
+        }
+        Ok(Self { rows: Vec::with_capacity(count), _admission: None })
+    }
+}
+
+impl<T> std::ops::Deref for SwiftScopeRows<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<T> std::ops::DerefMut for SwiftScopeRows<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
+
+struct SwiftSuperclassRows<'a>(SwiftScopeRows<(&'a str, &'a SwiftSymbol)>);
+
+impl<'a> SwiftSuperclassRows<'a> {
+    fn insert(&mut self, subclass: &'a str, superclass: &'a SwiftSymbol) {
+        match self.0.binary_search_by_key(&subclass, |(key, _)| *key) {
+            Ok(index) => self.0[index].1 = superclass,
+            Err(index) => self.0.insert(index, (subclass, superclass)),
+        }
+    }
+
+    fn get(&self, subclass: &str) -> Option<&'a SwiftSymbol> {
+        self.0.binary_search_by_key(&subclass, |(key, _)| *key)
+            .ok().map(|index| self.0[index].1)
+    }
+}
+
+struct SwiftScopeIndex<K, V> {
+    keys: SwiftScopeRows<K>,
+    values: SwiftScopeRows<V>,
+}
+
+impl<K: Ord, V> SwiftScopeIndex<K, V> {
+    fn new(
+        entries: impl Iterator<Item = (K, V)> + Clone, governor: Option<&ResourceGovernor>,
+    ) -> Result<Self, ResourceBudgetError> {
+        let count = entries.clone().count();
+        let mut order = SwiftScopeRows::new(governor, count, "swift-resolver-index-order")?;
+        order.rows.extend(entries.enumerate().map(|(index, (key, value))| (key, index, value)));
+        order.rows.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut keys = SwiftScopeRows::new(governor, count, "swift-resolver-index-keys")?;
+        let mut values = SwiftScopeRows::new(governor, count, "swift-resolver-index-values")?;
+        for (key, _, value) in order.rows {
+            keys.rows.push(key);
+            values.rows.push(value);
+        }
+        Ok(Self { keys, values })
+    }
+
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&[V]>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        let first = self.keys.rows.partition_point(|candidate| candidate.borrow() < key);
+        let end = first + self.keys.rows[first..].partition_point(|candidate| candidate.borrow() == key);
+        (first < end).then(|| &self.values.rows[first..end])
+    }
+
+    fn get_last<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.get(key)?.last()
+    }
+}
+
 struct FileScope<'a> {
     ext: &'a SwiftFileExtraction,
-    sym_by_key: BTreeMap<&'a str, &'a SwiftSymbol>,
-    blocks_by_id: BTreeMap<usize, &'a SwiftLexicalBlock>,
-    bindings_by_block: BTreeMap<usize, Vec<&'a SwiftLocalBinding>>,
-    top_types_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>>,
-    top_funcs_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>>,
-    top_vars_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>>,
-    nested_funcs_by_block_name: BTreeMap<(usize, &'a str), Vec<&'a SwiftSymbol>>,
-    methods_by_owner_name: BTreeMap<(&'a str, &'a str), Vec<&'a SwiftSymbol>>,
-    inits_by_owner: BTreeMap<&'a str, Vec<&'a SwiftSymbol>>,
+    governor: Option<ResourceGovernor>,
+    sym_by_key: SwiftScopeIndex<&'a str, &'a SwiftSymbol>,
+    blocks_by_id: SwiftScopeIndex<usize, &'a SwiftLexicalBlock>,
+    bindings_by_block: SwiftScopeIndex<usize, &'a SwiftLocalBinding>,
+    top_types_by_name: SwiftScopeIndex<&'a str, &'a SwiftSymbol>,
+    top_funcs_by_name: SwiftScopeIndex<&'a str, &'a SwiftSymbol>,
+    top_vars_by_name: SwiftScopeIndex<&'a str, &'a SwiftSymbol>,
+    nested_funcs_by_block_name: SwiftScopeIndex<(usize, &'a str), &'a SwiftSymbol>,
+    methods_by_owner_name: SwiftScopeIndex<(&'a str, &'a str), &'a SwiftSymbol>,
+    inits_by_owner: SwiftScopeIndex<&'a str, &'a SwiftSymbol>,
 }
 
 impl<'a> FileScope<'a> {
-    fn new(ext: &'a SwiftFileExtraction) -> Self {
-        let mut sym_by_key = BTreeMap::new();
-        let mut top_types_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>> = BTreeMap::new();
-        let mut top_funcs_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>> = BTreeMap::new();
-        let mut top_vars_by_name: BTreeMap<&'a str, Vec<&'a SwiftSymbol>> = BTreeMap::new();
-        let mut nested_funcs_by_block_name: BTreeMap<(usize, &'a str), Vec<&'a SwiftSymbol>> =
-            BTreeMap::new();
-        let mut methods_by_owner_name: BTreeMap<(&'a str, &'a str), Vec<&'a SwiftSymbol>> =
-            BTreeMap::new();
-        let mut inits_by_owner: BTreeMap<&'a str, Vec<&'a SwiftSymbol>> = BTreeMap::new();
+    fn new(ext: &'a SwiftFileExtraction, governor: Option<&ResourceGovernor>) -> Result<Self, ResourceBudgetError> {
+        let is_top = |symbol: &SwiftSymbol| symbol.container.is_none() && symbol.enclosing_block_id == 0;
+        let top = ext.symbols.iter().filter(|symbol| is_top(symbol));
+        let functions = ext.symbols.iter().filter(|symbol| symbol.kind == "function");
+        let sym_by_key = SwiftScopeIndex::new(ext.symbols.iter().map(|sym| (sym.key.as_str(), sym)), governor)?;
+        let blocks_by_id = SwiftScopeIndex::new(ext.blocks.iter().map(|block| (block.id, block)), governor)?;
+        let bindings_by_block = SwiftScopeIndex::new(ext.local_bindings.iter().map(|binding| (binding.block_id, binding)), governor)?;
+        let top_types_by_name = SwiftScopeIndex::new(top.clone().filter_map(|symbol| {
+            matches!(symbol.kind.as_str(), "struct" | "class" | "enum" | "actor" | "protocol")
+                .then_some((symbol.name.as_str(), symbol))
+        }), governor)?;
+        let top_funcs_by_name = SwiftScopeIndex::new(functions.clone().filter_map(|symbol| {
+            is_top(symbol).then_some((symbol.name.as_str(), symbol))
+        }), governor)?;
+        let top_vars_by_name = SwiftScopeIndex::new(top.filter_map(|symbol| {
+            (symbol.kind == "variable").then_some((symbol.name.as_str(), symbol))
+        }), governor)?;
+        let nested_funcs_by_block_name = SwiftScopeIndex::new(functions.filter_map(|symbol| {
+            (!is_top(symbol)).then_some(((symbol.enclosing_block_id, symbol.name.as_str()), symbol))
+        }), governor)?;
+        let methods_by_owner_name = SwiftScopeIndex::new(ext.symbols.iter().filter(|symbol| symbol.kind == "method").filter_map(|symbol| {
+            Some(((symbol.owner_type_key.as_deref()?, symbol.name.as_str()), symbol))
+        }), governor)?;
+        let inits_by_owner = SwiftScopeIndex::new(ext.symbols.iter().filter(|symbol| symbol.kind == "constructor").filter_map(|symbol| {
+            Some((symbol.owner_type_key.as_deref()?, symbol))
+        }), governor)?;
 
-        for sym in &ext.symbols {
-            sym_by_key.insert(sym.key.as_str(), sym);
-            let is_top = sym.container.is_none() && sym.enclosing_block_id == 0;
-            match sym.kind.as_str() {
-                "struct" | "class" | "enum" | "actor" | "protocol" if is_top => {
-                    top_types_by_name
-                        .entry(sym.name.as_str())
-                        .or_default()
-                        .push(sym);
-                }
-                "variable" if is_top => {
-                    top_vars_by_name
-                        .entry(sym.name.as_str())
-                        .or_default()
-                        .push(sym);
-                }
-                "function" if is_top => {
-                    top_funcs_by_name
-                        .entry(sym.name.as_str())
-                        .or_default()
-                        .push(sym);
-                }
-                "function" => {
-                    nested_funcs_by_block_name
-                        .entry((sym.enclosing_block_id, sym.name.as_str()))
-                        .or_default()
-                        .push(sym);
-                }
-                "method" => {
-                    if let Some(ref ok) = sym.owner_type_key {
-                        methods_by_owner_name
-                            .entry((ok.as_str(), sym.name.as_str()))
-                            .or_default()
-                            .push(sym);
-                    }
-                }
-                "constructor" => {
-                    if let Some(ref ok) = sym.owner_type_key {
-                        inits_by_owner.entry(ok.as_str()).or_default().push(sym);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let mut blocks_by_id = BTreeMap::new();
-        for b in &ext.blocks {
-            blocks_by_id.insert(b.id, b);
-        }
-        let mut bindings_by_block: BTreeMap<usize, Vec<&'a SwiftLocalBinding>> = BTreeMap::new();
-        for lb in &ext.local_bindings {
-            bindings_by_block.entry(lb.block_id).or_default().push(lb);
-        }
-
-        Self {
+        Ok(Self {
             ext,
+            governor: governor.cloned(),
             sym_by_key,
             blocks_by_id,
             bindings_by_block,
@@ -545,7 +585,27 @@ impl<'a> FileScope<'a> {
             nested_funcs_by_block_name,
             methods_by_owner_name,
             inits_by_owner,
+        })
+    }
+
+    fn candidate_keys<'b>(
+        &self, keys: impl Iterator<Item = &'b str> + Clone,
+    ) -> Result<SwiftScopeRows<String>, ResourceBudgetError> {
+        let mut candidates = SwiftScopeRows::new(self.governor.as_ref(), keys.clone().count(), "swift-resolver-candidate-rows")?;
+        let Some(governor) = self.governor.as_ref() else {
+            candidates.rows.extend(keys.map(str::to_owned));
+            return Ok(candidates);
+        };
+        const RESOURCE: &str = "swift-resolver-candidate-text";
+        let bytes = keys.clone().try_fold(0, |len, key| crate::partition_driver::add_work(len, key.len(), RESOURCE))?;
+        let reservation = crate::partition_driver::admit_working_set(&mut governor.clone(), RESOURCE, &[(1, bytes)])?;
+        candidates._admission.as_mut().expect("admitted candidate rows").absorb(reservation);
+        for key in keys {
+            let mut text = crate::resource::allocate_admitted_vec(key.len(), "compact-builder", RESOURCE)?;
+            text.extend_from_slice(key.as_bytes());
+            candidates.rows.push(String::from_utf8(text).expect("copied UTF-8 Swift key"));
         }
+        Ok(candidates)
     }
 
     fn has_local_binding_in_chain(
@@ -560,7 +620,7 @@ impl<'a> FileScope<'a> {
             if Some(bid) == stop_before_block {
                 break;
             }
-            if let Some(blk) = self.blocks_by_id.get(&bid) {
+            if let Some(blk) = self.blocks_by_id.get_last(&bid) {
                 if blk
                     .unmodeled_binding_after_byte
                     .is_some_and(|off| off <= before_byte)
@@ -576,7 +636,7 @@ impl<'a> FileScope<'a> {
                     return true;
                 }
             }
-            cur = self.blocks_by_id.get(&bid).and_then(|b| b.parent_id);
+            cur = self.blocks_by_id.get_last(&bid).and_then(|b| b.parent_id);
         }
         false
     }
@@ -585,12 +645,12 @@ impl<'a> FileScope<'a> {
         let owner_ty_key = call.enclosing_type_key.as_deref()?;
         let mut cur = Some(call.block_id);
         while let Some(bid) = cur {
-            let blk = self.blocks_by_id.get(&bid)?;
+            let blk = self.blocks_by_id.get_last(&bid)?;
             if !blk.in_callable_scope {
                 break;
             }
             if let Some(ref ckey) = blk.owner_callable_key {
-                if let Some(&sym) = self.sym_by_key.get(ckey.as_str()) {
+                if let Some(&sym) = self.sym_by_key.get_last(ckey.as_str()) {
                     if sym.owner_type_key.as_deref() == Some(owner_ty_key)
                         && matches!(sym.kind.as_str(), "method" | "constructor")
                     {
@@ -606,18 +666,18 @@ impl<'a> FileScope<'a> {
     fn is_generic_param_in_scope(&self, start_block: usize, name: &str) -> bool {
         let mut cur = Some(start_block);
         while let Some(bid) = cur {
-            let Some(blk) = self.blocks_by_id.get(&bid) else {
+            let Some(blk) = self.blocks_by_id.get_last(&bid) else {
                 break;
             };
             if let Some(ref ckey) = blk.owner_callable_key {
-                if let Some(sym) = self.sym_by_key.get(ckey.as_str()) {
+                if let Some(sym) = self.sym_by_key.get_last(ckey.as_str()) {
                     if sym.generic_param_names.iter().any(|g| g == name) {
                         return true;
                     }
                 }
             }
             if let Some(ref tkey) = blk.owner_type_key {
-                if let Some(sym) = self.sym_by_key.get(tkey.as_str()) {
+                if let Some(sym) = self.sym_by_key.get_last(tkey.as_str()) {
                     if sym.generic_param_names.iter().any(|g| g == name) {
                         return true;
                     }
@@ -629,76 +689,112 @@ impl<'a> FileScope<'a> {
     }
 }
 
-fn declaration_nodes(ext: &SwiftFileExtraction) -> Vec<IrNode> {
-    ext
-        .symbols
-        .iter()
-        .map(|s| IrNode {
-            canonical_key: s.key.clone(),
+fn source_node_fields<'a>(
+    ext: &'a SwiftFileExtraction,
+    symbol: &'a crate::swift_lang::SwiftSymbol,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    crate::compact_ir::CompactNodeFields {
+        canonical_key: &symbol.key,
+        module_name: &ext.module_name,
+        container: symbol.container.as_deref(),
+        name: &symbol.name,
+        qualified_name: &symbol.qualified_name,
+        kind: &symbol.kind,
+        start_line: symbol.start_line,
+        end_line: symbol.end_line,
+        identity_kind: if symbol.kind == "module" {
+            NodeIdentityKind::Module
+        } else {
+            NodeIdentityKind::Symbol
+        },
+        identity_stability: symbol.identity_stability,
+        has_parse_error: symbol.has_parse_error,
+        ast_v2_fp: fingerprint,
+        resolution_fp: &ext.body_fp,
+        docstring: None,
+    }
+}
+
+fn declaration_nodes(ext: &SwiftFileExtraction) -> impl Iterator<Item = SwIrNodeDto> + '_ {
+    ext.symbols.iter().map(|symbol| {
+        let fingerprint = symbol.fingerprint.as_ref().map(Fingerprint::as_storage_string);
+        let node = source_node_fields(ext, symbol, fingerprint.as_deref());
+        SwIrNodeDto {
+            canonical_key: node.canonical_key.to_owned(),
             file_path: ext.rel_path.clone(),
-            module_name: ext.module_name.clone(),
-            container: s.container.clone(),
-            name: s.name.clone(),
-            qualified_name: s.qualified_name.clone(),
-            kind: s.kind.clone(),
-            start_line: s.start_line,
-            end_line: s.end_line,
-            identity_kind: if s.kind == "module" {
-                NodeIdentityKind::Module
-            } else {
-                NodeIdentityKind::Symbol
-            },
-            identity_stability: s.identity_stability,
-            has_parse_error: s.has_parse_error,
-            ast_v2_fp: s.fingerprint.as_ref().map(Fingerprint::as_storage_string),
-            resolution_fp: ext.body_fp.clone(),
-            docstring: None,
-        })
-        .collect()
+            module_name: node.module_name.to_owned(),
+            container: node.container.map(str::to_owned),
+            name: node.name.to_owned(),
+            qualified_name: node.qualified_name.to_owned(),
+            kind: node.kind.to_owned(),
+            start_line: node.start_line,
+            end_line: node.end_line,
+            is_module: node.identity_kind == NodeIdentityKind::Module,
+            is_ordinal: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+            has_parse_error: node.has_parse_error,
+            resolution_fp: node.resolution_fp.to_owned(),
+            ast_v2_fp: fingerprint,
+        }
+    })
 }
 
 fn resolve_file(ext: &SwiftFileExtraction) -> FileResolutionOutput {
-    resolve_file_with_admission(ext, None).expect("unmetered Swift resolution")
+    let resolved = resolve_file_with_admission(ext, true, None).expect("unmetered Swift resolution");
+    FileResolutionOutput {
+        nodes: resolved.nodes,
+        edges: resolved.edges.into_unmetered_rows(),
+        unresolved: resolved.unresolved.into_unmetered_rows(),
+        file_deps: resolved.file_deps,
+        waiter_keys: resolved.waiter_keys,
+        summary: resolved.summary,
+        file_resolution_fp: resolved.file_resolution_fp,
+        resolution_fp: resolved.resolution_fp,
+    }
 }
+
+type CompactSwiftResolution = FileResolutionOutput<ResolverVec<PartitionEdge>, ResolverVec<UnresolvedReference>>;
 
 fn resolve_file_with_admission(
     ext: &SwiftFileExtraction,
-    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
-) -> Result<FileResolutionOutput, crate::resource::ResourceBudgetError> {
-    use crate::partition_driver::ResolverOutputAdmission;
-    let mut edges = Vec::new();
-    let mut unresolved = Vec::new();
+    emit_declarations: bool,
+    mut governor: Option<&mut ResourceGovernor>,
+) -> Result<CompactSwiftResolution, ResourceBudgetError> {
+    let order_governor = governor.as_deref().filter(|gov| gov.uses_exact_vec_layouts()).cloned();
+    let mut edges = ResolverVec::new(governor.as_deref_mut(), "resolver-edges")?;
+    let mut unresolved = ResolverVec::new(governor, "resolver-unresolved")?;
     let file_deps = BTreeSet::new();
     let waiter_keys = BTreeSet::new();
 
     for imp in &ext.imports {
-        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
-        unresolved.push(UnresolvedReference {
+
+        unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
             enclosing_symbol: None,
             line: imp.line,
             kind: UnresolvedRefKind::Import,
             raw_target: imp.raw_module.clone(),
             reason: UnresolvedRefReason::ExternalOrMissingModule,
-        });
+        })?;
     }
 
-    ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
-    let scope = FileScope::new(ext);
-    let mut resolved_superclass_by_sub: BTreeMap<String, &SwiftSymbol> = BTreeMap::new();
+    let scope = FileScope::new(ext, order_governor.as_ref())?;
+    let mut resolved_superclass_by_sub = SwiftSuperclassRows(SwiftScopeRows::new(
+        order_governor.as_ref(), ext.inheritance_entries.len(), "swift-resolver-superclass-rows",
+    )?);
 
     if ext.parse_status != SwiftParseStatus::Failed {
         for inh in &ext.inheritance_entries {
-            resolve_inheritance_entry(inh, &scope, &mut edges, &mut unresolved, &mut resolved_superclass_by_sub);
-            ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+            resolve_inheritance_entry(inh, &scope, &mut edges, &mut unresolved, &mut resolved_superclass_by_sub)?;
+
         }
         for call in &ext.call_sites {
-            resolve_call_site(call, &scope, &resolved_superclass_by_sub, &mut edges, &mut unresolved);
-            ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+            resolve_call_site(call, &scope, &resolved_superclass_by_sub, &mut edges, &mut unresolved)?;
+
         }
     }
 
-    let nodes = declaration_nodes(ext);
+    let nodes = if emit_declarations { declaration_nodes(ext).collect() } else { Vec::new() };
 
     let completeness = if !unresolved.is_empty()
         || ext.parse_error_count > 0
@@ -710,9 +806,10 @@ fn resolve_file_with_admission(
         IrResolutionCompleteness::Complete
     };
 
-    unresolved.sort();
-    unresolved.dedup();
-    let file_resolution_fp = compute_file_res_fp(ext, &nodes, &edges, &unresolved, completeness);
+    unresolved.sort_and_dedup();
+    let file_resolution_fp = compute_file_res_fp(
+        ext, &edges, &unresolved, completeness, order_governor.as_ref(),
+    )?;
     let resolution_fp = file_resolution_fp.clone();
 
     let (sym_res, call_graph) = if ext.parse_status == SwiftParseStatus::Failed {
@@ -753,26 +850,26 @@ fn resolve_file_with_admission(
 }
 
 fn resolve_inheritance_entry<'a>(
-    inh: &SwiftInheritanceEntry,
+    inh: &'a SwiftInheritanceEntry,
     scope: &FileScope<'a>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-    resolved_superclass_by_sub: &mut BTreeMap<String, &'a SwiftSymbol>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+    resolved_superclass_by_sub: &mut SwiftSuperclassRows<'a>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(inh.owner_key.clone()),
             line: inh.line,
             kind: UnresolvedRefKind::Inheritance,
             raw_target: inh.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if inh.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -780,26 +877,26 @@ fn resolve_inheritance_entry<'a>(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let Some(cands) = scope.top_types_by_name.get(inh.raw_target.as_str()) else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
     if cands.len() > 1 {
-        let mut keys: Vec<String> = cands.iter().map(|c| c.key.clone()).collect();
-        keys.sort();
+        let mut keys = scope.candidate_keys(cands.iter().map(|c| c.key.as_str()))?;
+        keys.sort_unstable();
         push_unres(
-            UnresolvedRefReason::AmbiguousTarget { candidates: keys },
+            UnresolvedRefReason::AmbiguousTarget { candidates: keys.rows },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let target = cands[0];
     if target.cfg_guarded {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if !target.effective_file_local {
         push_unres(
@@ -807,8 +904,8 @@ fn resolve_inheritance_entry<'a>(
                 detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if target.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
         push_unres(
@@ -816,24 +913,24 @@ fn resolve_inheritance_entry<'a>(
                 candidates: vec![target.key.clone()],
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let prov = match (inh.owner_kind.as_str(), target.kind.as_str()) {
         ("protocol", "protocol") => EdgeProvenanceKind::InterfaceExtends,
         ("class", "class") => {
-            resolved_superclass_by_sub.insert(inh.owner_key.clone(), target);
+            resolved_superclass_by_sub.insert(&inh.owner_key, target);
             EdgeProvenanceKind::ExplicitClassBase
         }
         ("class", "protocol") => EdgeProvenanceKind::ImplementsInterface,
         _ => {
-            push_unres(UnresolvedRefReason::UnboundName, unresolved);
-            return;
+            push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+            return Ok(());
         }
     };
 
-    edges.push(IrEdge::new(
+    edges.try_push(PartitionEdge::new(
         inh.owner_key.clone(),
         target.key.clone(),
         RelationKind::Inherits,
@@ -841,49 +938,50 @@ fn resolve_inheritance_entry<'a>(
         scope.ext.rel_path.clone(),
         inh.line,
         vec![format!("SW-S8:{}:{}", inh.owner_kind, inh.raw_target)],
-    ));
+    ))?;
+    Ok(())
 }
 
 fn resolve_call_site<'a>(
     call: &SwiftCallSite,
     scope: &FileScope<'a>,
-    resolved_superclass_by_sub: &BTreeMap<String, &'a SwiftSymbol>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    resolved_superclass_by_sub: &SwiftSuperclassRows<'a>,
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     // S2 + argument structure fail-closed gate BEFORE any candidate lookup or selection.
     if call.has_trailing_closure || call.has_unsupported_args {
         if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
+            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
         } else {
-            push_unres(UnresolvedRefReason::UnboundName, unresolved);
+            push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
         }
-        return;
+        return Ok(());
     }
 
     match &call.form {
         SwiftCallForm::DirectUnqualified { callee_name } => {
-            resolve_direct_unqualified(call, callee_name, scope, edges, unresolved);
+            resolve_direct_unqualified(call, callee_name, scope, edges, unresolved)?;
         }
         SwiftCallForm::TypeOrModuleQualified {
             qualifier,
             member_name,
         } => {
-            resolve_type_qualified(call, qualifier, member_name, scope, edges, unresolved);
+            resolve_type_qualified(call, qualifier, member_name, scope, edges, unresolved)?;
         }
         SwiftCallForm::SelfMethod { member_name } => {
-            resolve_self_method(call, member_name, scope, edges, unresolved);
+            resolve_self_method(call, member_name, scope, edges, unresolved)?;
         }
         SwiftCallForm::SuperMethod { member_name } => {
             resolve_super_method(
@@ -893,40 +991,41 @@ fn resolve_call_site<'a>(
                 resolved_superclass_by_sub,
                 edges,
                 unresolved,
-            );
+            )?;
         }
         SwiftCallForm::SelfInit | SwiftCallForm::SuperInit => {
-            push_unres(UnresolvedRefReason::UnboundName, unresolved);
+            push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
         }
         SwiftCallForm::DynamicMember { .. } => {
-            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
         }
     }
+    Ok(())
 }
 
 fn resolve_direct_unqualified(
     call: &SwiftCallSite,
     callee_name: &str,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     // Walk ONLY the enclosing callable's lexical blocks (`blk.in_callable_scope == true`)
     // for Form B nested func OR local binding / unmodeled-binding shadowing (`S3` + `S4`).
     let mut cur_bid = Some(call.block_id);
     while let Some(bid) = cur_bid {
-        let Some(blk) = scope.blocks_by_id.get(&bid) else {
+        let Some(blk) = scope.blocks_by_id.get_last(&bid) else {
             break;
         };
         if !blk.in_callable_scope {
@@ -936,41 +1035,29 @@ fn resolve_direct_unqualified(
             .unmodeled_binding_after_byte
             .is_some_and(|off| off <= call.byte_offset)
         {
-            push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
-            return;
+            push_unres(UnresolvedRefReason::DynamicCallee, unresolved)?;
+            return Ok(());
         }
         if let Some(list) = scope.bindings_by_block.get(&bid) {
             if list
                 .iter()
                 .any(|b| b.name == callee_name && b.decl_start_byte < call.byte_offset)
             {
-                push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
-                return;
+                push_unres(UnresolvedRefReason::DynamicCallee, unresolved)?;
+                return Ok(());
             }
         }
         if let Some(nested) = scope.nested_funcs_by_block_name.get(&(bid, callee_name)) {
-            if !nested.is_empty() {
-                let declared_before: Vec<&SwiftSymbol> = nested
-                    .iter()
-                    .copied()
-                    .filter(|s| s.header_start_byte < call.byte_offset)
-                    .collect();
-                if !declared_before.is_empty() && declared_before.len() == nested.len() {
-                    resolve_callable_candidates(
-                        call,
-                        &declared_before,
-                        EdgeProvenanceKind::LexicalDirectCall,
-                        false, // Form B is already lexically owned by same callable
-                        scope,
-                        edges,
-                        unresolved,
-                        "SW-S1b",
-                    );
-                } else {
-                    push_unres(UnresolvedRefReason::UnboundName, unresolved);
-                }
-                return;
+            if nested.iter().all(|symbol| symbol.header_start_byte < call.byte_offset) {
+                resolve_callable_candidates(
+                    call, nested, EdgeProvenanceKind::LexicalDirectCall,
+                    false, // Form B is already lexically owned by same callable
+                    scope, edges, unresolved, "SW-S1b",
+                )?;
+            } else {
+                push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
             }
+            return Ok(());
         }
         cur_bid = blk.parent_id;
     }
@@ -979,29 +1066,29 @@ fn resolve_direct_unqualified(
     // top-level file targets when member lookup is unproved.
     if call.enclosing_type_key.is_some() {
         if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
+            push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
         } else {
-            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
+            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
         }
-        return;
+        return Ok(());
     }
 
     // Check top-level variable shadowing in file
-    if scope.top_vars_by_name.contains_key(callee_name) {
-        push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
-        return;
+    if scope.top_vars_by_name.get(callee_name).is_some() {
+        push_unres(UnresolvedRefReason::DynamicCallee, unresolved)?;
+        return Ok(());
     }
 
     // SW-S6 nominal primary initializer call: `TypeName(args...)`
     if let Some(type_cands) = scope.top_types_by_name.get(callee_name) {
-        resolve_nominal_initializer(call, type_cands, scope, edges, unresolved);
-        return;
+        resolve_nominal_initializer(call, type_cands, scope, edges, unresolved)?;
+        return Ok(());
     }
 
     // SW-S1 Form A top-level file-local `private`/`fileprivate` function
     let Some(func_cands) = scope.top_funcs_by_name.get(callee_name) else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
     resolve_callable_candidates(
         call,
@@ -1012,30 +1099,31 @@ fn resolve_direct_unqualified(
         edges,
         unresolved,
         "SW-S1a",
-    );
+    )?;
+    Ok(())
 }
 
 fn resolve_nominal_initializer(
     call: &SwiftCallSite,
     type_cands: &[&SwiftSymbol],
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -1043,27 +1131,27 @@ fn resolve_nominal_initializer(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if type_cands.len() > 1 {
-        let mut c: Vec<String> = type_cands.iter().map(|t| t.key.clone()).collect();
-        c.sort();
-        push_unres(UnresolvedRefReason::AmbiguousTarget { candidates: c }, unresolved);
-        return;
+        let mut keys = scope.candidate_keys(type_cands.iter().map(|t| t.key.as_str()))?;
+        keys.sort_unstable();
+        push_unres(UnresolvedRefReason::AmbiguousTarget { candidates: keys.rows }, unresolved)?;
+        return Ok(());
     }
     let ty = type_cands[0];
     if !matches!(ty.kind.as_str(), "struct" | "class") {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     }
     if ty.cfg_guarded {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if ty.is_generic || ty.enclosing_is_generic {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     }
     if !ty.effective_file_local {
         push_unres(
@@ -1071,8 +1159,8 @@ fn resolve_nominal_initializer(
                 detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if scope.ext.local_extension_targets.contains(ty.name.as_str()) {
         push_unres(
@@ -1080,19 +1168,18 @@ fn resolve_nominal_initializer(
                 detail: "local extension present on Swift type".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let Some(inits) = scope.inits_by_owner.get(ty.key.as_str()) else {
         // SW-S6 rule: never synthesize memberwise struct init!
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
 
-    let caller_params = caller_param_specs(call, scope);
-    let mut matched = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut matched = SwiftScopeRows::new(scope.governor.as_ref(), inits.len(), "swift-resolver-applicable")?;
+    let mut unknowns = SwiftScopeRows::new(scope.governor.as_ref(), inits.len(), "swift-resolver-uncertain")?;
     for &init_sym in inits {
         if init_sym.visibility == SwiftVisibility::Private
             && call.enclosing_type_key.as_deref() != Some(ty.key.as_str())
@@ -1103,7 +1190,7 @@ fn resolve_nominal_initializer(
             .full_sig
             .as_deref()
             .is_some_and(|s| s.starts_with("init?|") || s.starts_with("init!|"));
-        match classify_callable_applicability(init_sym, call, &caller_params, scope) {
+        match classify_callable_applicability(init_sym, call, scope) {
             CandidateApplicability::ProvenInapplicable => {}
             CandidateApplicability::ProvenApplicable => {
                 if is_failable {
@@ -1127,7 +1214,8 @@ fn resolve_nominal_initializer(
         edges,
         unresolved,
         "SW-S6",
-    );
+    )?;
+    Ok(())
 }
 
 fn resolve_type_qualified(
@@ -1135,36 +1223,36 @@ fn resolve_type_qualified(
     qualifier: &str,
     member_name: &str,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     // Instance variables/parameters (`t.inst()`, `a.work()`) defer (`SW-S2` / `SW-S7`) -> DynamicReceiver
     if scope.has_local_binding_in_chain(call.block_id, None, qualifier, call.byte_offset)
-        || scope.top_vars_by_name.contains_key(qualifier)
+        || scope.top_vars_by_name.get(qualifier).is_some()
     {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
 
     if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
 
     let Some(type_cands) = scope.top_types_by_name.get(qualifier) else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -1172,27 +1260,27 @@ fn resolve_type_qualified(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if type_cands.len() > 1 {
-        let mut c: Vec<String> = type_cands.iter().map(|t| t.key.clone()).collect();
-        c.sort();
-        push_unres(UnresolvedRefReason::AmbiguousTarget { candidates: c }, unresolved);
-        return;
+        let mut keys = scope.candidate_keys(type_cands.iter().map(|t| t.key.as_str()))?;
+        keys.sort_unstable();
+        push_unres(UnresolvedRefReason::AmbiguousTarget { candidates: keys.rows }, unresolved)?;
+        return Ok(());
     }
     let ty = type_cands[0];
     if !matches!(ty.kind.as_str(), "struct" | "enum" | "class") {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
     if ty.cfg_guarded {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if ty.is_generic || ty.enclosing_is_generic {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     }
     if !ty.effective_file_local {
         push_unres(
@@ -1200,8 +1288,8 @@ fn resolve_type_qualified(
                 detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if scope.ext.local_extension_targets.contains(ty.name.as_str()) {
         push_unres(
@@ -1209,21 +1297,20 @@ fn resolve_type_qualified(
                 detail: "local extension present on Swift type".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let Some(methods) = scope
         .methods_by_owner_name
         .get(&(ty.key.as_str(), member_name))
     else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
 
-    let caller_params = caller_param_specs(call, scope);
-    let mut matched = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut matched = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-applicable")?;
+    let mut unknowns = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-uncertain")?;
     for &m in methods {
         match m.dispatch {
             Some(SwiftCallableDispatch::StaticMethod)
@@ -1237,7 +1324,7 @@ fn resolve_type_qualified(
             continue;
         }
         let is_bare_class = m.dispatch == Some(SwiftCallableDispatch::ClassMethod);
-        match classify_callable_applicability(m, call, &caller_params, scope) {
+        match classify_callable_applicability(m, call, scope) {
             CandidateApplicability::ProvenInapplicable => {}
             CandidateApplicability::ProvenApplicable => {
                 if is_bare_class {
@@ -1265,51 +1352,52 @@ fn resolve_type_qualified(
         edges,
         unresolved,
         "SW-S3",
-    );
+    )?;
+    Ok(())
 }
 
 fn resolve_self_method(
     call: &SwiftCallSite,
     member_name: &str,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     let Some(ref owner_key) = call.enclosing_type_key else {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     };
-    let Some(&owner_ty) = scope.sym_by_key.get(owner_key.as_str()) else {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+    let Some(&owner_ty) = scope.sym_by_key.get_last(owner_key.as_str()) else {
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     };
     if !matches!(owner_ty.kind.as_str(), "struct" | "enum" | "class") {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
     // S3 + S5: reject rebound `self` (e.g. `[weak self]`) or non-instance enclosing contexts (`static`/`class`).
     if scope.has_local_binding_in_chain(call.block_id, None, "self", call.byte_offset) {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
     let Some(encl_member) = scope.enclosing_type_member_callable(call) else {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     };
     if !matches!(
         encl_member.dispatch,
@@ -1317,8 +1405,8 @@ fn resolve_self_method(
             | Some(SwiftCallableDispatch::FinalMethod)
             | Some(SwiftCallableDispatch::Constructor)
     ) {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -1326,8 +1414,8 @@ fn resolve_self_method(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if !owner_ty.effective_file_local {
         push_unres(
@@ -1335,8 +1423,8 @@ fn resolve_self_method(
                 detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if scope
         .ext
@@ -1348,21 +1436,20 @@ fn resolve_self_method(
                 detail: "local extension present on Swift type".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let Some(methods) = scope
         .methods_by_owner_name
         .get(&(owner_ty.key.as_str(), member_name))
     else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
 
-    let caller_params = caller_param_specs(call, scope);
-    let mut matched = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut matched = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-applicable")?;
+    let mut unknowns = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-uncertain")?;
     for &m in methods {
         if !matches!(
             m.dispatch,
@@ -1373,7 +1460,7 @@ fn resolve_self_method(
         let non_virtual = owner_ty.is_final_type
             || m.dispatch == Some(SwiftCallableDispatch::FinalMethod)
             || m.visibility == SwiftVisibility::Private;
-        match classify_callable_applicability(m, call, &caller_params, scope) {
+        match classify_callable_applicability(m, call, scope) {
             CandidateApplicability::ProvenInapplicable => {}
             CandidateApplicability::ProvenApplicable => {
                 if !non_virtual {
@@ -1401,44 +1488,45 @@ fn resolve_self_method(
         edges,
         unresolved,
         "SW-S4",
-    );
+    )?;
+    Ok(())
 }
 
 fn resolve_super_method<'a>(
     call: &SwiftCallSite,
     member_name: &str,
     scope: &FileScope<'a>,
-    resolved_superclass_by_sub: &BTreeMap<String, &'a SwiftSymbol>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+    resolved_superclass_by_sub: &SwiftSuperclassRows<'a>,
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     let Some(ref sub_key) = call.enclosing_type_key else {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     };
     // S3 + S5: reject rebound `self` or `super.m()` inside `static`/`class`/`final class` callable contexts.
     if scope.has_local_binding_in_chain(call.block_id, None, "self", call.byte_offset) {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
     let Some(encl_member) = scope.enclosing_type_member_callable(call) else {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     };
     if !matches!(
         encl_member.dispatch,
@@ -1446,12 +1534,12 @@ fn resolve_super_method<'a>(
             | Some(SwiftCallableDispatch::FinalMethod)
             | Some(SwiftCallableDispatch::Constructor)
     ) {
-        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+        return Ok(());
     }
-    let Some(&super_ty) = resolved_superclass_by_sub.get(sub_key.as_str()) else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+    let Some(super_ty) = resolved_superclass_by_sub.get(sub_key.as_str()) else {
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -1459,8 +1547,8 @@ fn resolve_super_method<'a>(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if !super_ty.effective_file_local {
         push_unres(
@@ -1468,8 +1556,8 @@ fn resolve_super_method<'a>(
                 detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if scope
         .ext
@@ -1481,21 +1569,20 @@ fn resolve_super_method<'a>(
                 detail: "local extension present on Swift type".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let Some(methods) = scope
         .methods_by_owner_name
         .get(&(super_ty.key.as_str(), member_name))
     else {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     };
 
-    let caller_params = caller_param_specs(call, scope);
-    let mut matched = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut matched = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-applicable")?;
+    let mut unknowns = SwiftScopeRows::new(scope.governor.as_ref(), methods.len(), "swift-resolver-uncertain")?;
     for &m in methods {
         if !matches!(
             m.dispatch,
@@ -1507,7 +1594,7 @@ fn resolve_super_method<'a>(
         if m.visibility == SwiftVisibility::Private {
             continue;
         }
-        match classify_callable_applicability(m, call, &caller_params, scope) {
+        match classify_callable_applicability(m, call, scope) {
             CandidateApplicability::ProvenInapplicable => {}
             CandidateApplicability::ProvenApplicable => matched.push(m),
             CandidateApplicability::UnknownOrUnsupported(reason) => unknowns.push((m, reason)),
@@ -1523,7 +1610,8 @@ fn resolve_super_method<'a>(
         edges,
         unresolved,
         "SW-S5a",
-    );
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1533,24 +1621,24 @@ fn resolve_callable_candidates(
     provenance: EdgeProvenanceKind,
     require_file_local: bool,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
     tag: &'static str,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if call.cfg_guarded || scope.ext.file_has_unclosed_cfg {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
     if !scope.ext.imports.is_empty() {
         push_unres(
@@ -1558,21 +1646,20 @@ fn resolve_callable_candidates(
                 detail: "imports present in same-file Swift unit".to_string(),
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     // 3-state applicability classification (`SW-C-R01`):
     // - `ProvenInapplicable` candidates are excluded cleanly without blocking siblings.
     // - `UnknownOrUnsupported` competing candidates in the winning scope ALWAYS block resolution.
-    let caller_params = caller_param_specs(call, scope);
-    let mut matched = Vec::new();
-    let mut unknowns = Vec::new();
+    let mut matched = SwiftScopeRows::new(scope.governor.as_ref(), cands.len(), "swift-resolver-applicable")?;
+    let mut unknowns = SwiftScopeRows::new(scope.governor.as_ref(), cands.len(), "swift-resolver-uncertain")?;
     for &c in cands {
         let non_file_local_reason = || UnresolvedRefReason::UnsupportedBuildConfig {
             detail: "declaration lacks file-local private/fileprivate scope proof".to_string(),
         };
-        match classify_callable_applicability(c, call, &caller_params, scope) {
+        match classify_callable_applicability(c, call, scope) {
             CandidateApplicability::ProvenInapplicable => {}
             CandidateApplicability::ProvenApplicable => {
                 if require_file_local && !c.effective_file_local {
@@ -1594,7 +1681,7 @@ fn resolve_callable_candidates(
         }
     }
 
-    emit_3state_resolution_outcome(call, &matched, &unknowns, provenance, scope, edges, unresolved, tag);
+    emit_3state_resolution_outcome(call, &matched, &unknowns, provenance, scope, edges, unresolved, tag)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1617,32 +1704,32 @@ fn emit_3state_resolution_outcome(
     unknowns: &[(&SwiftSymbol, UnresolvedRefReason)],
     provenance: EdgeProvenanceKind,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
     tag: &'static str,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if unknowns
         .iter()
         .any(|(_, r)| matches!(r, UnresolvedRefReason::MacroOrCfgUnsupported))
     {
-        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::MacroOrCfgUnsupported, unresolved)?;
+        return Ok(());
     }
 
     if matched.is_empty() && unknowns.is_empty() {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     }
 
     if !unknowns.is_empty() {
@@ -1650,44 +1737,48 @@ fn emit_3state_resolution_outcome(
             .iter()
             .find(|(_, r)| matches!(r, UnresolvedRefReason::UnsupportedBuildConfig { .. }))
         {
-            push_unres(reason.clone(), unresolved);
-            return;
+            push_unres(reason.clone(), unresolved)?;
+            return Ok(());
         }
         if unknowns
             .iter()
             .any(|(_, r)| matches!(r, UnresolvedRefReason::DynamicCallee))
         {
-            push_unres(UnresolvedRefReason::DynamicCallee, unresolved);
-            return;
+            push_unres(UnresolvedRefReason::DynamicCallee, unresolved)?;
+            return Ok(());
         }
         if unknowns
             .iter()
             .any(|(_, r)| matches!(r, UnresolvedRefReason::DynamicReceiver))
         {
-            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved);
-            return;
+            push_unres(UnresolvedRefReason::DynamicReceiver, unresolved)?;
+            return Ok(());
         }
-        let mut candidates: BTreeSet<String> = BTreeSet::new();
-        for m in matched {
-            candidates.insert(m.key.clone());
-        }
-        for (u, _) in unknowns {
-            candidates.insert(u.key.clone());
-        }
-        if candidates.len() >= 2 {
+        const RESOURCE: &str = "swift-resolver-candidate-order";
+        let count = crate::partition_driver::add_work(matched.len(), unknowns.len(), RESOURCE)?;
+        let mut ordered = SwiftScopeRows::new(scope.governor.as_ref(), count, RESOURCE)?;
+        ordered.rows.extend(
+            matched.iter().map(|symbol| symbol.key.as_str())
+            .chain(unknowns.iter().map(|(symbol, _)| symbol.key.as_str())),
+        );
+        ordered.sort_unstable();
+        ordered.dedup();
+        if ordered.len() >= 2 {
+            let candidates = scope.candidate_keys(ordered.iter().copied())?;
             push_unres(
                 UnresolvedRefReason::AmbiguousTarget {
-                    candidates: candidates.into_iter().collect(),
+                    candidates: candidates.rows,
                 },
                 unresolved,
-            );
-            return;
+            )?;
+            return Ok(());
         }
-        push_unres(unknowns[0].1.clone(), unresolved);
-        return;
+        push_unres(unknowns[0].1.clone(), unresolved)?;
+        return Ok(());
     }
 
-    emit_callable_match_outcome(call, matched, provenance, scope, edges, unresolved, tag);
+    emit_callable_match_outcome(call, matched, provenance, scope, edges, unresolved, tag)?;
+    Ok(())
 }
 
 fn emit_callable_match_outcome(
@@ -1695,33 +1786,33 @@ fn emit_callable_match_outcome(
     matched: &[&SwiftSymbol],
     provenance: EdgeProvenanceKind,
     scope: &FileScope<'_>,
-    edges: &mut Vec<IrEdge>,
-    unresolved: &mut Vec<UnresolvedReference>,
+    edges: &mut ResolverVec<PartitionEdge>,
+    unresolved: &mut ResolverVec<UnresolvedReference>,
     tag: &'static str,
-) {
-    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut Vec<UnresolvedReference>| {
-        unresolved.push(UnresolvedReference {
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |reason: UnresolvedRefReason, unresolved: &mut ResolverVec<UnresolvedReference>| {
+        unresolved.try_push(UnresolvedReference {
             file: scope.ext.rel_path.clone(),
             enclosing_symbol: Some(call.enclosing_symbol.clone()),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_target.clone(),
             reason,
-        });
+        })
     };
 
     if matched.is_empty() {
-        push_unres(UnresolvedRefReason::UnboundName, unresolved);
-        return;
+        push_unres(UnresolvedRefReason::UnboundName, unresolved)?;
+        return Ok(());
     }
     if matched.len() > 1 {
-        let mut keys: Vec<String> = matched.iter().map(|m| m.key.clone()).collect();
-        keys.sort();
+        let mut keys = scope.candidate_keys(matched.iter().map(|m| m.key.as_str()))?;
+        keys.sort_unstable();
         push_unres(
-            UnresolvedRefReason::AmbiguousTarget { candidates: keys },
+            UnresolvedRefReason::AmbiguousTarget { candidates: keys.rows },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let target = matched[0];
     if target.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
@@ -1730,10 +1821,10 @@ fn emit_callable_match_outcome(
                 candidates: vec![target.key.clone()],
             },
             unresolved,
-        );
-        return;
+        )?;
+        return Ok(());
     }
-    edges.push(IrEdge::new(
+    edges.try_push(PartitionEdge::new(
         call.enclosing_symbol.clone(),
         target.key.clone(),
         RelationKind::Calls,
@@ -1741,7 +1832,8 @@ fn emit_callable_match_outcome(
         scope.ext.rel_path.clone(),
         call.line,
         vec![format!("{tag}:{}", call.raw_target)],
-    ));
+    ))?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1752,38 +1844,9 @@ struct CallerParamEntry<'a> {
     fn_header_start_byte: usize,
 }
 
-fn caller_param_specs<'a>(
-    call: &SwiftCallSite,
-    scope: &FileScope<'a>,
-) -> Vec<CallerParamEntry<'a>> {
-    let mut out = Vec::new();
-    let mut cur = Some(call.block_id);
-    while let Some(bid) = cur {
-        if let Some(blk) = scope.blocks_by_id.get(&bid) {
-            if let Some(ref ckey) = blk.owner_callable_key {
-                if let Some(&sym) = scope.sym_by_key.get(ckey.as_str()) {
-                    for spec in &sym.params {
-                        out.push(CallerParamEntry {
-                            spec,
-                            caller_sym: sym,
-                            fn_block_id: bid,
-                            fn_header_start_byte: sym.header_start_byte,
-                        });
-                    }
-                }
-            }
-            cur = blk.parent_id;
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn classify_callable_applicability(
     cand: &SwiftSymbol,
     call: &SwiftCallSite,
-    caller_params: &[CallerParamEntry<'_>],
     scope: &FileScope<'_>,
 ) -> CandidateApplicability {
     if cand.cfg_guarded {
@@ -1830,7 +1893,7 @@ fn classify_callable_applicability(
             saw_unknown = true;
             continue;
         }
-        match arg_matches_param_type(&a.kind, &p.norm_type, cand, call, caller_params, scope) {
+        match arg_matches_param_type(&a.kind, &p.norm_type, cand, call, scope) {
             ArgMatch::ProvenMatch => {}
             ArgMatch::Unknown => saw_unknown = true,
         }
@@ -1937,16 +2000,24 @@ fn resolve_proved_file_local_nominal<'a>(
 fn resolve_ident_param_entry<'a>(
     ident: &str,
     call: &SwiftCallSite,
-    caller_params: &[CallerParamEntry<'a>],
-    scope: &FileScope<'_>,
+    scope: &FileScope<'a>,
 ) -> Option<CallerParamEntry<'a>> {
-    // Find nearest parameter entry and verify no local binding or unmodeled binding shadows it.
-    let entry = *caller_params
-        .iter()
-        .find(|e| e.spec.internal_name.as_deref() == Some(ident))?;
+    let mut next = Some(call.block_id);
+    let entry = loop {
+        let bid = next?;
+        let block = scope.blocks_by_id.get_last(&bid)?;
+        if let Some(sym) = block.owner_callable_key.as_deref().and_then(|key| scope.sym_by_key.get_last(key)) {
+            if let Some(spec) = sym.params.iter().find(|param| param.internal_name.as_deref() == Some(ident)) {
+                break CallerParamEntry {
+                    spec, caller_sym: sym, fn_block_id: bid, fn_header_start_byte: sym.header_start_byte,
+                };
+            }
+        }
+        next = block.parent_id;
+    };
     let mut cur = Some(call.block_id);
     while let Some(bid) = cur {
-        if let Some(blk) = scope.blocks_by_id.get(&bid) {
+        if let Some(blk) = scope.blocks_by_id.get_last(&bid) {
             if blk
                 .unmodeled_binding_after_byte
                 .is_some_and(|off| off <= call.byte_offset)
@@ -1968,7 +2039,7 @@ fn resolve_ident_param_entry<'a>(
         if bid == entry.fn_block_id {
             break;
         }
-        cur = scope.blocks_by_id.get(&bid).and_then(|b| b.parent_id);
+        cur = scope.blocks_by_id.get_last(&bid).and_then(|b| b.parent_id);
     }
     Some(entry)
 }
@@ -1978,7 +2049,6 @@ fn arg_matches_param_type(
     norm_type: &str,
     cand: &SwiftSymbol,
     call: &SwiftCallSite,
-    caller_params: &[CallerParamEntry<'_>],
     scope: &FileScope<'_>,
 ) -> ArgMatch {
     match kind {
@@ -1992,7 +2062,7 @@ fn arg_matches_param_type(
         | SwiftArgKind::NilLiteral
         | SwiftArgKind::UnknownExpr => ArgMatch::Unknown,
         SwiftArgKind::IdentExpr(ident) => {
-            let Some(entry) = resolve_ident_param_entry(ident, call, caller_params, scope) else {
+            let Some(entry) = resolve_ident_param_entry(ident, call, scope) else {
                 return ArgMatch::Unknown;
             };
             if entry.spec.has_unsupported_modifier
@@ -2134,13 +2204,36 @@ fn hash_unresolved_reason(h: &mut blake3::Hasher, reason: &UnresolvedRefReason) 
     }
 }
 
+fn with_fingerprint_order<T: Ord>(
+    rows: impl ExactSizeIterator<Item = T>,
+    governor: Option<&ResourceGovernor>,
+    resource: &'static str,
+    visit: impl FnOnce(&[T]),
+) -> Result<(), ResourceBudgetError> {
+    if let Some(governor) = governor {
+        let mut order = governor.budgeted_vec_with_capacity(
+            rows.len(), crate::resource::CapacityClass::TransientWorking, "compact-builder", resource,
+        )?;
+        for row in rows {
+            order.try_push(row)?;
+        }
+        order.sort_unstable_by(Ord::cmp);
+        visit(order.as_slice());
+    } else {
+        let mut order: Vec<_> = rows.collect();
+        order.sort_unstable();
+        visit(&order);
+    }
+    Ok(())
+}
+
 fn compute_file_res_fp(
     ext: &SwiftFileExtraction,
-    nodes: &[IrNode],
-    edges: &[IrEdge],
+    edges: &[PartitionEdge],
     unresolved: &[UnresolvedReference],
     completeness: IrResolutionCompleteness,
-) -> String {
+    governor: Option<&ResourceGovernor>,
+) -> Result<String, ResourceBudgetError> {
     // Exclude body_fp / ast_v2_fp to preserve body-only edit invariance (SW-M01 / SW-M08).
     let mut h = blake3::Hasher::new();
     h.update(b"swift-res-fp-v1\0");
@@ -2151,48 +2244,39 @@ fn compute_file_res_fp(
         IrResolutionCompleteness::ConservativeApproximate => 1u8,
     }]);
 
-    let mut sorted_nodes: Vec<(&str, u8, u8)> = nodes
-        .iter()
-        .map(|n| {
-            (
-                n.canonical_key.as_str(),
-                if n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
-                    1u8
-                } else {
-                    0u8
-                },
-                u8::from(n.has_parse_error),
-            )
-        })
-        .collect();
-    sorted_nodes.sort();
-    h.update(&(sorted_nodes.len() as u64).to_le_bytes());
-    for (ck, is_ord, has_err) in sorted_nodes {
-        hash_fp_str(&mut h, ck);
-        h.update(&[is_ord, has_err]);
-    }
-
-    let mut sorted_edges: Vec<&IrEdge> = edges.iter().collect();
-    sorted_edges.sort();
-    h.update(&(sorted_edges.len() as u64).to_le_bytes());
-    for e in sorted_edges {
-        hash_fp_str(&mut h, &e.src);
-        hash_fp_str(&mut h, &e.dst);
-        h.update(&[e.relation as u8, e.confidence as u8]);
-        hash_prov_kind(&mut h, e.provenance.kind);
-        hash_fp_str(&mut h, &e.provenance.site_file);
-        h.update(&e.provenance.site_line.to_le_bytes());
-        h.update(&(e.provenance.evidence.len() as u64).to_le_bytes());
-        for ev in &e.provenance.evidence {
-            hash_fp_str(&mut h, ev);
+    let symbol_keys = ext.symbols.iter().map(|symbol| {
+        (
+            symbol.key.as_str(),
+            u8::from(symbol.identity_stability == IrIdentityStability::SnapshotOrdinalOnly),
+            u8::from(symbol.has_parse_error),
+        )
+    });
+    with_fingerprint_order(symbol_keys, governor, "swift-fingerprint-nodes", |sorted| {
+        h.update(&(sorted.len() as u64).to_le_bytes());
+        for &(key, ordinal, parse_error) in sorted {
+            hash_fp_str(&mut h, key);
+            h.update(&[ordinal, parse_error]);
         }
-    }
+    })?;
 
-    let mut sorted_unres: Vec<&UnresolvedReference> = unresolved.iter().collect();
-    sorted_unres.sort();
-    sorted_unres.dedup();
-    h.update(&(sorted_unres.len() as u64).to_le_bytes());
-    for u in sorted_unres {
+    with_fingerprint_order(edges.iter(), governor, "swift-fingerprint-edges", |sorted| {
+        h.update(&(sorted.len() as u64).to_le_bytes());
+        for e in sorted {
+            hash_fp_str(&mut h, &e.src);
+            hash_fp_str(&mut h, &e.dst);
+            h.update(&[e.fields().relation as u8, e.fields().confidence as u8]);
+            hash_prov_kind(&mut h, e.fields().kind);
+            hash_fp_str(&mut h, &e.site_file);
+            h.update(&e.site_line.to_le_bytes());
+            h.update(&(e.evidence.len() as u64).to_le_bytes());
+            for ev in &e.evidence {
+                hash_fp_str(&mut h, ev);
+            }
+        }
+    })?;
+
+    h.update(&(unresolved.len() as u64).to_le_bytes());
+    for u in unresolved {
         hash_fp_str(&mut h, &u.file);
         hash_fp_opt_str(&mut h, u.enclosing_symbol.as_deref());
         h.update(&u.line.to_le_bytes());
@@ -2205,7 +2289,7 @@ fn compute_file_res_fp(
         hash_fp_str(&mut h, &u.raw_target);
         hash_unresolved_reason(&mut h, &u.reason);
     }
-    hex::encode(h.finalize().as_bytes())
+    Ok(hex::encode(h.finalize().as_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -2337,7 +2421,7 @@ struct SwParsedDto {
     call_sites: Vec<SwCallSiteDto>,
 }
 
-#[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 struct SwIrNodeDto {
     canonical_key: String,
     file_path: String,
@@ -2354,6 +2438,36 @@ struct SwIrNodeDto {
     ast_v2_fp: Option<String>,
     resolution_fp: String,
 }
+
+impl SwIrNodeDto {
+    fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: self.container.as_deref(),
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: if self.is_module {
+                NodeIdentityKind::Module
+            } else {
+                NodeIdentityKind::Symbol
+            },
+            identity_stability: if self.is_ordinal {
+                IrIdentityStability::SnapshotOrdinalOnly
+            } else {
+                IrIdentityStability::DurableCanonical
+            },
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: None,
+        }
+    }
+}
+
 
 #[derive(rkyv::Archive, rkyv::Deserialize, rkyv::Serialize)]
 struct SwIrEdgeDto {
@@ -2418,6 +2532,35 @@ fn inspect_sw_header(bytes: &[u8]) -> Result<(u32, u32, u32, u32), IrCacheError>
     Ok((fmt, sem, epoch, adm))
 }
 
+fn encode_cache_row(
+    rel: &str, ext: &SwiftFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>, inventory: &SwiftPhysicalInventory,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let parsed_payload = encode_sw_parsed_v1(ext)?;
+    let resolved_payload = encode_sw_resolved_v1(res, inventory)?;
+    Ok(ExportedPartitionFile {
+        partition: "swift",
+        rel_path: rel.to_owned(),
+        content_blake3: ext.body_fp.clone(),
+        body_fp: ext.body_fp.clone(),
+        file_resolution_fp: res.file_resolution_fp.clone(),
+        resolution_fp: res.resolution_fp.clone(),
+        parse_status: ext.parse_status.as_str().to_string(),
+        resolution_completeness: if res.summary.resolution_completeness
+            == IrResolutionCompleteness::Complete
+        {
+            "complete"
+        } else {
+            "conservative_approximate"
+        },
+        parse_error_count: ext.parse_error_count,
+        has_wildcard_import: ext.has_wildcard_import,
+        parsed_payload,
+        resolved_payload,
+        forward_file_deps: res.file_deps.clone(),
+        unresolved_waiter_keys: res.waiter_keys.clone(),
+    })
+}
+
 fn encode_sw_parsed_v1(ext: &SwiftFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = ext_to_dto(ext);
     let raw = rkyv::to_bytes::<rancor::Error>(&dto)
@@ -2457,7 +2600,7 @@ fn decode_sw_parsed_v1(
 }
 
 fn encode_sw_resolved_v1(
-    res: &FileResolutionOutput,
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>,
     inv: &SwiftPhysicalInventory,
 ) -> Result<Vec<u8>, IrCacheError> {
     let dto = res_to_dto(res, inv);
@@ -2885,36 +3028,18 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
     })
 }
 
-fn res_to_dto(res: &FileResolutionOutput, inv: &SwiftPhysicalInventory) -> SwResolvedDto {
+fn res_to_dto(res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>, inv: &SwiftPhysicalInventory) -> SwResolvedDto {
     SwResolvedDto {
-        nodes: res
-            .nodes
-            .iter()
-            .map(|n| SwIrNodeDto {
-                canonical_key: n.canonical_key.clone(),
-                file_path: n.file_path.clone(),
-                module_name: n.module_name.clone(),
-                container: n.container.clone(),
-                name: n.name.clone(),
-                qualified_name: n.qualified_name.clone(),
-                kind: n.kind.clone(),
-                start_line: n.start_line,
-                end_line: n.end_line,
-                is_module: n.identity_kind == NodeIdentityKind::Module,
-                is_ordinal: n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
-                has_parse_error: n.has_parse_error,
-                ast_v2_fp: n.ast_v2_fp.clone(),
-                resolution_fp: n.resolution_fp.clone(),
-            })
-            .collect(),
+        nodes: res.nodes.clone(),
         edges: res
             .edges
+            .as_ref()
             .iter()
             .map(|e| SwIrEdgeDto {
                 src: e.src.clone(),
                 dst: e.dst.clone(),
-                rel_tag: if e.relation == RelationKind::Calls { 0 } else { 1 },
-                prov_tag: match e.provenance.kind {
+                rel_tag: if e.fields().relation == RelationKind::Calls { 0 } else { 1 },
+                prov_tag: match e.fields().kind {
                     EdgeProvenanceKind::LexicalDirectCall => 0,
                     EdgeProvenanceKind::ModuleQualifiedCall => 1,
                     EdgeProvenanceKind::SelfDirectMethodCall => 2,
@@ -2924,13 +3049,14 @@ fn res_to_dto(res: &FileResolutionOutput, inv: &SwiftPhysicalInventory) -> SwRes
                     EdgeProvenanceKind::ImplementsInterface => 6,
                     _ => 0,
                 },
-                site_file: e.provenance.site_file.clone(),
-                site_line: e.provenance.site_line,
-                evidence: e.provenance.evidence.clone(),
+                site_file: e.site_file.clone(),
+                site_line: e.site_line,
+                evidence: e.evidence.clone(),
             })
             .collect(),
         unresolved: res
             .unresolved
+            .as_ref()
             .iter()
             .map(|u| {
                 let kind_tag = match u.kind {
@@ -2990,37 +3116,9 @@ fn res_to_dto(res: &FileResolutionOutput, inv: &SwiftPhysicalInventory) -> SwRes
 }
 
 fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalInventory), IrCacheError> {
-    let nodes: Vec<IrNode> = d
-        .nodes
-        .into_iter()
-        .map(|n| IrNode {
-            canonical_key: n.canonical_key,
-            file_path: n.file_path,
-            module_name: n.module_name,
-            container: n.container,
-            name: n.name,
-            qualified_name: n.qualified_name,
-            kind: n.kind,
-            start_line: n.start_line,
-            end_line: n.end_line,
-            identity_kind: if n.is_module {
-                NodeIdentityKind::Module
-            } else {
-                NodeIdentityKind::Symbol
-            },
-            identity_stability: if n.is_ordinal {
-                IrIdentityStability::SnapshotOrdinalOnly
-            } else {
-                IrIdentityStability::DurableCanonical
-            },
-            has_parse_error: n.has_parse_error,
-            ast_v2_fp: n.ast_v2_fp,
-            resolution_fp: n.resolution_fp,
-            docstring: None,
-        })
-        .collect();
+    let nodes = d.nodes;
 
-    let edges: Vec<IrEdge> = d
+    let edges: Vec<PartitionEdge> = d
         .edges
         .into_iter()
         .map(|e| {
@@ -3038,7 +3136,7 @@ fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalIn
                 5 => EdgeProvenanceKind::InterfaceExtends,
                 _ => EdgeProvenanceKind::ImplementsInterface,
             };
-            IrEdge::new(e.src, e.dst, rel, prov, e.site_file, e.site_line, e.evidence)
+            PartitionEdge::new(e.src, e.dst, rel, prov, e.site_file, e.site_line, e.evidence)
         })
         .collect();
 
@@ -3188,12 +3286,33 @@ mod d2_codec_tests {
     }
 }
 
+fn admit_swift_resolution(
+    ext: &SwiftFileExtraction, source_len: usize, gov: &mut crate::resource::ResourceGovernor,
+) -> Result<crate::resource::AdmissionGuard, crate::resource::ResourceBudgetError> {
+    use crate::partition_driver::{add_work, admit_working_set, RESOLVER_ROW_WIDTH};
+    const RESOURCE: &str = "swift-resolver-collections";
+    let local_rows = add_work(ext.symbols.len(), ext.blocks.len(), RESOURCE)?;
+    let local_rows = add_work(local_rows, ext.local_bindings.len(), RESOURCE)?;
+    let key_bytes = ext.symbols.iter().try_fold(0, |total, symbol| {
+        add_work(total, symbol.key.len() + std::mem::size_of::<String>(), RESOURCE)
+    })?;
+    // FileScope borrows the file's declarations. One lookup can
+    // temporarily copy its ambiguity keys, even if candidates
+    // come from more than one local bucket. Completed results
+    // are charged from their own rows and strings.
+    admit_working_set(gov, RESOURCE, &[
+        (local_rows, RESOLVER_ROW_WIDTH), (ext.imports.len(), RESOLVER_ROW_WIDTH),
+        (4, key_bytes), (4, source_len),
+    ])
+}
+
 mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
+    use crate::ir_cache::CacheRowVisitor;
     use crate::partition_driver::{
-        add_work, admit_working_set, compact_error, DependencySink,
-        LanguagePartitionDriver, ResolverOutputAdmission, SourceBatch, SourceBatches, RESOLVER_ROW_WIDTH,
+        compact_error, DependencySink, LanguagePartitionDriver,
+        SourceBatch, SourceBatches,
     };
     use crate::publish::PublishError;
     use crate::resource::ResourceGovernor;
@@ -3217,39 +3336,39 @@ mod compact_driver {
             );
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
             self.0.reset();
-            crate::partition_driver::emit_declaration_nodes(file, declaration_nodes(&ext), sink, gov)
+            crate::partition_driver::visit_borrowed_declarations(
+                &ext.symbols, |symbol| symbol.key.as_str(), gov,
+                |key, symbol, gov| {
+                    let fingerprint = symbol.fingerprint.as_ref().map(Fingerprint::as_storage_string);
+                    let fields = source_node_fields(&ext, symbol, fingerprint.as_deref());
+                    sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+                },
+            )
         }
 
         fn resolve_partition(
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             _: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
         ) -> Result<(), PublishError> {
             batches.process(self.kind(), gov, |batch, gov| {
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.0.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
-                const RESOURCE: &str = "swift-resolver-collections";
-                let local_rows = add_work(ext.symbols.len(), ext.blocks.len(), RESOURCE)?;
-                let local_rows = add_work(local_rows, ext.local_bindings.len(), RESOURCE)?;
-                let key_bytes = ext.symbols.iter().try_fold(0, |total, symbol| {
-                    add_work(total, symbol.key.len() + std::mem::size_of::<String>(), RESOURCE)
-                })?;
-                // FileScope borrows the file's declarations. One lookup can
-                // temporarily copy its ambiguity keys, even if candidates
-                // come from more than one local bucket. Completed results
-                // are charged from their own rows and strings.
-                let _resolution = admit_working_set(gov, RESOURCE, &[
-                    (local_rows, RESOLVER_ROW_WIDTH), (ext.imports.len(), RESOLVER_ROW_WIDTH),
-                    (4, key_bytes), (4, batch.bytes().len()),
-                ])?;
-                let mut output = ResolverOutputAdmission::new(gov)?;
-                let mut resolved = resolve_file_with_admission(&ext, Some(&mut output))?;
+                let _resolution = admit_swift_resolution(&ext, batch.bytes().len(), gov)?;
+                let mut resolved = resolve_file_with_admission(&ext, cache_rows.is_some(), Some(gov))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
-                resolved.edges.sort_unstable();
-                resolved.edges.dedup();
-                for edge in &resolved.edges {
-                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    if !capture(encode_cache_row(
+                        &ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory,
+                    )) {
+                        cache_rows = None;
+                    }
                 }
-                for unresolved in &resolved.unresolved {
+                resolved.edges.sort_and_dedup();
+                for edge in resolved.edges.iter() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in resolved.unresolved.iter() {
                     sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
                 }
                 self.0.reset();
@@ -3260,3 +3379,197 @@ mod compact_driver {
 }
 
 pub(crate) use compact_driver::SwiftPartitionDriver;
+
+pub(crate) fn emit_cached_swift_nodes(
+    rows: &[HydratedPartitionFile],
+    limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::ir_cache::with_checked_cache_archive;
+    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    let current_header = (SW_IR_CACHE_FORMAT_VER, SWIFT_SEMANTICS_COMPAT_VER,
+        SWIFT_GRAMMAR_EPOCH, SW_ADMISSION_POLICY_VER);
+    let mut seen = None;
+    for row in rows {
+        if row.partition != "swift" || !is_swift_candidate_path(&row.rel_path) {
+            return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift cache path '{}'", row.rel_path)).into());
+        }
+        let parsed = inspect_sw_header(&row.parsed_payload)?;
+        let resolved = inspect_sw_header(&row.resolved_payload)?;
+        if parsed != resolved || seen.is_some_and(|header| header != parsed) {
+            return Err(IrCacheError::Codec(format!("mixed SWIRV framing for '{}'", row.rel_path)).into());
+        }
+        seen = Some(parsed);
+    }
+    if seen.is_some_and(|header| header != current_header) {
+        return Err(IrCacheError::IncompatiblePartition("incompatible Swift cache header".into()).into());
+    }
+    let mut decoded = 0usize;
+    let mut inventory = None;
+    for row in rows {
+        let bytes = &row.parsed_payload;
+        decoded = decoded.checked_add(bytes.len()).filter(|&total| {
+            bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+        }).ok_or_else(|| IrCacheError::CapExceeded("Swift parsed cache exceeds byte cap".into()))?;
+        let _scratch = admit_working_set(gov, "swift-cache-resolution", &[
+            (4, row.resolved_payload.len()), (1, bytes.len()),
+        ])?;
+        with_checked_cache_archive::<SwParsedDto, _>(&bytes[SW_HEADER_LEN..], gov, "swift-cache-archive", |parsed| {
+            if parsed.rel_path.as_str() != row.rel_path || !parsed.is_admitted
+                || parsed.body_fp.as_str() != row.content_blake3 || parsed.body_fp.as_str() != row.body_fp
+            {
+                return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift admission metadata for '{}'", row.rel_path)));
+            }
+            for symbol in parsed.symbols.iter() {
+                if SymbolKey::from_canonical_string(symbol.key.as_str()).is_none() {
+                    return Err(IrCacheError::Codec(format!("invalid cached Swift SymbolKey '{}'", symbol.key.as_str())));
+                }
+            }
+            Ok(())
+        })?;
+        let (res, row_inventory) = decode_sw_resolved_v1(&row.resolved_payload, limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes, &mut decoded)?;
+        if res.file_resolution_fp != row.file_resolution_fp || res.resolution_fp != row.resolution_fp {
+            return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift resolution metadata for '{}'", row.rel_path)).into());
+        }
+        if !res.file_deps.is_empty() || !res.waiter_keys.is_empty()
+            || !row.expected_file_deps.is_empty() || !row.expected_waiter_keys.is_empty()
+        {
+            return Err(IrCacheError::Integrity(format!("invalid Swift file_deps/waiters for '{}'", row.rel_path)).into());
+        }
+        if let Some(old) = &inventory {
+            if old != &row_inventory {
+                return Err(IrCacheError::Integrity(format!("mismatched Swift inventory for '{}'", row.rel_path)).into());
+            }
+        } else {
+            inventory = Some(row_inventory);
+        }
+        let file = sink.emit_file(&res.summary, gov).map_err(compact_error)?;
+        visit_borrowed_declarations(
+            &res.nodes, |node| node.canonical_key.as_str(), gov,
+            |key, node, gov| sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error),
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_cached_swift_relationships(
+    rows: &[HydratedPartitionFile],
+    limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{admit_working_set, compact_error};
+    let mut decoded = 0;
+    for row in rows {
+        let _scratch = admit_working_set(gov, "swift-cache-resolution", &[(4, row.resolved_payload.len())])?;
+        let (mut res, _) = decode_sw_resolved_v1(&row.resolved_payload, limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes, &mut decoded)?;
+        res.edges.sort_unstable();
+        res.edges.dedup();
+        for edge in &res.edges {
+            sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+        }
+        for reference in &res.unresolved {
+            sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn hydrate_cached_swift(
+    rows: &[HydratedPartitionFile],
+    limits: priornoesis_storage::IrCacheLimits,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<crate::compact_ir::CompactGraphStore, crate::ir_cache::CompactCacheLoadError> {
+    use crate::compact_ir::{CompactGraphSink, CompactValidationError};
+    use crate::ir_cache::CompactCacheLoadError;
+    use crate::partition_driver::{compact_error, DependencySink};
+
+    let mut sink = CompactGraphSink::new(gov).map_err(compact_error)?;
+    emit_cached_swift_nodes(rows, limits, &mut sink, gov)?;
+    sink.finalize_nodes(gov).map_err(compact_error)?;
+    emit_cached_swift_relationships(rows, limits, &mut sink, gov)?;
+    let store = DependencySink::new(gov)?.finish(sink)?;
+    store.validate_invariants_direct(gov).map_err(|error| match error {
+        CompactValidationError::Legacy(error) => CompactCacheLoadError::Cache(error.into()),
+        CompactValidationError::Resource(error) => error.into(),
+        CompactValidationError::InvalidReference => IrCacheError::Integrity("invalid compact Swift cache reference".into()).into(),
+    })?;
+    Ok(store)
+}
+
+pub(crate) fn resolve_cached_swift_edits(
+    rows: &mut Vec<HydratedPartitionFile>,
+    batches: &crate::partition_driver::SourceBatches<'_>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::admit_working_set;
+    use crate::workspace_ir::PartitionKind;
+    let previous = std::mem::take(rows);
+    let mut previous = previous.into_iter().peekable();
+    let mut parser = crate::swift_lang::SwiftParser::default();
+    let mut changed = 0;
+    for entry in batches.entries(PartitionKind::Swift) {
+        while previous.peek().is_some_and(|row| row.rel_path < entry.rel_path) {
+            previous.next();
+        }
+        let old = previous.next_if(|row| row.rel_path == entry.rel_path);
+        let unchanged = old.as_ref().is_some_and(|row| {
+            let mut digest = [0; 32];
+            hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok() && digest == entry.content_blake3
+        });
+        if unchanged {
+            let mut row = old.expect("matched Swift row exists");
+            let _scratch = admit_working_set(gov, "swift-cache-resolution", &[(4, row.resolved_payload.len())])?;
+            let (res, inventory) = decode_sw_resolved_v1(&row.resolved_payload, usize::MAX, usize::MAX, &mut 0)?;
+            if inventory != batches.inventory.swift_inventory {
+                row.resolved_payload = encode_sw_resolved_v1(&res, &batches.inventory.swift_inventory)?;
+            }
+            rows.push(row);
+        } else {
+            let batch = batches.read_batch(entry, gov)?;
+            let mut scratch = batch.rust_scratch(gov)?;
+            let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
+            let _resolution = admit_swift_resolution(&ext, batch.bytes().len(), gov)?;
+            let resolved = resolve_file_with_admission(&ext, true, Some(gov))?;
+            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory)?.into_hydrated());
+            parser.reset();
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3d_swift_cache_rows_from_compact_resolution() {
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+    use crate::scanner::{scan_workspace_inventory_with_options, ScanOptions};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+
+    let root = tempfile::tempdir().unwrap();
+    let sources = BTreeMap::from([
+        ("App.swift".to_owned(), b"import Foundation\nfunc make() -> Int { 1 }\nfunc run() -> Int { make() }\n".to_vec()),
+    ]);
+    for (path, source) in &sources {
+        std::fs::write(root.path().join(path), source).unwrap();
+    }
+    let legacy = WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &BTreeMap::new(),
+    ).unwrap();
+    let opts = ScanOptions::default();
+    let scan = scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}

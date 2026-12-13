@@ -1,5 +1,7 @@
+use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use crate::ast_v2::{
-    assign_sig_hashes, compute_rust_ast_v2_reusing, hash_canonical_rust_tokens, AstV2Error,
+    assign_sig_hashes_admitted, compute_rust_ast_v2_reusing, hash_canonical_rust_tokens, AstV2Error,
     SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
@@ -652,17 +654,34 @@ pub fn extract_rust_file_from_tree(
     source_bytes: &[u8],
     tree: Option<&Tree>,
 ) -> RustFileExtraction {
+    extract_rust_file_in_batch(rel_path, source_bytes, tree, None)
+        .expect("unmetered rust extraction")
+}
+
+fn extract_rust_file_in_batch(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<RustFileExtraction, ResourceBudgetError> {
     let norm_path = normalize_rust_rel_path(rel_path);
     let module_name = module_name_from_rust_path(&norm_path);
     let Some(tree) = tree else {
-        return failed_rust_extraction(norm_path, module_name);
+        return Ok(failed_rust_extraction(norm_path, module_name));
     };
 
     let root = tree.root_node();
     let parse_error_count = count_tree_errors(root);
-    let mut pending = Vec::new();
+    // Each discovered declaration contributes at most one pending row.
+    let declarations = scratch.as_ref().filter(|scratch| scratch.uses_exact_extraction_layouts())
+        .map(|_| count_extraction_sites(root, |kind| matches!(kind,
+            "struct_item" | "enum_item" | "union_item" | "type_item"
+                | "const_item" | "static_item" | "function_item" | "function_signature_item"
+                | "macro_definition" | "trait_item" | "mod_item"
+        ), "rust-extraction-census")).transpose()?.unwrap_or(0);
+    let mut pending = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "rust-extraction-pending")?;
     let mut ast_cursor = root.walk();
-    let mut hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    let mut hash_buf = reserve_extraction_rows(scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "rust-extraction-hash")?;
     collect_rust_items(
         root,
         source_bytes,
@@ -681,17 +700,17 @@ pub fn extract_rust_file_from_tree(
         RustParseStatus::Failed
     };
 
-    let sig_inputs: Vec<SigCandidate> = pending
+    let mut sig_inputs = reserve_extraction_rows(scratch.as_deref_mut(), pending.len(), "rust-extraction-signatures")?;
+    sig_inputs.extend(pending
         .iter()
         .map(|p| SigCandidate {
             group_key: (p.container.clone(), p.name.clone(), p.kind.clone()),
             always_hash: false,
             full_sig: p.full_sig.clone(),
-        })
-        .collect();
-    let assigned = assign_sig_hashes(&sig_inputs);
+        }));
+    let assigned = assign_sig_hashes_admitted(&sig_inputs, scratch.as_deref_mut())?;
 
-    let mut symbols = Vec::with_capacity(pending.len());
+    let mut symbols = reserve_extraction_rows(scratch, pending.len(), "rust-extraction-symbols")?;
     for (p, (sig_hash, is_ord)) in pending.into_iter().zip(assigned) {
         let key = SymbolKey {
             rel_path: norm_path.clone(),
@@ -727,7 +746,7 @@ pub fn extract_rust_file_from_tree(
         });
     }
 
-    RustFileExtraction {
+    Ok(RustFileExtraction {
         rel_path: norm_path,
         module_name,
         parse_status,
@@ -749,7 +768,7 @@ pub fn extract_rust_file_from_tree(
             },
             unresolved_references: 0,
         },
-    }
+    })
 }
 
 pub fn extract_rust_file_with_parser(
@@ -757,10 +776,22 @@ pub fn extract_rust_file_with_parser(
     source_bytes: &[u8],
     parser: &mut Parser,
 ) -> (RustFileExtraction, Option<Tree>) {
+    extract_rust_file_with_syntax(rel_path, source_bytes, parser, None, |_, _| Ok(()))
+        .expect("unmetered rust extraction")
+}
+
+pub(crate) fn extract_rust_file_with_syntax(
+    rel_path: &str, source_bytes: &[u8], parser: &mut Parser,
+    mut scratch: Option<&mut RustBatchScratch>,
+    admit_syntax: impl FnOnce(&Tree, &mut RustBatchScratch) -> Result<(), ResourceBudgetError>,
+) -> Result<(RustFileExtraction, Option<Tree>), ResourceBudgetError> {
     RUST_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
     let tree = parser.parse(source_bytes, None);
-    let extraction = extract_rust_file_from_tree(rel_path, source_bytes, tree.as_ref());
-    (extraction, tree)
+    if let (Some(tree), Some(scratch)) = (&tree, scratch.as_deref_mut()) {
+        admit_syntax(tree, scratch)?;
+    }
+    let extraction = extract_rust_file_in_batch(rel_path, source_bytes, tree.as_ref(), scratch)?;
+    Ok((extraction, tree))
 }
 
 pub fn extract_rust_file_with_tree(

@@ -1,6 +1,6 @@
 use crate::csr::{
-    compile_graph_ir_to_csr_with_communities, serialize_framed_snapshot_to_seekable_writer, CsrBuildError,
-    CsrGraphSnapshot, CsrHeaderMetadata, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
+    serialize_framed_snapshot_to_seekable_writer, CsrBuildError,
+    CsrHeaderMetadata, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
     CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, MAX_SNAPSHOT_BYTES,
 };
 use crate::ir::IrInvariantError;
@@ -8,14 +8,13 @@ use crate::ir_cache::{
     CacheLoadOutcome, CachePolicy, CacheWriteStatus, IrCache, IrCacheCompatKey, PublishCacheStats,
 };
 use crate::leiden::{
-    decide_or_recompute_communities, CommunityCacheState, CommunityPolicy, LeidenConfig, LeidenError,
+    CommunityCacheState, CommunityPolicy, LeidenConfig, LeidenError,
 };
 use crate::mmap_view::GraphOpenError;
 use crate::scanner::{
-    scan_workspace_worktree_digest_only, scan_workspace_worktree_with_options, ScanHooks,
-    ScanOptions, SnapshotScanError, WorkspaceSourceSnapshot, WorktreeSnapshotDigest,
+    scan_workspace_worktree_digest_only, ScanHooks, ScanOptions, SnapshotScanError, WorktreeSnapshotDigest,
 };
-use crate::workspace_ir::WorkspaceGraphBuilder;
+use crate::workspace_ir::build_compact_for_worktree;
 use priornoesis_core::git::derive_worktree_id;
 use priornoesis_core::now_unix_secs;
 use priornoesis_storage::graph_store::AnchoredWorktreeLayout;
@@ -23,10 +22,11 @@ use priornoesis_storage::{
     cleanup_stale_tmp_under_lock, commit_manifest_tmp, confirm_dir_sync, create_private_tmp_file,
     finalize_readonly_file, gc_old_generations, max_on_disk_generation_including_tmp,
     open_nofollow_regular_readonly, prepare_manifest_tmp, sync_dir, DurabilityStatus, GcReport,
-    GraphManifest, GraphWorktreeLayout, IrCacheLimits, StorageError, WorktreeCacheBuildGuard,
-    WorktreeCacheBuildLock,
+    GraphManifest, GraphWorktreeLayout, IrCacheLimits, StorageError, WorktreeCacheBuildLock,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -121,251 +121,134 @@ pub struct PublishHooks<'a> {
 
 pub struct GraphPublisher;
 
-enum PublicationSources {
-    Legacy(WorkspaceSourceSnapshot),
-    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-    Inventory(crate::scanner::WorktreeInventory),
+type PublicationSnapshot = crate::csr::compact_csr::CompactCsrCompilation;
+
+struct StagedV2Rows {
+    files: crate::resource::BudgetedVec<crate::ir_cache::ExportedPartitionFile>,
+    retained: crate::resource::AdmissionGuard,
+    blob_bytes: usize,
+    file_deps: usize,
+    waiters: usize,
 }
 
-impl PublicationSources {
-    fn capture(
-        root: &Path,
-        scan_opts: ScanOptions,
-        cache_policy: CachePolicy,
-    ) -> Result<Self, SnapshotScanError> {
-        #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-        if cache_policy == CachePolicy::Bypass {
-            return crate::scanner::scan_workspace_inventory_with_options(
-                root, &ScanHooks::default(), scan_opts,
-            ).map(Self::Inventory);
-        }
-        let _ = cache_policy;
-        scan_workspace_worktree_with_options(root, &ScanHooks::default(), scan_opts).map(Self::Legacy)
+impl StagedV2Rows {
+    const PHASE: &'static str = "compact-publication";
+    const ROWS: &'static str = "v2-cache-rows";
+    // Retain the production staging ceiling even when the current read uses
+    // a smaller hydration limit. A bypass may still refresh the disk cache.
+    const MAX_STAGED_PAYLOAD_BYTES: usize = priornoesis_storage::MAX_TOTAL_HYDRATED_BYTES;
+
+    fn new(gov: &mut crate::resource::ResourceGovernor) -> Result<Self, crate::resource::ResourceBudgetError> {
+        use crate::resource::CapacityClass::PersistentGraph;
+        Ok(Self {
+            files: gov.budgeted_vec(PersistentGraph, Self::PHASE, Self::ROWS)?,
+            retained: gov.try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, 0)?,
+            blob_bytes: 0, file_deps: 0, waiters: 0,
+        })
     }
 
-    fn digest(&self) -> &WorktreeSnapshotDigest {
-        match self {
-            Self::Legacy(snapshot) => &snapshot.digest,
-            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-            Self::Inventory(inventory) => &inventory.digest,
+    fn push(
+        &mut self, row: crate::ir_cache::ExportedPartitionFile, limits: IrCacheLimits,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<(), String> {
+        use crate::partition_driver::{add_work, mul_work};
+        use crate::resource::CapacityClass::PersistentGraph;
+        const MEMBERSHIP_ROW: usize = 12 * (std::mem::size_of::<String>() + std::mem::size_of::<usize>()) + 128;
+        let add = |a, b| add_work(a, b, Self::ROWS).map_err(|error| error.to_string());
+        let blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
+        let blob_bytes = add(self.blob_bytes, blobs)?;
+        let file_deps = add(self.file_deps, row.forward_file_deps.len())?;
+        let waiters = add(self.waiters, row.unresolved_waiter_keys.len())?;
+        if self.files.len() >= limits.max_cached_files
+            || row.parsed_payload.len().max(row.resolved_payload.len()) > limits.max_blob_bytes
+            || blob_bytes > Self::MAX_STAGED_PAYLOAD_BYTES
+            || file_deps > limits.max_file_deps
+            || waiters > limits.max_unresolved_waiters
+        {
+            return Err("V2 cache staging exceeds configured cache limits".to_owned());
         }
+        let strings = [
+            &row.rel_path, &row.content_blake3, &row.body_fp, &row.file_resolution_fp,
+            &row.resolution_fp, &row.parse_status,
+        ].into_iter().chain(&row.forward_file_deps).chain(&row.unresolved_waiter_keys);
+        let membership_count = add(row.forward_file_deps.len(), row.unresolved_waiter_keys.len())?;
+        let membership_bytes = mul_work(membership_count, MEMBERSHIP_ROW, Self::ROWS)
+            .map_err(|error| error.to_string())?;
+        let bytes = add(row.parsed_payload.capacity(), row.resolved_payload.capacity())?;
+        let bytes = strings.map(String::capacity).try_fold(add(bytes, membership_bytes)?, add)?;
+        let hold = gov.try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, bytes as u64)
+            .map_err(|error| error.to_string())?;
+        self.files.try_push(row).map_err(|error| error.to_string())?;
+        self.retained.absorb(hold);
+        self.blob_bytes = blob_bytes;
+        self.file_deps = file_deps;
+        self.waiters = waiters;
+        Ok(())
     }
 }
 
-enum PublicationSnapshot {
-    Legacy(CsrGraphSnapshot),
-    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-    Compact(crate::csr::compact_csr::CompactCsrCompilation),
-}
-
-impl PublicationSnapshot {
-    fn snapshot(&self) -> &CsrGraphSnapshot {
-        match self {
-            Self::Legacy(snapshot) => snapshot,
-            #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-            Self::Compact(compilation) => compilation.snapshot(),
-        }
-    }
-}
-
-struct LegacyCacheSource {
-    builder: WorkspaceGraphBuilder,
+struct CompactCacheSource {
+    rows: StagedV2Rows,
+    manifests: BTreeMap<String, Vec<u8>>,
     communities: CommunityCacheState,
+    _community_reservation: crate::resource::AdmissionGuard,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_legacy_publication(
-    pre_snap: WorkspaceSourceSnapshot,
-    layout: &GraphWorktreeLayout,
-    guard: &WorktreeCacheBuildGuard<'_>,
-    compat_key: &IrCacheCompatKey,
-    cache_policy: CachePolicy,
-    cache_limits: IrCacheLimits,
-    scan_opts: ScanOptions,
-    community_policy: CommunityPolicy,
-    attempts: usize,
-    meta: CsrHeaderMetadata,
-    cache_stats: &mut PublishCacheStats,
-) -> Result<(CsrGraphSnapshot, LegacyCacheSource), PublishError> {
-    let enabled_c_rejected_headers: BTreeSet<String> = if cfg!(feature = "lang-c")
-        && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_C) != 0
-    {
-        pre_snap.c_rejected_header_paths.clone()
-    } else {
-        BTreeSet::new()
-    };
-    let enabled_cpp_rejected_headers: BTreeSet<String> = if cfg!(feature = "lang-cpp")
-        && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_CPP) != 0
-    {
-        pre_snap.cpp_rejected_header_paths.clone()
-    } else {
-        BTreeSet::new()
-    };
-    let enabled_kotlin_inventory: crate::scanner::KotlinPhysicalInventory =
-        if cfg!(feature = "lang-kotlin")
-            && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_KOTLIN) != 0
-        {
-            pre_snap.kotlin_inventory.clone()
-        } else {
-            crate::scanner::KotlinPhysicalInventory::default()
-        };
-    let enabled_swift_inventory: crate::scanner::SwiftPhysicalInventory =
-        if cfg!(feature = "lang-swift")
-            && (scan_opts.enabled_langs_mask & crate::scanner::LANG_MASK_SWIFT) != 0
-        {
-            pre_snap.swift_inventory.clone()
-        } else {
-            crate::scanner::SwiftPhysicalInventory::default()
-        };
+type PublicationCacheSource = Result<CompactCacheSource, String>;
 
-    let mut effective_cached_comm = None;
-    let builder = if attempts == 1 {
-        let (hydrated_opt, cached_comm_opt, load_outcome, reset_cnt) =
-            IrCache::load_and_hydrate(
-                layout,
-                guard,
-                compat_key,
-                cache_limits,
-                cache_policy,
-            )?;
-        cache_stats.load_outcome = load_outcome;
-        cache_stats.reset_count = reset_cnt;
-
-        if let Some(mut hydrated) = hydrated_opt {
-            let cached_digests = hydrated.cached_file_digests();
-            let enabled_sources =
-                filter_enabled_sources(&pre_snap.sources, scan_opts.enabled_langs_mask);
-            let enabled_source_keys: BTreeSet<&str> =
-                enabled_sources.iter().map(|(rel, _)| *rel).collect();
-            let mut upd_src = BTreeMap::new();
-            let mut rem_src = BTreeSet::new();
-            let mut hits = 0u64;
-            let mut misses = 0u64;
-
-            for &(rel, bytes) in &enabled_sources {
-                let cur_b3 = hex::encode(blake3::hash(bytes).as_bytes());
-                if cached_digests.get(rel) == Some(&cur_b3) {
-                    hits += 1;
-                } else {
-                    misses += 1;
-                    upd_src.insert(rel.to_string(), bytes.to_vec());
-                }
-            }
-            for cached_rel in cached_digests.keys() {
-                if !enabled_source_keys.contains(cached_rel.as_str()) {
-                    rem_src.insert(cached_rel.clone());
-                }
-            }
-
-            let cached_man = hydrated.cached_manifests().clone();
-            let mut upd_man = BTreeMap::new();
-            let mut rem_man = BTreeSet::new();
-            for (mp, mbytes) in &pre_snap.manifests {
-                if cached_man.get(mp) != Some(mbytes) {
-                    upd_man.insert(mp.clone(), mbytes.clone());
-                }
-            }
-            for cached_mp in cached_man.keys() {
-                if !pre_snap.manifests.contains_key(cached_mp) {
-                    rem_man.insert(cached_mp.clone());
-                }
-            }
-
-            match hydrated.apply_changes_with_all_inventories(
-                &upd_src,
-                &rem_src,
-                &upd_man,
-                &rem_man,
-                Some(&enabled_c_rejected_headers),
-                Some(&enabled_cpp_rejected_headers),
-                Some(&enabled_kotlin_inventory),
-                Some(&enabled_swift_inventory),
-            ) {
-                Ok(rep) => {
-                    cache_stats.cache_hits = hits;
-                    cache_stats.cache_misses = misses;
-                    cache_stats.files_reparsed = rep.parsed_file_count;
-                    cache_stats.files_reresolved = rep.resolved_file_count;
-                    effective_cached_comm = cached_comm_opt;
-                    hydrated
-                }
-                Err(_) => {
-                    let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
-                        &pre_snap.sources,
-                        &pre_snap.manifests,
-                        &enabled_c_rejected_headers,
-                        &enabled_cpp_rejected_headers,
-                        &enabled_kotlin_inventory,
-                        &enabled_swift_inventory,
-                    )?;
-                    let n = b.graph().files.len() as u64;
-                    cache_stats.load_outcome = CacheLoadOutcome::CorruptReset;
-                    cache_stats.cache_hits = 0;
-                    cache_stats.cache_misses = n;
-                    cache_stats.files_reparsed = n;
-                    cache_stats.files_reresolved = n;
-                    b
-                }
-            }
-        } else {
-            let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
-                &pre_snap.sources,
-                &pre_snap.manifests,
-                &enabled_c_rejected_headers,
-                &enabled_cpp_rejected_headers,
-                &enabled_kotlin_inventory,
-                &enabled_swift_inventory,
-            )?;
-            let n = b.graph().files.len() as u64;
-            cache_stats.cache_hits = 0;
-            cache_stats.cache_misses = n;
-            cache_stats.files_reparsed = n;
-            cache_stats.files_reresolved = n;
-            b
+fn collect_v2_manifests(
+    root: &Path,
+    inventory: &crate::scanner::WorktreeInventory,
+    rows: &mut StagedV2Rows,
+    limits: IrCacheLimits,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<Result<BTreeMap<String, Vec<u8>>, String>, PublishError> {
+    use crate::partition_driver::{add_work, mul_work};
+    use crate::resource::{allocate_admitted_vec, CapacityClass};
+    const RESOURCE: &str = "v2-cache-manifests";
+    let mut manifests = BTreeMap::new();
+    let reader = crate::scanner::InventorySourceReader::open(root)?;
+    let mut total = rows.blob_bytes;
+    for entry in &inventory.manifest_entries {
+        if crate::workspace_ir::partition_name_for_manifest(&entry.rel_path).is_none() {
+            continue;
         }
-    } else {
-        let b = WorkspaceGraphBuilder::build_full_from_map_with_manifests_and_all_inventories(
-            &pre_snap.sources,
-            &pre_snap.manifests,
-            &enabled_c_rejected_headers,
-            &enabled_cpp_rejected_headers,
-            &enabled_kotlin_inventory,
-            &enabled_swift_inventory,
-        )?;
-        let n = b.graph().files.len() as u64;
-        cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
-        cache_stats.cache_hits = 0;
-        cache_stats.cache_misses = n;
-        cache_stats.files_reparsed = n;
-        cache_stats.files_reresolved = n;
-        b
-    };
-
-    // The legacy builder retains any state needed for the cache.
-    drop(pre_snap);
-
-    let ir = builder.graph();
-    let comm_decision = decide_or_recompute_communities(
-        ir,
-        effective_cached_comm.as_ref(),
-        community_policy,
-        &LeidenConfig::default(),
-    )?;
-    cache_stats.community_count = comm_decision.assignment.community_count;
-    cache_stats.community_recomputed = comm_decision.recomputed;
-    cache_stats.community_edge_delta = comm_decision.edge_delta;
-    cache_stats.community_baseline_edges = comm_decision.baseline_edges;
-
-    let snapshot = compile_graph_ir_to_csr_with_communities(
-        ir,
-        CsrHeaderMetadata { built_at_unix: now_unix_secs() as u64, ..meta },
-        Some(&comm_decision.assignment),
-    )?;
-    let cache_source = LegacyCacheSource {
-        builder,
-        communities: comm_decision.cache_state,
-    };
-    Ok((snapshot, cache_source))
+        let size = usize::try_from(entry.size_bytes).unwrap_or(usize::MAX);
+        if manifests.len() >= limits.max_cached_manifests
+            || size > limits.max_blob_bytes
+            || total.checked_add(size).is_none_or(|sum| sum > StagedV2Rows::MAX_STAGED_PAYLOAD_BYTES)
+        {
+            return Ok(Err("V2 cache manifests exceed configured limits".to_owned()));
+        }
+        total += size;
+        let capacity = add_work(size, entry.rel_path.len(), RESOURCE)
+            .and_then(|bytes| {
+                let table = mul_work(12, std::mem::size_of::<(String, Vec<u8>, usize)>(), RESOURCE)?;
+                add_work(bytes, table + 128, RESOURCE)
+            });
+        let hold = match capacity.and_then(|capacity| gov.try_admit_guard(
+            CapacityClass::PersistentGraph, StagedV2Rows::PHASE, RESOURCE, capacity as u64,
+        )) {
+            Ok(hold) => hold,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let path = match allocate_admitted_vec(entry.rel_path.len(), StagedV2Rows::PHASE, RESOURCE) {
+            Ok(mut path) => {
+                path.extend_from_slice(entry.rel_path.as_bytes());
+                String::from_utf8(path).expect("inventory paths are UTF-8")
+            }
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        let mut bytes = match allocate_admitted_vec(size, StagedV2Rows::PHASE, RESOURCE) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(error.to_string())),
+        };
+        bytes.resize(size, 0);
+        reader.read(entry, &mut bytes)?;
+        manifests.insert(path, bytes);
+        rows.retained.absorb(hold);
+    }
+    Ok(Ok(manifests))
 }
 
 #[cfg(feature = "compact-test-support")]
@@ -400,7 +283,6 @@ pub fn observe_compact_publication_for_test<T>(
     (result, trace)
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 fn sample_compact_publication(
     governor: &mut crate::resource::ResourceGovernor,
     phase: &'static str,
@@ -418,64 +300,510 @@ fn sample_compact_publication(
     Ok(())
 }
 
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 fn compile_bounded_publication(
     root: &Path,
     inventory: crate::scanner::WorktreeInventory,
     scan_opts: ScanOptions,
     meta: CsrHeaderMetadata,
+    cache_limits: Option<IrCacheLimits>,
+    community_policy: CommunityPolicy,
     cache_stats: &mut PublishCacheStats,
-) -> Result<PublicationSnapshot, PublishError> {
+) -> Result<(PublicationSnapshot, Option<PublicationCacheSource>), PublishError> {
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+    sample_compact_publication(&mut governor, "compact-publication-start")?;
+
+    let mut staging_governor = governor.for_dirty_overlay();
+    let mut staged = cache_limits.map(|_| {
+        StagedV2Rows::new(&mut staging_governor).map_err(|error| error.to_string())
+    });
+    let store = if let Some(limits) = cache_limits.filter(|_| matches!(staged, Some(Ok(_)))) {
+        let mut accept_row = |file: Result<crate::ir_cache::ExportedPartitionFile, crate::ir_cache::IrCacheError>| {
+            if let Some(Ok(ref mut rows)) = staged {
+                let added = file.map_err(|error| error.to_string())
+                    .and_then(|file| rows.push(file, limits, &mut staging_governor));
+                if let Err(error) = added {
+                    staged = Some(Err(error));
+                }
+            }
+            matches!(staged, Some(Ok(_)))
+        };
+        build_compact_for_worktree(
+            root, &inventory, scan_opts.enabled_langs_mask, &mut governor, Some(&mut accept_row),
+        )?
+    } else {
+        build_compact_for_worktree(root, &inventory, scan_opts.enabled_langs_mask, &mut governor, None)?
+    };
+    let staged = match (staged, cache_limits) {
+        (Some(Ok(mut rows)), Some(limits)) => Some(
+            collect_v2_manifests(root, &inventory, &mut rows, limits, &mut staging_governor)?
+                .map(|manifests| (rows, manifests)),
+        ),
+        (Some(Err(error)), _) => Some(Err(error)),
+        _ => None,
+    };
+    drop(inventory);
+    sample_compact_publication(&mut governor, "compact-publication-built")?;
+
+    cache_stats.cache_misses = store.files.len() as u64;
+    cache_stats.files_reparsed = store.files.len() as u64;
+    cache_stats.files_reresolved = store.files.len() as u64;
+    lower_compact_publication(store, &mut governor, meta, staged, None, community_policy, cache_stats)
+}
+
+type CompactV2Staging = Option<Result<(StagedV2Rows, BTreeMap<String, Vec<u8>>), String>>;
+
+fn lower_compact_publication(
+    store: crate::compact_ir::CompactGraphStore,
+    governor: &mut crate::resource::ResourceGovernor,
+    meta: CsrHeaderMetadata,
+    staged: CompactV2Staging,
+    cached: Option<CommunityCacheState>,
+    community_policy: CommunityPolicy,
+    cache_stats: &mut PublishCacheStats,
+) -> Result<(PublicationSnapshot, Option<PublicationCacheSource>), PublishError> {
     use crate::csr::compact_csr::{compile_compact_store_for_publication, CompactCsrFailure};
     use crate::leiden::{
-        detect_communities_compact_with_projection, project_compact_graph, CompactLeidenError,
+        decide_or_recompute_compact_with_projection, detect_communities_compact_with_projection,
+        project_compact_graph, CompactLeidenError,
     };
-    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
 
     let leiden_error = |error| match error {
         CompactLeidenError::Leiden(error) => PublishError::Leiden(error),
         CompactLeidenError::Resource(error) => PublishError::ResourceBudget(error),
         other => PublishError::Leiden(LeidenError::InvalidInput(other.to_string())),
     };
-    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
-    sample_compact_publication(&mut governor, "compact-publication-start")?;
-    let store = WorkspaceGraphBuilder::build_compact_for_publish(
-        root, &inventory, scan_opts.enabled_langs_mask, &mut governor,
-    )?;
-    drop(inventory);
-    sample_compact_publication(&mut governor, "compact-publication-built")?;
-
-    let projection = project_compact_graph(&store, &mut governor).map_err(leiden_error)?;
-    // A bypassed cache has no previous community baseline.
-    let assignment = detect_communities_compact_with_projection(
-        &store, &mut governor, &LeidenConfig::default(), &projection,
-    ).map_err(leiden_error)?;
+    let projection = project_compact_graph(&store, governor).map_err(leiden_error)?;
+    let (assigned, decision) = if matches!(staged, Some(Ok(_))) || cached.is_some() {
+        (None, Some(decide_or_recompute_compact_with_projection(
+            &store, governor, cached.as_ref(), community_policy, &LeidenConfig::default(), &projection,
+        ).map_err(leiden_error)?))
+    } else {
+        (Some(detect_communities_compact_with_projection(
+            &store, governor, &LeidenConfig::default(), &projection,
+        ).map_err(leiden_error)?), None)
+    };
+    let assignment = decision.as_ref().map(|decision| decision.assignment())
+        .or(assigned.as_ref()).expect("the compact graph has communities");
     let baseline_edges = projection.semantic_edges.len() as u64;
     let handoff = projection.into_handoff(&store);
-    sample_compact_publication(&mut governor, "compact-publication-communities")?;
+    sample_compact_publication(governor, "compact-publication-communities")?;
     let compilation = compile_compact_store_for_publication(
         &store,
         CsrHeaderMetadata { built_at_unix: now_unix_secs() as u64, ..meta },
-        &assignment,
+        assignment,
         &handoff,
-        &mut governor,
+        governor,
     ).map_err(|error| match error {
         CompactCsrFailure::Build(error) => PublishError::CsrBuild(error),
         CompactCsrFailure::Resource(error) => PublishError::ResourceBudget(error),
     })?;
-    cache_stats.load_outcome = CacheLoadOutcome::Bypassed;
-    cache_stats.cache_misses = store.files.len() as u64;
-    cache_stats.files_reparsed = store.files.len() as u64;
-    cache_stats.files_reresolved = store.files.len() as u64;
     cache_stats.community_count = assignment.community_count();
-    cache_stats.community_recomputed = true;
-    cache_stats.community_baseline_edges = baseline_edges;
-    cache_stats.community_edge_delta = baseline_edges;
-    drop(assignment);
+    cache_stats.community_recomputed = decision.as_ref().is_none_or(|value| value.recomputed());
+    cache_stats.community_baseline_edges = decision.as_ref().map_or(baseline_edges, |value| value.baseline_edges());
+    cache_stats.community_edge_delta = decision.as_ref().map_or(baseline_edges, |value| value.edge_delta());
+    drop(assigned);
     drop(handoff);
     drop(store);
-    sample_compact_publication(&mut governor, "compact-publication-csr")?;
-    Ok(PublicationSnapshot::Compact(compilation))
+    let cache = staged.map(|result| result.map(|(rows, manifests)| {
+        let (communities, reservation) = decision.expect("cache staging requires a community state")
+            .into_cache_state();
+        CompactCacheSource { rows, manifests, communities, _community_reservation: reservation }
+    }));
+    sample_compact_publication(governor, "compact-publication-csr")?;
+    Ok((compilation, cache))
+}
+
+fn assemble_cached_v2_graph(
+    partitions: &[Vec<crate::ir_cache::HydratedPartitionFile>; crate::workspace_ir::PARTITION_SLOTS],
+    limits: &[IrCacheLimits; crate::workspace_ir::PARTITION_SLOTS],
+    _fingerprints: &[String; crate::workspace_ir::PARTITION_SLOTS],
+    governor: &mut crate::resource::ResourceGovernor,
+) -> Result<crate::compact_ir::CompactGraphStore, crate::ir_cache::CompactCacheLoadError> {
+    use crate::compact_ir::{CompactGraphSink, CompactValidationError};
+    use crate::ir_cache::CompactCacheLoadError;
+    use crate::partition_driver::{compact_error, DependencySink};
+    use crate::workspace_ir::PartitionKind;
+
+    let mut sink = CompactGraphSink::new(governor).map_err(compact_error)?;
+    let mut deps = DependencySink::new(governor)?;
+    #[cfg(feature = "lang-python")]
+    let (python_rows, python_limits) = (
+        &partitions[PartitionKind::Python.slot_idx()], limits[PartitionKind::Python.slot_idx()],
+    );
+    #[cfg(feature = "lang-swift")]
+    let swift_rows = &partitions[PartitionKind::Swift.slot_idx()];
+    #[cfg(feature = "lang-python")]
+    crate::python_ir::emit_cached_python_nodes(python_rows, python_limits, &mut sink, governor)?;
+    #[cfg(feature = "lang-swift")]
+    crate::swift_ir::emit_cached_swift_nodes(swift_rows, limits[PartitionKind::Swift.slot_idx()], &mut sink, governor)?;
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    crate::ts_js_ir::emit_cached_ts_js(
+        &partitions[PartitionKind::TsJs.slot_idx()], &_fingerprints[PartitionKind::TsJs.slot_idx()],
+        limits[PartitionKind::TsJs.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-rust")]
+    crate::rust_ir::emit_cached_rust(
+        &partitions[PartitionKind::Rust.slot_idx()], &_fingerprints[PartitionKind::Rust.slot_idx()],
+        limits[PartitionKind::Rust.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-bash")]
+    crate::bash_ir::emit_cached_bash(
+        &partitions[PartitionKind::Bash.slot_idx()], limits[PartitionKind::Bash.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-java")]
+    let java_groups = crate::java_ir::emit_cached_java_nodes(
+        &partitions[PartitionKind::Java.slot_idx()], limits[PartitionKind::Java.slot_idx()], &mut sink, governor,
+    )?;
+    #[cfg(feature = "lang-csharp")]
+    crate::csharp_ir::emit_cached_csharp(
+        &partitions[PartitionKind::CSharp.slot_idx()], limits[PartitionKind::CSharp.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-c")]
+    crate::c_ir::emit_cached_c(
+        &partitions[PartitionKind::C.slot_idx()], limits[PartitionKind::C.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-cpp")]
+    crate::cpp_ir::emit_cached_cpp(
+        &partitions[PartitionKind::Cpp.slot_idx()], limits[PartitionKind::Cpp.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-kotlin")]
+    crate::kotlin_ir::emit_cached_kotlin(
+        &partitions[PartitionKind::Kotlin.slot_idx()], limits[PartitionKind::Kotlin.slot_idx()], &mut sink, None, governor,
+    )?;
+    #[cfg(feature = "lang-go")]
+    let go_groups = crate::go_ir::emit_cached_go_nodes(
+        &partitions[PartitionKind::Go.slot_idx()], limits[PartitionKind::Go.slot_idx()], &mut sink, governor,
+    )?;
+    sink.finalize_nodes(governor).map_err(compact_error)?;
+    #[cfg(feature = "lang-python")]
+    crate::python_ir::emit_cached_python_relationships(
+        python_rows, python_limits, &mut sink, &mut deps, governor,
+    )?;
+    #[cfg(feature = "lang-swift")]
+    crate::swift_ir::emit_cached_swift_relationships(swift_rows, limits[PartitionKind::Swift.slot_idx()], &mut sink, governor)?;
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    crate::ts_js_ir::emit_cached_ts_js(
+        &partitions[PartitionKind::TsJs.slot_idx()], &_fingerprints[PartitionKind::TsJs.slot_idx()],
+        limits[PartitionKind::TsJs.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-rust")]
+    crate::rust_ir::emit_cached_rust(
+        &partitions[PartitionKind::Rust.slot_idx()], &_fingerprints[PartitionKind::Rust.slot_idx()],
+        limits[PartitionKind::Rust.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-bash")]
+    crate::bash_ir::emit_cached_bash(
+        &partitions[PartitionKind::Bash.slot_idx()], limits[PartitionKind::Bash.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-java")]
+    crate::java_ir::emit_cached_java_relationships(
+        &partitions[PartitionKind::Java.slot_idx()], java_groups, limits[PartitionKind::Java.slot_idx()],
+        &mut sink, &mut deps, governor,
+    )?;
+    #[cfg(feature = "lang-csharp")]
+    crate::csharp_ir::emit_cached_csharp(
+        &partitions[PartitionKind::CSharp.slot_idx()], limits[PartitionKind::CSharp.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-c")]
+    crate::c_ir::emit_cached_c(
+        &partitions[PartitionKind::C.slot_idx()], limits[PartitionKind::C.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-cpp")]
+    crate::cpp_ir::emit_cached_cpp(
+        &partitions[PartitionKind::Cpp.slot_idx()], limits[PartitionKind::Cpp.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-kotlin")]
+    crate::kotlin_ir::emit_cached_kotlin(
+        &partitions[PartitionKind::Kotlin.slot_idx()], limits[PartitionKind::Kotlin.slot_idx()], &mut sink, Some(&mut deps), governor,
+    )?;
+    #[cfg(feature = "lang-go")]
+    crate::go_ir::emit_cached_go_relationships(
+        &partitions[PartitionKind::Go.slot_idx()], go_groups, limits[PartitionKind::Go.slot_idx()],
+        &mut sink, &mut deps, governor,
+    )?;
+    let store = deps.finish(sink)?;
+    store.validate_invariants_direct(governor).map_err(|error| match error {
+        CompactValidationError::Legacy(error) => CompactCacheLoadError::Cache(error.into()),
+        CompactValidationError::Resource(error) => CompactCacheLoadError::Resource(error),
+        CompactValidationError::InvalidReference => crate::ir_cache::IrCacheError::Integrity("invalid cached compact relationship".into()).into(),
+    })?;
+    Ok(store)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compile_compact_warm_v2(
+    mut verified: crate::ir_cache::VerifiedV2Cache,
+    inventory: &crate::scanner::WorktreeInventory,
+    root: &Path,
+    enabled_mask: u32,
+    layout: &GraphWorktreeLayout,
+    guard: &priornoesis_storage::WorktreeCacheBuildGuard<'_>,
+    limits: IrCacheLimits,
+    meta: CsrHeaderMetadata,
+    community_policy: CommunityPolicy,
+    cache_stats: &mut PublishCacheStats,
+) -> Result<Option<(PublicationSnapshot, Option<PublicationCacheSource>)>, PublishError> {
+    use crate::ir_cache::CompactCacheLoadError;
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default()).for_dirty_overlay();
+    sample_compact_publication(&mut governor, "compact-publication-start")?;
+    let manifests_changed = verified.manifests_changed(inventory, |_| true);
+    let bind_legacy_community = verified.has_legacy_community_state(limits);
+    let build = (|| {
+        #[cfg(any(feature = "lang-python", feature = "lang-swift", feature = "lang-typescript",
+            feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-kotlin", feature = "lang-java", feature = "lang-cpp", feature = "lang-c", feature = "lang-go", feature = "lang-csharp"))]
+        use crate::partition_driver::SourceBatches;
+        use crate::workspace_ir::PartitionKind;
+
+        #[cfg(any(feature = "lang-python", feature = "lang-swift", feature = "lang-typescript",
+            feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-kotlin", feature = "lang-java", feature = "lang-cpp", feature = "lang-c", feature = "lang-go", feature = "lang-csharp"))]
+        let fresh_rows = IrCacheLimits {
+            max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits
+        };
+        #[cfg(feature = "lang-python")]
+        let python_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Python, "python");
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        let ts_js_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::TsJs, "ts_js")
+            || (manifests_changed && verified.manifests_changed(inventory, |path| PartitionKind::for_manifest(path) == Some(PartitionKind::TsJs)));
+        #[cfg(feature = "lang-rust")]
+        let rust_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Rust, "rust")
+            || (manifests_changed && verified.manifests_changed(inventory, |path| PartitionKind::for_manifest(path) == Some(PartitionKind::Rust)));
+        #[cfg(feature = "lang-bash")]
+        let bash_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Bash, "bash");
+        #[cfg(feature = "lang-kotlin")]
+        let kotlin_sources_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Kotlin, "kotlin");
+        #[cfg(feature = "lang-java")]
+        let java_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Java, "java");
+        #[cfg(feature = "lang-cpp")]
+        let cpp_sources_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Cpp, "cpp");
+        #[cfg(feature = "lang-c")]
+        let c_sources_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::C, "c");
+        #[cfg(feature = "lang-go")]
+        let go_sources_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::Go, "go");
+        #[cfg(feature = "lang-go")]
+        let go_manifests_changed = manifests_changed && verified.manifests_changed(inventory, |path| {
+            PartitionKind::for_manifest(path) == Some(PartitionKind::Go)
+        });
+        #[cfg(feature = "lang-csharp")]
+        let csharp_sources_changed = verified.partition_edits(inventory, enabled_mask, PartitionKind::CSharp, "csharp");
+        #[cfg(feature = "lang-csharp")]
+        let csharp_manifests_changed = manifests_changed && verified.manifests_changed(inventory, |path| {
+            PartitionKind::for_manifest(path) == Some(PartitionKind::CSharp)
+        });
+        let files = std::mem::take(verified.files_mut());
+        let mut partitions: [Vec<_>; crate::workspace_ir::PARTITION_SLOTS] = Default::default();
+        for row in files {
+            let kind = PartitionKind::from_cache_name(&row.partition)
+                .filter(|kind| kind.is_compiled())
+                .ok_or_else(|| crate::ir_cache::IrCacheError::Integrity(format!(
+                    "unknown or disabled cached partition '{}'", row.partition,
+                )))?;
+            partitions[kind.slot_idx()].push(row);
+        }
+        #[allow(unused_mut)]
+        let mut fingerprints: [String; crate::workspace_ir::PARTITION_SLOTS] = Default::default();
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        {
+            fingerprints[PartitionKind::TsJs.slot_idx()] =
+                crate::ts_js_ir::compute_effective_ts_js_manifest_fp(verified.manifests());
+        }
+        #[cfg(feature = "lang-rust")]
+        {
+            fingerprints[PartitionKind::Rust.slot_idx()] =
+                crate::rust_ir::compute_effective_rust_manifest_fp(verified.manifests());
+        }
+        #[allow(unused_mut)]
+        let mut row_limits = [limits; crate::workspace_ir::PARTITION_SLOTS];
+        let cached = if bind_legacy_community {
+            let previous = assemble_cached_v2_graph(
+                &partitions, &row_limits, &fingerprints, &mut governor,
+            )?;
+            let projection = crate::leiden::project_compact_graph(&previous, &mut governor).map_err(|error| {
+                match error {
+                    crate::leiden::CompactLeidenError::Resource(error) => CompactCacheLoadError::Resource(error),
+                    other => crate::ir_cache::IrCacheError::Integrity(other.to_string()).into(),
+                }
+            })?;
+            verified.community_state(limits, |keys| {
+                projection.matches_node_keys(&previous, keys).then(|| projection.struct_edges_blake3())
+            })
+        } else {
+            verified.community_state(limits, |_| None)
+        };
+        #[cfg(feature = "lang-python")]
+        let python_rows = &mut partitions[PartitionKind::Python.slot_idx()];
+        #[cfg(any(feature = "lang-python", feature = "lang-swift", feature = "lang-typescript",
+            feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-kotlin", feature = "lang-java", feature = "lang-cpp", feature = "lang-c", feature = "lang-go", feature = "lang-csharp"))]
+        let batches = SourceBatches::open(root, inventory, enabled_mask)?;
+        #[allow(unused_mut)]
+        let (mut parsed, mut resolved) = (0, 0);
+
+        #[cfg(feature = "lang-python")]
+        if python_changed {
+            let previous = crate::python_ir::hydrate_cached_python(python_rows, limits, &mut governor)?;
+            let (p, r) = crate::python_ir::resolve_cached_edits(
+                python_rows, &batches, &previous.dependencies, limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            row_limits[PartitionKind::Python.slot_idx()] = fresh_rows;
+        }
+        #[cfg(feature = "lang-swift")]
+        {
+            let swift_rows = &mut partitions[PartitionKind::Swift.slot_idx()];
+            let previous = crate::swift_ir::hydrate_cached_swift(swift_rows, limits, &mut governor)?;
+            drop(previous);
+            let p = crate::swift_ir::resolve_cached_swift_edits(swift_rows, &batches, &mut governor)?;
+            parsed += p;
+            resolved += p;
+            row_limits[PartitionKind::Swift.slot_idx()] = fresh_rows;
+        }
+
+        #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+        if ts_js_changed {
+            let (p, r, fingerprint) = crate::ts_js_ir::resolve_cached_ts_js_edits(
+                &mut partitions[PartitionKind::TsJs.slot_idx()], &batches, verified.manifests(),
+                limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            fingerprints[PartitionKind::TsJs.slot_idx()] = fingerprint;
+            row_limits[PartitionKind::TsJs.slot_idx()] = fresh_rows;
+        }
+
+        #[cfg(feature = "lang-rust")]
+        if rust_changed {
+            let (p, r, fingerprint) = crate::rust_ir::resolve_cached_rust_edits(
+                &mut partitions[PartitionKind::Rust.slot_idx()], &batches, verified.manifests(),
+                limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            fingerprints[PartitionKind::Rust.slot_idx()] = fingerprint;
+            row_limits[PartitionKind::Rust.slot_idx()] = fresh_rows;
+        }
+
+        #[cfg(feature = "lang-bash")]
+        if bash_changed {
+            let (p, r) = crate::bash_ir::resolve_cached_bash_edits(
+                &mut partitions[PartitionKind::Bash.slot_idx()], &batches, limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            row_limits[PartitionKind::Bash.slot_idx()] = fresh_rows;
+        }
+        #[cfg(feature = "lang-kotlin")]
+        {
+            let kotlin = &mut partitions[PartitionKind::Kotlin.slot_idx()];
+            let inventory_changed = if let Some(first) = kotlin.first() {
+                !crate::kotlin_ir::cached_kotlin_inventory_matches(first, &inventory.kotlin_inventory, &mut governor)?
+            } else {
+                false
+            };
+            if kotlin_sources_changed || inventory_changed {
+                let (p, r) = crate::kotlin_ir::resolve_cached_kotlin_edits(kotlin, &batches, limits, &mut governor)?;
+                parsed += p;
+                resolved += r;
+                row_limits[PartitionKind::Kotlin.slot_idx()] = fresh_rows;
+            }
+        }
+        #[cfg(feature = "lang-java")]
+        if java_changed {
+            let (p, r) = crate::java_ir::resolve_cached_java_edits(
+                &mut partitions[PartitionKind::Java.slot_idx()], &batches, limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            row_limits[PartitionKind::Java.slot_idx()] = fresh_rows;
+        }
+        #[cfg(feature = "lang-cpp")]
+        {
+            let cpp = &mut partitions[PartitionKind::Cpp.slot_idx()];
+            let inventory_changed = if let Some(first) = cpp.first() {
+                !crate::cpp_ir::cached_cpp_inventory_matches(first, &inventory.cpp_rejected_header_paths, &mut governor)?
+            } else {
+                false
+            };
+            if cpp_sources_changed || inventory_changed {
+                let (p, r) = crate::cpp_ir::resolve_cached_cpp_edits(cpp, &batches, limits, &mut governor)?;
+                parsed += p;
+                resolved += r;
+                row_limits[PartitionKind::Cpp.slot_idx()] = fresh_rows;
+            }
+        }
+        #[cfg(feature = "lang-c")]
+        {
+            let c = &mut partitions[PartitionKind::C.slot_idx()];
+            let inventory_changed = if let Some(first) = c.first() {
+                !crate::c_ir::cached_c_inventory_matches(first, &inventory.c_rejected_header_paths, &mut governor)?
+            } else {
+                false
+            };
+            if c_sources_changed || inventory_changed {
+                let (p, r) = crate::c_ir::resolve_cached_c_edits(c, &batches, limits, &mut governor)?;
+                parsed += p;
+                resolved += r;
+                row_limits[PartitionKind::C.slot_idx()] = fresh_rows;
+            }
+        }
+        #[cfg(feature = "lang-go")]
+        if go_sources_changed || (go_manifests_changed && !partitions[PartitionKind::Go.slot_idx()].is_empty()) {
+            let (p, r) = crate::go_ir::resolve_cached_go_edits(
+                &mut partitions[PartitionKind::Go.slot_idx()], &batches, go_manifests_changed, limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            row_limits[PartitionKind::Go.slot_idx()] = fresh_rows;
+        }
+        #[cfg(feature = "lang-csharp")]
+        if csharp_sources_changed || (csharp_manifests_changed && !partitions[PartitionKind::CSharp.slot_idx()].is_empty()) {
+            let (p, r) = crate::csharp_ir::resolve_cached_csharp_edits(
+                &mut partitions[PartitionKind::CSharp.slot_idx()], &batches, csharp_manifests_changed,
+                verified.manifests(), limits, &mut governor,
+            )?;
+            parsed += p;
+            resolved += r;
+            row_limits[PartitionKind::CSharp.slot_idx()] = fresh_rows;
+        }
+        let store = assemble_cached_v2_graph(
+            &partitions, &row_limits, &fingerprints, &mut governor,
+        )?;
+        *verified.files_mut() = partitions.into_iter().flatten().collect();
+        Ok((store, parsed, resolved, cached))
+    })();
+    let (store, parsed, resolved, cached) = match build {
+        Ok(result) => result,
+        Err(CompactCacheLoadError::Scan(error)) => return Err(error.into()),
+        Err(CompactCacheLoadError::Resource(error)) => return Err(error.into()),
+        Err(CompactCacheLoadError::Cache(error)) => {
+            let (outcome, resets) = IrCache::reject_verified_compact_cache(verified, layout, guard, limits, error)?;
+            cache_stats.load_outcome = outcome;
+            cache_stats.reset_count = resets;
+            return Ok(None);
+        }
+    };
+    let (manifests, files) = verified.into_exported_rows();
+    let staged = match StagedV2Rows::new(&mut governor).map_err(|error| error.to_string()) {
+        Ok(mut rows) => match files.into_iter().try_for_each(|file| rows.push(file, limits, &mut governor)) {
+            Ok(()) if manifests_changed => {
+                drop(manifests);
+                collect_v2_manifests(root, inventory, &mut rows, limits, &mut governor)?
+                    .map(|manifests| (rows, manifests))
+            }
+            Ok(()) => Ok((rows, manifests)),
+            Err(error) => Err(error),
+        },
+        Err(error) => Err(error),
+    };
+    sample_compact_publication(&mut governor, "compact-publication-built")?;
+    cache_stats.cache_hits = store.files.len().saturating_sub(parsed) as u64;
+    cache_stats.cache_misses = parsed as u64;
+    cache_stats.files_reparsed = parsed as u64;
+    cache_stats.files_reresolved = resolved as u64;
+    lower_compact_publication(
+        store, &mut governor, meta, Some(staged), cached, community_policy, cache_stats,
+    ).map(Some)
 }
 
 impl GraphPublisher {
@@ -622,7 +950,9 @@ impl GraphPublisher {
                 attempts += 1;
 
                 // Step 3: Safe no-follow worktree scan + Pre-Snapshot Digest
-                let sources = match PublicationSources::capture(worktree_root, scan_opts, cache_policy) {
+                let inventory = match crate::scanner::scan_workspace_inventory_with_options(
+                    worktree_root, &ScanHooks::default(), scan_opts,
+                ) {
                     Ok(s) => s,
                     Err(SnapshotScanError::ConcurrentMutation { .. })
                         if attempts < max_attempts =>
@@ -638,7 +968,7 @@ impl GraphPublisher {
                 // Fast-exit ONLY if manifest valid + ABI/semantics match + digest match + live 6-stage validation OK (P0-PUB-2A4-01)
                 if attempts == 1 && community_policy != CommunityPolicy::ForceRecompute {
                     if let Some(ref em) = existing_manifest {
-                        if manifest_matches_for_reuse(em, sources.digest())
+                        if manifest_matches_for_reuse(em, &inventory.digest)
                             && OwnedCsrView::open_for_manifest_anchored(&anchored, em).is_ok()
                         {
                             return Ok(PublishResult {
@@ -670,7 +1000,7 @@ impl GraphPublisher {
                     .ok_or(PublishError::GenerationIdOverflow)?;
                 let _ = cleanup_stale_tmp_under_lock(&layout)?;
 
-                let pre_digest = sources.digest().clone();
+                let pre_digest = inventory.digest.clone();
                 let meta = CsrHeaderMetadata {
                     generation_id: next_gen,
                     git_oid_len: pre_digest.git_oid_len,
@@ -679,28 +1009,38 @@ impl GraphPublisher {
                     built_at_unix: 0,
                 };
                 let mut cache_stats = PublishCacheStats::default();
-                let (snapshot, cache_source) = match sources {
-                    #[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
-                    PublicationSources::Inventory(inventory) => {
-                        let snapshot = match compile_bounded_publication(
-                            worktree_root, inventory, scan_opts, meta, &mut cache_stats,
-                        ) {
-                            Err(PublishError::Scan(SnapshotScanError::ConcurrentMutation { .. }))
-                                if attempts < max_attempts => continue,
-                            Err(PublishError::Scan(SnapshotScanError::ConcurrentMutation { .. })) => {
-                                return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
-                            }
-                            result => result?,
-                        };
-                        (snapshot, None)
+                let (verified, load_outcome, reset_count) =
+                    if attempts == 1 && cache_policy == CachePolicy::Enabled {
+                        IrCache::load_verified_v2(&layout, &_guard, &compat_key, cache_limits, cache_policy)?
+                    } else {
+                        (None, CacheLoadOutcome::Bypassed, 0)
+                    };
+                cache_stats.load_outcome = load_outcome;
+                cache_stats.reset_count = reset_count;
+
+                let compact_warm = match verified {
+                    Some(cache) => compile_compact_warm_v2(
+                        cache, &inventory, worktree_root, scan_opts.enabled_langs_mask, &layout, &_guard,
+                        cache_limits, meta, community_policy, &mut cache_stats,
+                    ),
+                    None => Ok(None),
+                };
+                let compiled = match compact_warm {
+                    Ok(Some(compiled)) => Ok(compiled),
+                    Ok(None) => compile_bounded_publication(
+                        worktree_root, inventory, scan_opts, meta,
+                        (cache_policy == CachePolicy::Enabled).then_some(cache_limits),
+                        community_policy, &mut cache_stats,
+                    ),
+                    Err(error) => Err(error),
+                };
+                let (snapshot, cache_source) = match compiled {
+                    Err(PublishError::Scan(SnapshotScanError::ConcurrentMutation { .. }))
+                        if attempts < max_attempts => continue,
+                    Err(PublishError::Scan(SnapshotScanError::ConcurrentMutation { .. })) => {
+                        return Err(PublishError::WorktreeMutatedDuringBuild { attempts });
                     }
-                    PublicationSources::Legacy(pre_snap) => {
-                        let (snapshot, cache_source) = compile_legacy_publication(
-                            pre_snap, &layout, &_guard, &compat_key, cache_policy, cache_limits,
-                            scan_opts, community_policy, attempts, meta, &mut cache_stats,
-                        )?;
-                        (PublicationSnapshot::Legacy(snapshot), Some(cache_source))
-                    }
+                    result => result?,
                 };
                 let snapshot_file_count = snapshot.snapshot().files.len() as u32;
                 let snapshot_node_count = snapshot.snapshot().nodes.len() as u32;
@@ -888,25 +1228,19 @@ impl GraphPublisher {
                             reason: reason.to_string(),
                         };
                     } else if let Some(cache_source) = cache_source {
-                        match IrCache::persist_snapshot(
-                            &layout,
-                            &_guard,
-                            &compat_key,
-                            &cache_source.builder,
-                            next_gen,
-                            &manifest.dirty_sig_hex,
-                            Some(&cache_source.communities),
-                            cache_limits,
-                            cache_policy,
-                            cache_stats.reset_count > 0,
-                        ) {
-                            Ok(ws) => cache_stats.write_status = ws,
-                            Err(e) => {
-                                cache_stats.write_status = CacheWriteStatus::FailedSkipped {
-                                    reason: e.to_string(),
-                                };
+                        let write = match cache_source {
+                            Ok(mut source) => IrCache::persist_v2_rows(
+                                &layout, &_guard, &compat_key, std::iter::from_fn(|| source.rows.files.pop()),
+                                &source.manifests, next_gen, &manifest.dirty_sig_hex,
+                                Some(&source.communities), cache_limits, cache_stats.reset_count > 0,
+                            ),
+                            Err(reason) => {
+                                Ok(CacheWriteStatus::FailedSkipped { reason })
                             }
-                        }
+                        };
+                        cache_stats.write_status = write.unwrap_or_else(|error| {
+                            CacheWriteStatus::FailedSkipped { reason: error.to_string() }
+                        });
                     } else {
                         cache_stats.write_status = CacheWriteStatus::Bypassed;
                     }
@@ -959,65 +1293,6 @@ impl GraphPublisher {
     }
 }
 
-fn filter_enabled_sources<'a>(
-    sources: &'a BTreeMap<String, Vec<u8>>,
-    enabled_langs_mask: u32,
-) -> Vec<(&'a str, &'a [u8])> {
-    let mut out = Vec::new();
-    for (rel, bytes) in sources {
-        let is_ts_js = {
-            #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-            {
-                crate::ts_js::TsJsDialect::from_rel_path(rel)
-                    .and_then(|d| d.tree_sitter_language())
-                    .is_some()
-            }
-            #[cfg(not(any(feature = "lang-typescript", feature = "lang-javascript")))]
-            {
-                false
-            }
-        };
-        let keep = (cfg!(feature = "lang-python")
-            && (enabled_langs_mask & crate::scanner::LANG_MASK_PYTHON) != 0
-            && (rel.ends_with(".py") || rel.ends_with(".pyi")))
-            || (cfg!(feature = "lang-rust")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_RUST) != 0
-                && rel.ends_with(".rs"))
-            || (cfg!(feature = "lang-go")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_GO) != 0
-                && rel.ends_with(".go"))
-            || (cfg!(feature = "lang-java")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_JAVA) != 0
-                && rel.ends_with(".java"))
-            || (cfg!(feature = "lang-csharp")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_CSHARP) != 0
-                && rel.ends_with(".cs"))
-            || (cfg!(feature = "lang-c")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_C) != 0
-                && crate::scanner::is_c_source_admitted(rel, bytes))
-            || (cfg!(feature = "lang-cpp")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_CPP) != 0
-                && crate::scanner::is_cpp_source_admitted(rel, bytes))
-            || (cfg!(feature = "lang-bash")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_BASH) != 0
-                && crate::scanner::is_bash_source_admitted(rel, bytes))
-            || (cfg!(feature = "lang-kotlin")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_KOTLIN) != 0
-                && crate::scanner::is_kotlin_source_admitted(rel, bytes))
-            || (cfg!(feature = "lang-swift")
-                && (enabled_langs_mask & crate::scanner::LANG_MASK_SWIFT) != 0
-                && crate::scanner::is_swift_source_admitted(rel, bytes))
-            || (is_ts_js
-                && ((enabled_langs_mask
-                    & (crate::scanner::LANG_MASK_TYPESCRIPT | crate::scanner::LANG_MASK_JAVASCRIPT))
-                    != 0));
-        if keep {
-            out.push((rel.as_str(), bytes.as_slice()));
-        }
-    }
-    out
-}
-
 fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest) -> bool {
     let expected_oid_hex = if digest.git_oid_len == 0 {
         String::new()
@@ -1036,9 +1311,600 @@ fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::csr::CsrGraphSnapshot;
     #[cfg(feature = "lang-rust")]
     use crate::GraphIndexView;
     use std::os::unix::fs::symlink;
+
+    #[cfg(all(feature = "lang-python", feature = "compact-test-support"))]
+    #[test]
+    fn unchanged_python_v2_rebuild_uses_compact_resolved_records() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("provider.py"), "def ready():\n    return 1\n").unwrap();
+        fs::write(root.path().join("consumer.py"), "from provider import ready\nimport absent\nready()\n").unwrap();
+        let publish = || GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs.path(), &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let snapshot = |result: PublishResult| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("force recompute must publish a generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut snap = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            snap.header.generation_id = 0;
+            snap.header.built_at_unix = 0;
+            snap.header.header_checksum = [0; 8];
+            snap.header.payload_blake3 = [0; 32];
+            snap
+        };
+        let cold = publish();
+        assert_eq!(cold.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let cold = snapshot(cold);
+        let (warm, observations) = observe_compact_publication_for_test(publish);
+        assert!(observations.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 2);
+        assert_eq!(warm.cache_stats.files_reparsed, 0);
+        assert_eq!(warm.cache_stats.files_reresolved, 0);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(cold, snapshot(warm));
+
+        fs::write(root.path().join("provider.py"), "def ready():\n    return 2\n").unwrap();
+        let (edited, observations) = observe_compact_publication_for_test(publish);
+        assert!(observations.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(edited.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(edited.cache_stats.cache_hits, 1);
+        assert_eq!(edited.cache_stats.cache_misses, 1);
+        assert_eq!(edited.cache_stats.files_reparsed, 1);
+        assert_eq!(edited.cache_stats.files_reresolved, 2);
+        assert_eq!(edited.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[cfg(all(feature = "lang-python", feature = "compact-test-support"))]
+    #[test]
+    fn compact_v2_cache_row_cap_skips_only_the_cache_write() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.py"), "def a():\n    return 1\n").unwrap();
+        fs::write(root.path().join("b.py"), "from a import a\na()\n").unwrap();
+        let limits = IrCacheLimits { max_cached_files: 1, ..Default::default() };
+        let publish = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            ScanOptions::default(), CachePolicy::Enabled, limits,
+        ).unwrap();
+        assert!(matches!(publish.cache_stats.write_status, CacheWriteStatus::FailedSkipped { .. }));
+        let PublishOutcome::Published { manifest, .. } = publish.outcome else {
+            panic!("cache cap should preserve graph publication");
+        };
+        assert_eq!(manifest.file_count, 2);
+        assert_eq!(publish.cache_stats.load_outcome, CacheLoadOutcome::ColdMiss);
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        assert!(!layout.ir_cache_file.exists());
+        let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+        OwnedCsrView::from_bytes(&bytes).unwrap();
+    }
+
+    #[cfg(all(feature = "lang-swift", feature = "compact-test-support"))]
+    #[test]
+    fn swift_v2_warm_publication_reuses_unchanged_file_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("A.swift"), "func alpha() -> Int { 1 }\n").unwrap();
+        fs::write(root.path().join("B.swift"), "func beta() -> Int { 2 }\n").unwrap();
+        let publish = || GraphPublisher::publish_worktree(
+            root.path(), graphs.path(), &PublishOptions::default(),
+        ).unwrap();
+        let cold = publish();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        fs::write(root.path().join("A.swift"), "func alpha() -> Int { 3 }\n").unwrap();
+        let (warm, observations) = observe_compact_publication_for_test(publish);
+        assert!(observations.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 1);
+        assert_eq!(warm.cache_stats.files_reparsed, 1);
+        assert_eq!(warm.cache_stats.files_reresolved, 1);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[cfg(all(feature = "lang-python", feature = "lang-swift", feature = "compact-test-support"))]
+    #[test]
+    fn compact_v2_reuses_mixed_python_swift_cache_after_provider_move() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("provider.py"), "def ready():\n    return 1\n").unwrap();
+        fs::write(root.path().join("consumer.py"), "from provider import ready\nready()\n").unwrap();
+        fs::write(root.path().join("App.swift"), "func alpha() -> Int { 1 }\n").unwrap();
+        let publish = || GraphPublisher::publish_worktree(
+            root.path(), graphs.path(), &PublishOptions::default(),
+        ).unwrap();
+        assert_eq!(publish().cache_stats.write_status, CacheWriteStatus::Written);
+        fs::create_dir(root.path().join("src")).unwrap();
+        fs::rename(root.path().join("provider.py"), root.path().join("src/provider.py")).unwrap();
+        let (warm, trace) = observe_compact_publication_for_test(publish);
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 2);
+        assert_eq!(warm.cache_stats.files_reparsed, 1);
+        assert_eq!(warm.cache_stats.files_reresolved, 2);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[cfg(all(feature = "lang-typescript", feature = "lang-rust", feature = "compact-test-support"))]
+    #[test]
+    fn unchanged_ts_rust_v2_rebuild_reuses_cached_resolution_with_manifests() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("src")).unwrap();
+        for (path, source) in [
+            ("tsconfig.json", r#"{"compilerOptions":{"baseUrl":"."}}"#),
+            ("Cargo.toml", "[package]\nname = \"warm_fixture\"\nversion = \"0.1.0\"\n"),
+            ("src/lib.rs", "pub mod provider;\npub fn run() -> i32 { provider::value() }\n"),
+            ("src/provider.rs", "pub fn value() -> i32 { 1 }\n"),
+            ("src/app.ts", "import { value } from './provider';\nexport const run = () => value();\n"),
+            ("src/provider.ts", "export function value(): number { return 1; }\n"),
+        ] {
+            fs::write(root.path().join(path), source).unwrap();
+        }
+        let publish = || GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs.path(), &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let snapshot = |result: PublishResult| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("force recompute must publish a generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut snapshot = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            snapshot.header.generation_id = 0;
+            snapshot.header.built_at_unix = 0;
+            snapshot
+        };
+        let cold = publish();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let (warm, trace) = observe_compact_publication_for_test(publish);
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 4);
+        assert_eq!(warm.cache_stats.files_reparsed, 0);
+        assert_eq!(warm.cache_stats.files_reresolved, 0);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(snapshot(cold), snapshot(warm));
+    }
+
+    #[cfg(all(feature = "lang-typescript", feature = "compact-test-support"))]
+    #[test]
+    fn ts_js_v2_provider_move_resolves_only_the_affected_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        for (path, source) in [
+            ("consumer.ts", "import { ready } from './provider';\nexport function run() { return ready(); }"),
+            ("provider.ts", "export function ready(): number { return 1; }"),
+            ("unrelated.ts", "export function other(): number { return 2; }"),
+        ] {
+            fs::write(root.path().join(path), source).unwrap();
+        }
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        assert_eq!(publish(graphs.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        fs::create_dir(root.path().join("provider")).unwrap();
+        fs::rename(root.path().join("provider.ts"), root.path().join("provider/index.ts")).unwrap();
+        let (warm, trace) = observe_compact_publication_for_test(|| publish(graphs.path()));
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 2);
+        assert_eq!(warm.cache_stats.files_reparsed, 1);
+        assert_eq!(warm.cache_stats.files_reresolved, 2);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let snapshot = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("force recompute must publish a generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        let cold_graphs = tempfile::tempdir().unwrap();
+        assert_eq!(snapshot(warm, graphs.path()), snapshot(publish(cold_graphs.path()), cold_graphs.path()));
+    }
+
+    #[cfg(all(feature = "lang-bash", feature = "compact-test-support"))]
+    #[test]
+    fn unchanged_bash_v2_rebuild_reuses_cached_source_dependencies() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("entry.sh"), r#"#!/bin/bash
+source "./helper.sh"
+answer
+"#).unwrap();
+        fs::write(root.path().join("helper.sh"), "#!/bin/bash\nanswer() { echo yes; }\n").unwrap();
+        let publish = || GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs.path(), &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let snapshot = |result: PublishResult| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("force recompute must publish a generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        let cold = publish();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+        let (warm, trace) = observe_compact_publication_for_test(publish);
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 2);
+        assert_eq!(warm.cache_stats.files_reparsed, 0);
+        assert_eq!(warm.cache_stats.files_reresolved, 0);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(snapshot(cold), snapshot(warm));
+    }
+
+    #[cfg(all(feature = "lang-bash", feature = "compact-test-support"))]
+    #[test]
+    fn bash_v2_provider_appearance_and_removal_match_legacy_invalidation() {
+        use crate::bash_ir::BashGraphBuilder;
+
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let sources = BTreeMap::from([
+            ("entry.bash".to_owned(), br#"source "$(dirname "${BASH_SOURCE[0]}")/helper.bash"
+answer
+"#.to_vec()),
+            ("unrelated.bash".to_owned(), b"other() { echo other; }\n".to_vec()),
+        ]);
+        for (path, bytes) in &sources {
+            fs::write(root.path().join(path), bytes).unwrap();
+        }
+        let mut legacy = BashGraphBuilder::build_from_sources(&sources);
+        let publish = |dir: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), dir, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let snapshot = |result: PublishResult, dir: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("force recompute must publish a generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), dir).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        assert_eq!(publish(graphs.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        let provider = root.path().join("helper.bash");
+        let body = b"answer() { echo ready; }\n";
+        for added in [true, false] {
+            let mut updates = BTreeMap::new();
+            let mut removed = BTreeSet::new();
+            if added {
+                fs::write(&provider, body).unwrap();
+                updates.insert("helper.bash".to_owned(), body.to_vec());
+            } else {
+                fs::remove_file(&provider).unwrap();
+                removed.insert("helper.bash".to_owned());
+            }
+            let report = legacy.apply_changes(&updates, &removed).unwrap();
+            assert!(report.reresolved_files.contains("entry.bash"));
+            assert!(!report.reresolved_files.contains("unrelated.bash"));
+            let (warm, trace) = observe_compact_publication_for_test(|| publish(graphs.path()));
+            assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+            assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(warm.cache_stats.files_reparsed, report.parsed_file_count);
+            assert_eq!(warm.cache_stats.files_reresolved, report.resolved_file_count);
+            assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+            let cold = tempfile::tempdir().unwrap();
+            assert_eq!(snapshot(warm, graphs.path()), snapshot(publish(cold.path()), cold.path()));
+        }
+    }
+
+    #[cfg(all(feature = "lang-kotlin", feature = "compact-test-support"))]
+    #[test]
+    fn kotlin_v2_root_inventory_changes_reuse_parsed_records() {
+        use crate::kotlin_ir::KotlinGraphBuilder;
+        use crate::scanner::{scan_workspace_inventory_with_options, LANG_MASK_KOTLIN};
+
+        let root = tempfile::tempdir().unwrap();
+        let sources = BTreeMap::from([
+            ("src/main/kotlin/p/Caller.kt".to_owned(), b"package p\nfun call() = ready()\n".to_vec()),
+            ("src/main/kotlin/p/Provider.kt".to_owned(), b"package p\nfun ready() = 1\n".to_vec()),
+            ("unrelated/src/main/kotlin/q/Other.kt".to_owned(), b"package q\nfun other() = 2\n".to_vec()),
+        ]);
+        for (path, bytes) in &sources {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let scan = ScanOptions { enabled_langs_mask: LANG_MASK_KOTLIN, ..Default::default() };
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_full_options(
+            root.path(), graphs, &PublishOptions::default(), &mut PublishHooks::default(), scan,
+            CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let normalize = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else {
+                panic!("expected a new generation");
+            };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        let previous = tempfile::tempdir().unwrap();
+        assert_eq!(publish(previous.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        let mut legacy = KotlinGraphBuilder::build_from_sources(&sources);
+        let marker = root.path().join("src/main/java/p/Peer.java");
+        fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        fs::write(&marker, b"package p; class Peer {}\n").unwrap();
+        let inventory = scan_workspace_inventory_with_options(root.path(), &ScanHooks::default(), scan)
+            .unwrap().kotlin_inventory;
+        assert!(inventory.colocated_java_paths.contains("src/main/java/p/Peer.java"));
+        let report = legacy.apply_changes_with_inventory(
+            &BTreeMap::new(), &BTreeSet::new(), Some(&inventory), |_, _| Ok(()),
+        ).unwrap();
+        assert_eq!(report.parsed_file_count, 0);
+        assert!(report.reresolved_files.contains("src/main/kotlin/p/Caller.kt"));
+        assert!(!report.reresolved_files.contains("unrelated/src/main/kotlin/q/Other.kt"));
+        let (warm, trace) = observe_compact_publication_for_test(|| publish(previous.path()));
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.cache_hits, 3);
+        assert_eq!(warm.cache_stats.files_reparsed, report.parsed_file_count);
+        assert_eq!(warm.cache_stats.files_reresolved, report.resolved_file_count);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        let cold = tempfile::tempdir().unwrap();
+        assert_eq!(normalize(warm, previous.path()), normalize(publish(cold.path()), cold.path()));
+    }
+
+    #[cfg(all(feature = "lang-java", feature = "compact-test-support"))]
+    #[test]
+    fn java_v2_edit_uses_grouped_legacy_invalidation_scope() {
+        use crate::java_ir::JavaGraphBuilder;
+
+        let root = tempfile::tempdir().unwrap();
+        let previous = tempfile::tempdir().unwrap();
+        let provider = "src/main/java/p/Provider.java";
+        let sources = BTreeMap::from([
+            ("src/main/java/p/Caller.java".to_owned(), b"package p; public class Caller { int call() { return new Provider().ready(); } }".to_vec()),
+            (provider.to_owned(), b"package p; public class Provider { public int ready() { return 1; } }".to_vec()),
+            ("src/main/java/q/Other.java".to_owned(), b"package q; public class Other {}".to_vec()),
+        ]);
+        for (path, bytes) in &sources {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let mut legacy = JavaGraphBuilder::build_full_from_map(&sources).unwrap();
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let normalize = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else { panic!("expected a new generation"); };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        assert_eq!(publish(previous.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        for (edit, expected_resolutions) in [
+            ("package p; public class Provider { public int ready() { return 2; } }", 1),
+            ("package p; public class Provider { public int replacement() { return 2; } }", 2),
+        ] {
+            fs::write(root.path().join(provider), edit).unwrap();
+            let report = legacy.apply_changes(
+                &BTreeMap::from([(provider.to_owned(), edit.as_bytes().to_vec())]),
+                &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(),
+            ).unwrap();
+            assert_eq!(report.resolved_file_count, expected_resolutions);
+            let (warm, trace) = observe_compact_publication_for_test(|| publish(previous.path()));
+            assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+            assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(warm.cache_stats.files_reparsed, report.parsed_file_count);
+            assert_eq!(warm.cache_stats.files_reresolved, report.resolved_file_count);
+            assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+            let cold = tempfile::tempdir().unwrap();
+            assert_eq!(normalize(warm, previous.path()), normalize(publish(cold.path()), cold.path()));
+        }
+    }
+
+    #[cfg(all(feature = "lang-c", feature = "lang-cpp", feature = "compact-test-support"))]
+    #[test]
+    fn c_and_cpp_v2_header_edits_reuse_unchanged_parsed_records() {
+        let root = tempfile::tempdir().unwrap();
+        let previous = tempfile::tempdir().unwrap();
+        let sources = [
+            ("c/value.h", "#pragma once\nstatic int value(void) { return 1; }\n"),
+            ("c/main.c", "#include \"value.h\"\nint use(void) { return value(); }\n"),
+            ("cpp/value.hpp", "#pragma once\ninline int value() { return 1; }\n"),
+            ("cpp/main.cpp", "#include \"value.hpp\"\nint use() { return value(); }\n"),
+        ];
+        for (path, contents) in sources {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let normalize = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else { panic!("expected a new generation"); };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        assert_eq!(publish(previous.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        fs::write(root.path().join("c/value.h"), "#pragma once\nstatic int value(void) { return 2; }\n").unwrap();
+        fs::write(root.path().join("cpp/value.hpp"), "#pragma once\ninline int value() { return 2; }\n").unwrap();
+        let (warm, trace) = observe_compact_publication_for_test(|| publish(previous.path()));
+        assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.files_reparsed, 2);
+        assert_eq!(warm.cache_stats.files_reresolved, 4);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        let cold = tempfile::tempdir().unwrap();
+        assert_eq!(normalize(warm, previous.path()), normalize(publish(cold.path()), cold.path()));
+    }
+
+    #[cfg(all(feature = "lang-go", feature = "compact-test-support"))]
+    #[test]
+    fn go_v2_waiter_wakes_on_provider_move_and_reuses_parses_on_manifest_edit() {
+        use crate::go_ir::GoGraphBuilder;
+
+        let root = tempfile::tempdir().unwrap();
+        let previous = tempfile::tempdir().unwrap();
+        let provider = b"package wanted\nfunc Ready() int { return 7 }\n";
+        let sources = BTreeMap::from([
+            ("other/provider.go".to_owned(), provider.to_vec()),
+            ("entry.go".to_owned(), b"package demo\nimport \"example.test/m/wanted\"\nfunc Check() int { return wanted.Ready() }\n".to_vec()),
+            ("unrelated/other.go".to_owned(), b"package unrelated\nfunc Other() int { return 2 }\n".to_vec()),
+        ]);
+        let manifests = BTreeMap::from([("go.mod".to_owned(), b"module example.test/m\n\ngo 1.22\n".to_vec())]);
+        for (path, bytes) in sources.iter().chain(&manifests) {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let mut legacy = GoGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let normalize = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else { panic!("expected a new generation"); };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        assert_eq!(publish(previous.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        fs::create_dir(root.path().join("wanted")).unwrap();
+        fs::rename(root.path().join("other/provider.go"), root.path().join("wanted/provider.go")).unwrap();
+        let check = |report: crate::ir::IncrementalUpdateReport| {
+            let (warm, trace) = observe_compact_publication_for_test(|| publish(previous.path()));
+            assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+            assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(warm.cache_stats.files_reparsed, report.parsed_file_count);
+            assert_eq!(warm.cache_stats.files_reresolved, report.resolved_file_count);
+            assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+            let cold = tempfile::tempdir().unwrap();
+            assert_eq!(normalize(warm, previous.path()), normalize(publish(cold.path()), cold.path()));
+        };
+        let report = legacy.apply_changes(
+            &BTreeMap::from([("wanted/provider.go".to_owned(), provider.to_vec())]),
+            &BTreeSet::from(["other/provider.go".to_owned()]), &BTreeMap::new(), &BTreeSet::new(),
+        ).unwrap();
+        assert!(report.reresolved_files.contains("entry.go"));
+        assert!(!report.reresolved_files.contains("unrelated/other.go"));
+        check(report);
+
+        let manifest = b"module example.test/renamed\n\ngo 1.22\n";
+        fs::write(root.path().join("go.mod"), manifest).unwrap();
+        let report = legacy.apply_changes(
+            &BTreeMap::new(), &BTreeSet::new(),
+            &BTreeMap::from([("go.mod".to_owned(), manifest.to_vec())]), &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(report.parsed_file_count, 0);
+        assert_eq!(report.resolved_file_count, 3);
+        check(report);
+    }
+
+    #[cfg(all(feature = "lang-csharp", feature = "compact-test-support"))]
+    #[test]
+    fn csharp_v2_project_edits_preserve_exact_invalidation_and_csr() {
+        use crate::csharp_ir::CSharpGraphBuilder;
+
+        let root = tempfile::tempdir().unwrap();
+        let prior = tempfile::tempdir().unwrap();
+        let provider = "lib/Api.cs";
+        let project = "app/App.csproj";
+        let sources = BTreeMap::from([
+            (provider.to_owned(), b"namespace Lib; public class Api { public static int Ready() => 1; }".to_vec()),
+            ("app/Caller.cs".to_owned(), b"using Lib; public class Caller { public static int Go() => Api.Ready(); }".to_vec()),
+            ("other/Other.cs".to_owned(), b"public class Other {}".to_vec()),
+        ]);
+        let project_file = br#"<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../lib/Lib.csproj" /></ItemGroup></Project>"#;
+        let plain_project = br#"<Project Sdk="Microsoft.NET.Sdk" />"#;
+        let manifests = BTreeMap::from([
+            (project.to_owned(), project_file.to_vec()),
+            ("lib/Lib.csproj".to_owned(), plain_project.to_vec()),
+            ("other/Other.csproj".to_owned(), plain_project.to_vec()),
+        ]);
+        for (path, bytes) in sources.iter().chain(&manifests) {
+            let path = root.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        }
+        let mut legacy = CSharpGraphBuilder::build_from_sources_and_manifests(&sources, &manifests);
+        let publish = |graphs: &Path| GraphPublisher::publish_worktree_with_community_policy(
+            root.path(), graphs, &PublishOptions::default(), CommunityPolicy::ForceRecompute,
+        ).unwrap();
+        let normalize = |result: PublishResult, graphs: &Path| {
+            let PublishOutcome::Published { manifest, .. } = result.outcome else { panic!("expected a new generation"); };
+            let layout = GraphPublisher::layout_for_worktree(root.path(), graphs).unwrap();
+            let bytes = fs::read(layout.worktree_dir.join(manifest.snapshot_file)).unwrap();
+            let view = OwnedCsrView::from_bytes(&bytes).unwrap();
+            let mut graph = rkyv::deserialize::<CsrGraphSnapshot, rkyv::rancor::Error>(view.archived()).unwrap();
+            graph.header.generation_id = 0;
+            graph.header.built_at_unix = 0;
+            graph
+        };
+        assert_eq!(publish(prior.path()).cache_stats.write_status, CacheWriteStatus::Written);
+        let check = |report: crate::ir::IncrementalUpdateReport| {
+            let (warm, trace) = observe_compact_publication_for_test(|| publish(prior.path()));
+            assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+            assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(warm.cache_stats.files_reparsed, report.parsed_file_count);
+            assert_eq!(warm.cache_stats.files_reresolved, report.resolved_file_count);
+            assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+            let cold = tempfile::tempdir().unwrap();
+            assert_eq!(normalize(warm, prior.path()), normalize(publish(cold.path()), cold.path()));
+        };
+        let edit = b"namespace Lib; public class Api { public static int Ready() => 2; }";
+        fs::write(root.path().join(provider), edit).unwrap();
+        let report = legacy.apply_changes(
+            &BTreeMap::from([(provider.to_owned(), edit.to_vec())]),
+            &BTreeSet::new(), &BTreeMap::new(), &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(report.parsed_file_count, 1);
+        assert_eq!(report.resolved_file_count, 1);
+        check(report);
+
+        fs::write(root.path().join(project), plain_project).unwrap();
+        let report = legacy.apply_changes(
+            &BTreeMap::new(), &BTreeSet::new(),
+            &BTreeMap::from([(project.to_owned(), plain_project.to_vec())]), &BTreeSet::new(),
+        ).unwrap();
+        assert_eq!(report.parsed_file_count, 0);
+        assert_eq!(report.resolved_file_count, 3);
+        check(report);
+    }
 
     #[test]
     #[cfg(feature = "lang-java")]
@@ -1128,8 +1994,13 @@ mod tests {
 
     #[cfg(feature = "lang-rust")]
     #[test]
-    fn ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock() {
-        use std::sync::atomic::Ordering;
+    fn ws4_a2_v04_publisher_batch_panic_preserves_prior_gen_and_lock() {
+        use crate::rust_ir::{with_test_rust_batch_panic, COMPACT_BATCH_PANIC};
+
+        let check_panic = |result: std::thread::Result<Result<PublishResult, PublishError>>| {
+            let panic = result.expect_err("compact Rust batch should panic");
+            assert_eq!(panic.downcast_ref::<&str>().copied(), Some(COMPACT_BATCH_PANIC));
+        };
 
         if let (Ok(wt_arg), Ok(g_arg), Ok(exp_gen_s), Ok(exp_load_s)) = (
             std::env::var("JEV_V04_CHILD_WT"),
@@ -1168,7 +2039,7 @@ mod tests {
             let out = std::process::Command::new(exe)
                 .args([
                     "--exact",
-                    "publish::tests::ws4_a2_v04_publisher_parallel_panic_preserves_prior_gen_and_lock",
+                    "publish::tests::ws4_a2_v04_publisher_batch_panic_preserves_prior_gen_and_lock",
                     "--nocapture",
                 ])
                 .env("JEV_V04_CHILD_WT", wt)
@@ -1216,28 +2087,25 @@ mod tests {
         let gen1_snap_bytes = fs::read(layout.snapshot_path(1)).unwrap();
         let gen1_cache_bytes = fs::read(&layout.ir_cache_file).unwrap();
 
-        // 2) Sub-case A: Changed source + CachePolicy::Bypass -> enters parallel full extraction & panics
+        // 2) Sub-case A: Changed source + CachePolicy::Bypass -> panics in compact Rust extraction
         let mut sess = fs::read(wt_tmp.path().join("src/session.rs")).unwrap();
         sess.extend_from_slice(b"\npub fn ws4_a2_v04_bypass_edit() -> i32 { 1 }\n");
         fs::write(wt_tmp.path().join("src/session.rs"), &sess).unwrap();
 
-        let guard_a = crate::rust_ir::arm_scoped_parallel_panic(0, Some(3));
         let panic_a = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GraphPublisher::publish_worktree_with_cache_options(
-                wt_tmp.path(),
-                graphs_tmp.path(),
-                &PublishOptions::default(),
-                &mut PublishHooks::default(),
-                ScanOptions::default(),
-                CachePolicy::Bypass,
-                IrCacheLimits::default(),
-            )
+            with_test_rust_batch_panic(|| {
+                GraphPublisher::publish_worktree_with_cache_options(
+                    wt_tmp.path(),
+                    graphs_tmp.path(),
+                    &PublishOptions::default(),
+                    &mut PublishHooks::default(),
+                    ScanOptions::default(),
+                    CachePolicy::Bypass,
+                    IrCacheLimits::default(),
+                )
+            })
         }));
-        assert!(panic_a.is_err());
-        assert!(guard_a.entered_parallel.load(Ordering::SeqCst));
-        assert_eq!(guard_a.spawned_workers.load(Ordering::SeqCst), 3);
-        assert_eq!(guard_a.completed_sibling_workers.load(Ordering::SeqCst), 2);
-        drop(guard_a);
+        check_panic(panic_a);
 
         // Prior valid gen-1 manifest, snapshot, and healthy cache bytes preserved; no gen-2 created
         assert_eq!(fs::read(&layout.manifest_file).unwrap(), gen1_manifest_bytes);
@@ -1269,7 +2137,7 @@ mod tests {
         // OS build.lock was released on unwind; unarmed child publish succeeds to gen-2 with Hit
         run_child_publish(wt_tmp.path(), graphs_tmp.path(), 2, "Hit");
 
-        // 3) Sub-case B: Corrupt pre-existing ir_cache.sqlite recovery before parallel extraction panic
+        // 3) Sub-case B: Corrupt pre-existing ir_cache.sqlite recovery before compact extraction panic
         // Use a fresh TempDir so Sub-case A's in-process Mutex poison on wt_tmp does not short-circuit Step 1.
         let wt_b = tempfile::tempdir().unwrap();
         let graphs_b = tempfile::tempdir().unwrap();
@@ -1297,19 +2165,16 @@ mod tests {
         sess_b.extend_from_slice(b"\npub fn ws4_a2_v04_corrupt_edit() -> i32 { 2 }\n");
         fs::write(wt_b.path().join("src/session.rs"), &sess_b).unwrap();
 
-        let guard_b = crate::rust_ir::arm_scoped_parallel_panic(0, Some(3));
         let panic_b = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            GraphPublisher::publish_worktree(
-                wt_b.path(),
-                graphs_b.path(),
-                &PublishOptions::default(),
-            )
+            with_test_rust_batch_panic(|| {
+                GraphPublisher::publish_worktree(
+                    wt_b.path(),
+                    graphs_b.path(),
+                    &PublishOptions::default(),
+                )
+            })
         }));
-        assert!(panic_b.is_err());
-        assert!(guard_b.entered_parallel.load(Ordering::SeqCst));
-        assert_eq!(guard_b.spawned_workers.load(Ordering::SeqCst), 3);
-        assert_eq!(guard_b.completed_sibling_workers.load(Ordering::SeqCst), 2);
-        drop(guard_b);
+        check_panic(panic_b);
 
         // Prior valid gen-1 manifest and snapshot preserved; no gen-2 created.
         // Corrupt ir_cache.sqlite (and WAL/SHM) were unlinked during authorized pre-extraction reset

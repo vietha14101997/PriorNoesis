@@ -1,8 +1,10 @@
 use crate::ast_v2::{
-    assign_sig_hashes, compute_csharp_ast_v2_reusing, has_csharp_parse_error_in_subtree_or_scope,
+    assign_sig_hashes_admitted, compute_csharp_ast_v2_reusing, has_csharp_parse_error_in_subtree_or_scope,
     CSharpAstContext, SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
+use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -4495,10 +4497,20 @@ pub(crate) fn extract_csharp_file_from_tree(
     source_bytes: &[u8],
     tree: Option<&Tree>,
 ) -> CSharpFileExtraction {
+    extract_csharp_file_from_tree_admitted(rel_path, source_bytes, tree, None)
+        .unwrap_or_else(|never| unreachable!("ordinary C# extraction has no governor: {never}"))
+}
+
+pub(crate) fn extract_csharp_file_from_tree_admitted(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<CSharpFileExtraction, ResourceBudgetError> {
     let norm_path = normalize_csharp_rel_path(rel_path);
 
     let Some(tree) = tree else {
-        return CSharpFileExtraction {
+        return Ok(CSharpFileExtraction {
             rel_path: norm_path,
             usings: Vec::new(),
             has_extern_alias: false,
@@ -4512,27 +4524,42 @@ pub(crate) fn extract_csharp_file_from_tree(
             parse_error_count: 1,
             body_fp: String::new(),
             resolution_fp: String::new(),
-        };
+        });
     };
 
     let root = tree.root_node();
     let parse_error_count = count_parse_errors(root);
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let (declarations, using_sites) = if exact {
+        const CENSUS: &str = "csharp-extraction-census";
+        (
+            count_extraction_sites(root, |kind| matches!(kind,
+                "class_declaration" | "struct_declaration" | "interface_declaration"
+                | "enum_declaration" | "record_declaration" | "delegate_declaration"
+                | "method_declaration" | "constructor_declaration" | "property_declaration"
+                | "event_declaration" | "variable_declarator" | "enum_member_declaration"
+            ), CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "using_directive", CENSUS)?,
+        )
+    } else {
+        (0, 0)
+    };
     let type_index = FileLocalTypeIndex::from_root(root, source_bytes);
 
     let mut ctx = ExtractCtx {
         rel_path: &norm_path,
         source: source_bytes,
         cursor: root.walk(),
-        hash_buf: Vec::with_capacity(BOUNDED_HASH_BUF_CAP),
+        hash_buf: reserve_extraction_rows(scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "csharp-extraction-hash")?,
         type_index,
-        usings: Vec::new(),
+        usings: reserve_extraction_rows(scratch.as_deref_mut(), using_sites, "csharp-extraction-usings")?,
         has_extern_alias: false,
         has_top_level_statements: false,
         has_conditional_compilation: false,
         conditional_region_lines: Vec::new(),
-        raw_symbols: Vec::new(),
-        symbol_scope_ctxs: Vec::new(),
-        sig_candidates: Vec::new(),
+        raw_symbols: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "csharp-extraction-symbols")?,
+        symbol_scope_ctxs: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "csharp-extraction-scope-contexts")?,
+        sig_candidates: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "csharp-extraction-signatures")?,
         heritage: Vec::new(),
         heritage_specs: Vec::new(),
         heritage_has_contextual_predef: Vec::new(),
@@ -4602,7 +4629,7 @@ pub(crate) fn extract_csharp_file_from_tree(
     }
 
     // 1. Apply shared assign_sig_hashes unchanged
-    let sig_res = assign_sig_hashes(&ctx.sig_candidates);
+    let sig_res = assign_sig_hashes_admitted(&ctx.sig_candidates, scratch.as_deref_mut())?;
     for (idx, (sh, is_ord)) in sig_res.into_iter().enumerate() {
         ctx.raw_symbols[idx].key.sig_hash = sh;
         if is_ord {
@@ -5184,7 +5211,7 @@ pub(crate) fn extract_csharp_file_from_tree(
     let conditional_region_lines = std::mem::take(&mut ctx.conditional_region_lines);
     drop(ctx);
 
-    CSharpFileExtraction {
+    Ok(CSharpFileExtraction {
         rel_path: norm_path,
         usings,
         has_extern_alias,
@@ -5198,7 +5225,7 @@ pub(crate) fn extract_csharp_file_from_tree(
         parse_error_count,
         body_fp,
         resolution_fp,
-    }
+    })
 }
 
 #[cfg(test)]

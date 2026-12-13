@@ -3,7 +3,10 @@
 //! lexical `#if`/`#elseif`/`#else`/`#endif` depth tainting, `ERROR`/`MISSING` quarantine,
 //! local shadowing/visibility metadata, inheritance specs, imports, and call sites.
 
-use crate::ast_v2::{assign_sig_hashes, compute_swift_ast_v2_reusing, SigCandidate, BOUNDED_HASH_BUF_CAP};
+use crate::partition_driver::{
+    add_work, count_extraction_rows, count_extraction_sites, mul_work, reserve_extraction_rows,
+};
+use crate::ast_v2::{assign_sig_hashes_admitted, compute_swift_ast_v2_reusing, SigCandidate, BOUNDED_HASH_BUF_CAP};
 use crate::ir::IrIdentityStability;
 use crate::scanner::is_swift_source_admitted;
 use priornoesis_symbol::{Fingerprint, SymbolKey};
@@ -377,7 +380,7 @@ pub fn extract_swift_file(rel_path: &str, bytes: &[u8]) -> SwiftFileExtraction {
 
 fn extract_with_parser(
     rel_path: &str, bytes: &[u8], parser: &mut Option<Parser>,
-    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    mut scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
 ) -> Result<SwiftFileExtraction, crate::resource::ResourceBudgetError> {
     let norm_rel = rel_path.replace('\\', "/").trim_start_matches("./").to_string();
     let module_name = derive_module_name(&norm_rel);
@@ -489,17 +492,22 @@ fn extract_with_parser(
     };
 
     let root = tree.root_node();
-    if let Some(scratch) = scratch {
+    if let Some(scratch) = scratch.as_deref_mut() {
         use std::mem::size_of;
         let symbol = size_of::<SwiftSymbol>() + size_of::<PendingSymbol>()
-            + size_of::<crate::ir::IrNode>() + size_of::<SigCandidate>();
+            + size_of::<crate::compact_ir::CompactNodeFields<'_>>() + size_of::<SigCandidate>();
         let scope = size_of::<SwiftLexicalBlock>();
         let binding = size_of::<SwiftLocalBinding>();
         scratch.admit_syntax(root, |node| match node.kind() {
             "class_declaration" | "protocol_declaration" | "function_declaration"
             | "init_declaration" | "deinit_declaration" | "property_declaration"
-            | "typealias_declaration" | "associatedtype_declaration" | "enum_entry" =>
+            | "typealias_declaration" | "associatedtype_declaration" =>
                 symbol + scope + binding,
+            "enum_entry" => {
+                let mut cursor = node.walk();
+                node.children_by_field_name("name", &mut cursor).count()
+                    * (symbol + size_of::<(Node<'_>, String)>())
+            }
             "if_statement" | "guard_statement" | "while_statement" | "repeat_while_statement"
             | "for_statement" | "do_statement" | "catch_block" | "switch_entry"
             | "lambda_literal" | "statements" => 2 * scope + binding,
@@ -514,7 +522,7 @@ fn extract_with_parser(
             kind.ends_with("_type")
                 || matches!(kind, "navigation_expression" | "call_expression"
                     | "prefix_expression" | "postfix_expression" | "type_arguments"
-                    | "type_parameters" | "type_constraints" | "attribute")
+                    | "type_parameters" | "type_constraints" | "enum_type_parameters" | "attribute")
         })?;
     }
     let parse_error_count = count_errors_and_missing(root);
@@ -525,14 +533,61 @@ fn extract_with_parser(
     };
 
     let mut hash_cursor = root.walk();
-    let mut hash_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP.min(1024));
+    // The file fingerprint and declaration fingerprints hash sequentially.
+    let mut hash_buf = reserve_extraction_rows(
+        scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "swift-extraction-hash",
+    )?;
     let ast_v2_fp = compute_swift_ast_v2_reusing(root, bytes, &mut hash_cursor, &mut hash_buf).ok();
 
     let total_lines = (source_str.bytes().filter(|&b| b == b'\n').count() as u32).max(1);
-    let mut ctx = ExtractCtx {
-        source: bytes,
-        unclosed_comment_byte: find_unclosed_block_comment_start(bytes),
-        blocks: vec![SwiftLexicalBlock {
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let (declarations, imports, inherits, calls, nested_blocks, binding_sites) = if exact {
+        const CENSUS: &str = "swift-extraction-census";
+        (
+            count_extraction_rows(root, |node| match node.kind() {
+                "class_declaration" | "protocol_declaration" | "function_declaration"
+                | "init_declaration" | "deinit_declaration" | "property_declaration" => 1,
+                "enum_entry" => {
+                    let mut cursor = node.walk();
+                    node.children_by_field_name("name", &mut cursor).count()
+                }
+                _ => 0,
+            }, CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "import_declaration", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "inheritance_specifier", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "call_expression", CENSUS)?,
+            count_extraction_rows(root, |node| match node.kind() {
+                // Conditional bindings may introduce one continuation scope.
+                // An if also has then and else blocks.
+                "if_statement" => 3,
+                "guard_statement" | "while_statement" => 2,
+                "class_declaration" | "function_declaration" | "init_declaration"
+                | "repeat_while_statement" | "for_statement" | "do_statement"
+                | "catch_block" | "switch_entry" | "lambda_literal" => 1,
+                _ => 0,
+            }, CENSUS)?,
+            count_extraction_rows(root, |node| match node.kind() {
+                "parameter" | "lambda_parameter" | "capture_list_item" | "catch_block" => 1,
+                "if_statement" | "guard_statement" | "while_statement" => {
+                    node.children_by_field_name("bound_identifier", &mut node.walk()).count()
+                }
+                "pattern" => (0..node.child_count()).filter(|&index| {
+                    node.field_name_for_child(index as u32) == Some("bound_identifier")
+                        || node.child(index).is_some_and(|child| child.kind() == "simple_identifier")
+                }).count(),
+                _ => 0,
+            }, CENSUS)?,
+        )
+    } else {
+        (0, 0, 0, 0, 0, 0)
+    };
+    let pending_rows = add_work(declarations, 1, "swift-extraction-pending")?;
+    let block_rows = add_work(nested_blocks, 1, "swift-extraction-blocks")?;
+    // A conditional binding can be visible both to a later condition and to
+    // the body. Other binding sites are emitted at most once.
+    let binding_rows = add_work(binding_sites, binding_sites, "swift-extraction-bindings")?;
+    let mut blocks = reserve_extraction_rows(scratch.as_deref_mut(), block_rows, "swift-extraction-blocks")?;
+    blocks.push(SwiftLexicalBlock {
             id: 0,
             parent_id: None,
             owner_callable_key: None,
@@ -541,20 +596,24 @@ fn extract_with_parser(
             end_byte: bytes.len(),
             in_callable_scope: false,
             unmodeled_binding_after_byte: None,
-        }],
-        local_bindings: Vec::new(),
-        pending: Vec::new(),
-        imports: Vec::new(),
+    });
+    let mut ctx = ExtractCtx {
+        source: bytes,
+        unclosed_comment_byte: find_unclosed_block_comment_start(bytes),
+        blocks,
+        local_bindings: reserve_extraction_rows(scratch.as_deref_mut(), binding_rows, "swift-extraction-bindings")?,
+        pending: reserve_extraction_rows(scratch.as_deref_mut(), pending_rows, "swift-extraction-pending")?,
+        imports: reserve_extraction_rows(scratch.as_deref_mut(), imports, "swift-extraction-imports")?,
         local_extension_targets: BTreeSet::new(),
         typealias_names: BTreeSet::new(),
         nested_type_names: BTreeSet::new(),
-        raw_inherits: Vec::new(),
-        raw_calls: Vec::new(),
+        raw_inherits: reserve_extraction_rows(scratch.as_deref_mut(), inherits, "swift-extraction-raw-inherits")?,
+        raw_calls: reserve_extraction_rows(scratch.as_deref_mut(), calls, "swift-extraction-raw-calls")?,
         cfg_depth: 0,
         saw_directive: false,
         unclosed_cfg: false,
         hash_cursor: root.walk(),
-        hash_buf: Vec::with_capacity(BOUNDED_HASH_BUF_CAP.min(1024)),
+        hash_buf,
     };
 
     // Temp id 0 is always <module>
@@ -596,7 +655,24 @@ fn extract_with_parser(
         ctx.unclosed_cfg = true;
     }
 
-    let resolved = resolve_recursive_identities(&norm_rel, &ctx.pending);
+    let resolved = resolve_recursive_identities(&norm_rel, &ctx.pending, scratch.as_deref_mut())?;
+    if let Some(scratch) = scratch.as_deref_mut() {
+        const RESOURCE: &str = "swift-identity-projections";
+        let references = ctx.blocks.iter().flat_map(|block| {
+            [&block.owner_callable_key, &block.owner_type_key].into_iter().filter_map(|key| {
+                key.as_deref().and_then(|key| key.parse::<usize>().ok())
+            })
+        })
+            .chain(ctx.pending.iter().filter_map(|pending| pending.owner_type_temp_id))
+            .chain(ctx.raw_inherits.iter().map(|entry| entry.owner_temp_id))
+            .chain(ctx.raw_calls.iter().flat_map(|call| {
+                [Some(call.enclosing_temp_id), call.enclosing_type_temp_id].into_iter().flatten()
+            }));
+        let bytes = references.filter_map(|id| resolved.get(id)).try_fold(0, |bytes, identity| {
+            add_work(bytes, identity.key.len(), RESOURCE)
+        })?;
+        scratch.admit_extraction_payload(RESOURCE, &[(1, bytes)])?;
+    }
     let mut blocks = ctx.blocks;
     for b in &mut blocks {
         if let Some(tid) = b
@@ -615,7 +691,8 @@ fn extract_with_parser(
         }
     }
 
-    let symbols: Vec<SwiftSymbol> = ctx
+    let mut symbols = reserve_extraction_rows(scratch.as_deref_mut(), ctx.pending.len(), "swift-extraction-symbols")?;
+    symbols.extend(ctx
         .pending
         .into_iter()
         .enumerate()
@@ -658,11 +735,12 @@ fn extract_with_parser(
                     .map(|ri| ri.key.clone()),
                 fingerprint: p.fingerprint,
             }
-        })
-        .collect();
+        }));
 
-    let inheritance_entries = ctx
-        .raw_inherits
+    let mut inheritance_entries = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.raw_inherits.len(), "swift-extraction-inheritances",
+    )?;
+    inheritance_entries.extend(ctx.raw_inherits
         .into_iter()
         .filter_map(|e| {
             resolved.get(e.owner_temp_id).map(|r| SwiftInheritanceEntry {
@@ -672,11 +750,12 @@ fn extract_with_parser(
                 line: e.line,
                 cfg_guarded: e.cfg_guarded,
             })
-        })
-        .collect();
+        }));
 
-    let call_sites = ctx
-        .raw_calls
+    let mut call_sites = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.raw_calls.len(), "swift-extraction-calls",
+    )?;
+    call_sites.extend(ctx.raw_calls
         .into_iter()
         .filter_map(|c| {
             resolved.get(c.enclosing_temp_id).map(|r| SwiftCallSite {
@@ -695,8 +774,7 @@ fn extract_with_parser(
                 has_trailing_closure: c.has_trailing_closure,
                 has_unsupported_args: c.has_unsupported_args,
             })
-        })
-        .collect();
+        }));
 
     Ok(SwiftFileExtraction {
         rel_path: norm_rel,
@@ -775,16 +853,20 @@ fn count_errors_and_missing(root: Node<'_>) -> u32 {
 fn find_unclosed_block_comment_start(bytes: &[u8]) -> Option<usize> {
     let mut i = 0usize;
     let n = bytes.len();
-    let mut block_stack: Vec<usize> = Vec::new();
+    let mut block_start = None;
+    let mut block_depth = 0;
     while i < n {
-        if let Some(&start) = block_stack.last() {
+        if block_depth != 0 {
             if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                block_stack.push(start);
+                block_depth += 1;
                 i += 2;
                 continue;
             }
             if i + 1 < n && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                block_stack.pop();
+                block_depth -= 1;
+                if block_depth == 0 {
+                    block_start = None;
+                }
                 i += 2;
                 continue;
             }
@@ -801,7 +883,8 @@ fn find_unclosed_block_comment_start(bytes: &[u8]) -> Option<usize> {
         }
         // Block comment open
         if i + 1 < n && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            block_stack.push(i);
+            block_start = Some(i);
+            block_depth = 1;
             i += 2;
             continue;
         }
@@ -883,7 +966,7 @@ fn find_unclosed_block_comment_start(bytes: &[u8]) -> Option<usize> {
         }
         i += 1;
     }
-    block_stack.first().copied()
+    block_start
 }
 
 fn node_text<'a>(node: Node<'_>, src: &'a [u8]) -> &'a str {
@@ -2537,8 +2620,8 @@ fn collect_switch_pattern_bindings(
 
 #[allow(clippy::too_many_arguments)]
 fn scan_condition_nodes_collecting<'a>(
-    cond_nodes: &[Node<'a>],
-    cond_fields: &[Option<&'static str>],
+    statement: Node<'a>,
+    condition_end: usize,
     parent_temp_id: usize,
     owner_type_temp_id: Option<usize>,
     enclosing_is_file_local: bool,
@@ -2553,9 +2636,11 @@ fn scan_condition_nodes_collecting<'a>(
     let mut pending_modeled = true;
     let mut saw_binding_in_item = false;
 
-    for (&ch, &fld) in cond_nodes.iter().zip(cond_fields.iter()) {
+    for index in 0..condition_end {
+        let Some(ch) = statement.child(index) else { continue };
+        let fld = statement.field_name_for_child(index as u32);
         if !ch.is_named() {
-            let txt = node_text(ch, ctx.source).trim();
+            let txt = ch.utf8_text(ctx.source).unwrap_or("").trim();
             if txt == ","
                 && (saw_binding_in_item
                     || !pending_bound_idents_empty(&pending_binding_idents)
@@ -2709,37 +2794,18 @@ fn scan_callable_stmt_node<'a>(
             );
         }
         "if_statement" => {
-            let mut cond_nodes = Vec::new();
-            let mut cond_fields = Vec::new();
-            let mut then_nodes = Vec::new();
-            let mut else_nodes = Vec::new();
-            let mut in_then = false;
-            let mut in_else = false;
-            for idx in 0..node.child_count() {
-                let Some(ch) = node.child(idx) else {
-                    continue;
-                };
-                if !in_else && (ch.kind() == "else" || node_text(ch, ctx.source).trim() == "else") {
-                    in_else = true;
-                    in_then = false;
-                    continue;
-                }
-                if !in_then && !in_else && !ch.is_named() && node_text(ch, ctx.source).trim() == "{" {
-                    in_then = true;
-                    continue;
-                }
-                if in_else {
-                    else_nodes.push(ch);
-                } else if in_then {
-                    then_nodes.push(ch);
-                } else {
-                    cond_nodes.push(ch);
-                    cond_fields.push(node.field_name_for_child(idx as u32));
-                }
-            }
+            let child_count = node.child_count();
+            let else_at = (0..child_count).find(|&index| node.child(index).is_some_and(|child| {
+                child.kind() == "else" || child.utf8_text(ctx.source).unwrap_or("").trim() == "else"
+            })).unwrap_or(child_count);
+            let body_open = (0..else_at).find(|&index| node.child(index).is_some_and(|child| {
+                !child.is_named() && child.utf8_text(ctx.source).unwrap_or("").trim() == "{"
+            }));
+            let condition_end = body_open.unwrap_or(else_at);
+            let body_start = body_open.map_or(else_at, |index| index + 1);
             let (bound, modeled) = scan_condition_nodes_collecting(
-                &cond_nodes,
-                &cond_fields,
+                node,
+                condition_end,
                 enclosing_temp_id,
                 owner_type_temp_id,
                 enclosing_is_file_local,
@@ -2764,7 +2830,7 @@ fn scan_callable_stmt_node<'a>(
             if !modeled {
                 mark_unmodeled_binding(ctx, then_blk, node.start_byte());
             }
-            for ch in then_nodes {
+            for ch in (body_start..else_at).filter_map(|index| node.child(index)) {
                 scan_callable_stmt_node(
                     ch,
                     enclosing_temp_id,
@@ -2775,7 +2841,9 @@ fn scan_callable_stmt_node<'a>(
                     ctx,
                 );
             }
-            if !else_nodes.is_empty() {
+            let else_start = if else_at < child_count { else_at + 1 } else { child_count };
+            let mut else_nodes = (else_start..child_count).filter_map(|index| node.child(index)).peekable();
+            if else_nodes.peek().is_some() {
                 let else_blk = push_callable_child_block(
                     ctx,
                     block_id,
@@ -2797,28 +2865,13 @@ fn scan_callable_stmt_node<'a>(
             }
         }
         "guard_statement" => {
-            let mut cond_nodes = Vec::new();
-            let mut cond_fields = Vec::new();
-            let mut else_nodes = Vec::new();
-            let mut in_else = false;
-            for idx in 0..node.child_count() {
-                let Some(ch) = node.child(idx) else {
-                    continue;
-                };
-                if !in_else && (ch.kind() == "else" || node_text(ch, ctx.source).trim() == "else") {
-                    in_else = true;
-                    continue;
-                }
-                if in_else {
-                    else_nodes.push(ch);
-                } else {
-                    cond_nodes.push(ch);
-                    cond_fields.push(node.field_name_for_child(idx as u32));
-                }
-            }
+            let child_count = node.child_count();
+            let else_at = (0..child_count).find(|&index| node.child(index).is_some_and(|child| {
+                child.kind() == "else" || child.utf8_text(ctx.source).unwrap_or("").trim() == "else"
+            })).unwrap_or(child_count);
             let (bound, modeled) = scan_condition_nodes_collecting(
-                &cond_nodes,
-                &cond_fields,
+                node,
+                else_at,
                 enclosing_temp_id,
                 owner_type_temp_id,
                 enclosing_is_file_local,
@@ -2834,7 +2887,8 @@ fn scan_callable_stmt_node<'a>(
                 node.start_byte(),
                 node.end_byte(),
             );
-            for ch in else_nodes {
+            let else_start = if else_at < child_count { else_at + 1 } else { child_count };
+            for ch in (else_start..child_count).filter_map(|index| node.child(index)) {
                 scan_callable_stmt_node(
                     ch,
                     enclosing_temp_id,
@@ -2858,28 +2912,15 @@ fn scan_callable_stmt_node<'a>(
             }
         }
         "while_statement" => {
-            let mut cond_nodes = Vec::new();
-            let mut cond_fields = Vec::new();
-            let mut body_nodes = Vec::new();
-            let mut in_body = false;
-            for idx in 0..node.child_count() {
-                let Some(ch) = node.child(idx) else {
-                    continue;
-                };
-                if !in_body && !ch.is_named() && node_text(ch, ctx.source).trim() == "{" {
-                    in_body = true;
-                    continue;
-                }
-                if in_body {
-                    body_nodes.push(ch);
-                } else {
-                    cond_nodes.push(ch);
-                    cond_fields.push(node.field_name_for_child(idx as u32));
-                }
-            }
+            let child_count = node.child_count();
+            let body_open = (0..child_count).find(|&index| node.child(index).is_some_and(|child| {
+                !child.is_named() && child.utf8_text(ctx.source).unwrap_or("").trim() == "{"
+            }));
+            let condition_end = body_open.unwrap_or(child_count);
+            let body_start = body_open.map_or(child_count, |index| index + 1);
             let (bound, modeled) = scan_condition_nodes_collecting(
-                &cond_nodes,
-                &cond_fields,
+                node,
+                condition_end,
                 enclosing_temp_id,
                 owner_type_temp_id,
                 enclosing_is_file_local,
@@ -2904,7 +2945,7 @@ fn scan_callable_stmt_node<'a>(
             if !modeled {
                 mark_unmodeled_binding(ctx, loop_blk, node.start_byte());
             }
-            for ch in body_nodes {
+            for ch in (body_start..child_count).filter_map(|index| node.child(index)) {
                 scan_callable_stmt_node(
                     ch,
                     enclosing_temp_id,
@@ -2951,7 +2992,6 @@ fn scan_callable_stmt_node<'a>(
         }
         "for_statement" => {
             let mut item_pat: Option<Node<'_>> = None;
-            let mut body_nodes = Vec::new();
             for idx in 0..node.child_count() {
                 let Some(ch) = node.child(idx) else {
                     continue;
@@ -2971,11 +3011,7 @@ fn scan_callable_stmt_node<'a>(
                     Some("item") => {
                         item_pat = Some(ch);
                     }
-                    _ => {
-                        if matches!(ch.kind(), "statements" | "where_clause") {
-                            body_nodes.push(ch);
-                        }
-                    }
+                    _ => {}
                 }
             }
             let for_blk = push_callable_child_block(
@@ -3001,7 +3037,11 @@ fn scan_callable_stmt_node<'a>(
             } else {
                 mark_unmodeled_binding(ctx, for_blk, node.start_byte());
             }
-            for ch in body_nodes {
+            let body = (0..node.child_count())
+                .filter(|&index| !matches!(node.field_name_for_child(index as u32), Some("collection" | "item")))
+                .filter_map(|index| node.child(index))
+                .filter(|child| matches!(child.kind(), "statements" | "where_clause"));
+            for ch in body {
                 scan_callable_stmt_node(
                     ch,
                     enclosing_temp_id,
@@ -3466,8 +3506,55 @@ fn classify_arg_expr(v: Node<'_>, src: &[u8]) -> SwiftArgKind {
 
 /// Computes `SW-B-F02` recursive container chains, hashes, and ordinal ancestor propagation
 /// in topological parent-before-child order across arbitrary nesting depths.
-fn resolve_recursive_identities(rel_path: &str, pending: &[PendingSymbol]) -> Vec<ResolvedIdentity> {
+fn resolve_recursive_identities(
+    rel_path: &str, pending: &[PendingSymbol],
+    mut scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<Vec<ResolvedIdentity>, crate::resource::ResourceBudgetError> {
     let n = pending.len();
+    if let Some(scratch) = scratch.as_deref_mut() {
+        use std::mem::size_of;
+        const RESOURCE: &str = "swift-recursive-identities";
+        // 16 hex digits, up to two ordinal groups, and separators in
+        // callable/extension ancestor segments.
+        let decimal = usize::MAX.ilog10() as usize + 1;
+        let hash_text = 16 + 2 * (decimal + 2);
+        let mut ancestor_bytes = 0;
+        let mut own_bytes = 0;
+        let mut signature_bytes = 0;
+        let mut max_depth = 0;
+        for symbol in pending {
+            let mut ancestor = symbol.parent_temp_id;
+            let mut depth = 0;
+            while let Some(id) = ancestor {
+                let parent = &pending[id];
+                ancestor_bytes = add_work(ancestor_bytes, parent.name.len(), RESOURCE)?;
+                ancestor_bytes = add_work(ancestor_bytes, 1, RESOURCE)?;
+                if parent.is_callable || parent.is_extension {
+                    ancestor_bytes = add_work(ancestor_bytes, hash_text + 2, RESOURCE)?;
+                }
+                depth = add_work(depth, 1, RESOURCE)?;
+                ancestor = parent.parent_temp_id;
+            }
+            max_depth = max_depth.max(depth);
+            own_bytes = add_work(own_bytes, symbol.name.len(), RESOURCE)?;
+            own_bytes = add_work(own_bytes, symbol.kind.len(), RESOURCE)?;
+            signature_bytes = add_work(signature_bytes, symbol.full_sig.len(), RESOURCE)?;
+        }
+        scratch.admit_extraction_payload(RESOURCE, &[
+            // Both identity arrays can coexist during collection. A depth's
+            // grouping, signature candidates and their assignment rows overlap.
+            (n, size_of::<Option<ResolvedIdentity>>() + size_of::<ResolvedIdentity>()
+                + 5 * size_of::<usize>() + 2 * size_of::<Option<String>>()
+                + size_of::<String>() + size_of::<SigCandidate>()
+                + size_of::<(Option<String>, bool)>()),
+            (max_depth.max(4), 4 * size_of::<String>()),
+            // Owned identity copies, qualified display and canonical text, plus
+            // current-depth candidate text and segment/formatting overlap.
+            (12, ancestor_bytes), (10, own_bytes), (5, signature_bytes),
+            (n, mul_work(4, rel_path.len(), RESOURCE)?),
+            (n, 12 * (hash_text + 16)),
+        ])?;
+    }
     let mut out: Vec<Option<ResolvedIdentity>> = vec![None; n];
 
     // Group non-module symbols by depth so each level's container strings are finalized
@@ -3559,7 +3646,7 @@ fn resolve_recursive_identities(rel_path: &str, pending: &[PendingSymbol]) -> Ve
             })
             .collect();
 
-        let assigned = assign_sig_hashes(&candidates);
+        let assigned = assign_sig_hashes_admitted(&candidates, scratch.as_deref_mut())?;
 
         for (pos, &idx) in level_indices.iter().enumerate() {
             let p = &pending[idx];
@@ -3627,7 +3714,7 @@ fn resolve_recursive_identities(rel_path: &str, pending: &[PendingSymbol]) -> Ve
         }
     }
 
-    out.into_iter().map(|r| r.expect("all finalized")).collect()
+    Ok(out.into_iter().map(|r| r.expect("all finalized")).collect())
 }
 
 fn build_container_for_parent(

@@ -1,7 +1,15 @@
+use crate::compact_ir::PartitionEdge;
+use crate::export_index::{FileExportSummaries, SummaryLookup};
+use crate::partition_driver::{CompactResolverRows, ResolverKeys, ResolverOutputAdmission, ResolverRows};
+use crate::resource::{
+    allocate_admitted_vec, AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor,
+};
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
     framed_blake3_128_pair, hash_frame, union_dependency_index, verify_p1_ir_01_postcondition,
-    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
-    InvalidationReason, IrEdge, IrInvariantError, IrNode, IrResolutionCompleteness,
+    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, IncrementalUpdateReport,
+    InvalidationReason, IrInvariantError, IrResolutionCompleteness,
     NodeIdentityKind, ProbeOutcome, ProbedTarget, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference,
 };
@@ -23,19 +31,132 @@ pub enum TsJsResolutionProfile {
     CommonJs,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
 enum JsonVal {
     Null,
     Bool(bool),
     Num,
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(BTreeMap<String, JsonVal>),
+    Str(JsonText),
+    Arr(JsonRows<JsonVal>),
+    Obj(JsonRows<(JsonText, JsonVal)>),
 }
 
-fn parse_jsonc(input: &str, allow_comments: bool, allow_trailing_commas: bool) -> Result<JsonVal, String> {
+struct JsonText {
+    value: String,
+    _admission: Option<AdmissionGuard>,
+}
+
+impl JsonText {
+    fn move_value(&mut self, owner: &mut ConfigStorage<'_>) -> String {
+        owner.retain(self._admission.take());
+        std::mem::take(&mut self.value)
+    }
+}
+
+enum JsonRows<T> {
+    Ordinary(Vec<T>),
+    Admitted(BudgetedVec<T>),
+}
+
+impl<T> JsonRows<T> {
+    fn new(governor: Option<&ResourceGovernor>, resource: &'static str) -> Result<Self, ResourceBudgetError> {
+        if let Some(governor) = governor {
+            return Ok(Self::Admitted(governor.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", resource,
+            )?));
+        }
+        Ok(Self::Ordinary(Vec::new()))
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Admitted(rows) => rows.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Admitted(rows) => rows.as_mut_slice(),
+        }
+    }
+
+    fn insert(&mut self, index: usize, row: T) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(rows) => {
+                rows.insert(index, row);
+                Ok(())
+            }
+            Self::Admitted(rows) => rows.try_insert(index, row),
+        }
+    }
+}
+
+impl JsonRows<(JsonText, JsonVal)> {
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        self.as_slice().binary_search_by(|(name, _)| name.value.as_str().cmp(key))
+    }
+
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        self.position(key).ok().map(|index| &self.as_slice()[index].1)
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut JsonVal> {
+        self.position(key).ok().map(|index| &mut self.as_mut_slice()[index].1)
+    }
+
+    fn put(&mut self, key: JsonText, value: JsonVal) -> Result<(), ResourceBudgetError> {
+        match self.position(&key.value) {
+            Ok(index) => {
+                self.as_mut_slice()[index].1 = value;
+                Ok(())
+            }
+            Err(index) => self.insert(index, (key, value)),
+        }
+    }
+}
+
+enum JsonConfigError {
+    Syntax(String),
+    Resource(ResourceBudgetError),
+}
+
+impl From<String> for JsonConfigError {
+    fn from(error: String) -> Self {
+        Self::Syntax(error)
+    }
+}
+
+impl From<ResourceBudgetError> for JsonConfigError {
+    fn from(error: ResourceBudgetError) -> Self {
+        Self::Resource(error)
+    }
+}
+
+fn json_bytes(
+    governor: Option<&ResourceGovernor>, capacity: usize, resource: &'static str,
+) -> Result<(Vec<u8>, Option<AdmissionGuard>), ResourceBudgetError> {
+    const PHASE: &str = "compact-builder";
+    if let Some(governor) = governor {
+        let reservation = governor.clone().try_admit_guard(
+            CapacityClass::TransientWorking, PHASE, resource, capacity as u64,
+        )?;
+        let bytes = allocate_admitted_vec(capacity, PHASE, resource)?;
+        return Ok((bytes, Some(reservation)));
+    }
+    Ok((Vec::with_capacity(capacity), None))
+}
+
+fn parse_jsonc(
+    input: &str, allow_comments: bool, allow_trailing_commas: bool,
+    governor: Option<&ResourceGovernor>,
+) -> Result<JsonVal, JsonConfigError> {
     let bytes = input.as_bytes();
-    let mut cleaned = Vec::with_capacity(bytes.len());
+    let (mut cleaned, _admission) = if allow_comments {
+        json_bytes(governor, bytes.len(), "ts-js-json-comments")?
+    } else {
+        (Vec::new(), None)
+    };
     if allow_comments {
         let mut i = 0;
         let mut in_str = false;
@@ -66,7 +187,7 @@ fn parse_jsonc(input: &str, allow_comments: bool, allow_trailing_commas: bool) -
                     i += 1;
                 }
                 if i + 1 >= bytes.len() {
-                    return Err("unterminated block comment".to_string());
+                    return Err(JsonConfigError::Syntax("unterminated block comment".to_string()));
                 }
                 i += 2;
                 cleaned.push(b' ');
@@ -75,45 +196,46 @@ fn parse_jsonc(input: &str, allow_comments: bool, allow_trailing_commas: bool) -
                 i += 1;
             }
         }
-    } else {
-        cleaned.extend_from_slice(bytes);
     }
 
-    let s = std::str::from_utf8(&cleaned).map_err(|_| "invalid utf-8 in json".to_string())?;
+    let parsed = if allow_comments { cleaned.as_slice() } else { bytes };
+    let parsed = std::str::from_utf8(parsed).map_err(|_| "invalid utf-8 in json".to_string())?;
     let mut p = JsonParser {
-        b: s.as_bytes(),
+        b: parsed.as_bytes(),
         pos: 0,
         allow_trailing_commas,
+        governor,
     };
     p.skip_ws();
     let val = p.parse_val(0)?;
     p.skip_ws();
     if p.pos != p.b.len() {
-        return Err("trailing characters after json".to_string());
+        return Err(JsonConfigError::Syntax("trailing characters after json".to_string()));
     }
     Ok(val)
 }
 
-struct JsonParser<'a> {
+struct JsonParser<'a, 'g> {
     b: &'a [u8],
     pos: usize,
     allow_trailing_commas: bool,
+    governor: Option<&'g ResourceGovernor>,
 }
 
-impl<'a> JsonParser<'a> {
+impl JsonParser<'_, '_> {
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() && self.b[self.pos].is_ascii_whitespace() {
             self.pos += 1;
         }
     }
 
-    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, String> {
+    fn parse_val(&mut self, depth: usize) -> Result<JsonVal, JsonConfigError> {
         if depth > 64 {
-            return Err("json nesting depth exceeded".to_string());
+            return Err(JsonConfigError::Syntax("json nesting depth exceeded".to_string()));
         }
         self.skip_ws();
         let Some(&ch) = self.b.get(self.pos) else {
-            return Err("unexpected EOF".to_string());
+            return Err(JsonConfigError::Syntax("unexpected EOF".to_string()));
         };
         match ch {
             b'{' => self.parse_obj(depth + 1),
@@ -143,59 +265,85 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                 }
                 if self.pos == start {
-                    return Err("invalid number".to_string());
+                    return Err(JsonConfigError::Syntax("invalid number".to_string()));
                 }
                 Ok(JsonVal::Num)
             }
-            _ => Err(format!("unexpected byte '{}' at {}", ch as char, self.pos)),
+            _ => Err(JsonConfigError::Syntax(format!("unexpected byte '{}' at {}", ch as char, self.pos))),
         }
     }
 
-    fn parse_str(&mut self) -> Result<String, String> {
-        self.pos += 1; // '"'
-        let mut out = String::new();
+    fn parse_str(&mut self) -> Result<JsonText, JsonConfigError> {
+        let Some(governor) = self.governor else {
+            let mut value = String::new();
+            self.scan_str(|character| {
+                value.push(character);
+                Ok(())
+            })?;
+            return Ok(JsonText { value, _admission: None });
+        };
+        let start = self.pos;
+        let mut width = 0usize;
+        self.scan_str(|character| {
+            width = crate::partition_driver::add_work(width, character.len_utf8(), "ts-js-json-text")?;
+            Ok(())
+        })?;
+        let (bytes, admission) = json_bytes(Some(governor), width, "ts-js-json-text")?;
+        let mut value = String::from_utf8(bytes).expect("empty admitted JSON string");
+        self.pos = start;
+        self.scan_str(|character| {
+            value.push(character);
+            Ok(())
+        })?;
+        Ok(JsonText { value, _admission: admission })
+    }
+
+    fn scan_str(
+        &mut self, mut emit: impl FnMut(char) -> Result<(), ResourceBudgetError>,
+    ) -> Result<(), JsonConfigError> {
+        self.pos += 1; // Opening quote.
         while self.pos < self.b.len() {
             let ch = self.b[self.pos];
             if ch == b'"' {
                 self.pos += 1;
-                return Ok(out);
+                return Ok(());
             }
             if ch == b'\\' {
                 self.pos += 1;
                 let Some(&esc) = self.b.get(self.pos) else {
-                    return Err("unterminated escape".to_string());
+                    return Err(JsonConfigError::Syntax("unterminated escape".to_string()));
                 };
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    _ => out.push(esc as char),
+                    b'"' => emit('"')?,
+                    b'\\' => emit('\\')?,
+                    b'/' => emit('/')?,
+                    b'n' => emit('\n')?,
+                    b'r' => emit('\r')?,
+                    b't' => emit('\t')?,
+                    _ => emit(esc as char)?,
                 }
                 self.pos += 1;
             } else {
                 let s = std::str::from_utf8(&self.b[self.pos..])
                     .map_err(|_| "invalid utf8 in string".to_string())?;
-                let c = s.chars().next().ok_or("eof")?;
-                out.push(c);
+                let c = s.chars().next().ok_or_else(|| JsonConfigError::Syntax("eof".to_string()))?;
+                emit(c)?;
                 self.pos += c.len_utf8();
             }
         }
-        Err("unterminated string".to_string())
+        Err(JsonConfigError::Syntax("unterminated string".to_string()))
     }
 
-    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, String> {
+    fn parse_arr(&mut self, depth: usize) -> Result<JsonVal, JsonConfigError> {
         self.pos += 1; // '['
-        let mut items = Vec::new();
+        let mut items = JsonRows::new(self.governor, "ts-js-json-array-rows")?;
         loop {
             self.skip_ws();
             if self.b.get(self.pos) == Some(&b']') {
                 self.pos += 1;
                 return Ok(JsonVal::Arr(items));
             }
-            items.push(self.parse_val(depth)?);
+            items.insert(items.as_slice().len(), self.parse_val(depth)?)?;
             self.skip_ws();
             match self.b.get(self.pos) {
                 Some(&b',') => {
@@ -210,14 +358,14 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonVal::Arr(items));
                 }
-                _ => return Err("expected ',' or ']'".to_string()),
+                _ => return Err(JsonConfigError::Syntax("expected ',' or ']'".to_string())),
             }
         }
     }
 
-    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, String> {
+    fn parse_obj(&mut self, depth: usize) -> Result<JsonVal, JsonConfigError> {
         self.pos += 1; // '{'
-        let mut map = BTreeMap::new();
+        let mut map = JsonRows::new(self.governor, "ts-js-json-object-rows")?;
         loop {
             self.skip_ws();
             if self.b.get(self.pos) == Some(&b'}') {
@@ -225,16 +373,16 @@ impl<'a> JsonParser<'a> {
                 return Ok(JsonVal::Obj(map));
             }
             if self.b.get(self.pos) != Some(&b'"') {
-                return Err("expected string key".to_string());
+                return Err(JsonConfigError::Syntax("expected string key".to_string()));
             }
             let k = self.parse_str()?;
             self.skip_ws();
             if self.b.get(self.pos) != Some(&b':') {
-                return Err("expected ':'".to_string());
+                return Err(JsonConfigError::Syntax("expected ':'".to_string()));
             }
             self.pos += 1;
             let v = self.parse_val(depth)?;
-            map.insert(k, v);
+            map.put(k, v)?;
             self.skip_ws();
             match self.b.get(self.pos) {
                 Some(&b',') => {
@@ -249,7 +397,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonVal::Obj(map));
                 }
-                _ => return Err("expected ',' or '}'".to_string()),
+                _ => return Err(JsonConfigError::Syntax("expected ',' or '}'".to_string())),
             }
         }
     }
@@ -266,190 +414,277 @@ struct TsJsConfig {
     unsupported_error: Option<String>,
 }
 
-fn join_rel_dir_and_spec(dir: &str, spec: &str) -> Option<String> {
-    let mut parts: Vec<String> = if dir.is_empty() {
-        Vec::new()
-    } else {
-        dir.split('/').filter(|s| !s.is_empty()).map(ToString::to_string).collect()
-    };
-    for seg in spec.replace('\\', "/").split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other.to_string()),
-        }
-    }
-    Some(parts.join("/"))
+struct BuiltConfig {
+    value: TsJsConfig,
+    staged: Option<AdmissionGuard>,
 }
 
-fn parent_rel_dir(rel_path: &str) -> String {
-    match rel_path.rsplit_once('/') {
-        Some((d, _)) => d.to_string(),
-        None => String::new(),
+struct ConfigStorage<'a> {
+    governor: Option<&'a ResourceGovernor>,
+    staged: Option<AdmissionGuard>,
+}
+
+impl ConfigStorage<'_> {
+    fn retain(&mut self, pending: Option<AdmissionGuard>) {
+        if let Some(pending) = pending {
+            match &mut self.staged {
+                Some(owner) => owner.absorb(pending),
+                None => self.staged = Some(pending),
+            }
+        }
     }
+
+    fn rows<T>(&mut self, count: usize, resource: &'static str) -> Result<Vec<T>, ResourceBudgetError> {
+        let (rows, reservation) = config_rows(self.governor, count, resource)?;
+        self.retain(reservation);
+        Ok(rows)
+    }
+}
+
+fn config_rows<T>(
+    governor: Option<&ResourceGovernor>, count: usize, resource: &'static str,
+) -> Result<(Vec<T>, Option<AdmissionGuard>), ResourceBudgetError> {
+    let Some(governor) = governor else { return Ok((Vec::new(), None)) };
+    let reservation = crate::partition_driver::admit_working_set(
+        &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+    )?;
+    let rows = allocate_admitted_vec(count, "compact-builder", resource)?;
+    Ok((rows, Some(reservation)))
+}
+
+fn config_text<'a>(
+    governor: Option<&ResourceGovernor>, parts: impl Iterator<Item = &'a str> + Clone, resource: &'static str,
+) -> Result<JsonText, ResourceBudgetError> {
+    let width = parts.clone().try_fold(0, |len, part| {
+        crate::partition_driver::add_work(len, part.len(), resource)
+    })?;
+    let (mut bytes, admission) = json_bytes(governor, width, resource)?;
+    for part in parts {
+        bytes.extend_from_slice(part.as_bytes());
+    }
+    Ok(JsonText { value: String::from_utf8(bytes).expect("copied UTF-8 configuration text"), _admission: admission })
+}
+
+trait TsJsSourcePaths {
+    fn path_parts(&self, parts: &[&str]) -> Option<&str>;
+
+    fn contains(&self, path: &str) -> bool {
+        self.path_parts(&[path]).is_some()
+    }
+}
+
+impl TsJsSourcePaths for BTreeSet<String> {
+    fn path_parts(&self, parts: &[&str]) -> Option<&str> {
+        match parts {
+            [path] => self.get(*path).map(String::as_str),
+            _ => self.get(&parts.concat()).map(String::as_str),
+        }
+    }
+}
+
+impl TsJsSourcePaths for FileExportSummaries<TsJsConfig> {
+    fn path_parts(&self, parts: &[&str]) -> Option<&str> {
+        self.get_path_parts(parts)
+    }
+}
+
+fn normalized_rel_segments<'a>(
+    mut parts: Vec<&'a str>, base: impl Iterator<Item = &'a str>, relative: impl Iterator<Item = &'a str>,
+) -> Option<Vec<&'a str>> {
+    parts.extend(base);
+    for segment in relative {
+        match segment {
+            "" | "." => {},
+            ".." => { parts.pop()?; }
+            _ => parts.push(segment),
+        }
+    }
+    Some(parts)
+}
+
+fn joined_path(
+    dir: &str, spec: &str, governor: Option<&ResourceGovernor>,
+    segment_resource: &'static str, text_resource: &'static str,
+) -> Result<Option<JsonText>, ResourceBudgetError> {
+    let base = dir.split('/').filter(|segment| !segment.is_empty());
+    let relative = spec.split(['/', '\\']);
+    let capacity = crate::partition_driver::add_work(base.clone().count(), relative.clone().count(), segment_resource)?;
+    let (storage, admission) = config_rows(governor, capacity, segment_resource)?;
+    let text = if let Some(segments) = normalized_rel_segments(storage, base, relative) {
+        let parts = segments.iter().enumerate().flat_map(|(index, &segment)| {
+            [if index == 0 { "" } else { "/" }, segment]
+        });
+        Some(config_text(governor, parts, text_resource)?)
+    } else {
+        None
+    };
+    drop(admission);
+    Ok(text)
 }
 
 fn build_config_for_file(rel_path: &str, manifests: &BTreeMap<String, Vec<u8>>) -> TsJsConfig {
-    let mut cur_dir = parent_rel_dir(rel_path);
-    let mut ts_path: Option<String> = None;
-    let mut pkg_path: Option<String> = None;
-    let mut conflict_err: Option<String> = None;
+    build_config_for_file_with(rel_path, |path| manifests.get(path).map(Vec::as_slice), None)
+        .expect("ordinary TS/JS configuration has no resource governor")
+        .value
+}
+
+fn build_config_for_file_with<'a>(
+    rel_path: &str,
+    manifest: impl Fn(&str) -> Option<&'a [u8]>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<BuiltConfig, ResourceBudgetError> {
+    let governor = governor.filter(|governor| governor.uses_exact_vec_layouts());
+    let mut storage = ConfigStorage { governor, staged: None };
+    let mut cur_dir = rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut ts_path = None;
+    let mut ts_dir = "";
+    let mut pkg_path = None;
+    let mut unsupported = None;
+    const DIAGNOSTIC: &str = "ts-js-config-diagnostic";
+    let diagnostic = |parts: &[&str]| config_text(governor, parts.iter().copied(), DIAGNOSTIC).map(Some);
 
     loop {
-        let ts_cand = if cur_dir.is_empty() {
-            "tsconfig.json".to_string()
-        } else {
-            format!("{cur_dir}/tsconfig.json")
-        };
-        let js_cand = if cur_dir.is_empty() {
-            "jsconfig.json".to_string()
-        } else {
-            format!("{cur_dir}/jsconfig.json")
-        };
-        let has_ts = manifests.contains_key(&ts_cand);
-        let has_js = manifests.contains_key(&js_cand);
+        let separator = if cur_dir.is_empty() { "" } else { "/" };
+        let candidate = |name| config_text(
+            governor, [cur_dir, separator, name].into_iter(), "ts-js-config-lookup-path",
+        );
         if ts_path.is_none() {
+            let ts_cand = candidate("tsconfig.json")?;
+            let js_cand = candidate("jsconfig.json")?;
+            let has_ts = manifest(&ts_cand.value).is_some();
+            let has_js = manifest(&js_cand.value).is_some();
             if has_ts && has_js {
-                conflict_err = Some(format!("conflicting tsconfig.json and jsconfig.json in '{cur_dir}'"));
+                unsupported = diagnostic(&["conflicting tsconfig.json and jsconfig.json in '", cur_dir, "'"])?;
                 break;
-            } else if has_ts {
-                ts_path = Some(ts_cand);
-            } else if has_js {
-                ts_path = Some(js_cand);
+            } else if has_ts || has_js {
+                ts_dir = cur_dir;
+                ts_path = Some(if has_ts { ts_cand } else { js_cand });
             }
         }
         if pkg_path.is_none() {
-            let pc = if cur_dir.is_empty() {
-                "package.json".to_string()
-            } else {
-                format!("{cur_dir}/package.json")
-            };
-            if manifests.contains_key(&pc) {
-                pkg_path = Some(pc);
+            let pkg_cand = candidate("package.json")?;
+            if manifest(&pkg_cand.value).is_some() {
+                pkg_path = Some(pkg_cand);
             }
         }
         if cur_dir.is_empty() {
             break;
         }
-        cur_dir = parent_rel_dir(&cur_dir);
+        cur_dir = cur_dir.rsplit_once('/').map_or("", |(dir, _)| dir);
     }
 
     let mut cfg = TsJsConfig {
         module_resolution: None,
         base_url: None,
-        config_dir: ts_path
-            .as_deref()
-            .map(parent_rel_dir)
-            .unwrap_or_default(),
+        config_dir: config_text(governor, [ts_dir].into_iter(), "ts-js-config-retained-path")?
+            .move_value(&mut storage),
         paths: Vec::new(),
         package_type_module: false,
         has_package_exports_or_imports: false,
-        unsupported_error: conflict_err,
+        unsupported_error: None,
     };
 
-    if let Some(ref pk) = pkg_path {
-        if let Some(bytes) = manifests.get(pk) {
+    if let Some(pk) = pkg_path.as_ref().map(|path| path.value.as_str()) {
+        if let Some(bytes) = manifest(pk) {
             match std::str::from_utf8(bytes)
-                .map_err(|_| "non-utf8 package.json".to_string())
-                .and_then(|s| parse_jsonc(s, false, false))
+                .map_err(|_| JsonConfigError::Syntax("non-utf8 package.json".to_string()))
+                .and_then(|s| parse_jsonc(s, false, false, governor))
             {
                 Ok(JsonVal::Obj(obj)) => {
                     if let Some(JsonVal::Str(t)) = obj.get("type") {
-                        if t == "module" {
+                        if t.value == "module" {
                             cfg.package_type_module = true;
                         }
                     }
-                    if obj.contains_key("exports") || obj.contains_key("imports") {
+                    if obj.get("exports").is_some() || obj.get("imports").is_some() {
                         cfg.has_package_exports_or_imports = true;
                     }
                 }
                 Ok(_) => {
-                    cfg.unsupported_error = Some(format!("invalid package.json object in {pk}"));
+                    unsupported = diagnostic(&["invalid package.json object in ", pk])?;
                 }
-                Err(e) => {
-                    cfg.unsupported_error = Some(format!("invalid package.json in {pk}: {e}"));
+                Err(JsonConfigError::Resource(error)) => return Err(error),
+                Err(JsonConfigError::Syntax(e)) => {
+                    unsupported = diagnostic(&["invalid package.json in ", pk, ": ", &e])?;
                 }
             }
         }
     }
 
-    if let Some(ref tp) = ts_path {
-        if let Some(bytes) = manifests.get(tp) {
+    if let Some(tp) = ts_path.as_ref().map(|path| path.value.as_str()) {
+        if let Some(bytes) = manifest(tp) {
             match std::str::from_utf8(bytes)
-                .map_err(|_| "non-utf8 tsconfig".to_string())
-                .and_then(|s| parse_jsonc(s, true, true))
+                .map_err(|_| JsonConfigError::Syntax("non-utf8 tsconfig".to_string()))
+                .and_then(|s| parse_jsonc(s, true, true, governor))
             {
-                Ok(JsonVal::Obj(obj)) => {
-                    if obj.contains_key("extends") {
-                        cfg.unsupported_error =
-                            Some(format!("unsupported tsconfig extends in {tp}"));
+                Ok(JsonVal::Obj(mut obj)) => {
+                    if obj.get("extends").is_some() {
+                        unsupported = diagnostic(&["unsupported tsconfig extends in ", tp])?;
                     }
-                    if let Some(JsonVal::Obj(co)) = obj.get("compilerOptions") {
-                        if let Some(JsonVal::Str(mr)) = co.get("moduleResolution") {
-                            let low = mr.to_ascii_lowercase();
-                            if matches!(
-                                low.as_str(),
-                                "nodenext" | "node16" | "bundler" | "node" | "node10"
-                            ) {
-                                cfg.module_resolution = Some(low);
+                    if let Some(JsonVal::Obj(co)) = obj.get_mut("compilerOptions") {
+                        if let Some(JsonVal::Str(mr)) = co.get_mut("moduleResolution") {
+                            if ["nodenext", "node16", "bundler", "node", "node10"]
+                                .iter().any(|supported| supported.eq_ignore_ascii_case(&mr.value))
+                            {
+                                mr.value.make_ascii_lowercase();
+                                cfg.module_resolution = Some(mr.move_value(&mut storage));
                             } else {
-                                cfg.unsupported_error =
-                                    Some(format!("unsupported moduleResolution '{mr}'"));
+                                unsupported = diagnostic(&["unsupported moduleResolution '", &mr.value, "'"])?;
                             }
                         }
                         if let Some(JsonVal::Str(bu)) = co.get("baseUrl") {
-                            cfg.base_url = join_rel_dir_and_spec(&cfg.config_dir, bu);
+                            cfg.base_url = joined_path(&cfg.config_dir, &bu.value, governor,
+                                "ts-js-config-base-url-segments", "ts-js-config-retained-path",
+                            )?.map(|mut path| path.move_value(&mut storage));
                         }
-                        if let Some(JsonVal::Obj(paths_obj)) = co.get("paths") {
-                            for (pat, target_val) in paths_obj {
-                                if pat.matches('*').count() > 1 {
-                                    cfg.unsupported_error =
-                                        Some(format!("multi-wildcard tsconfig path '{pat}'"));
+                        if let Some(JsonVal::Obj(paths_obj)) = co.get_mut("paths") {
+                            cfg.paths = storage.rows(paths_obj.as_slice().len(), "ts-js-config-pattern-rows")?;
+                            for (pat, target_val) in paths_obj.as_mut_slice() {
+                                if pat.value.matches('*').count() > 1 {
+                                    unsupported = diagnostic(&["multi-wildcard tsconfig path '", &pat.value, "'"])?;
                                     break;
                                 }
                                 if let JsonVal::Arr(arr) = target_val {
-                                    let mut targets = Vec::new();
-                                    for item in arr {
+                                    let mut targets = storage.rows(arr.as_slice().len(), "ts-js-config-target-rows")?;
+                                    for item in arr.as_mut_slice() {
                                         if let JsonVal::Str(ts) = item {
-                                            if ts.matches('*').count() > 1 {
-                                                cfg.unsupported_error = Some(format!(
-                                                    "multi-wildcard tsconfig path target '{ts}'"
-                                                ));
+                                            if ts.value.matches('*').count() > 1 {
+                                                unsupported = diagnostic(&["multi-wildcard tsconfig path target '", &ts.value, "'"])?;
                                                 break;
                                             }
-                                            targets.push(ts.clone());
+                                            targets.push(ts.move_value(&mut storage));
                                         }
                                     }
-                                    cfg.paths.push((pat.clone(), targets));
+                                    cfg.paths.push((pat.move_value(&mut storage), targets));
                                 }
                             }
                         }
                     }
                 }
                 Ok(_) => {
-                    cfg.unsupported_error = Some(format!("invalid tsconfig object in {tp}"));
+                    unsupported = diagnostic(&["invalid tsconfig object in ", tp])?;
                 }
-                Err(e) => {
-                    cfg.unsupported_error = Some(format!("invalid tsconfig in {tp}: {e}"));
+                Err(JsonConfigError::Resource(error)) => return Err(error),
+                Err(JsonConfigError::Syntax(e)) => {
+                    unsupported = diagnostic(&["invalid tsconfig in ", tp, ": ", &e])?;
                 }
             }
         }
     }
 
-    cfg
+    cfg.unsupported_error = unsupported.map(|mut error| error.move_value(&mut storage));
+    Ok(BuiltConfig { value: cfg, staged: storage.staged })
 }
 
 fn determine_profile(rel_path: &str, cfg: &TsJsConfig, is_require: bool) -> TsJsResolutionProfile {
     if is_require {
         return TsJsResolutionProfile::CommonJs;
     }
-    let low = rel_path.to_ascii_lowercase();
-    if low.ends_with(".mts") || low.ends_with(".mjs") {
+    let extension = rel_path.rsplit_once('.').map_or("", |(_, extension)| extension);
+    if extension.eq_ignore_ascii_case("mts") || extension.eq_ignore_ascii_case("mjs") {
         return TsJsResolutionProfile::NodeNextEsm;
     }
-    if low.ends_with(".cts") || low.ends_with(".cjs") {
+    if extension.eq_ignore_ascii_case("cts") || extension.eq_ignore_ascii_case("cjs") {
         return TsJsResolutionProfile::CommonJs;
     }
     if let Some(ref mr) = cfg.module_resolution {
@@ -470,209 +705,190 @@ enum SpecResolveResult {
 }
 
 fn record_probe(
-    probes: &mut BTreeSet<ProbedTarget>,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
     specifier: &str,
     path: &str,
     outcome: ProbeOutcome,
 ) {
-    probes.insert(ProbedTarget {
-        specifier: specifier.to_string(),
-        probed_rel_path: path.to_string(),
-        outcome,
-    });
+    if let Some(probes) = probes {
+        probes.insert(ProbedTarget {
+            specifier: specifier.to_string(),
+            probed_rel_path: path.to_string(),
+            outcome,
+        });
+    }
 }
 
-fn probe_bundler_stem(
-    specifier: &str,
-    stem: &str,
-    source_set: &BTreeSet<String>,
-    probes: &mut BTreeSet<ProbedTarget>,
-) -> SpecResolveResult {
-    const TS_EXTS: &[&str] = &[".ts", ".tsx", ".d.ts", ".mts", ".cts"];
-    const JS_EXTS: &[&str] = &[".js", ".jsx", ".mjs", ".cjs"];
+struct StemHits<'a> {
+    paths: [&'a str; 9],
+    len: usize,
+}
 
-    if source_set.contains(stem) {
-        record_probe(probes, specifier, stem, ProbeOutcome::Positive);
-        return SpecResolveResult::Resolved(stem.to_string());
-    }
-    record_probe(probes, specifier, stem, ProbeOutcome::Negative);
+impl<'a> StemHits<'a> {
+    fn new() -> Self { Self { paths: [""; 9], len: 0 } }
 
-    let ts_cands: Vec<String> = TS_EXTS.iter().map(|ext| format!("{stem}{ext}")).collect();
-    let js_cands: Vec<String> = JS_EXTS.iter().map(|ext| format!("{stem}{ext}")).collect();
-    let ts_hits: Vec<String> = ts_cands
-        .iter()
-        .filter(|c| source_set.contains(*c))
-        .cloned()
-        .collect();
-    let js_hits: Vec<String> = js_cands
-        .iter()
-        .filter(|c| source_set.contains(*c))
-        .cloned()
-        .collect();
-
-    for c in ts_cands.iter().chain(js_cands.iter()) {
-        if !source_set.contains(c) {
-            record_probe(probes, specifier, c, ProbeOutcome::Negative);
-        }
+    fn push(&mut self, path: &'a str) {
+        self.paths[self.len] = path;
+        self.len += 1;
     }
 
-    if !ts_hits.is_empty() && !js_hits.is_empty() {
-        let mut cands = ts_hits;
-        cands.extend(js_hits);
-        cands.sort();
-        for c in &cands {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+    fn as_slice(&self) -> &[&'a str] { &self.paths[..self.len] }
+
+    fn sort(&mut self) { self.paths[..self.len].sort_unstable(); }
+}
+
+fn probe_extension<'a>(
+    specifier: &str, parts: &[&str], source_set: &'a dyn TsJsSourcePaths,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+) -> Option<&'a str> {
+    let path = source_set.path_parts(parts);
+    if path.is_none() {
+        if let Some(probes) = probes {
+            probes.insert(ProbedTarget {
+                specifier: specifier.to_owned(),
+                probed_rel_path: parts.concat(),
+                outcome: ProbeOutcome::Negative,
+            });
         }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: cands,
-        });
     }
-    if ts_hits.len() == 1 {
-        record_probe(probes, specifier, &ts_hits[0], ProbeOutcome::Positive);
-        return SpecResolveResult::Resolved(ts_hits.into_iter().next().unwrap());
+    path
+}
+
+fn probe_bundler_stem<'a>(
+    specifier: &str, stem: &str, source_set: &'a dyn TsJsSourcePaths,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+) -> StemHits<'a> {
+    const TS_EXTS: [&str; 5] = [".ts", ".tsx", ".d.ts", ".mts", ".cts"];
+    const JS_EXTS: [&str; 4] = [".js", ".jsx", ".mjs", ".cjs"];
+
+    let mut hits = StemHits::new();
+    if let Some(path) = probe_extension(specifier, &[stem], source_set, probes) {
+        hits.push(path);
+        record_probe(probes, specifier, path, ProbeOutcome::Positive);
+        return hits;
     }
-    if ts_hits.len() > 1 {
-        for c in &ts_hits {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+    for middle in ["", "/index"] {
+        for extension in TS_EXTS {
+            if let Some(path) = probe_extension(specifier, &[stem, middle, extension], source_set, probes) {
+                hits.push(path);
+            }
         }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: ts_hits,
-        });
-    }
-    if js_hits.len() == 1 {
-        record_probe(probes, specifier, &js_hits[0], ProbeOutcome::Positive);
-        return SpecResolveResult::Resolved(js_hits.into_iter().next().unwrap());
-    }
-    if js_hits.len() > 1 {
-        for c in &js_hits {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+        let ts_count = hits.len;
+        for extension in JS_EXTS {
+            if let Some(path) = probe_extension(specifier, &[stem, middle, extension], source_set, probes) {
+                hits.push(path);
+            }
         }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: js_hits,
-        });
+        if hits.len != 0 {
+            if ts_count > 0 && ts_count < hits.len {
+                hits.sort();
+            }
+            record_hits(probes, specifier, hits.as_slice());
+            break;
+        }
+    }
+    hits
+}
+
+fn record_hits(probes: &mut Option<BTreeSet<ProbedTarget>>, specifier: &str, hits: &[&str]) {
+    for path in hits {
+        let outcome = if hits.len() == 1 { ProbeOutcome::Positive } else { ProbeOutcome::Rejected };
+        record_probe(probes, specifier, path, outcome);
+    }
+}
+
+struct ResolvedSpecifier {
+    value: SpecResolveResult,
+    _admission: Option<AdmissionGuard>,
+}
+
+impl ConfigStorage<'_> {
+    fn specifier_result(&mut self, hits: &[&str]) -> Result<SpecResolveResult, ResourceBudgetError> {
+        const TEXT: &str = "ts-js-specifier-candidate-text";
+        Ok(match hits {
+            [] => SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule),
+            [path] => SpecResolveResult::Resolved(
+                config_text(self.governor, [*path].into_iter(), TEXT)?.move_value(self),
+            ),
+            _ => {
+                let mut candidates = self.rows(hits.len(), "ts-js-specifier-candidate-rows")?;
+                for &path in hits {
+                    candidates.push(config_text(self.governor, [path].into_iter(), TEXT)?.move_value(self));
+                }
+                SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget { candidates })
+            }
+        })
     }
 
-    // Barrel /index.*
-    let idx_ts_cands: Vec<String> = TS_EXTS
-        .iter()
-        .map(|ext| format!("{stem}/index{ext}"))
-        .collect();
-    let idx_js_cands: Vec<String> = JS_EXTS
-        .iter()
-        .map(|ext| format!("{stem}/index{ext}"))
-        .collect();
-    let idx_ts: Vec<String> = idx_ts_cands
-        .iter()
-        .filter(|c| source_set.contains(*c))
-        .cloned()
-        .collect();
-    let idx_js: Vec<String> = idx_js_cands
-        .iter()
-        .filter(|c| source_set.contains(*c))
-        .cloned()
-        .collect();
-
-    for c in idx_ts_cands.iter().chain(idx_js_cands.iter()) {
-        if !source_set.contains(c) {
-            record_probe(probes, specifier, c, ProbeOutcome::Negative);
-        }
+    fn unsupported_specifier(&mut self, parts: &[&str]) -> Result<SpecResolveResult, ResourceBudgetError> {
+        let mut text = config_text(self.governor, parts.iter().copied(), "ts-js-specifier-diagnostic")?;
+        Ok(SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
+            detail: text.move_value(self),
+        }))
     }
-
-    if !idx_ts.is_empty() && !idx_js.is_empty() {
-        let mut cands = idx_ts;
-        cands.extend(idx_js);
-        cands.sort();
-        for c in &cands {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
-        }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: cands,
-        });
-    }
-    if idx_ts.len() == 1 {
-        record_probe(probes, specifier, &idx_ts[0], ProbeOutcome::Positive);
-        return SpecResolveResult::Resolved(idx_ts.into_iter().next().unwrap());
-    }
-    if idx_ts.len() > 1 {
-        for c in &idx_ts {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
-        }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: idx_ts,
-        });
-    }
-    if idx_js.len() == 1 {
-        record_probe(probes, specifier, &idx_js[0], ProbeOutcome::Positive);
-        return SpecResolveResult::Resolved(idx_js.into_iter().next().unwrap());
-    }
-    if idx_js.len() > 1 {
-        for c in &idx_js {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
-        }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: idx_js,
-        });
-    }
-
-    SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
 }
 
 fn resolve_module_specifier(
     importer_path: &str,
     specifier: &str,
     is_require: bool,
-    source_set: &BTreeSet<String>,
+    source_set: &dyn TsJsSourcePaths,
     cfg: &TsJsConfig,
-    probes: &mut BTreeSet<ProbedTarget>,
-) -> SpecResolveResult {
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<ResolvedSpecifier, ResourceBudgetError> {
+    let mut storage = ConfigStorage { governor, staged: None };
+    let value = resolve_specifier_inner(importer_path, specifier, is_require, source_set, cfg, probes, &mut storage)?;
+    Ok(ResolvedSpecifier { value, _admission: storage.staged })
+}
+
+fn resolve_specifier_inner(
+    importer_path: &str,
+    specifier: &str,
+    is_require: bool,
+    source_set: &dyn TsJsSourcePaths,
+    cfg: &TsJsConfig,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+    storage: &mut ConfigStorage<'_>,
+) -> Result<SpecResolveResult, ResourceBudgetError> {
     if let Some(ref detail) = cfg.unsupported_error {
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
-            detail: detail.clone(),
-        });
+        return storage.unsupported_specifier(&[detail]);
     }
     let profile = determine_profile(importer_path, cfg, is_require);
     let is_ts_importer = TsJsDialect::from_rel_path(importer_path)
         .is_some_and(|d| d != TsJsDialect::JavaScript);
+    let governor = storage.governor;
+    const SEGMENTS: &str = "ts-js-specifier-path-segments";
+    const TEXT: &str = "ts-js-specifier-lookup-text";
 
     if specifier.starts_with("./") || specifier.starts_with("../") || specifier == "." || specifier == ".." {
-        let imp_dir = parent_rel_dir(importer_path);
-        let Some(joined) = join_rel_dir_and_spec(&imp_dir, specifier) else {
-            return SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
+        let directory = importer_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let Some(joined) = joined_path(directory, specifier, governor, SEGMENTS, TEXT)? else {
+            return storage.specifier_result(&[]);
         };
-
+        let joined = joined.value.as_str();
         if profile == TsJsResolutionProfile::CommonJs {
             if joined.ends_with(".mjs") || joined.ends_with(".mts") {
-                return SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
-                    detail: "CJS require cannot resolve ESM .mjs/.mts".to_string(),
-                });
+                return storage.unsupported_specifier(&["CJS require cannot resolve ESM .mjs/.mts"]);
             }
-            if source_set.contains(&joined) {
-                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
-                return SpecResolveResult::Resolved(joined);
+            if let Some(path) = probe_extension(specifier, &[joined], source_set, probes) {
+                record_hits(probes, specifier, &[path]);
+                return storage.specifier_result(&[path]);
             }
-            record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
-            if !joined
-                .rsplit('/')
-                .next()
-                .unwrap_or("")
-                .contains('.')
-            {
+            if !joined.rsplit('/').next().unwrap_or("").contains('.') {
                 const CJS_PROBES: &[&str] = &[
                     ".cjs", ".js", ".cts", ".ts", "/index.cjs", "/index.js", "/index.cts", "/index.ts",
                 ];
-                for ext in CJS_PROBES {
-                    let cand = format!("{joined}{ext}");
-                    if source_set.contains(&cand) {
-                        record_probe(probes, specifier, &cand, ProbeOutcome::Positive);
-                        return SpecResolveResult::Resolved(cand);
+                for extension in CJS_PROBES {
+                    if let Some(path) = probe_extension(specifier, &[joined, extension], source_set, probes) {
+                        record_hits(probes, specifier, &[path]);
+                        return storage.specifier_result(&[path]);
                     }
-                    record_probe(probes, specifier, &cand, ProbeOutcome::Negative);
                 }
             }
-            return SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
+            return storage.specifier_result(&[]);
         }
 
-        // Explicit JS-mapped extension (.js / .jsx / .mjs / .cjs)
         let js_sub_exts: Option<(&str, &[&str])> = if let Some(stem) = joined.strip_suffix(".js") {
             Some((stem, &[".ts", ".tsx", ".d.ts"]))
         } else if let Some(stem) = joined.strip_suffix(".jsx") {
@@ -685,144 +901,82 @@ fn resolve_module_specifier(
             None
         };
 
-        if let Some((stem, ts_exts)) = js_sub_exts {
-            let js_exists = source_set.contains(&joined);
-            if !is_ts_importer {
-                record_probe(
-                    probes,
-                    specifier,
-                    &joined,
-                    if js_exists {
-                        ProbeOutcome::Positive
-                    } else {
-                        ProbeOutcome::Negative
-                    },
-                );
-                return if js_exists {
-                    SpecResolveResult::Resolved(joined)
-                } else {
-                    SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
-                };
-            }
-            let ts_cands: Vec<String> = ts_exts.iter().map(|ext| format!("{stem}{ext}")).collect();
-            let ts_hits: Vec<String> = ts_cands
-                .iter()
-                .filter(|c| source_set.contains(*c))
-                .cloned()
-                .collect();
-            for c in &ts_cands {
-                if !source_set.contains(c) {
-                    record_probe(probes, specifier, c, ProbeOutcome::Negative);
+        if let Some((stem, ts_extensions)) = js_sub_exts {
+            let js_path = probe_extension(specifier, &[joined], source_set, probes);
+            let mut hits = StemHits::new();
+            if is_ts_importer {
+                for extension in ts_extensions {
+                    if let Some(path) = probe_extension(specifier, &[stem, extension], source_set, probes) {
+                        hits.push(path);
+                    }
                 }
             }
-            if !js_exists {
-                record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
-            }
-            if js_exists && !ts_hits.is_empty() {
-                let mut cands = ts_hits;
-                cands.push(joined);
-                cands.sort();
-                for c in &cands {
-                    record_probe(probes, specifier, c, ProbeOutcome::Rejected);
+            if let Some(path) = js_path {
+                hits.push(path);
+                if hits.len > 1 {
+                    hits.sort();
                 }
-                return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-                    candidates: cands,
-                });
             }
-            if ts_hits.len() > 1 {
-                for c in &ts_hits {
-                    record_probe(probes, specifier, c, ProbeOutcome::Rejected);
-                }
-                return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-                    candidates: ts_hits,
-                });
-            }
-            if let Some(ts_one) = ts_hits.into_iter().next() {
-                record_probe(probes, specifier, &ts_one, ProbeOutcome::Positive);
-                return SpecResolveResult::Resolved(ts_one);
-            }
-            if js_exists {
-                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
-                return SpecResolveResult::Resolved(joined);
-            }
-            return SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
+            record_hits(probes, specifier, hits.as_slice());
+            return storage.specifier_result(hits.as_slice());
         }
 
-        if joined.ends_with(".ts")
-            || joined.ends_with(".tsx")
-            || joined.ends_with(".d.ts")
-            || joined.ends_with(".mts")
-            || joined.ends_with(".cts")
-            || joined.ends_with(".d.mts")
-            || joined.ends_with(".d.cts")
-        {
-            return if source_set.contains(&joined) {
-                record_probe(probes, specifier, &joined, ProbeOutcome::Positive);
-                SpecResolveResult::Resolved(joined)
-            } else {
-                record_probe(probes, specifier, &joined, ProbeOutcome::Negative);
-                SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
-            };
+        if [".ts", ".tsx", ".d.ts", ".mts", ".cts", ".d.mts", ".d.cts"].iter().any(|ext| joined.ends_with(ext)) {
+            if let Some(path) = probe_extension(specifier, &[joined], source_set, probes) {
+                record_hits(probes, specifier, &[path]);
+                return storage.specifier_result(&[path]);
+            }
+            return storage.specifier_result(&[]);
         }
 
-        // Extensionless relative import
         if profile == TsJsResolutionProfile::NodeNextEsm {
-            return SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
-                detail: format!("extensionless relative import '{specifier}' forbidden in NodeNext ESM"),
-            });
+            return storage.unsupported_specifier(&[
+                "extensionless relative import '", specifier, "' forbidden in NodeNext ESM",
+            ]);
         }
-
-        return probe_bundler_stem(specifier, &joined, source_set, probes);
+        let hits = probe_bundler_stem(specifier, joined, source_set, probes);
+        return storage.specifier_result(hits.as_slice());
     }
 
-    // Non-relative specifier: check package.json exports/imports or tsconfig paths
     if cfg.has_package_exports_or_imports {
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::UnsupportedBuildConfig {
-            detail: format!("package.json exports/imports conditional map unsupported for '{specifier}'"),
-        });
+        return storage.unsupported_specifier(&[
+            "package.json exports/imports conditional map unsupported for '", specifier, "'",
+        ]);
     }
 
     let base_dir = cfg.base_url.as_deref().unwrap_or(&cfg.config_dir);
-    let mut path_hits = Vec::new();
-    for (pat, targets) in &cfg.paths {
-        let matched_star = if let Some((pre, suf)) = pat.split_once('*') {
-            specifier
-                .strip_prefix(pre)
-                .and_then(|rest| rest.strip_suffix(suf))
-        } else if pat == specifier {
+    let mut path_hits = JsonRows::new(governor, "ts-js-specifier-alias-hits")?;
+    for (pattern, targets) in &cfg.paths {
+        let matched_star = if let Some((prefix, suffix)) = pattern.split_once('*') {
+            specifier.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix))
+        } else if pattern == specifier {
             Some("")
         } else {
             None
         };
         if let Some(star) = matched_star {
-            for t in targets {
-                let replaced = t.replace('*', star);
-                if let Some(joined) = join_rel_dir_and_spec(base_dir, &replaced) {
-                    if let SpecResolveResult::Resolved(hit) =
-                        probe_bundler_stem(specifier, &joined, source_set, probes)
-                    {
-                        if !path_hits.contains(&hit) {
-                            path_hits.push(hit);
+            for target in targets {
+                let replaced = if let Some((prefix, suffix)) = target.split_once('*') {
+                    config_text(governor, [prefix, star, suffix].into_iter(), TEXT)?
+                } else {
+                    config_text(governor, [target.as_str()].into_iter(), TEXT)?
+                };
+                if let Some(joined) = joined_path(base_dir, &replaced.value, governor, SEGMENTS, TEXT)? {
+                    let hits = probe_bundler_stem(specifier, &joined.value, source_set, probes);
+                    if let [path] = hits.as_slice() {
+                        if !path_hits.as_slice().contains(path) {
+                            path_hits.insert(path_hits.as_slice().len(), *path)?;
                         }
                     }
                 }
             }
         }
     }
-    if path_hits.len() == 1 {
-        return SpecResolveResult::Resolved(path_hits.into_iter().next().unwrap());
+    if path_hits.as_slice().len() > 1 {
+        path_hits.as_mut_slice().sort_unstable();
+        record_hits(probes, specifier, path_hits.as_slice());
     }
-    if path_hits.len() > 1 {
-        path_hits.sort();
-        for c in &path_hits {
-            record_probe(probes, specifier, c, ProbeOutcome::Rejected);
-        }
-        return SpecResolveResult::Unresolved(UnresolvedRefReason::AmbiguousTarget {
-            candidates: path_hits,
-        });
-    }
-
-    SpecResolveResult::Unresolved(UnresolvedRefReason::ExternalOrMissingModule)
+    storage.specifier_result(path_hits.as_slice())
 }
 
 #[derive(Debug, Clone)]
@@ -946,6 +1100,7 @@ fn collect_calls_in_subtree(
     local_types: &BTreeMap<String, String>,
     calls: &mut Vec<CallSite>,
     dynamics: &mut Vec<DynamicSite>,
+    project_receiver: bool,
 ) {
     if node.kind() == "call_expression" {
         if let Some(func) = node.child_by_field_name("function") {
@@ -975,11 +1130,22 @@ fn collect_calls_in_subtree(
                     });
                 }
             } else {
+                let receiver_types = if project_receiver {
+                    ftxt.rsplit_once('.')
+                        .and_then(|(receiver, _)| {
+                            local_types.get_key_value(receiver)
+                        })
+                        .map(|(name, hint)| (name.clone(), hint.clone()))
+                        .into_iter()
+                        .collect()
+                } else {
+                    local_types.clone()
+                };
                 calls.push(CallSite {
                     enclosing_key: enclosing_key.to_string(),
                     callee_expr: ftxt,
                     line,
-                    local_types: local_types.clone(),
+                    local_types: receiver_types,
                 });
             }
         }
@@ -996,7 +1162,7 @@ fn collect_calls_in_subtree(
         ) {
             continue;
         }
-        collect_calls_in_subtree(ch, src, enclosing_key, local_types, calls, dynamics);
+        collect_calls_in_subtree(ch, src, enclosing_key, local_types, calls, dynamics, project_receiver);
     }
 }
 
@@ -1198,8 +1364,21 @@ fn parse_ts_js_file(
     bytes: &[u8],
     parser_cache: &mut crate::ts_js::TsJsParserCache,
 ) -> ParsedTsJsFile {
+    parse_ts_js_file_with_syntax(rel_path, bytes, parser_cache, false, None, |_, _| Ok(()))
+        .expect("unmetered TS/JS extraction")
+}
+
+fn parse_ts_js_file_with_syntax(
+    rel_path: &str,
+    bytes: &[u8],
+    parser_cache: &mut crate::ts_js::TsJsParserCache,
+    project_receiver: bool,
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    admit_syntax: impl FnOnce(&tree_sitter::Tree, &mut crate::partition_driver::RustBatchScratch)
+        -> Result<(), ResourceBudgetError>,
+) -> Result<ParsedTsJsFile, ResourceBudgetError> {
     let (extraction, tree) =
-        crate::ts_js::extract_ts_js_file_with_cache(rel_path, bytes, parser_cache);
+        crate::ts_js::extract_ts_js_file_with_syntax(rel_path, bytes, parser_cache, scratch, admit_syntax)?;
     let content_blake3 = hex::encode(blake3::hash(bytes).as_bytes());
     let mut imports = Vec::new();
     let mut side_effect_imports = Vec::new();
@@ -1584,6 +1763,7 @@ fn parse_ts_js_file(
                                     &fn_locals,
                                     calls,
                                     dynamics,
+                                    project_receiver,
                                 );
                                 if fn_node.child_by_field_name("return_type").is_none() {
                                     let (ret, trans) = infer_return_type_for_body(body, bytes);
@@ -1683,6 +1863,7 @@ fn parse_ts_js_file(
                                                 &mlocals,
                                                 calls,
                                                 dynamics,
+                                    project_receiver,
                                             );
                                         }
                                     }
@@ -1754,6 +1935,7 @@ fn parse_ts_js_file(
                                             &module_locals,
                                             &mut calls,
                                             &mut dynamics,
+                                    project_receiver,
                                         );
                                     }
                                 }
@@ -1807,6 +1989,7 @@ fn parse_ts_js_file(
                             &module_locals,
                             &mut calls,
                             &mut dynamics,
+                                    project_receiver,
                         );
                     }
                 }
@@ -1825,7 +2008,7 @@ fn parse_ts_js_file(
         has_exported_alias,
     );
 
-    ParsedTsJsFile {
+    Ok(ParsedTsJsFile {
         extraction,
         imports,
         side_effect_imports,
@@ -1840,17 +2023,17 @@ fn parse_ts_js_file(
         content_blake3,
         body_fp,
         file_resolution_fp,
-    }
+    })
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedTsJsFile {
+struct ResolvedTsJsFile<E = BTreeSet<PartitionEdge>, U = BTreeSet<UnresolvedReference>, D = BTreeSet<String>> {
     summary: FileIrSummary,
-    nodes: Vec<IrNode>,
-    edges: BTreeSet<IrEdge>,
-    unresolved_references: BTreeSet<UnresolvedReference>,
-    forward_file_deps: BTreeSet<String>,
-    unresolved_waiters: BTreeSet<String>,
+    nodes: Vec<crate::ir_cache::IrNodeDto>,
+    edges: E,
+    unresolved_references: U,
+    forward_file_deps: D,
+    unresolved_waiters: D,
     probed_targets: BTreeSet<ProbedTarget>,
     has_unsupported_config: bool,
 }
@@ -1861,24 +2044,29 @@ struct TsJsFileCacheEntry {
     resolved: ResolvedTsJsFile,
 }
 
-fn compute_effective_ts_js_manifest_fp(manifests: &BTreeMap<String, Vec<u8>>) -> String {
+pub(crate) fn compute_effective_ts_js_manifest_fp<P: AsRef<str>, B: AsRef<[u8]>>(
+    manifests: impl IntoIterator<Item = (P, B)>,
+) -> String {
     let mut h = Hasher::new();
     for (mp, mbytes) in manifests {
+        let mp = mp.as_ref();
         if is_ts_js_manifest(mp) {
             hash_frame(&mut h, b"MP", mp.as_bytes());
-            hash_frame(&mut h, b"MB", blake3::hash(mbytes).as_bytes());
+            hash_frame(&mut h, b"MB", blake3::hash(mbytes.as_ref()).as_bytes());
         }
     }
     hex::encode(&h.finalize().as_bytes()[..16])
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct TsJsGraphBuilder {
     files: BTreeMap<String, TsJsFileCacheEntry>,
     manifests: BTreeMap<String, Vec<u8>>,
     graph: GraphIr,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl TsJsGraphBuilder {
     pub fn graph(&self) -> &GraphIr {
         &self.graph
@@ -2408,65 +2596,79 @@ fn ts_js_is_approx(pf: &ParsedTsJsFile, has_unsupported_cfg: bool) -> bool {
 }
 
 enum ExportLookup {
-    Found(String),
-    Ambiguous(Vec<String>),
+    Found(JsonText),
+    Ambiguous(JsonRows<JsonText>),
     UnknownWildcard,
     Cycle,
     NotFound,
+}
+
+struct ExportVisit<'a> {
+    file: &'a str,
+    symbol: &'a str,
+    parent: Option<&'a ExportVisit<'a>>,
+}
+
+fn export_candidate_keys(
+    mut keys: JsonRows<JsonText>, storage: &mut ConfigStorage<'_>,
+) -> Result<Vec<String>, ResourceBudgetError> {
+    let mut candidates = storage.rows(keys.as_slice().len(), "ts-js-export-candidate-output")?;
+    for key in keys.as_mut_slice() {
+        candidates.push(key.move_value(storage));
+    }
+    Ok(candidates)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_export_symbol(
     file: &str,
     sym_name: &str,
-    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
-    configs: &BTreeMap<String, TsJsConfig>,
-    source_set: &BTreeSet<String>,
+    parsed_by_file: &impl SummaryLookup<ParsedTsJsFile>,
+    configs: &dyn SummaryLookup<TsJsConfig>,
+    source_set: &dyn TsJsSourcePaths,
     depth: usize,
-    visiting: &mut BTreeSet<(String, String)>,
-    traversed_files: &mut BTreeSet<String>,
-    probes: &mut BTreeSet<ProbedTarget>,
-) -> ExportLookup {
-    let key = (file.to_string(), sym_name.to_string());
+    visiting: Option<&ExportVisit<'_>>,
+    traversed: &mut impl FnMut(&str) -> Result<(), ResourceBudgetError>,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<ExportLookup, ResourceBudgetError> {
     if depth > MAX_EXPORT_DEPTH {
-        return ExportLookup::NotFound;
+        return Ok(ExportLookup::NotFound);
     }
-    if !visiting.insert(key.clone()) {
-        return ExportLookup::Cycle;
+    let mut current = visiting;
+    while let Some(parent) = current {
+        if parent.file == file && parent.symbol == sym_name {
+            return Ok(ExportLookup::Cycle);
+        }
+        current = parent.parent;
     }
-    let out = resolve_export_symbol_inner(
-        file,
-        sym_name,
-        parsed_by_file,
-        configs,
-        source_set,
-        depth,
-        visiting,
-        traversed_files,
-        probes,
-    );
-    visiting.remove(&key);
-    out
+    let visit = ExportVisit { file, symbol: sym_name, parent: visiting };
+    resolve_export_symbol_inner(
+        file, sym_name, parsed_by_file, configs, source_set, depth,
+        Some(&visit), traversed, probes, governor,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_export_symbol_inner(
     file: &str,
     sym_name: &str,
-    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
-    configs: &BTreeMap<String, TsJsConfig>,
-    source_set: &BTreeSet<String>,
+    parsed_by_file: &impl SummaryLookup<ParsedTsJsFile>,
+    configs: &dyn SummaryLookup<TsJsConfig>,
+    source_set: &dyn TsJsSourcePaths,
     depth: usize,
-    visiting: &mut BTreeSet<(String, String)>,
-    traversed_files: &mut BTreeSet<String>,
-    probes: &mut BTreeSet<ProbedTarget>,
-) -> ExportLookup {
-    traversed_files.insert(file.to_string());
+    visiting: Option<&ExportVisit<'_>>,
+    traversed: &mut impl FnMut(&str) -> Result<(), ResourceBudgetError>,
+    probes: &mut Option<BTreeSet<ProbedTarget>>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<ExportLookup, ResourceBudgetError> {
+    traversed(file)?;
     let Some(pf) = parsed_by_file.get(file) else {
-        return ExportLookup::NotFound;
+        return Ok(ExportLookup::NotFound);
     };
     if let Some(ck) = pf.exported_names.get(sym_name) {
-        return ExportLookup::Found(ck.clone());
+        let key = config_text(governor, [ck.as_str()].into_iter(), "ts-js-export-candidate-text")?;
+        return Ok(ExportLookup::Found(key));
     }
     for re in &pf.reexports {
         if !re.is_wildcard {
@@ -2477,10 +2679,11 @@ fn resolve_export_symbol_inner(
                         &re.specifier,
                         false,
                         source_set,
-                        &configs[file],
+                        configs.get(file).expect("TS/JS source has a configuration"),
                         probes,
-                    ) {
-                        traversed_files.insert(target_file.clone());
+                        governor,
+                    )?.value {
+                        traversed(&target_file)?;
                         return resolve_export_symbol(
                             &target_file,
                             orig,
@@ -2489,15 +2692,16 @@ fn resolve_export_symbol_inner(
                             source_set,
                             depth + 1,
                             visiting,
-                            traversed_files,
+                            traversed,
                             probes,
+                            governor,
                         );
                     }
                 }
             }
         }
     }
-    let mut found_targets = Vec::new();
+    let mut found_targets: JsonRows<JsonText> = JsonRows::new(governor, "ts-js-export-candidate-rows")?;
     let mut saw_unknown_wildcard = false;
     let mut saw_cycle = false;
     for re in &pf.reexports {
@@ -2507,11 +2711,12 @@ fn resolve_export_symbol_inner(
                 &re.specifier,
                 false,
                 source_set,
-                &configs[file],
+                configs.get(file).expect("TS/JS source has a configuration"),
                 probes,
-            ) {
+                governor,
+            )?.value {
                 SpecResolveResult::Resolved(target_file) => {
-                    traversed_files.insert(target_file.clone());
+                    traversed(&target_file)?;
                     match resolve_export_symbol(
                         &target_file,
                         sym_name,
@@ -2520,15 +2725,16 @@ fn resolve_export_symbol_inner(
                         source_set,
                         depth + 1,
                         visiting,
-                        traversed_files,
+                        traversed,
                         probes,
-                    ) {
+                        governor,
+                    )? {
                         ExportLookup::Found(ck) => {
-                            if !found_targets.contains(&ck) {
-                                found_targets.push(ck);
+                            if !found_targets.as_slice().iter().any(|other| other.value == ck.value) {
+                                found_targets.insert(found_targets.as_slice().len(), ck)?;
                             }
                         }
-                        ExportLookup::Ambiguous(cands) => return ExportLookup::Ambiguous(cands),
+                        ExportLookup::Ambiguous(cands) => return Ok(ExportLookup::Ambiguous(cands)),
                         ExportLookup::UnknownWildcard => saw_unknown_wildcard = true,
                         ExportLookup::Cycle => saw_cycle = true,
                         ExportLookup::NotFound => {}
@@ -2540,23 +2746,24 @@ fn resolve_export_symbol_inner(
             }
         }
     }
-    if found_targets.len() > 1 {
+    Ok(if found_targets.as_slice().len() > 1 {
         ExportLookup::Ambiguous(found_targets)
     } else if saw_unknown_wildcard {
         ExportLookup::UnknownWildcard
-    } else if found_targets.len() == 1 {
-        ExportLookup::Found(found_targets.into_iter().next().unwrap())
+    } else if let [target] = found_targets.as_mut_slice() {
+        let target = std::mem::replace(target, JsonText { value: String::new(), _admission: None });
+        ExportLookup::Found(target)
     } else if saw_cycle {
         ExportLookup::Cycle
     } else {
         ExportLookup::NotFound
-    }
+    })
 }
 
 fn tsjs_is_ordinal_target(
     target_ck: &str,
     pf: &ParsedTsJsFile,
-    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
+    parsed_by_file: &impl SummaryLookup<ParsedTsJsFile>,
 ) -> bool {
     let Some((target_file, _)) = target_ck.split_once("::") else {
         return false;
@@ -2574,69 +2781,154 @@ fn tsjs_is_ordinal_target(
         .is_some_and(|s| s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
 }
 
+fn declaration_fields<'a>(
+    parsed: &'a ParsedTsJsFile,
+    resolution_fp: &'a str,
+    key: &'a str,
+    symbol: Option<&'a crate::ts_js::TsJsSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    let module_name = &parsed.extraction.module_name;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name,
+            container: symbol.container.as_deref(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: &symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            resolution_fp,
+            docstring: symbol.docstring.as_deref(),
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name,
+            container: None,
+            name: "<module>",
+            qualified_name: module_name,
+            kind: "module",
+            start_line: 1,
+            end_line: 1,
+            identity_kind: NodeIdentityKind::Module,
+            identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+            has_parse_error: parsed.extraction.parse_status == TsJsParseStatus::Failed,
+            ast_v2_fp: None,
+            resolution_fp,
+            docstring: None,
+        }
+    }
+}
+
+fn ts_js_cache_declarations<'a>(
+    rel: &'a str, parsed: &'a ParsedTsJsFile, resolution_fp: &'a str,
+) -> impl Iterator<Item = crate::ir_cache::IrNodeDto> + 'a {
+    std::iter::once(None)
+        .chain(parsed.extraction.symbols.iter().map(Some))
+        .map(move |symbol| {
+            let key = symbol.map(|symbol| symbol.key.to_canonical_string())
+                .unwrap_or_else(|| format!("{rel}::<module>#module"));
+            let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| value.as_storage_string());
+            crate::ir_cache::IrNodeDto::from_compact_fields(
+                rel, declaration_fields(parsed, resolution_fp, &key, symbol, fingerprint.as_deref()),
+            )
+        })
+}
+
 fn resolve_ts_js_file(
     rel: &str,
     pf: &ParsedTsJsFile,
-    parsed_by_file: &BTreeMap<String, ParsedTsJsFile>,
-    configs: &BTreeMap<String, TsJsConfig>,
-    source_set: &BTreeSet<String>,
+    parsed_by_file: &impl SummaryLookup<ParsedTsJsFile>,
+    configs: &dyn SummaryLookup<TsJsConfig>,
+    source_set: &dyn TsJsSourcePaths,
     effective_manifest_fp: &str,
 ) -> ResolvedTsJsFile {
-    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
-    let mod_ck = format!("{rel}::<module>#module");
-    let mut nodes = Vec::new();
-    nodes.push(IrNode {
-        canonical_key: mod_ck.clone(),
-        file_path: rel.to_string(),
-        module_name: pf.extraction.module_name.clone(),
-        container: None,
-        name: "<module>".to_string(),
-        qualified_name: pf.extraction.module_name.clone(),
-        kind: "module".to_string(),
-        start_line: 1,
-        end_line: 1,
-        identity_kind: NodeIdentityKind::Module,
-        identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
-        has_parse_error: pf.extraction.parse_status == TsJsParseStatus::Failed,
-        ast_v2_fp: None,
-        resolution_fp: resolution_fp.clone(),
-        docstring: None,
-    });
-    for sym in &pf.extraction.symbols {
-        let ck = sym.key.to_canonical_string();
-        nodes.push(IrNode {
-            canonical_key: ck,
-            file_path: rel.to_string(),
-            module_name: pf.extraction.module_name.clone(),
-            container: sym.container.clone(),
-            name: sym.name.clone(),
-            qualified_name: sym.qualified_name.clone(),
-            kind: sym.kind.clone(),
-            start_line: sym.start_line,
-            end_line: sym.end_line,
-            identity_kind: NodeIdentityKind::Symbol,
-            identity_stability: sym.identity_stability,
-            has_parse_error: sym.has_parse_error,
-            ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-            resolution_fp: resolution_fp.clone(),
-            docstring: sym.docstring.clone(),
-        });
+    resolve_ts_js_file_with_output(
+        rel, pf, parsed_by_file, configs, source_set, effective_manifest_fp, true, None,
+    ).expect("ordinary TS/JS resolution has no budget admission")
+}
+
+fn local_candidate_keys<'a>(
+    symbols: impl Iterator<Item = &'a crate::ts_js::TsJsSymbol> + Clone,
+    storage: &mut ConfigStorage<'_>,
+) -> Result<Vec<String>, ResourceBudgetError> {
+    let mut keys = storage.rows(symbols.clone().count(), "ts-js-local-candidate-rows")?;
+    for symbol in symbols {
+        let mut key = config_text(
+            storage.governor, symbol.key.canonical_parts().into_iter(), "ts-js-local-candidate-text",
+        )?;
+        keys.push(key.move_value(storage));
+    }
+    Ok(keys)
+}
+
+struct ResolvedImports<'a>(JsonRows<(&'a str, JsonText)>);
+
+impl<'a> ResolvedImports<'a> {
+    fn insert(&mut self, name: &'a str, target: JsonText) -> Result<(), ResourceBudgetError> {
+        match self.0.as_slice().binary_search_by_key(&name, |(local, _)| *local) {
+            Ok(index) => {
+                self.0.as_mut_slice()[index].1 = target;
+                Ok(())
+            }
+            Err(index) => self.0.insert(index, (name, target)),
+        }
     }
 
-    let cfg = &configs[rel];
-    let mut edges = BTreeSet::new();
-    let mut unresolved_references = BTreeSet::new();
-    let mut imported_symbols: BTreeMap<String, String> = BTreeMap::new();
-    let mut imported_namespaces: BTreeMap<String, String> = BTreeMap::new();
-    let mut fdeps = BTreeSet::new();
-    let mut unresolved_waiters = BTreeSet::new();
-    let mut probes = BTreeSet::new();
+    fn get(&self, name: &str) -> Option<&String> {
+        self.0.as_slice().binary_search_by_key(&name, |(local, _)| *local)
+            .ok().map(|index| &self.0.as_slice()[index].1.value)
+    }
+}
+
+fn resolve_ts_js_file_with_output<E, U, D>(
+    rel: &str,
+    pf: &ParsedTsJsFile,
+    parsed_by_file: &impl SummaryLookup<ParsedTsJsFile>,
+    configs: &dyn SummaryLookup<TsJsConfig>,
+    source_set: &dyn TsJsSourcePaths,
+    effective_manifest_fp: &str,
+    emit_cache_rows: bool,
+    mut output: Option<&mut ResolverOutputAdmission>,
+) -> Result<ResolvedTsJsFile<E, U, D>, ResourceBudgetError>
+where
+    E: ResolverRows<PartitionEdge>,
+    U: ResolverRows<UnresolvedReference>,
+    D: ResolverKeys,
+{
+    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
+    let mod_ck = format!("{rel}::<module>#module");
+    let nodes = if emit_cache_rows {
+        ts_js_cache_declarations(rel, pf, &resolution_fp).collect()
+    } else {
+        Vec::new()
+    };
+
+    let cfg = configs.get(rel).expect("TS/JS source has a configuration");
+    let mut edges = E::empty(output.as_deref(), "resolver-edges")?;
+    let mut unresolved_references = U::empty(output.as_deref(), "resolver-unresolved")?;
+    let mut fdeps = D::empty(output.as_deref(), "resolver-dependency-files")?;
+    let mut unresolved_waiters = D::empty(output.as_deref(), "resolver-dependency-waiters")?;
+    let mut probes = emit_cache_rows.then(BTreeSet::new);
+    let spec_governor = output.as_deref().map(ResolverOutputAdmission::governor)
+        .filter(|governor| governor.uses_exact_vec_layouts()).cloned();
+    let spec_governor = spec_governor.as_ref();
+    let mut imported_symbols = ResolvedImports(JsonRows::new(spec_governor, "ts-js-imported-symbols")?);
+    let mut imported_namespaces = ResolvedImports(JsonRows::new(spec_governor, "ts-js-imported-namespaces")?);
 
     for (spec, line) in &pf.side_effect_imports {
-        match resolve_module_specifier(rel, spec, false, source_set, cfg, &mut probes) {
+        match resolve_module_specifier(rel, spec, false, source_set, cfg, &mut probes, spec_governor)?.value {
             SpecResolveResult::Resolved(target_file) => {
-                fdeps.insert(target_file.clone());
-                edges.insert(IrEdge::new(
+                fdeps.record("", &target_file, &mut output)?;
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     RelationKind::ImportsFrom,
@@ -2644,33 +2936,35 @@ fn resolve_ts_js_file(
                     rel.to_string(),
                     *line,
                     vec![spec.clone()],
-                ));
+                ))?;
             }
             SpecResolveResult::Unresolved(reason) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: *line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: spec.clone(),
                     reason,
-                });
-                unresolved_waiters.insert(format!("tsjs:{spec}"));
+                })?;
+                unresolved_waiters.record("tsjs:", spec, &mut output)?;
             }
         }
     }
 
     for imp in &pf.imports {
-        match resolve_module_specifier(
+        let ResolvedSpecifier { value, mut _admission } = resolve_module_specifier(
             rel,
             &imp.specifier,
             imp.is_require,
             source_set,
             cfg,
             &mut probes,
-        ) {
+            spec_governor,
+        )?;
+        match value {
             SpecResolveResult::Resolved(target_file) => {
-                fdeps.insert(target_file.clone());
+                fdeps.record("", &target_file, &mut output)?;
                 let target_mod_ck = format!("{target_file}::<module>#module");
                 let (rel_kind, prov_kind) = if imp.is_type_only {
                     (RelationKind::References, EdgeProvenanceKind::TypeOnlyImport)
@@ -2685,8 +2979,7 @@ fn resolve_ts_js_file(
                 };
 
                 if let Some(ref iname) = imp.imported_name {
-                    let mut visiting = BTreeSet::new();
-                    let mut traversed = BTreeSet::new();
+                    let mut traversed = |tf: &str| fdeps.record("", tf, &mut output);
                     let lookup = resolve_export_symbol(
                         &target_file,
                         iname,
@@ -2694,19 +2987,18 @@ fn resolve_ts_js_file(
                         configs,
                         source_set,
                         0,
-                        &mut visiting,
+                        None,
                         &mut traversed,
                         &mut probes,
-                    );
-                    for tf in traversed {
-                        fdeps.insert(tf);
-                    }
+                        spec_governor,
+                    )?;
                     match lookup {
-                        ExportLookup::Found(target_ck) => {
+                        ExportLookup::Found(mut key) => {
                             if prov_kind.expected_confidence() == Confidence::Extracted
-                                && tsjs_is_ordinal_target(&target_ck, pf, parsed_by_file)
+                                && tsjs_is_ordinal_target(&key.value, pf, parsed_by_file)
                             {
-                                unresolved_references.insert(UnresolvedReference {
+                                let target_ck = std::mem::take(&mut key.value);
+                                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                     file: rel.to_string(),
                                     enclosing_symbol: Some(mod_ck.clone()),
                                     line: imp.line,
@@ -2715,42 +3007,47 @@ fn resolve_ts_js_file(
                                     reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                         candidates: vec![target_ck],
                                     },
-                                });
+                                })?;
                             } else {
-                                imported_symbols.insert(imp.local_name.clone(), target_ck.clone());
-                                edges.insert(IrEdge::new(
+                                let mut target_ck = config_text(
+                                    spec_governor, [key.value.as_str()].into_iter(), "ts-js-import-edge-target",
+                                )?;
+                                imported_symbols.insert(imp.local_name.as_str(), key)?;
+                                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                                     mod_ck.clone(),
-                                    target_ck,
+                                    std::mem::take(&mut target_ck.value),
                                     rel_kind,
                                     prov_kind,
                                     rel.to_string(),
                                     imp.line,
                                     vec![imp.specifier.clone()],
-                                ));
+                                ))?;
                             }
                         }
-                        ExportLookup::Ambiguous(candidates) => {
-                            unresolved_references.insert(UnresolvedReference {
+                        ExportLookup::Ambiguous(keys) => {
+                            let mut storage = ConfigStorage { governor: spec_governor, staged: None };
+                            let candidates = export_candidate_keys(keys, &mut storage)?;
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: imp.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: format!("{spec}::{iname}", spec = imp.specifier),
                                 reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                            });
+                            })?;
                         }
                         ExportLookup::UnknownWildcard => {
-                            unresolved_references.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: imp.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: format!("{spec}::{iname}", spec = imp.specifier),
                                 reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                            });
+                            })?;
                         }
                         ExportLookup::Cycle => {
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                                 mod_ck.clone(),
                                 target_mod_ck,
                                 rel_kind,
@@ -2758,18 +3055,18 @@ fn resolve_ts_js_file(
                                 rel.to_string(),
                                 imp.line,
                                 vec![imp.specifier.clone()],
-                            ));
-                            unresolved_references.insert(UnresolvedReference {
+                            ))?;
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: imp.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: format!("{spec}::{iname}", spec = imp.specifier),
                                 reason: UnresolvedRefReason::ReExportCycle,
-                            });
+                            })?;
                         }
                         ExportLookup::NotFound => {
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                                 mod_ck.clone(),
                                 target_mod_ck,
                                 rel_kind,
@@ -2777,20 +3074,23 @@ fn resolve_ts_js_file(
                                 rel.to_string(),
                                 imp.line,
                                 vec![imp.specifier.clone()],
-                            ));
-                            unresolved_references.insert(UnresolvedReference {
+                            ))?;
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: imp.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: format!("{spec}::{iname}", spec = imp.specifier),
                                 reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                            });
+                            })?;
                         }
                     }
                 } else {
-                    imported_namespaces.insert(imp.local_name.clone(), target_file.clone());
-                    edges.insert(IrEdge::new(
+                    imported_namespaces.insert(imp.local_name.as_str(), JsonText {
+                        value: target_file,
+                        _admission: _admission.take(),
+                    })?;
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         mod_ck.clone(),
                         target_mod_ck,
                         rel_kind,
@@ -2798,28 +3098,28 @@ fn resolve_ts_js_file(
                         rel.to_string(),
                         imp.line,
                         vec![imp.specifier.clone()],
-                    ));
+                    ))?;
                 }
             }
             SpecResolveResult::Unresolved(reason) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: imp.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: imp.specifier.clone(),
                     reason,
-                });
-                unresolved_waiters.insert(format!("tsjs:{}", imp.specifier));
+                })?;
+                unresolved_waiters.record("tsjs:", &imp.specifier, &mut output)?;
             }
         }
     }
 
     for re in &pf.reexports {
-        match resolve_module_specifier(rel, &re.specifier, false, source_set, cfg, &mut probes) {
+        match resolve_module_specifier(rel, &re.specifier, false, source_set, cfg, &mut probes, spec_governor)?.value {
             SpecResolveResult::Resolved(target_file) => {
-                fdeps.insert(target_file.clone());
-                edges.insert(IrEdge::new(
+                fdeps.record("", &target_file, &mut output)?;
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     if re.is_type_only {
@@ -2837,61 +3137,68 @@ fn resolve_ts_js_file(
                     rel.to_string(),
                     re.line,
                     vec![re.specifier.clone()],
-                ));
+                ))?;
             }
             SpecResolveResult::Unresolved(reason) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: re.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: re.specifier.clone(),
                     reason,
-                });
-                unresolved_waiters.insert(format!("tsjs:{}", re.specifier));
+                })?;
+                unresolved_waiters.record("tsjs:", &re.specifier, &mut output)?;
             }
         }
     }
 
     for her in &pf.heritage {
-        let local_matches: Vec<_> = pf
+        let mut local_matches = pf
             .extraction
             .symbols
             .iter()
-            .filter(|s| s.container.is_none() && s.name == her.target_name && s.kind != "overload_decl")
-            .collect();
-        let direct_target = if local_matches.len() > 1 {
-            unresolved_references.insert(UnresolvedReference {
+            .filter(|s| s.container.is_none() && s.name == her.target_name && s.kind != "overload_decl");
+        let ambiguous_local = local_matches.clone().take(2).count() > 1;
+        let mut heritage_keys = ConfigStorage { governor: spec_governor, staged: None };
+        let direct_target = if ambiguous_local {
+            let candidates = local_candidate_keys(local_matches.clone(), &mut heritage_keys)?;
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(her.sub_key.clone()),
                 line: her.line,
                 kind: UnresolvedRefKind::Inheritance,
                 raw_target: her.target_name.clone(),
                 reason: UnresolvedRefReason::AmbiguousTarget {
-                    candidates: local_matches
-                        .iter()
-                        .map(|s| s.key.to_canonical_string())
-                        .collect(),
+                    candidates,
                 },
-            });
+            })?;
             None
-        } else if let Some(s) = local_matches.first() {
-            Some(s.key.to_canonical_string())
+        } else if let Some(s) = local_matches.next() {
+            Some(config_text(spec_governor, s.key.canonical_parts().into_iter(), "ts-js-heritage-target")?
+                .move_value(&mut heritage_keys))
         } else {
-            imported_symbols.get(&her.target_name).cloned()
+            imported_symbols.get(&her.target_name).map(|key| {
+                config_text(spec_governor, [key.as_str()].into_iter(), "ts-js-heritage-target")
+                    .map(|mut key| key.move_value(&mut heritage_keys))
+            }).transpose()?
         };
 
-        let local_target = if local_matches.len() > 1 {
+        let local_target = if ambiguous_local {
             None
         } else if direct_target.is_some() {
             direct_target
         } else if let Some((ns, prop)) = her.target_name.split_once('.') {
             if let Some(target_file) = imported_namespaces.get(ns) {
                 if target_file != rel {
-                    fdeps.insert(target_file.clone());
+                    fdeps.record("", &target_file, &mut output)?;
                 }
-                let mut visiting = BTreeSet::new();
-                let mut traversed = BTreeSet::new();
+                let mut traversed = |tf: &str| {
+                    if tf != rel {
+                        fdeps.record("", tf, &mut output)?;
+                    }
+                    Ok(())
+                };
                 let lookup = resolve_export_symbol(
                     target_file,
                     prop,
@@ -2899,59 +3206,57 @@ fn resolve_ts_js_file(
                     configs,
                     source_set,
                     0,
-                    &mut visiting,
+                    None,
                     &mut traversed,
                     &mut probes,
-                );
-                for tf in traversed {
-                    if tf != rel {
-                        fdeps.insert(tf);
-                    }
-                }
+                    spec_governor,
+                )?;
                 match lookup {
-                    ExportLookup::Found(tck) => Some(tck),
-                    ExportLookup::Ambiguous(candidates) => {
-                        unresolved_references.insert(UnresolvedReference {
+                    ExportLookup::Found(mut key) => Some(key.move_value(&mut heritage_keys)),
+                    ExportLookup::Ambiguous(keys) => {
+                        let mut storage = ConfigStorage { governor: spec_governor, staged: None };
+                        let candidates = export_candidate_keys(keys, &mut storage)?;
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(her.sub_key.clone()),
                             line: her.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: her.target_name.clone(),
                             reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                        });
+                        })?;
                         None
                     }
                     ExportLookup::UnknownWildcard => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(her.sub_key.clone()),
                             line: her.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: her.target_name.clone(),
                             reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                        });
+                        })?;
                         None
                     }
                     ExportLookup::Cycle => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(her.sub_key.clone()),
                             line: her.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: her.target_name.clone(),
                             reason: UnresolvedRefReason::ReExportCycle,
-                        });
+                        })?;
                         None
                     }
                     ExportLookup::NotFound => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(her.sub_key.clone()),
                             line: her.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: her.target_name.clone(),
                             reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                        });
+                        })?;
                         None
                     }
                 }
@@ -2963,7 +3268,7 @@ fn resolve_ts_js_file(
         };
         if let Some(tkey) = local_target {
             if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(her.sub_key.clone()),
                     line: her.line,
@@ -2972,11 +3277,11 @@ fn resolve_ts_js_file(
                     reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                         candidates: vec![tkey],
                     },
-                });
+                })?;
             } else {
                 if let Some((tf, _)) = tkey.split_once("::") {
                     if tf != rel {
-                        fdeps.insert(tf.to_string());
+                        fdeps.record("", tf, &mut output)?;
                     }
                 }
                 let prov = if her.is_implements {
@@ -2986,7 +3291,7 @@ fn resolve_ts_js_file(
                 } else {
                     EdgeProvenanceKind::ExplicitClassBase
                 };
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     her.sub_key.clone(),
                     tkey,
                     RelationKind::Inherits,
@@ -2994,27 +3299,26 @@ fn resolve_ts_js_file(
                     rel.to_string(),
                     her.line,
                     vec![her.target_name.clone()],
-                ));
+                ))?;
             }
         }
     }
 
     for dyn_site in &pf.dynamics {
-        unresolved_references.insert(UnresolvedReference {
+        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
             file: rel.to_string(),
             enclosing_symbol: Some(dyn_site.enclosing_key.clone()),
             line: dyn_site.line,
             kind: UnresolvedRefKind::Import,
             raw_target: dyn_site.raw_target.clone(),
             reason: UnresolvedRefReason::DynamicImportOrRequire,
-        });
+        })?;
     }
 
     for call in &pf.calls {
         if let Some((recv, meth)) = call.callee_expr.rsplit_once('.') {
             if let Some(ns_file) = imported_namespaces.get(recv) {
-                let mut visiting = BTreeSet::new();
-                let mut traversed = BTreeSet::new();
+                let mut traversed = |tf: &str| fdeps.record("", tf, &mut output);
                 let lookup = resolve_export_symbol(
                     ns_file,
                     meth,
@@ -3022,20 +3326,19 @@ fn resolve_ts_js_file(
                     configs,
                     source_set,
                     0,
-                    &mut visiting,
+                    None,
                     &mut traversed,
                     &mut probes,
-                );
-                for tf in traversed {
-                    fdeps.insert(tf);
-                }
+                    spec_governor,
+                )?;
                 match lookup {
-                    ExportLookup::Found(tkey) => {
+                    ExportLookup::Found(mut key) => {
+                        let tkey = std::mem::take(&mut key.value);
                         if let Some((tf, _)) = tkey.split_once("::") {
-                            fdeps.insert(tf.to_string());
+                            fdeps.record("", tf, &mut output)?;
                         }
                         if tsjs_is_ordinal_target(&tkey, pf, parsed_by_file) {
-                            unresolved_references.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(call.enclosing_key.clone()),
                                 line: call.line,
@@ -3044,9 +3347,9 @@ fn resolve_ts_js_file(
                                 reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                     candidates: vec![tkey],
                                 },
-                            });
+                            })?;
                         } else {
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                                 call.enclosing_key.clone(),
                                 tkey,
                                 RelationKind::Calls,
@@ -3054,48 +3357,50 @@ fn resolve_ts_js_file(
                                 rel.to_string(),
                                 call.line,
                                 vec![call.callee_expr.clone()],
-                            ));
+                            ))?;
                         }
                     }
-                    ExportLookup::Ambiguous(candidates) => {
-                        unresolved_references.insert(UnresolvedReference {
+                    ExportLookup::Ambiguous(keys) => {
+                        let mut storage = ConfigStorage { governor: spec_governor, staged: None };
+                        let candidates = export_candidate_keys(keys, &mut storage)?;
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: call.callee_expr.clone(),
                             reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                        });
+                        })?;
                     }
                     ExportLookup::UnknownWildcard => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: call.callee_expr.clone(),
                             reason: UnresolvedRefReason::WildcardSourceUnavailable,
-                        });
+                        })?;
                     }
                     ExportLookup::Cycle => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: call.callee_expr.clone(),
                             reason: UnresolvedRefReason::ReExportCycle,
-                        });
+                        })?;
                     }
                     ExportLookup::NotFound => {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: call.callee_expr.clone(),
                             reason: UnresolvedRefReason::SymbolNotFoundInModule,
-                        });
+                        })?;
                     }
                 }
                 continue;
@@ -3105,84 +3410,93 @@ fn resolve_ts_js_file(
                 let resolved_ty = if let Some(fn_call) = ty_hint.strip_prefix("@call:") {
                     let mut found_ret = None;
                     if let Some(rt) = pf.inferred_returns.get(fn_call) {
-                        found_ret = Some((rel.to_string(), rt.clone()));
+                        found_ret = Some((rel, rt.as_str()));
                     } else if let Some(imp_ck) = imported_symbols.get(fn_call) {
                         if let Some((imp_file, sym_part)) = imp_ck.split_once("::") {
-                            fdeps.insert(imp_file.to_string());
+                            fdeps.record("", imp_file, &mut output)?;
                             if let Some(ipf) = parsed_by_file.get(imp_file) {
                                 let target_sym_name = ipf
                                     .extraction
                                     .symbols
                                     .iter()
-                                    .find(|s| s.key.to_canonical_string() == *imp_ck)
+                                    .find(|s| {
+                                        s.key.canonical_parts().into_iter().try_fold(imp_ck.as_str(),
+                                            |rest, part| rest.strip_prefix(part)) == Some("")
+                                    })
                                     .map(|s| s.name.as_str())
                                     .unwrap_or_else(|| sym_part.split('#').next().unwrap_or(fn_call));
                                 if let Some(rt) = ipf.inferred_returns.get(target_sym_name) {
-                                    found_ret = Some((imp_file.to_string(), rt.clone()));
+                                    found_ret = Some((imp_file, rt.as_str()));
                                 }
                             }
                         }
                     }
                     found_ret
                 } else {
-                    Some((
-                        rel.to_string(),
-                        ty_hint.strip_prefix("@type:").unwrap_or(ty_hint).to_string(),
-                    ))
+                    Some((rel, ty_hint.strip_prefix("@type:").unwrap_or(ty_hint)))
                 };
                 if let Some((hint_file, mut ty_name)) = resolved_ty {
                     if hint_file != rel {
-                        fdeps.insert(hint_file.clone());
+                        fdeps.record("", hint_file, &mut output)?;
                     }
-                    let mut class_file = hint_file.clone();
+                    let mut class_file = hint_file;
                     if let Some(inner_fn) = ty_name.strip_prefix("@call:") {
-                        if let Some(ipf) = parsed_by_file.get(&hint_file) {
+                        if let Some(ipf) = parsed_by_file.get(hint_file) {
                             if let Some(rt2) = ipf.inferred_returns.get(inner_fn) {
-                                ty_name = rt2.clone();
+                                ty_name = rt2;
                             } else if let Some(imp) =
                                 ipf.imports.iter().find(|i| i.local_name == inner_fn)
                             {
                                 if let SpecResolveResult::Resolved(tf) = resolve_module_specifier(
-                                    &hint_file,
+                                    hint_file,
                                     &imp.specifier,
                                     imp.is_require,
                                     source_set,
-                                    &configs[&hint_file],
+                                    configs.get(hint_file).expect("TS/JS provider has a configuration"),
                                     &mut probes,
-                                ) {
-                                    fdeps.insert(tf.clone());
+                                    spec_governor,
+                                )?.value {
+                                    fdeps.record("", &tf, &mut output)?;
                                     if let Some(iname) = imp.imported_name.as_deref() {
-                                        let mut visiting = BTreeSet::new();
-                                        let mut traversed = BTreeSet::new();
-                                        if let ExportLookup::Found(target_ck) = resolve_export_symbol(
+                                        let mut scratch_owner = spec_governor.map(|governor| {
+                                            ResolverOutputAdmission::new(&mut governor.clone())
+                                        }).transpose()?;
+                                        let mut files = D::empty(scratch_owner.as_ref(), "ts-js-export-type-dependencies")?;
+                                        let mut traversed = |tf: &str| files.record("", tf, &mut scratch_owner.as_mut());
+                                        if let ExportLookup::Found(key) = resolve_export_symbol(
                                             &tf,
                                             iname,
                                             parsed_by_file,
                                             configs,
                                             source_set,
                                             0,
-                                            &mut visiting,
+                                            None,
                                             &mut traversed,
                                             &mut probes,
-                                        ) {
-                                            for trf in traversed {
-                                                fdeps.insert(trf);
+                                            spec_governor,
+                                        )? {
+                                            for trf in files.iter_rows() {
+                                                fdeps.record("", trf, &mut output)?;
                                             }
+                                            let target_ck = &key.value;
                                             if let Some((cfile, sym_part)) = target_ck.split_once("::") {
-                                                fdeps.insert(cfile.to_string());
-                                                if let Some(tpf) = parsed_by_file.get(cfile) {
+                                                fdeps.record("", cfile, &mut output)?;
+                                                if let Some((provider_path, tpf)) = parsed_by_file.get_key_value(cfile) {
                                                     let tname = tpf
                                                         .extraction
                                                         .symbols
                                                         .iter()
-                                                        .find(|s| s.key.to_canonical_string() == target_ck)
+                                                        .find(|s| {
+                                                            s.key.canonical_parts().into_iter().try_fold(target_ck.as_str(),
+                                                                |rest, part| rest.strip_prefix(part)) == Some("")
+                                                        })
                                                         .map(|s| s.name.as_str())
                                                         .unwrap_or_else(|| {
                                                             sym_part.split('#').next().unwrap_or(iname)
                                                         });
                                                     if let Some(rt2) = tpf.inferred_returns.get(tname) {
-                                                        ty_name = rt2.clone();
-                                                        class_file = cfile.to_string();
+                                                        ty_name = rt2;
+                                                        class_file = provider_path;
                                                     }
                                                 }
                                             }
@@ -3193,121 +3507,108 @@ fn resolve_ts_js_file(
                         }
                     }
                     if class_file != rel {
-                        fdeps.insert(class_file.clone());
+                        fdeps.record("", class_file, &mut output)?;
                     }
-                    let target_class_ck = parsed_by_file
-                        .get(&class_file)
-                        .and_then(|cpf| {
-                            cpf.extraction
+                    let target_class_file = parsed_by_file.get(class_file).and_then(|cpf| {
+                        cpf.extraction.symbols.iter().find(|symbol| {
+                            symbol.container.is_none() && symbol.name == ty_name
+                                && symbol.kind != "overload_decl"
+                        }).map(|symbol| symbol.key.rel_path.split("::").next().unwrap_or(""))
+                    }).or_else(|| imported_symbols.get(ty_name)
+                        .and_then(|key| key.split_once("::").map(|(file, _)| file)));
+                    if let Some(cfile) = target_class_file {
+                        if cfile != rel {
+                            fdeps.record("", cfile, &mut output)?;
+                        }
+                        if let Some(cpf) = parsed_by_file.get(cfile) {
+                            let mut method_matches = cpf
+                                .extraction
                                 .symbols
                                 .iter()
-                                .find(|s| {
-                                    s.container.is_none()
-                                        && s.name == ty_name
+                                .filter(|s| {
+                                    s.container.as_deref() == Some(ty_name)
+                                        && s.name == meth
                                         && s.kind != "overload_decl"
-                                })
-                                .map(|s| s.key.to_canonical_string())
-                        })
-                        .or_else(|| imported_symbols.get(&ty_name).cloned());
-                    if let Some(cck) = target_class_ck {
-                        if let Some((cfile, _)) = cck.split_once("::") {
-                            if cfile != rel {
-                                fdeps.insert(cfile.to_string());
-                            }
-                            if let Some(cpf) = parsed_by_file.get(cfile) {
-                                let method_matches: Vec<_> = cpf
-                                    .extraction
-                                    .symbols
-                                    .iter()
-                                    .filter(|s| {
-                                        s.container.as_deref() == Some(ty_name.as_str())
-                                            && s.name == meth
-                                            && s.kind != "overload_decl"
-                                    })
-                                    .collect();
-                                if method_matches.len() > 1 {
-                                    unresolved_references.insert(UnresolvedReference {
+                                });
+                            if method_matches.clone().take(2).count() > 1 {
+                                let mut storage = ConfigStorage { governor: spec_governor, staged: None };
+                                let candidates = local_candidate_keys(method_matches, &mut storage)?;
+                                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
+                                    file: rel.to_string(),
+                                    enclosing_symbol: Some(call.enclosing_key.clone()),
+                                    line: call.line,
+                                    kind: UnresolvedRefKind::Call,
+                                    raw_target: call.callee_expr.clone(),
+                                    reason: UnresolvedRefReason::AmbiguousTarget {
+                                        candidates,
+                                    },
+                                })?;
+                                continue;
+                            } else if let Some(msym) = method_matches.next() {
+                                let prov = if recv == "this" {
+                                    EdgeProvenanceKind::SelfDirectMethodCall
+                                } else if is_type_ann {
+                                    EdgeProvenanceKind::TypeAnnotationMethodDispatch
+                                } else if ty_hint.starts_with("@call:") {
+                                    EdgeProvenanceKind::InferredReturnCalleeMethodDispatch
+                                } else {
+                                    EdgeProvenanceKind::ConstructorBindingMethodDispatch
+                                };
+                                if prov.expected_confidence() == Confidence::Extracted
+                                    && msym.identity_stability
+                                        == IrIdentityStability::SnapshotOrdinalOnly
+                                {
+                                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                         file: rel.to_string(),
                                         enclosing_symbol: Some(call.enclosing_key.clone()),
                                         line: call.line,
                                         kind: UnresolvedRefKind::Call,
                                         raw_target: call.callee_expr.clone(),
-                                        reason: UnresolvedRefReason::AmbiguousTarget {
-                                            candidates: method_matches
-                                                .iter()
-                                                .map(|s| s.key.to_canonical_string())
-                                                .collect(),
+                                        reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
+                                            candidates: vec![msym.key.to_canonical_string()],
                                         },
-                                    });
-                                    continue;
-                                } else if let Some(msym) = method_matches.first() {
-                                    let prov = if recv == "this" {
-                                        EdgeProvenanceKind::SelfDirectMethodCall
-                                    } else if is_type_ann {
-                                        EdgeProvenanceKind::TypeAnnotationMethodDispatch
-                                    } else if ty_hint.starts_with("@call:") {
-                                        EdgeProvenanceKind::InferredReturnCalleeMethodDispatch
-                                    } else {
-                                        EdgeProvenanceKind::ConstructorBindingMethodDispatch
-                                    };
-                                    if prov.expected_confidence() == Confidence::Extracted
-                                        && msym.identity_stability
-                                            == IrIdentityStability::SnapshotOrdinalOnly
-                                    {
-                                        unresolved_references.insert(UnresolvedReference {
-                                            file: rel.to_string(),
-                                            enclosing_symbol: Some(call.enclosing_key.clone()),
-                                            line: call.line,
-                                            kind: UnresolvedRefKind::Call,
-                                            raw_target: call.callee_expr.clone(),
-                                            reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
-                                                candidates: vec![msym.key.to_canonical_string()],
-                                            },
-                                        });
-                                    } else {
-                                        edges.insert(IrEdge::new(
-                                            call.enclosing_key.clone(),
-                                            msym.key.to_canonical_string(),
-                                            RelationKind::Calls,
-                                            prov,
-                                            rel.to_string(),
-                                            call.line,
-                                            vec![call.callee_expr.clone()],
-                                        ));
-                                    }
-                                    continue;
+                                    })?;
+                                } else {
+                                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
+                                        call.enclosing_key.clone(),
+                                        msym.key.to_canonical_string(),
+                                        RelationKind::Calls,
+                                        prov,
+                                        rel.to_string(),
+                                        call.line,
+                                        vec![call.callee_expr.clone()],
+                                    ))?;
                                 }
+                                continue;
                             }
                         }
                     }
                 }
             }
         } else {
-            let local_matches: Vec<_> = pf
+            let mut local_matches = pf
                 .extraction
                 .symbols
                 .iter()
                 .filter(|s| {
                     s.container.is_none() && s.name == call.callee_expr && s.kind != "overload_decl"
-                })
-                .collect();
-            if local_matches.len() > 1 {
-                unresolved_references.insert(UnresolvedReference {
+                });
+            if local_matches.clone().take(2).count() > 1 {
+                let mut storage = ConfigStorage { governor: spec_governor, staged: None };
+                let candidates = local_candidate_keys(local_matches, &mut storage)?;
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(call.enclosing_key.clone()),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.callee_expr.clone(),
                     reason: UnresolvedRefReason::AmbiguousTarget {
-                        candidates: local_matches
-                            .iter()
-                            .map(|s| s.key.to_canonical_string())
-                            .collect(),
+                        candidates,
                     },
-                });
-            } else if let Some(lsym) = local_matches.first() {
+                })?;
+            } else if let Some(lsym) = local_matches.next() {
                 if lsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
-                    unresolved_references.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(call.enclosing_key.clone()),
                         line: call.line,
@@ -3316,9 +3617,9 @@ fn resolve_ts_js_file(
                         reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                             candidates: vec![lsym.key.to_canonical_string()],
                         },
-                    });
+                    })?;
                 } else {
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         call.enclosing_key.clone(),
                         lsym.key.to_canonical_string(),
                         RelationKind::Calls,
@@ -3326,16 +3627,16 @@ fn resolve_ts_js_file(
                         rel.to_string(),
                         call.line,
                         vec![call.callee_expr.clone()],
-                    ));
+                    ))?;
                 }
             } else if let Some(tck) = imported_symbols.get(&call.callee_expr) {
                 if let Some((tf, _)) = tck.split_once("::") {
                     if tf != rel {
-                        fdeps.insert(tf.to_string());
+                        fdeps.record("", tf, &mut output)?;
                     }
                 }
                 if tsjs_is_ordinal_target(tck, pf, parsed_by_file) {
-                    unresolved_references.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(call.enclosing_key.clone()),
                         line: call.line,
@@ -3344,9 +3645,9 @@ fn resolve_ts_js_file(
                         reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                             candidates: vec![tck.clone()],
                         },
-                    });
+                    })?;
                 } else {
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         call.enclosing_key.clone(),
                         tck.clone(),
                         RelationKind::Calls,
@@ -3354,16 +3655,16 @@ fn resolve_ts_js_file(
                         rel.to_string(),
                         call.line,
                         vec![call.callee_expr.clone()],
-                    ));
+                    ))?;
                 }
             }
         }
     }
 
-    fdeps.remove(rel);
+    fdeps.retain_keys(|key| key != rel);
 
     let mut cap = pf.extraction.capability.clone();
-    cap.unresolved_references = unresolved_references.len() as u32;
+    cap.unresolved_references = unresolved_references.iter_rows().len() as u32;
     let has_wildcard = pf.reexports.iter().any(|r| r.is_wildcard);
     let has_unsupported_config = cfg.unsupported_error.is_some();
     let completeness = if ts_js_is_approx(pf, has_unsupported_config) {
@@ -3384,26 +3685,27 @@ fn resolve_ts_js_file(
         capability: cap,
     };
 
-    ResolvedTsJsFile {
+    Ok(ResolvedTsJsFile {
         summary,
         nodes,
         edges,
         unresolved_references,
         forward_file_deps: fdeps,
         unresolved_waiters,
-        probed_targets: probes,
+        probed_targets: probes.unwrap_or_default(),
         has_unsupported_config,
-    }
+    })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn assemble_ts_js_graph(files: &BTreeMap<String, TsJsFileCacheEntry>) -> GraphIr {
     let mut ir = GraphIr::default();
     for (rel, entry) in files {
         ir.files.insert(rel.clone(), entry.resolved.summary.clone());
         for node in &entry.resolved.nodes {
-            ir.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
+            ir.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone().into()));
         }
-        ir.edges.extend(entry.resolved.edges.iter().cloned().map(std::sync::Arc::new));
+        ir.edges.extend(entry.resolved.edges.iter().map(PartitionEdge::to_legacy_edge).map(std::sync::Arc::new));
         ir.unresolved_references
             .extend(entry.resolved.unresolved_references.iter().cloned().map(std::sync::Arc::new));
         ir.dependencies
@@ -3553,7 +3855,7 @@ mod cache_codec {
         has_unsupported_config: bool,
     }
 
-    fn encode_parsed(p: &ParsedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
+    pub(super) fn encode_parsed(p: &ParsedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
         let dto = ParsedTsJsFileDto {
             extraction: TsJsFileExtractionDto {
                 rel_path: p.extraction.rel_path.clone(),
@@ -3669,13 +3971,16 @@ mod cache_codec {
         encode_rkyv(&dto)
     }
 
-    fn decode_parsed(
+    pub(super) fn decode_parsed(
         bytes: &[u8],
         max_blob: usize,
         max_total: usize,
         acc: &mut usize,
     ) -> Result<ParsedTsJsFile, IrCacheError> {
-        let d: ParsedTsJsFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        parsed_from_dto(decode_rkyv(bytes, max_blob, max_total, acc)?)
+    }
+
+    fn parsed_from_dto(d: ParsedTsJsFileDto) -> Result<ParsedTsJsFile, IrCacheError> {
         let lang_static: &'static str = match d.extraction.language.as_str() {
             "typescript" => "typescript",
             "tsx" => "tsx",
@@ -3801,21 +4106,23 @@ mod cache_codec {
         })
     }
 
-    fn encode_resolved(r: &ResolvedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
+    fn encode_resolved<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
+        r: &ResolvedTsJsFile<E, U, D>,
+    ) -> Result<Vec<u8>, IrCacheError> {
         let dto = ResolvedTsJsFileDto {
             summary: (&r.summary).into(),
-            nodes: r.nodes.iter().map(Into::into).collect(),
-            edges: r.edges.iter().map(Into::into).collect(),
-            unresolved_references: r.unresolved_references.iter().map(Into::into).collect(),
-            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
-            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+            nodes: r.nodes.clone(),
+            edges: r.edges.iter_rows().map(IrEdgeDto::from_partition_edge).collect(),
+            unresolved_references: r.unresolved_references.iter_rows().map(Into::into).collect(),
+            forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            unresolved_waiters: r.unresolved_waiters.iter_rows().cloned().collect(),
             probed_targets: r.probed_targets.iter().map(Into::into).collect(),
             has_unsupported_config: r.has_unsupported_config,
         };
         encode_rkyv(&dto)
     }
 
-    fn decode_resolved(
+    pub(super) fn decode_resolved(
         bytes: &[u8],
         max_blob: usize,
         max_total: usize,
@@ -3824,8 +4131,8 @@ mod cache_codec {
         let d: ResolvedTsJsFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
         Ok(ResolvedTsJsFile {
             summary: d.summary.into(),
-            nodes: d.nodes.into_iter().map(Into::into).collect(),
-            edges: d.edges.into_iter().map(Into::into).collect(),
+            nodes: d.nodes,
+            edges: d.edges.into_iter().map(IrEdgeDto::into_partition_edge).collect(),
             unresolved_references: d.unresolved_references.into_iter().map(Into::into).collect(),
             forward_file_deps: d.forward_file_deps.into_iter().collect(),
             unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
@@ -3834,33 +4141,231 @@ mod cache_codec {
         })
     }
 
+    pub(super) fn encode_cache_row<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
+        p: &ParsedTsJsFile, r: &ResolvedTsJsFile<E, U, D>,
+    ) -> Result<ExportedPartitionFile, IrCacheError> {
+        let has_wildcard = p.reexports.iter().any(|re| re.is_wildcard);
+        Ok(ExportedPartitionFile {
+            rel_path: p.extraction.rel_path.clone(),
+            partition: "ts_js",
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+            resolution_fp: r.summary.resolution_fp.clone(),
+            resolution_completeness: completeness_str(r.summary.resolution_completeness),
+            parse_status: p.extraction.parse_status.as_str().to_string(),
+            parse_error_count: p.extraction.parse_error_count,
+            has_wildcard_import: has_wildcard,
+            parsed_payload: encode_parsed(p)?,
+            resolved_payload: encode_resolved(r)?,
+            forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            unresolved_waiter_keys: r.unresolved_waiters.iter_rows().cloned().collect(),
+        })
+    }
+
+    pub(super) fn validate_cached_file(
+        h: &HydratedPartitionFile,
+        parsed: &ParsedTsJsFile,
+        resolved: &ResolvedTsJsFile,
+        effective_manifest_fp: &str,
+    ) -> Result<(), IrCacheError> {
+        if h.partition != "ts_js" {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "hydrated ts_js entry '{}' has partition '{}'",
+                h.rel_path, h.partition
+            )));
+        }
+        let dialect = crate::ts_js::TsJsDialect::from_rel_path(&h.rel_path);
+        let expected_file_res_fp = compute_ts_js_file_resolution_fp(
+            &parsed.extraction,
+            &parsed.exported_names,
+            &parsed.inferred_returns,
+            &parsed.imports,
+            &parsed.side_effect_imports,
+            &parsed.reexports,
+            &parsed.heritage,
+            parsed.has_unannotated_factory,
+            parsed.has_exported_alias,
+        );
+        let expected_res_fp =
+            framed_blake3_128_pair(&expected_file_res_fp, effective_manifest_fp);
+        if parsed.file_resolution_fp != expected_file_res_fp
+            || h.file_resolution_fp != expected_file_res_fp
+            || resolved.summary.resolution_fp != expected_res_fp
+            || h.resolution_fp != expected_res_fp
+        {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "stale or mismatched ts_js cache fingerprint for '{}'",
+                h.rel_path
+            )));
+        }
+        let Some(dialect) = dialect else {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated ts_js path '{}' has unsupported dialect",
+                h.rel_path
+            )));
+        };
+        if h.rel_path != normalize_ts_js_rel_path(&h.rel_path)
+            || parsed.extraction.language != dialect.language_name()
+            || parsed.extraction.rel_path != h.rel_path
+            || resolved.summary.rel_path != h.rel_path
+            || parsed.content_blake3 != h.content_blake3
+            || resolved.summary.content_blake3 != h.content_blake3
+            || parsed.body_fp != h.body_fp
+            || resolved.summary.body_fp != h.body_fp
+            || parsed.extraction.parse_status.as_str() != h.parse_status
+            || parsed.extraction.parse_error_count != h.parse_error_count
+            || resolved.forward_file_deps != h.expected_file_deps
+            || resolved.unresolved_waiters != h.expected_waiter_keys
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated ts_js metadata mismatch for '{}'",
+                h.rel_path
+            )));
+        }
+        let expected_wildcard = parsed.reexports.iter().any(|r| r.is_wildcard);
+        let expected_completeness =
+            if ts_js_is_approx(parsed, resolved.has_unsupported_config) {
+                IrResolutionCompleteness::ConservativeApproximate
+            } else {
+                IrResolutionCompleteness::Complete
+            };
+        if h.has_wildcard_import != expected_wildcard
+            || resolved.summary.has_wildcard_import != expected_wildcard
+            || resolved.summary.resolution_completeness != expected_completeness
+            || completeness_str(resolved.summary.resolution_completeness)
+                != h.resolution_completeness
+            || resolved.summary.module_name != parsed.extraction.module_name
+            || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
+            || resolved.summary.capability.language != parsed.extraction.capability.language
+            || resolved.summary.capability.analysis_tier
+                != parsed.extraction.capability.analysis_tier
+            || resolved.summary.capability.parse_status
+                != parsed.extraction.capability.parse_status
+            || resolved.summary.capability.symbol_resolution
+                != parsed.extraction.capability.symbol_resolution
+            || resolved.summary.capability.call_graph
+                != parsed.extraction.capability.call_graph
+            || resolved.summary.capability.unresolved_references as usize
+                != resolved.unresolved_references.len()
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated ts_js summary/completeness mismatch for '{}'",
+                h.rel_path
+            )));
+        }
+        let expected_prefix = format!("{}::", h.rel_path);
+        for n in &resolved.nodes {
+            if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated ts_js node ownership mismatch for '{}': '{}'",
+                    h.rel_path, n.canonical_key
+                )));
+            }
+        }
+        for e in &resolved.edges {
+            if e.site_file != h.rel_path || !e.src.starts_with(&expected_prefix)
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated ts_js edge ownership mismatch for '{}': '{}' -> '{}'",
+                    h.rel_path, e.src, e.dst
+                )));
+            }
+        }
+        for u in &resolved.unresolved_references {
+            if u.file != h.rel_path {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated ts_js unresolved ownership mismatch for '{}': '{}'",
+                    h.rel_path, u.file
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_provider_summary(
+        bytes: &[u8], gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<ParsedTsJsFile, crate::ir_cache::CompactCacheLoadError> {
+        fn field<T>(
+            archived: &impl rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        ) -> Result<T, IrCacheError> {
+            rkyv::deserialize::<T, rkyv::rancor::Error>(archived).map_err(|error| IrCacheError::Codec(error.to_string()))
+        }
+
+        // File fingerprints and cache compatibility depend on declarations and
+        // configuration. Caller-local body sites can stay in the V2 archive.
+        crate::ir_cache::with_checked_cache_archive::<ParsedTsJsFileDto, _>(
+            bytes, gov, "ts-js-parsed-cache", |archive| parsed_from_dto(ParsedTsJsFileDto {
+                extraction: field(&archive.extraction)?,
+                imports: field(&archive.imports)?,
+                side_effect_imports: field(&archive.side_effect_imports)?,
+                reexports: field(&archive.reexports)?,
+                exported_names: field(&archive.exported_names)?,
+                calls: Vec::new(),
+                dynamics: Vec::new(),
+                heritage: field(&archive.heritage)?,
+                inferred_returns: field(&archive.inferred_returns)?,
+                has_unannotated_factory: field(&archive.has_unannotated_factory)?,
+                has_exported_alias: field(&archive.has_exported_alias)?,
+                content_blake3: field(&archive.content_blake3)?,
+                body_fp: field(&archive.body_fp)?,
+                file_resolution_fp: field(&archive.file_resolution_fp)?,
+            }),
+        )
+    }
+
+    pub(crate) fn emit_cached_ts_js(
+        rows: &[HydratedPartitionFile],
+        manifest_fp: &str,
+        limits: priornoesis_storage::IrCacheLimits,
+        sink: &mut crate::compact_ir::CompactGraphSink,
+        mut relationships: Option<&mut crate::partition_driver::DependencySink>,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+        use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+        use crate::workspace_ir::PartitionKind;
+
+        let mut decoded = 0usize;
+        for row in rows {
+            let _scratch = admit_working_set(gov, "ts-js-cached-file", &[
+                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
+            ])?;
+            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            if let Some(deps) = relationships.as_deref_mut() {
+                for edge in &resolved.edges {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+                }
+                for reference in &resolved.unresolved_references {
+                    sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, PartitionKind::TsJs, &row.rel_path,
+                    resolved.forward_file_deps.iter().map(String::as_str),
+                    resolved.unresolved_waiters.iter().map(String::as_str), true, gov)?;
+            } else {
+                decoded = decoded.checked_add(row.parsed_payload.len()).filter(|&total| {
+                    row.parsed_payload.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+                }).ok_or_else(|| IrCacheError::CapExceeded("ts-js parsed cache exceeds byte cap".into()))?;
+                let parsed = read_provider_summary(&row.parsed_payload, gov)?;
+                validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
+                visit_borrowed_declarations(
+                    &resolved.nodes, |node| node.canonical_key.as_str(), gov,
+                    |key, node, gov| sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "compact-test-support"))]
     impl TsJsGraphBuilder {
         pub(crate) fn export_cache_entries(
             &self,
         ) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-            let mut out = Vec::with_capacity(self.files.len());
-            for (rel_path, entry) in &self.files {
-                let p = &entry.parsed;
-                let r = &entry.resolved;
-                let has_wildcard = p.reexports.iter().any(|re| re.is_wildcard);
-                out.push(ExportedPartitionFile {
-                    rel_path: rel_path.clone(),
-                    partition: "ts_js",
-                    content_blake3: p.content_blake3.clone(),
-                    body_fp: p.body_fp.clone(),
-                    file_resolution_fp: p.file_resolution_fp.clone(),
-                    resolution_fp: r.summary.resolution_fp.clone(),
-                    resolution_completeness: completeness_str(r.summary.resolution_completeness),
-                    parse_status: p.extraction.parse_status.as_str().to_string(),
-                    parse_error_count: p.extraction.parse_error_count,
-                    has_wildcard_import: has_wildcard,
-                    parsed_payload: encode_parsed(p)?,
-                    resolved_payload: encode_resolved(r)?,
-                    forward_file_deps: r.forward_file_deps.clone(),
-                    unresolved_waiter_keys: r.unresolved_waiters.clone(),
-                });
-            }
-            Ok(out)
+            self.files.values()
+                .map(|entry| encode_cache_row(&entry.parsed, &entry.resolved))
+                .collect()
         }
 
         pub(crate) fn from_hydrated_entries(
@@ -3880,120 +4385,10 @@ mod cache_codec {
             let effective_manifest_fp = compute_effective_ts_js_manifest_fp(&norm_manifests);
             let mut files = BTreeMap::new();
             for h in entries {
-                if h.partition != "ts_js" {
-                    return Err(IrCacheError::IncompatiblePartition(format!(
-                        "hydrated ts_js entry '{}' has partition '{}'",
-                        h.rel_path, h.partition
-                    )));
-                }
                 let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
                 let resolved =
                     decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
-                let dialect = crate::ts_js::TsJsDialect::from_rel_path(&h.rel_path);
-                let expected_file_res_fp = compute_ts_js_file_resolution_fp(
-                    &parsed.extraction,
-                    &parsed.exported_names,
-                    &parsed.inferred_returns,
-                    &parsed.imports,
-                    &parsed.side_effect_imports,
-                    &parsed.reexports,
-                    &parsed.heritage,
-                    parsed.has_unannotated_factory,
-                    parsed.has_exported_alias,
-                );
-                let expected_res_fp =
-                    framed_blake3_128_pair(&expected_file_res_fp, &effective_manifest_fp);
-                if parsed.file_resolution_fp != expected_file_res_fp
-                    || h.file_resolution_fp != expected_file_res_fp
-                    || resolved.summary.resolution_fp != expected_res_fp
-                    || h.resolution_fp != expected_res_fp
-                {
-                    return Err(IrCacheError::IncompatiblePartition(format!(
-                        "stale or mismatched ts_js cache fingerprint for '{}'",
-                        h.rel_path
-                    )));
-                }
-                let Some(dialect) = dialect else {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated ts_js path '{}' has unsupported dialect",
-                        h.rel_path
-                    )));
-                };
-                if h.rel_path != normalize_ts_js_rel_path(&h.rel_path)
-                    || parsed.extraction.language != dialect.language_name()
-                    || parsed.extraction.rel_path != h.rel_path
-                    || resolved.summary.rel_path != h.rel_path
-                    || parsed.content_blake3 != h.content_blake3
-                    || resolved.summary.content_blake3 != h.content_blake3
-                    || parsed.body_fp != h.body_fp
-                    || resolved.summary.body_fp != h.body_fp
-                    || parsed.extraction.parse_status.as_str() != h.parse_status
-                    || parsed.extraction.parse_error_count != h.parse_error_count
-                    || resolved.forward_file_deps != h.expected_file_deps
-                    || resolved.unresolved_waiters != h.expected_waiter_keys
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated ts_js metadata mismatch for '{}'",
-                        h.rel_path
-                    )));
-                }
-                let expected_wildcard = parsed.reexports.iter().any(|r| r.is_wildcard);
-                let expected_completeness =
-                    if ts_js_is_approx(&parsed, resolved.has_unsupported_config) {
-                        IrResolutionCompleteness::ConservativeApproximate
-                    } else {
-                        IrResolutionCompleteness::Complete
-                    };
-                if h.has_wildcard_import != expected_wildcard
-                    || resolved.summary.has_wildcard_import != expected_wildcard
-                    || resolved.summary.resolution_completeness != expected_completeness
-                    || completeness_str(resolved.summary.resolution_completeness)
-                        != h.resolution_completeness
-                    || resolved.summary.module_name != parsed.extraction.module_name
-                    || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
-                    || resolved.summary.capability.language != parsed.extraction.capability.language
-                    || resolved.summary.capability.analysis_tier
-                        != parsed.extraction.capability.analysis_tier
-                    || resolved.summary.capability.parse_status
-                        != parsed.extraction.capability.parse_status
-                    || resolved.summary.capability.symbol_resolution
-                        != parsed.extraction.capability.symbol_resolution
-                    || resolved.summary.capability.call_graph
-                        != parsed.extraction.capability.call_graph
-                    || resolved.summary.capability.unresolved_references as usize
-                        != resolved.unresolved_references.len()
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated ts_js summary/completeness mismatch for '{}'",
-                        h.rel_path
-                    )));
-                }
-                let expected_prefix = format!("{}::", h.rel_path);
-                for n in &resolved.nodes {
-                    if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated ts_js node ownership mismatch for '{}': '{}'",
-                            h.rel_path, n.canonical_key
-                        )));
-                    }
-                }
-                for e in &resolved.edges {
-                    if e.provenance.site_file != h.rel_path || !e.src.starts_with(&expected_prefix)
-                    {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated ts_js edge ownership mismatch for '{}': '{}' -> '{}'",
-                            h.rel_path, e.src, e.dst
-                        )));
-                    }
-                }
-                for u in &resolved.unresolved_references {
-                    if u.file != h.rel_path {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated ts_js unresolved ownership mismatch for '{}': '{}'",
-                            h.rel_path, u.file
-                        )));
-                    }
-                }
+                validate_cached_file(h, &parsed, &resolved, &effective_manifest_fp)?;
                 files.insert(
                     h.rel_path.clone(),
                     TsJsFileCacheEntry { parsed, resolved },
@@ -4008,4 +4403,414 @@ mod cache_codec {
             })
         }
     }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::SummaryCapacity;
+    use crate::ir_cache::CacheRowVisitor;
+    use crate::partition_driver::{
+        admit_working_set, compact_error, declaration_file,
+        DependencySink, LanguagePartitionDriver, PartitionManifests,
+        RustBatchScratch, SourceBatch, SourceBatches,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{AdmissionGuard, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+    use std::mem::size_of;
+
+    struct Context {
+        fingerprint: String,
+        configs: FileExportSummaries<TsJsConfig>,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct TsJsPartitionDriver {
+        parser: crate::ts_js::TsJsParserCache,
+        exports: FileExportSummaries<ParsedTsJsFile>,
+        context: Option<Context>,
+    }
+
+    fn tree_row<K, V>() -> usize {
+        12 * (size_of::<(K, V)>() + size_of::<usize>()) + 128
+    }
+
+    fn symbol_capacity(bytes: &mut SummaryCapacity, sym: &crate::ts_js::TsJsSymbol) -> Result<(), ResourceBudgetError> {
+        bytes.key(&sym.key)?;
+        bytes.texts([&sym.name, &sym.qualified_name, &sym.kind])?;
+        bytes.texts(&sym.container)?;
+        bytes.fingerprint(&sym.fingerprint)
+    }
+
+    fn retained_capacity(pf: &ParsedTsJsFile) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let ext = &pf.extraction;
+        let mut bytes = SummaryCapacity::default();
+        bytes.texts([&ext.rel_path, &ext.module_name, &pf.content_blake3, &pf.body_fp, &pf.file_resolution_fp])?;
+        bytes.texts([&ext.capability.language, &ext.capability.parse_status,
+            &ext.capability.symbol_resolution, &ext.capability.call_graph])?;
+        bytes.rows(&ext.symbols)?;
+        for sym in &ext.symbols {
+            symbol_capacity(&mut bytes, sym)?;
+        }
+        bytes.rows(&pf.reexports)?;
+        for reexport in &pf.reexports {
+            bytes.text(&reexport.specifier)?;
+            bytes.rows(&reexport.items)?;
+            for (original, exported) in &reexport.items {
+                bytes.texts([original, exported])?;
+            }
+        }
+        for (key, value) in pf.exported_names.iter().chain(&pf.inferred_returns) {
+            bytes.add(tree_row::<String, String>())?;
+            bytes.texts([key, value])?;
+        }
+        Ok(bytes)
+    }
+
+    fn catalog(
+        batches: &SourceBatches<'_>, gov: &mut ResourceGovernor,
+    ) -> Result<Context, PublishError> {
+        const RESOURCE: &str = "ts-js-resolution-config";
+        let manifests = PartitionManifests::load(batches, gov, is_ts_js_manifest,
+            |path| path.trim().trim_start_matches("./"))?;
+        let parse_bytes = manifests.parse_working_bytes()?;
+        let _parser = admit_working_set(gov, RESOURCE, &[(1, parse_bytes)])?;
+        let mut configs = FileExportSummaries::with_resources("ts-js-config-rows", "ts-js-config-path");
+        for entry in batches.entries(PartitionKind::TsJs)
+            .filter(|entry| TsJsDialect::from_rel_path(&entry.rel_path).and_then(TsJsDialect::tree_sitter_language).is_some())
+        {
+            let built = build_config_for_file_with(&entry.rel_path, |path| manifests.get(path), Some(gov))?;
+            let cfg = &built.value;
+            let mut bytes = SummaryCapacity::default();
+            bytes.text(&cfg.config_dir)?;
+            bytes.texts(cfg.module_resolution.iter().chain(&cfg.base_url).chain(&cfg.unsupported_error))?;
+            bytes.rows(&cfg.paths)?;
+            for (pattern, targets) in &cfg.paths {
+                bytes.text(pattern)?;
+                bytes.strings(targets)?;
+            }
+            let BuiltConfig { value, staged } = built;
+            let insert = configs.insert_at_path(&entry.rel_path, value, bytes, gov);
+            drop(staged);
+            insert?;
+        }
+        Ok(Context { fingerprint: compute_effective_ts_js_manifest_fp(manifests.iter()),
+            configs })
+    }
+
+    impl TsJsPartitionDriver {
+        fn parse(
+            &mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch, compact_receiver_types: bool,
+        ) -> Result<ParsedTsJsFile, ResourceBudgetError> {
+            parse_ts_js_file_with_syntax(&batch.entry.rel_path, batch.bytes(), &mut self.parser, compact_receiver_types, Some(scratch), |tree, scratch| {
+                scratch.admit_syntax(tree.root_node(), |site| match site.kind() {
+                    "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration"
+                    | "type_alias_declaration" | "enum_declaration" | "function_declaration"
+                    | "generator_function_declaration" | "function_expression" | "function_signature"
+                    | "variable_declarator" | "internal_module" | "module" | "method_definition"
+                    | "method_signature" | "abstract_method_signature" =>
+                        size_of::<crate::ts_js::TsJsSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>() + 2 * size_of::<String>(),
+                    "import_statement" | "import_specifier" => size_of::<ImportBinding>(),
+                    "export_statement" | "export_specifier" => size_of::<ReExportDecl>() + size_of::<(String, String)>(),
+                    "call_expression" => size_of::<CallSite>() + size_of::<DynamicSite>() + tree_row::<String, String>(),
+                    "required_parameter" | "optional_parameter" => size_of::<(String, String)>(),
+                    "extends_clause" | "implements_clause" | "extends_type_clause" =>
+                        site.named_child_count().max(1) * size_of::<HeritageSite>(),
+                    _ => 0,
+                }, |kind| matches!(kind, "member_expression" | "subscript_expression"
+                    | "type_annotation" | "generic_type" | "string"))
+            })
+        }
+    }
+
+    fn retain_provider_summary(parsed: &mut ParsedTsJsFile) {
+        parsed.imports = Vec::new();
+        parsed.side_effect_imports = Vec::new();
+        parsed.calls = Vec::new();
+        parsed.dynamics = Vec::new();
+        parsed.heritage = Vec::new();
+        parsed.extraction.unrepresentable_symbols = Vec::new();
+        for sym in &mut parsed.extraction.symbols {
+            sym.docstring = None;
+        }
+    }
+
+    pub(crate) fn resolve_cached_ts_js_edits(
+        rows: &mut Vec<crate::ir_cache::HydratedPartitionFile>,
+        batches: &SourceBatches<'_>,
+        old_manifests: &BTreeMap<String, Vec<u8>>,
+        limits: priornoesis_storage::IrCacheLimits,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize, String), crate::ir_cache::CompactCacheLoadError> {
+        use crate::ir_cache::CachedEditClosure;
+        use cache_codec::{decode_parsed, decode_resolved, encode_cache_row, encode_parsed,
+            read_provider_summary, validate_cached_file};
+
+        let context = catalog(batches, gov)?;
+        let old_manifest_fp = compute_effective_ts_js_manifest_fp(old_manifests);
+        let manifest_changed = old_manifest_fp != context.fingerprint;
+        let mut force_resolve = manifest_changed || context.configs.iter()
+            .any(|(_, config)| config.unsupported_error.is_some());
+        let previous = std::mem::take(rows);
+        let _plan = admit_working_set(gov, "ts-js-cache-edit-plan", &[
+            (previous.len(), size_of::<&str>() + tree_row::<u32, ()>() * 2),
+            (context.configs.iter().len(), size_of::<&str>() + size_of::<crate::ir_cache::HydratedPartitionFile>()
+                + 4 * tree_row::<usize, ()>() + tree_row::<usize, (Vec<u8>, AdmissionGuard)>()),
+        ])?;
+        let old_paths: Vec<_> = previous.iter().map(|row| row.rel_path.as_str()).collect();
+        let new_paths: Vec<_> = context.configs.iter().map(|(path, _)| path.as_str()).collect();
+        let mut closure = CachedEditClosure::new(&previous, &old_paths, &new_paths, gov)?;
+        let mut driver = TsJsPartitionDriver::default();
+        let mut exports = FileExportSummaries::default();
+        let mut edits = BTreeMap::new();
+        let mut decoded = 0;
+        for (index, row) in previous.iter().enumerate() {
+            let _scratch = admit_working_set(gov, "ts-js-cached-file", &[
+                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
+            ])?;
+            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let parsed = read_provider_summary(&row.parsed_payload, gov)?;
+            validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
+            force_resolve |= resolved.has_unsupported_config;
+            let probe_changed = resolved.probed_targets.iter().any(|probe| {
+                let path = probe.probed_rel_path.as_str();
+                old_paths.binary_search(&path).is_ok() != new_paths.binary_search(&path).is_ok()
+            });
+            closure.previous_file(index, probe_changed, row.resolution_completeness == "conservative_approximate");
+        }
+        drop(old_paths);
+
+        let mut previous = previous.into_iter().peekable();
+        for (index, entry) in batches.entries(PartitionKind::TsJs)
+            .filter(|entry| context.configs.contains(&entry.rel_path)).enumerate()
+        {
+            while previous.peek().is_some_and(|row| row.rel_path < entry.rel_path) {
+                previous.next();
+            }
+            let old = previous.next_if(|row| row.rel_path == entry.rel_path);
+            let unchanged = old.as_ref().is_some_and(|row| {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entry.content_blake3
+            });
+            let mut provider = if unchanged {
+                let row = old.expect("matching digest has a cached row");
+                let _scratch = admit_working_set(gov, "ts-js-cached-provider", &[(4, row.parsed_payload.len())])?;
+                let provider = read_provider_summary(&row.parsed_payload, gov)?;
+                rows.push(row);
+                provider
+            } else {
+                let batch = batches.read_batch(entry, gov)?;
+                let mut scratch = batch.rust_scratch(gov)?;
+                let parsed = driver.parse(&batch, &mut scratch, false)?;
+                let payload = encode_parsed(&parsed)?;
+                let hold = admit_working_set(gov, "ts-js-cached-edited-payload", &[(1, payload.capacity())])?;
+                edits.insert(index, (payload, hold));
+                if let Some(row) = &old {
+                    let surface = row.file_resolution_fp != parsed.file_resolution_fp;
+                    let propagate = surface || row.parse_status != parsed.extraction.parse_status.as_str()
+                        || row.has_wildcard_import || parsed.reexports.iter().any(|export| export.is_wildcard);
+                    let approximate = (row.resolution_completeness == "conservative_approximate"
+                        || ts_js_is_approx(&parsed, false)) && (row.body_fp != parsed.body_fp || surface);
+                    closure.dirty_file(index, propagate, approximate);
+                } else {
+                    closure.added_file(index);
+                }
+                rows.push(old.unwrap_or_else(|| crate::ir_cache::HydratedPartitionFile::pending(
+                    entry.rel_path.clone(), PartitionKind::TsJs,
+                )));
+                parsed
+            };
+            retain_provider_summary(&mut provider);
+            let capacity = retained_capacity(&provider)?;
+            exports.insert(provider, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+        }
+        drop(previous);
+
+        let mut lookup = SummaryCapacity::default();
+        for (path, file) in exports.iter() {
+            lookup.add(tree_row::<String, ()>())?;
+            lookup.text(path)?;
+            for (name, key) in &file.exported_names {
+                lookup.add(tree_row::<String, String>())?;
+                lookup.texts([name, key])?;
+            }
+        }
+        let parsed_count = edits.len();
+        let resolved = closure.resolve(&new_paths, rows, force_resolve, gov, |index, row, gov| {
+            let changed = edits.remove(&index);
+            let bytes = changed.as_ref().map_or(row.parsed_payload.as_slice(), |(payload, _)| payload.as_slice());
+            let _decode = admit_working_set(gov, "ts-js-cache-resolve-edit", &[(4, bytes.len())])?;
+            let parsed = decode_parsed(bytes,
+                if changed.is_some() { usize::MAX } else { limits.max_blob_bytes },
+                limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let _query = admit_working_set(gov, "ts-js-resolver", &[
+                (1, lookup.bytes()), (parsed.imports.len(), tree_row::<String, String>()),
+            ])?;
+            let mut output = ResolverOutputAdmission::new(gov)?;
+            let resolved = resolve_ts_js_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
+                &row.rel_path, &parsed, &exports, &context.configs, &context.configs,
+                &context.fingerprint, true, Some(&mut output),
+            )?;
+            Ok(encode_cache_row(&parsed, &resolved)?.into_hydrated())
+        })?;
+        Ok((parsed_count, resolved, context.fingerprint))
+    }
+
+    fn emit_declarations(
+        file: u32, parsed: &ParsedTsJsFile, resolution_fp: &str,
+        sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+    ) -> Result<(), PublishError> {
+        let extracted = &parsed.extraction;
+        crate::partition_driver::visit_keyed_declarations(
+            &extracted.rel_path, &extracted.symbols, |symbol| &symbol.key, gov,
+            |key, symbol, gov| {
+                let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                    .map(|value| value.as_storage_string());
+                let fields = declaration_fields(parsed, resolution_fp, key, symbol, fingerprint.as_deref());
+                sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+            },
+        )
+    }
+
+    impl LanguagePartitionDriver for TsJsPartitionDriver {
+        fn kind(&self) -> PartitionKind { PartitionKind::TsJs }
+
+        fn extract_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let kind = self.kind();
+            if batches.entries(kind).next().is_none() {
+                return Ok(());
+            }
+            self.context = Some(catalog(batches, gov)?);
+            batches.process(kind, gov, |batch, gov| self.extract_batch(batch, sink, gov))
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let ctx = self.context.as_ref().expect("TS/JS configurations loaded");
+            if !ctx.configs.contains(&batch.entry.rel_path) {
+                return Ok(());
+            }
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut parsed = self.parse(batch, &mut scratch, true)?;
+            let ctx = self.context.as_ref().expect("TS/JS configurations loaded");
+            let path = &parsed.extraction.rel_path;
+            let fp = framed_blake3_128_pair(&parsed.file_resolution_fp, &ctx.fingerprint);
+            let summary = declaration_file(path, &parsed.extraction.module_name, &parsed.content_blake3);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            emit_declarations(file, &parsed, &fp, sink, gov)?;
+            retain_provider_summary(&mut parsed);
+            let bytes = retained_capacity(&parsed)?;
+            self.exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), bytes, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
+        ) -> Result<(), PublishError> {
+            let Some(ctx) = self.context.take() else { return Ok(()) };
+            let exports = std::mem::take(&mut self.exports);
+            let mut lookup = SummaryCapacity::default();
+            for (path, file) in exports.iter() {
+                lookup.add(tree_row::<String, ()>())?;
+                lookup.text(path)?;
+                for (name, key) in &file.exported_names {
+                    lookup.add(tree_row::<String, String>())?;
+                    lookup.texts([name, key])?;
+                }
+            }
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                if !ctx.configs.contains(&batch.entry.rel_path) {
+                    return Ok(());
+                }
+                let mut scratch = batch.rust_scratch(gov)?;
+                let parsed = self.parse(batch, &mut scratch, cache_rows.is_none())?;
+                let path = parsed.extraction.rel_path.as_str();
+                let _query = admit_working_set(gov, "ts-js-resolver", &[
+                    (1, lookup.bytes()), (parsed.imports.len(), tree_row::<String, String>()),
+                    (1, batch.bytes().len()),
+                ])?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let resolved = resolve_ts_js_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
+                    path, &parsed, &exports, &ctx.configs, &ctx.configs,
+                    &ctx.fingerprint, cache_rows.is_some(), Some(&mut output),
+                )?;
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                for edge in resolved.edges.iter_rows() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in resolved.unresolved_references.iter_rows() {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
+                    resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    if !capture(cache_codec::encode_cache_row(&parsed, &resolved)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+pub(crate) use cache_codec::emit_cached_ts_js;
+pub(crate) use compact_driver::{resolve_cached_ts_js_edits, TsJsPartitionDriver};
+
+#[cfg(all(test, feature = "compact-test-support", feature = "lang-typescript"))]
+#[test]
+fn s3d_ts_js_streaming_projection() {
+
+    let root = tempfile::tempdir().unwrap();
+    let sources = BTreeMap::from([
+        ("src/dep.ts".to_owned(), b"export class Item { run(): number { return 1; } }".to_vec()),
+        ("src/index.ts".to_owned(), b"export { Item } from './dep';".to_vec()),
+        ("app.ts".to_owned(), b"import { Item } from '@fixtures';\nexport function use(x: Item) { return x.run(); }\n/** Shared docs. */\nexport const first = 1, second = 2;".to_vec()),
+    ]);
+    let manifests = BTreeMap::from([
+        ("tsconfig.json".to_owned(), br#"{"compilerOptions":{"moduleResolution":"bundler","baseUrl":".","paths":{"@fixtures":["src/index"]}}}"#.to_vec()),
+    ]);
+    for (path, bytes) in sources.iter().chain(&manifests) {
+        let target = root.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, bytes).unwrap();
+    }
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &manifests,
+    ).unwrap();
+    let opts = crate::scanner::ScanOptions::default();
+    let inventory = crate::scanner::scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = crate::resource::ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    assert!(legacy.graph().edges.iter().any(|edge|
+        edge.relation == RelationKind::Calls && edge.provenance.site_file == "app.ts"));
+    for name in ["first", "second"] {
+        let declaration = legacy.graph().nodes.values().find(|node| node.name == name).unwrap();
+        assert_eq!(declaration.docstring.as_deref(), Some("Shared docs."));
+    }
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

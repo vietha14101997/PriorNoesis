@@ -23,4 +23,5 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+priornoesis-graph = { path = "../priornoesis-graph", default-features = false, features = ["compact-test-support"] }
 tempfile.workspace = true

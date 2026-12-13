@@ -1,9 +1,11 @@
 use crate::csr::{CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION};
 use crate::ir::{
-    EdgeProvenance, EdgeProvenanceKind, FileIrSummary, IrEdge, IrIdentityStability,
-    IrInvariantError, IrNode, IrResolutionCompleteness, NodeIdentityKind, ProbeOutcome,
+    EdgeProvenanceKind, FileIrSummary, IrIdentityStability,
+    IrInvariantError, IrResolutionCompleteness, NodeIdentityKind, ProbeOutcome,
     ProbedTarget, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::{EdgeProvenance, IrEdge, IrNode};
 use crate::scanner::{enabled_implemented_langs_mask, enabled_tier1a_langs_mask, RESOLUTION_PROFILE_ID_V1};
 use crate::{Confidence, FileCapability, RelationKind};
 #[cfg(any(
@@ -24,6 +26,13 @@ use priornoesis_storage::{
     CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError, IrCacheLimits,
     IrCacheResetOutcome, IrCacheSnapshotV2, StorageError, WorktreeCacheBuildGuard,
 };
+#[cfg(any(
+    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+use priornoesis_storage::ir_cache_db::IrCacheSnapshotV2Row;
 use priornoesis_storage::{
     compute_grammar_epochs_blake3, encode_canonical_grammar_epochs, GraphWorktreeLayout,
     IrCacheMetaRow, IrCacheMetaV2,
@@ -206,6 +215,247 @@ pub enum IrCacheError {
     CapExceeded(String),
     #[error("IR invariant error after hydration: {0}")]
     Invariant(#[from] IrInvariantError),
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+#[derive(Debug, Error)]
+pub(crate) enum CompactCacheLoadError {
+    #[error(transparent)]
+    Cache(#[from] IrCacheError),
+    #[error(transparent)]
+    Resource(#[from] crate::resource::ResourceBudgetError),
+    #[error(transparent)]
+    Scan(#[from] crate::scanner::SnapshotScanError),
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl From<crate::publish::PublishError> for CompactCacheLoadError {
+    fn from(error: crate::publish::PublishError) -> Self {
+        match error {
+            crate::publish::PublishError::ResourceBudget(error) => Self::Resource(error),
+            crate::publish::PublishError::Scan(error) => Self::Scan(error),
+            other => Self::Cache(IrCacheError::Integrity(other.to_string())),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) fn with_checked_cache_archive<T, O>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    use_archive: impl FnOnce(&T::Archived) -> Result<O, IrCacheError>,
+) -> Result<O, CompactCacheLoadError>
+where
+    T: rkyv::Archive,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>,
+{
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct AlignedBlock([u8; 16]);
+
+    let blocks = bytes.len().div_ceil(16);
+    let _scratch = crate::partition_driver::admit_working_set(governor, resource, &[(blocks, 16)])?;
+    let mut buf = crate::resource::allocate_admitted_vec(blocks, "compact-builder", resource)?;
+    buf.resize(blocks, AlignedBlock([0; 16]));
+    for (block, source) in buf.iter_mut().zip(bytes.chunks(16)) {
+        block.0[..source.len()].copy_from_slice(source);
+    }
+    // The initialized, contiguous blocks have size and alignment 16 and
+    // outlive archive access. The slice excludes any last-block padding.
+    let aligned = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes.len()) };
+    let archive = rkyv::access::<T::Archived, rancor::Error>(aligned)
+        .map_err(|error| IrCacheError::Codec(format!("{resource} bytecheck failed: {error}")))?;
+    Ok(use_archive(archive)?)
+}
+
+#[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) struct CachedEditClosure {
+    previous: crate::dep_store::DependencyStore,
+    paths: crate::dep_store::GenerationFileReconciliation,
+    surviving: crate::dep_store::FileBitSet,
+    seeds: BTreeSet<u32>,
+    approximate: BTreeSet<u32>,
+    scheduled: BTreeSet<usize>,
+    additions: BTreeSet<usize>,
+}
+
+#[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
+impl CachedEditClosure {
+    pub(crate) fn new(
+        previous: &[HydratedPartitionFile], old_paths: &[&str], new_paths: &[&str],
+        gov: &crate::resource::ResourceGovernor,
+    ) -> Result<Self, CompactCacheLoadError> {
+        use crate::dep_store::GenerationFileReconciliation;
+        let paths = GenerationFileReconciliation::from_sorted_canonical_paths(old_paths, new_paths, gov)
+            .map_err(cache_reconcile_error)?;
+        let surviving = paths.surviving_new_file_bitset(gov).map_err(cache_reconcile_error)?;
+        let previous = cached_explicit_dependencies(old_paths,
+            previous.iter().enumerate().map(|(index, row)| (index, &row.expected_file_deps)), gov)?;
+        Ok(Self {
+            previous, paths, surviving, seeds: BTreeSet::new(), approximate: BTreeSet::new(),
+            scheduled: BTreeSet::new(), additions: BTreeSet::new(),
+        })
+    }
+
+    pub(crate) fn previous_file(&mut self, index: usize, probe_changed: bool, approximate: bool) {
+        use crate::dep_store::CompactFileId;
+        let shared = self.paths.old_to_shared(CompactFileId(index as u32)).expect("bound previous path");
+        match self.paths.shared_to_new(shared) {
+            Some(current) if probe_changed => {
+                self.scheduled.insert(current.0 as usize);
+                self.seeds.insert(shared);
+            }
+            None => {
+                self.seeds.insert(shared);
+                if approximate {
+                    self.approximate.insert(shared);
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    fn current_shared(&self, index: usize) -> u32 {
+        self.paths.new_to_shared(crate::dep_store::CompactFileId(index as u32)).expect("bound current path")
+    }
+
+    pub(crate) fn dirty_file(&mut self, index: usize, propagate: bool, approximate: bool) {
+        let shared = self.current_shared(index);
+        self.scheduled.insert(index);
+        if propagate || approximate {
+            self.seeds.insert(shared);
+        }
+        if approximate {
+            self.approximate.insert(shared);
+        }
+    }
+
+    pub(crate) fn added_file(&mut self, index: usize) {
+        self.scheduled.insert(index);
+        self.additions.insert(index);
+    }
+
+    fn expand(
+        &self, current: &crate::dep_store::DependencyStore, seeds: &BTreeSet<u32>,
+    ) -> Result<BTreeSet<usize>, CompactCacheLoadError> {
+        let seeds: Vec<_> = seeds.iter().copied().collect();
+        let found = crate::dep_store::DependencyStore::expand_transitive_dependents_union(
+            &self.previous, current, &self.paths, &seeds, &self.surviving, self.paths.shared_count(),
+        ).map_err(cache_reconcile_error)?;
+        Ok(found.iter().map(|&shared| {
+            self.paths.shared_to_new(shared).expect("closure contains surviving paths").0 as usize
+        }).collect())
+    }
+
+    pub(crate) fn resolve(
+        mut self, paths: &[&str], rows: &mut [HydratedPartitionFile], mut force: bool,
+        gov: &mut crate::resource::ResourceGovernor,
+        mut resolve_row: impl FnMut(usize, &HydratedPartitionFile, &mut crate::resource::ResourceGovernor)
+            -> Result<HydratedPartitionFile, CompactCacheLoadError>,
+    ) -> Result<usize, CompactCacheLoadError> {
+        if !force {
+            let empty = cached_explicit_dependencies(paths, std::iter::empty(), gov)?;
+            self.scheduled.extend(self.expand(&empty, &self.seeds)?);
+        }
+        let mut resolved = BTreeSet::new();
+        let max_waves = rows.len().min(64) + 1;
+        for step in 0..=max_waves {
+            let mut wave: BTreeSet<_> = self.scheduled.difference(&resolved).copied().collect();
+            if step == max_waves && !wave.is_empty() {
+                force = true;
+            }
+            if force {
+                wave.extend(0..rows.len());
+            }
+            if wave.is_empty() {
+                break;
+            }
+            let mut active = BTreeSet::new();
+            for &index in &wave {
+                let next = resolve_row(index, &rows[index], gov)?;
+                let shared = self.current_shared(index);
+                if next.resolution_completeness == "conservative_approximate"
+                    && (self.additions.contains(&index) || self.seeds.contains(&shared))
+                {
+                    self.approximate.insert(shared);
+                }
+                if self.seeds.contains(&shared) || self.approximate.contains(&shared) {
+                    active.insert(shared);
+                }
+                rows[index] = next;
+            }
+            resolved.extend(&wave);
+            if force {
+                break;
+            }
+            if !active.is_empty() {
+                let current = cached_explicit_dependencies(paths,
+                    wave.iter().map(|&index| (index, &rows[index].expected_file_deps)), gov)?;
+                self.scheduled.extend(self.expand(&current, &active)?);
+            }
+        }
+        if !self.approximate.is_empty() {
+            let current = cached_explicit_dependencies(paths,
+                rows.iter().enumerate().map(|(index, row)| (index, &row.expected_file_deps)), gov)?;
+            if !self.expand(&current, &self.approximate)?.is_subset(&resolved) {
+                return Err(IrCacheError::Integrity("cached incremental invalidation closure was incomplete".into()).into());
+            }
+        }
+        Ok(resolved.len())
+    }
+}
+
+#[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-bash", feature = "lang-csharp"))]
+pub(crate) fn cached_explicit_dependencies<'a>(
+    paths: &[&str],
+    rows: impl IntoIterator<Item = (usize, &'a BTreeSet<String>)>,
+    gov: &crate::resource::ResourceGovernor,
+) -> Result<crate::dep_store::DependencyStore, CompactCacheLoadError> {
+    use crate::dep_store::{CompactFileId, DependencyStore};
+    use crate::resource::CapacityClass::TransientWorking;
+
+    let mut deps = DependencyStore::new_for_canonical_paths(paths.iter().copied(), gov)
+        .map_err(cache_reconcile_error)?;
+    let mut forward = gov.budgeted_vec(TransientWorking, "cache-edit-closure", "forward")?;
+    let mut reverse = gov.budgeted_vec(TransientWorking, "cache-edit-closure", "reverse")?;
+    for (index, targets) in rows {
+        let source = CompactFileId(index as u32);
+        for target in targets {
+            let target = paths.binary_search(&target.as_str()).map_err(|_| {
+                IrCacheError::Integrity(format!("unknown cached dependency target '{target}'"))
+            })?;
+            let target = CompactFileId(target as u32);
+            forward.try_push((source, target))?;
+            reverse.try_push((target, source))?;
+        }
+    }
+    forward.sort_unstable_by(Ord::cmp);
+    reverse.sort_unstable_by(Ord::cmp);
+    deps.replace_explicit(forward.as_slice(), reverse.as_slice(), &[], &[])?;
+    Ok(deps)
+}
+
+#[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-bash", feature = "lang-java", feature = "lang-go", feature = "lang-csharp"))]
+pub(crate) fn cache_reconcile_error(
+    error: crate::dep_store::GenerationReconcileError,
+) -> CompactCacheLoadError {
+    match error {
+        crate::dep_store::GenerationReconcileError::Resource(error) => error.into(),
+        other => IrCacheError::Integrity(other.to_string()).into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -453,7 +703,7 @@ impl From<FileCapabilityDto> for FileCapability {
     }
 }
 
-#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(crate) enum NodeIdentityKindDto {
     Module,
     Symbol,
@@ -477,7 +727,7 @@ impl From<NodeIdentityKindDto> for NodeIdentityKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Copy, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(crate) enum IrIdentityStabilityDto {
     DurableCanonical,
     SnapshotOrdinalOnly,
@@ -570,7 +820,7 @@ impl From<FileIrSummaryDto> for FileIrSummary {
     }
 }
 
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub(crate) struct IrNodeDto {
     pub canonical_key: String,
     pub file_path: String,
@@ -589,6 +839,52 @@ pub(crate) struct IrNodeDto {
     pub docstring: Option<String>,
 }
 
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-go",
+))]
+impl IrNodeDto {
+    pub(crate) fn from_compact_fields(file: &str, node: crate::compact_ir::CompactNodeFields<'_>) -> Self {
+        Self {
+            canonical_key: node.canonical_key.to_owned(),
+            file_path: file.to_owned(),
+            module_name: node.module_name.to_owned(),
+            container: node.container.map(str::to_owned),
+            name: node.name.to_owned(),
+            qualified_name: node.qualified_name.to_owned(),
+            kind: node.kind.to_owned(),
+            start_line: node.start_line,
+            end_line: node.end_line,
+            identity_kind: node.identity_kind.into(),
+            identity_stability: node.identity_stability.into(),
+            has_parse_error: node.has_parse_error,
+            ast_v2_fp: node.ast_v2_fp.map(str::to_owned),
+            resolution_fp: node.resolution_fp.to_owned(),
+            docstring: node.docstring.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: self.container.as_deref(),
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: self.identity_kind.into(),
+            identity_stability: self.identity_stability.into(),
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: self.docstring.as_deref(),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 impl From<&IrNode> for IrNodeDto {
     fn from(n: &IrNode) -> Self {
         Self {
@@ -611,6 +907,7 @@ impl From<&IrNode> for IrNodeDto {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl From<IrNodeDto> for IrNode {
     fn from(d: IrNodeDto) -> Self {
         Self {
@@ -806,6 +1103,49 @@ pub(crate) struct IrEdgeDto {
     pub prov_evidence: Vec<String>,
 }
 
+#[cfg(any(
+    feature = "lang-python", feature = "lang-rust",
+    feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-swift", feature = "lang-kotlin", feature = "lang-go", feature = "lang-java",
+))]
+impl IrEdgeDto {
+    pub(crate) fn from_partition_edge(edge: &crate::compact_ir::PartitionEdge) -> Self {
+        let fields = edge.fields();
+        Self {
+            src: fields.src.to_owned(),
+            dst: fields.dst.to_owned(),
+            relation: fields.relation,
+            confidence: fields.confidence,
+            prov_kind: fields.kind.into(),
+            prov_site_file: fields.site_file.to_owned(),
+            prov_site_line: fields.site_line,
+            prov_evidence: fields.evidence.to_vec(),
+        }
+    }
+
+    pub(crate) fn into_partition_edge(self) -> crate::compact_ir::PartitionEdge {
+        crate::compact_ir::PartitionEdge::new(
+            self.src, self.dst, self.relation, self.prov_kind.into(),
+            self.prov_site_file, self.prov_site_line, self.prov_evidence,
+        ).with_confidence(self.confidence)
+    }
+
+    #[cfg(feature = "lang-python")]
+    pub(crate) fn compact_fields(&self) -> crate::compact_ir::CompactEdgeFields<'_> {
+        crate::compact_ir::CompactEdgeFields {
+            src: &self.src,
+            dst: &self.dst,
+            relation: self.relation,
+            confidence: self.confidence,
+            kind: self.prov_kind.into(),
+            site_file: &self.prov_site_file,
+            site_line: self.prov_site_line,
+            evidence: &self.prov_evidence,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 impl From<&IrEdge> for IrEdgeDto {
     fn from(e: &IrEdge) -> Self {
         Self {
@@ -821,6 +1161,7 @@ impl From<&IrEdge> for IrEdgeDto {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl From<IrEdgeDto> for IrEdge {
     fn from(d: IrEdgeDto) -> Self {
         Self {
@@ -1037,7 +1378,7 @@ impl From<ProbedTargetDto> for ProbedTarget {
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExportedPartitionFile {
     pub rel_path: String,
     pub partition: &'static str,
@@ -1054,6 +1395,9 @@ pub(crate) struct ExportedPartitionFile {
     pub forward_file_deps: BTreeSet<String>,
     pub unresolved_waiter_keys: BTreeSet<String>,
 }
+
+#[cfg(any(feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-swift", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp", feature = "lang-java", feature = "lang-kotlin", feature = "lang-go"))]
+pub(crate) type CacheRowVisitor<'a> = &'a mut dyn FnMut(Result<ExportedPartitionFile, IrCacheError>) -> bool;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
@@ -1072,6 +1416,175 @@ pub(crate) struct HydratedPartitionFile {
     pub resolved_payload: Vec<u8>,
     pub expected_file_deps: BTreeSet<String>,
     pub expected_waiter_keys: BTreeSet<String>,
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-java", feature = "lang-go"))]
+impl HydratedPartitionFile {
+    pub(crate) fn pending(rel_path: String, kind: crate::workspace_ir::PartitionKind) -> Self {
+        Self {
+            rel_path,
+            partition: kind.cache_name().into(),
+            content_blake3: String::new(),
+            body_fp: String::new(),
+            file_resolution_fp: String::new(),
+            resolution_fp: String::new(),
+            resolution_completeness: String::new(),
+            parse_status: String::new(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload: Vec::new(),
+            resolved_payload: Vec::new(),
+            expected_file_deps: BTreeSet::new(),
+            expected_waiter_keys: BTreeSet::new(),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl ExportedPartitionFile {
+    pub(crate) fn into_hydrated(self) -> HydratedPartitionFile {
+        HydratedPartitionFile {
+            rel_path: self.rel_path,
+            partition: self.partition.into(),
+            content_blake3: self.content_blake3,
+            body_fp: self.body_fp,
+            file_resolution_fp: self.file_resolution_fp,
+            resolution_fp: self.resolution_fp,
+            resolution_completeness: self.resolution_completeness.into(),
+            parse_status: self.parse_status,
+            parse_error_count: self.parse_error_count,
+            has_wildcard_import: self.has_wildcard_import,
+            parsed_payload: self.parsed_payload,
+            resolved_payload: self.resolved_payload,
+            expected_file_deps: self.forward_file_deps,
+            expected_waiter_keys: self.unresolved_waiter_keys,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+struct ValidatedCacheRows {
+    manifests: BTreeMap<String, Vec<u8>>,
+    files: Vec<HydratedPartitionFile>,
+    orphan_membership: bool,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub(crate) struct VerifiedV2Cache {
+    rows: ValidatedCacheRows,
+    metadata: IrCacheMetaRow,
+    dev_ino: Option<(u64, u64)>,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl VerifiedV2Cache {
+    pub(crate) fn partition_edits(
+        &self, inventory: &crate::scanner::WorktreeInventory, enabled_mask: u32,
+        kind: crate::workspace_ir::PartitionKind, cache_partition: &str,
+    ) -> bool {
+        let live = inventory.source_entries.iter().filter(|entry| {
+            crate::scanner::is_enabled_source_rel_path_for_mask(&entry.rel_path, enabled_mask)
+                && crate::workspace_ir::PartitionKind::for_source(&entry.rel_path) == Some(kind)
+        });
+        let mut live = live.peekable();
+        let mut changed = false;
+        for row in self.rows.files.iter().filter(|file| file.partition == cache_partition) {
+            let Some(entry) = live.next() else { return true };
+            let mut digest = [0; 32];
+            if row.rel_path != entry.rel_path || hex::decode_to_slice(&row.content_blake3, &mut digest).is_err() {
+                return true;
+            }
+            changed |= digest != entry.content_blake3;
+        }
+        changed || live.peek().is_some()
+    }
+
+    pub(crate) fn files_mut(&mut self) -> &mut Vec<HydratedPartitionFile> {
+        &mut self.rows.files
+    }
+
+    pub(crate) fn manifests_changed(
+        &self, inventory: &crate::scanner::WorktreeInventory,
+        includes: impl Fn(&str) -> bool,
+    ) -> bool {
+        let mut live = inventory.manifest_entries.iter().filter(|item| includes(&item.rel_path));
+        for (path, bytes) in self.rows.manifests.iter().filter(|(path, _)| includes(path)) {
+            let Some(entry) = live.next() else { return true };
+            if path != &entry.rel_path || blake3::hash(bytes).as_bytes() != &entry.content_blake3 {
+                return true;
+            }
+        }
+        live.next().is_some()
+    }
+
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-csharp"))]
+    pub(crate) fn manifests(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.rows.manifests
+    }
+
+    pub(crate) fn has_legacy_community_state(&self, limits: IrCacheLimits) -> bool {
+        self.metadata.community_state_blob.as_deref().is_some_and(|blob| {
+            !blob.starts_with(COMM_STATE_BLOB_MAGIC)
+                && blob.len() <= limits.max_blob_bytes.min(limits.max_total_hydrated_bytes)
+                && compute_community_state_blake3(&self.metadata.worktree_id, blob)
+                    == self.metadata.community_state_blake3
+        }) && !self.rows.files.iter().any(|row| row.partition == "go")
+    }
+
+    pub(crate) fn community_state(
+        &self, limits: IrCacheLimits, bind_legacy: impl FnOnce(&[String]) -> Option<[u8; 32]>,
+    ) -> Option<crate::leiden::CommunityCacheState> {
+        IrCache::decode_cached_communities(
+            &self.metadata.worktree_id, &self.metadata.community_state_blake3,
+            self.metadata.community_state_blob.as_deref(), limits,
+            |blob| IrCache::decode_legacy_communities(blob, limits, bind_legacy),
+        )
+    }
+
+    pub(crate) fn into_exported_rows(
+        self,
+    ) -> (BTreeMap<String, Vec<u8>>, impl Iterator<Item = ExportedPartitionFile>) {
+        let rows = self.rows.files.into_iter().map(|row| ExportedPartitionFile {
+            rel_path: row.rel_path,
+            partition: crate::workspace_ir::PartitionKind::from_cache_name(&row.partition)
+                .expect("validated compact cache partition").cache_name(),
+            content_blake3: row.content_blake3,
+            body_fp: row.body_fp,
+            file_resolution_fp: row.file_resolution_fp,
+            resolution_fp: row.resolution_fp,
+            resolution_completeness: if row.resolution_completeness == "complete" {
+                "complete"
+            } else {
+                "conservative_approximate"
+            },
+            parse_status: row.parse_status,
+            parse_error_count: row.parse_error_count,
+            has_wildcard_import: row.has_wildcard_import,
+            parsed_payload: row.parsed_payload,
+            resolved_payload: row.resolved_payload,
+            forward_file_deps: row.expected_file_deps,
+            unresolved_waiter_keys: row.expected_waiter_keys,
+        });
+        (self.rows.manifests, rows)
+    }
 }
 
 #[allow(dead_code)]
@@ -1104,6 +1617,7 @@ pub struct IrCache;
 ))]
 impl IrCache {
     #[allow(clippy::type_complexity)]
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub(crate) fn load_and_hydrate(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
@@ -1119,22 +1633,36 @@ impl IrCache {
         ),
         StorageError,
     > {
+        let (verified, outcome, resets) = Self::load_verified_v2(layout, guard, compat_key, limits, policy)?;
+        match verified {
+            Some(verified) => Self::hydrate_v2_legacy(verified, layout, guard, limits),
+            None => Ok((None, None, outcome, resets)),
+        }
+    }
+
+    pub(crate) fn load_verified_v2(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        compat_key: &IrCacheCompatKey,
+        limits: IrCacheLimits,
+        policy: CachePolicy,
+    ) -> Result<(Option<VerifiedV2Cache>, CacheLoadOutcome, u64), StorageError> {
         if policy == CachePolicy::Bypass {
-            return Ok((None, None, CacheLoadOutcome::Bypassed, 0));
+            return Ok((None, CacheLoadOutcome::Bypassed, 0));
         }
 
         let db = match IrCacheDb::open_existing(layout, limits, guard) {
             Ok(Some(db)) => db,
-            Ok(None) => return Ok((None, None, CacheLoadOutcome::ColdMiss, 0)),
+            Ok(None) => return Ok((None, CacheLoadOutcome::ColdMiss, 0)),
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 return Err(e.into_storage_error());
             }
-            Err(e) if e.is_busy() => return Ok((None, None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
             Err(IrCacheDbError::CapExceeded(_)) => {
-                return Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0));
+                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
             }
             Err(IrCacheDbError::TransientIo(_)) => {
-                return Ok((None, None, CacheLoadOutcome::BusyFallback, 0));
+                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
             }
             Err(e) if e.is_corrupt_or_incompatible() => {
                 let outcome = match e {
@@ -1142,10 +1670,10 @@ impl IrCache {
                     | IrCacheDbError::InvalidMetadata(_) => CacheLoadOutcome::IncompatibleReset,
                     _ => CacheLoadOutcome::CorruptReset,
                 };
-                return Self::reset_after_failure(layout, guard, None, limits, outcome);
+                return Self::reset_failed_v2_read(layout, guard, None, limits, outcome);
             }
             Err(_) => {
-                return Self::reset_after_failure(
+                return Self::reset_failed_v2_read(
                     layout,
                     guard,
                     None,
@@ -1156,25 +1684,25 @@ impl IrCache {
         };
 
         let db_dev_ino = db.db_dev_ino();
-        let snap_res = db.load_snapshot_v2();
+        let snap_res = Self::read_verified_cache_rows(&db, compat_key);
         // Close IrCacheDb BEFORE any potential reset (so lifecycle active_handles == 0).
         drop(db);
 
-        let Some(snap) = (match snap_res {
+        let Some((meta, rows)) = (match snap_res {
             Ok(opt) => opt,
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 return Err(e.into_storage_error());
             }
-            Err(e) if e.is_busy() => return Ok((None, None, CacheLoadOutcome::BusyFallback, 0)),
+            Err(e) if e.is_busy() => return Ok((None, CacheLoadOutcome::BusyFallback, 0)),
             Err(IrCacheDbError::CapExceeded(_)) => {
-                return Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0));
+                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
             }
             Err(IrCacheDbError::TransientIo(_)) => {
-                return Ok((None, None, CacheLoadOutcome::BusyFallback, 0));
+                return Ok((None, CacheLoadOutcome::BusyFallback, 0));
             }
             Err(IrCacheDbError::InvalidMetadata(_))
             | Err(IrCacheDbError::SchemaVersionMismatch { .. }) => {
-                return Self::reset_after_failure(
+                return Self::reset_failed_v2_read(
                     layout,
                     guard,
                     db_dev_ino,
@@ -1183,7 +1711,7 @@ impl IrCache {
                 );
             }
             Err(_) => {
-                return Self::reset_after_failure(
+                return Self::reset_failed_v2_read(
                     layout,
                     guard,
                     db_dev_ino,
@@ -1192,11 +1720,11 @@ impl IrCache {
                 );
             }
         }) else {
-            return Ok((None, None, CacheLoadOutcome::ColdMiss, 0));
+            return Ok((None, CacheLoadOutcome::ColdMiss, 0));
         };
 
-        if !compat_key.matches_meta_v2(&snap.meta) {
-            return Self::reset_after_failure(
+        if !compat_key.matches_meta_v2(&meta) {
+            return Self::reset_failed_v2_read(
                 layout,
                 guard,
                 db_dev_ino,
@@ -1205,261 +1733,351 @@ impl IrCache {
             );
         }
 
-        let comm_wt_id = snap.meta.legacy.worktree_id.clone();
-        let comm_b3 = snap.meta.legacy.community_state_blake3.clone();
-        let comm_blob = snap.meta.legacy.community_state_blob.clone();
+        let rows = match rows.expect("compatible metadata admits a row collection") {
+            Ok(rows) => rows,
+            Err(_) => return Self::reset_failed_v2_read(
+                layout, guard, db_dev_ino, limits, CacheLoadOutcome::CorruptReset,
+            ),
+        };
+        Ok((Some(VerifiedV2Cache { rows, metadata: meta.legacy, dev_ino: db_dev_ino }), CacheLoadOutcome::Hit, 0))
+    }
 
-        match Self::validate_and_hydrate_snapshot(snap, limits) {
+    #[allow(clippy::type_complexity)]
+    #[cfg(any(test, feature = "compact-test-support"))]
+    pub(crate) fn hydrate_v2_legacy(
+        verified: VerifiedV2Cache,
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        limits: IrCacheLimits,
+    ) -> Result<(
+        Option<crate::workspace_ir::WorkspaceGraphBuilder>,
+        Option<crate::leiden::CommunityCacheState>,
+        CacheLoadOutcome,
+        u64,
+    ), StorageError> {
+        let VerifiedV2Cache { rows, metadata: community, dev_ino: db_dev_ino } = verified;
+        match Self::hydrate_verified_cache_rows(rows, limits) {
             Ok(builder) => {
-                // Validate community_state_blob independently: if corrupt or incompatible, discard ONLY
-                // community state (force fresh Leiden) while keeping independently validated IR reuse intact.
-                let cached_comm = if let (Some(blob), false) = (comm_blob, comm_b3.is_empty()) {
-                    let expected = compute_community_state_blake3(&comm_wt_id, &blob);
-                    if expected == comm_b3 {
-                        if blob.starts_with(COMM_STATE_BLOB_MAGIC) {
-                            if blob.len() >= COMM_STATE_BLOB_HEADER_LEN
-                                && blob.len() <= limits.max_blob_bytes
-                                && COMM_STATE_BLOB_HEADER_LEN <= limits.max_total_hydrated_bytes
-                            {
-                                let ver =
-                                    u32::from_le_bytes(blob[8..12].try_into().unwrap_or([0; 4]));
-                                if ver == COMM_STATE_FORMAT_VER_V2 {
-                                    let mut acc = COMM_STATE_BLOB_HEADER_LEN;
-                                    match decode_rkyv::<crate::leiden::CommunityCacheState>(
-                                        &blob[COMM_STATE_BLOB_HEADER_LEN..],
-                                        limits.max_blob_bytes,
-                                        limits.max_total_hydrated_bytes,
-                                        &mut acc,
-                                    ) {
-                                        Ok(cs)
-                                            if cs.baseline_node_keys.len()
-                                                == cs.baseline_node_communities.len() =>
-                                        {
-                                            Some(cs)
-                                        }
-                                        _ => None,
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            // Unframed historical V1 CommunityCacheState:
-                            // - Prevent reuse on any Go-containing worktree.
-                            // - Preserve Go-free historical community-state reuse by binding current structural fingerprint.
-                            let has_go = builder
-                                .graph()
-                                .files
-                                .values()
-                                .any(|f| f.capability.language == "go")
-                                || !builder.graph().go_file_ownership_meta.is_empty();
-                            if has_go {
-                                None
-                            } else {
-                                let mut acc = 0usize;
-                                match decode_rkyv::<CommunityCacheStateV1LegacyDto>(
-                                    &blob,
-                                    limits.max_blob_bytes,
-                                    limits.max_total_hydrated_bytes,
-                                    &mut acc,
-                                ) {
-                                    Ok(v1)
-                                        if v1.baseline_node_keys.len()
-                                            == v1.baseline_node_communities.len() =>
-                                    {
-                                        match crate::leiden::project_graph_ir_with_struct_fp(
-                                            builder.graph(),
-                                        ) {
-                                            Ok(((hyd_keys, _, _), hyd_struct_fp))
-                                                if hyd_keys == v1.baseline_node_keys =>
-                                            {
-                                                Some(crate::leiden::CommunityCacheState {
-                                                    baseline_node_keys: v1.baseline_node_keys,
-                                                    baseline_semantic_edges: v1
-                                                        .baseline_semantic_edges,
-                                                    baseline_node_communities: v1
-                                                        .baseline_node_communities,
-                                                    baseline_struct_edges_blake3: hyd_struct_fp,
-                                                })
-                                            }
-                                            _ => None,
-                                        }
-                                    }
-                                    _ => None,
-                                }
-                            }
+                let cached_comm = Self::decode_cached_communities(
+                    &community.worktree_id, &community.community_state_blake3,
+                    community.community_state_blob.as_deref(), limits, |blob| {
+                        // Historical V1 has no structural fingerprint and
+                        // never reuses community state on a Go worktree.
+                        let graph = builder.graph();
+                        let has_go = graph.files.values().any(|f| f.capability.language == "go")
+                            || !graph.go_file_ownership_meta.is_empty();
+                        if has_go {
+                            return None;
                         }
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                        Self::decode_legacy_communities(blob, limits, |keys| {
+                            let ((baseline_keys, _, _), fingerprint) =
+                                crate::leiden::project_graph_ir_with_struct_fp(graph).ok()?;
+                            (baseline_keys == keys).then_some(fingerprint)
+                        })
+                    },
+                );
                 Ok((Some(builder), cached_comm, CacheLoadOutcome::Hit, 0))
             }
             Err(IrCacheError::CapExceeded(_)) => {
                 Ok((None, None, CacheLoadOutcome::CapExceededBypass, 0))
             }
-            Err(IrCacheError::IncompatiblePartition(_)) => Self::reset_after_failure(
-                layout,
-                guard,
-                db_dev_ino,
-                limits,
-                CacheLoadOutcome::IncompatibleReset,
-            ),
-            Err(_) => Self::reset_after_failure(
-                layout,
-                guard,
-                db_dev_ino,
-                limits,
-                CacheLoadOutcome::CorruptReset,
-            ),
+            Err(error) => {
+                let outcome = if matches!(error, IrCacheError::IncompatiblePartition(_)) {
+                    CacheLoadOutcome::IncompatibleReset
+                } else {
+                    CacheLoadOutcome::CorruptReset
+                };
+                let (outcome, resets) =
+                    Self::reset_after_failure(layout, guard, db_dev_ino, limits, outcome)?;
+                Ok((None, None, outcome, resets))
+            }
         }
     }
 
-    #[allow(clippy::type_complexity)]
+    // Community corruption discards just the community state. The validated
+    // file rows remain reusable. Legacy V1 needs the consumer's structural
+    // fingerprint; current framed state already includes it.
+    fn decode_cached_communities(
+        worktree_id: &str,
+        digest: &str,
+        blob: Option<&[u8]>,
+        limits: IrCacheLimits,
+        legacy_state: impl FnOnce(&[u8]) -> Option<crate::leiden::CommunityCacheState>,
+    ) -> Option<crate::leiden::CommunityCacheState> {
+        let blob = blob?;
+        if digest.is_empty() || compute_community_state_blake3(worktree_id, blob) != digest {
+            return None;
+        }
+        if blob.starts_with(COMM_STATE_BLOB_MAGIC) {
+            let (header, body) = blob.split_at_checked(COMM_STATE_BLOB_HEADER_LEN)?;
+            if blob.len() > limits.max_blob_bytes
+                || header.len() > limits.max_total_hydrated_bytes
+                || u32::from_le_bytes(header[8..12].try_into().ok()?) != COMM_STATE_FORMAT_VER_V2
+            {
+                return None;
+            }
+            let mut decoded = header.len();
+            let state = decode_rkyv::<crate::leiden::CommunityCacheState>(
+                body, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            ).ok()?;
+            return (state.baseline_node_keys.len() == state.baseline_node_communities.len())
+                .then_some(state);
+        }
+        legacy_state(blob)
+    }
+
+    fn decode_legacy_communities(
+        blob: &[u8],
+        limits: IrCacheLimits,
+        fingerprint: impl FnOnce(&[String]) -> Option<[u8; 32]>,
+    ) -> Option<crate::leiden::CommunityCacheState> {
+        let mut decoded = 0;
+        let state = decode_rkyv::<CommunityCacheStateV1LegacyDto>(
+            blob, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+        ).ok()?;
+        if state.baseline_node_keys.len() != state.baseline_node_communities.len() {
+            return None;
+        }
+        let fingerprint = fingerprint(&state.baseline_node_keys)?;
+        Some(crate::leiden::CommunityCacheState {
+            baseline_node_keys: state.baseline_node_keys,
+            baseline_semantic_edges: state.baseline_semantic_edges,
+            baseline_node_communities: state.baseline_node_communities,
+            baseline_struct_edges_blake3: fingerprint,
+        })
+    }
+
+    fn reset_failed_v2_read<T>(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        dev_ino: Option<(u64, u64)>,
+        limits: IrCacheLimits,
+        outcome: CacheLoadOutcome,
+    ) -> Result<(Option<T>, CacheLoadOutcome, u64), StorageError> {
+        let (outcome, resets) = Self::reset_after_failure(layout, guard, dev_ino, limits, outcome)?;
+        Ok((None, outcome, resets))
+    }
+
+    #[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+    pub(crate) fn reject_verified_compact_cache(
+        verified: VerifiedV2Cache,
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        limits: IrCacheLimits,
+        error: IrCacheError,
+    ) -> Result<(CacheLoadOutcome, u64), StorageError> {
+        match error {
+            IrCacheError::CapExceeded(_) => Ok((CacheLoadOutcome::CapExceededBypass, 0)),
+            error => {
+                let expected = verified.dev_ino;
+                drop(verified);
+                let outcome = if matches!(error, IrCacheError::IncompatiblePartition(_)) {
+                    CacheLoadOutcome::IncompatibleReset
+                } else {
+                    CacheLoadOutcome::CorruptReset
+                };
+                Self::reset_after_failure(layout, guard, expected, limits, outcome)
+            }
+        }
+    }
+
     fn reset_after_failure(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
         expected_db_dev_ino: Option<(u64, u64)>,
         limits: IrCacheLimits,
         intended_outcome: CacheLoadOutcome,
-    ) -> Result<
-        (
-            Option<crate::workspace_ir::WorkspaceGraphBuilder>,
-            Option<crate::leiden::CommunityCacheState>,
-            CacheLoadOutcome,
-            u64,
-        ),
-        StorageError,
-    > {
+    ) -> Result<(CacheLoadOutcome, u64), StorageError> {
         match IrCacheDb::try_safe_reset_under_lock(layout, guard, expected_db_dev_ino, limits) {
-            Ok(IrCacheResetOutcome::Reset) => Ok((None, None, intended_outcome, 1)),
+            Ok(IrCacheResetOutcome::Reset) => Ok((intended_outcome, 1)),
             Ok(IrCacheResetOutcome::Bypassed { .. }) => {
-                Ok((None, None, CacheLoadOutcome::UnsafeResetBypass, 0))
+                Ok((CacheLoadOutcome::UnsafeResetBypass, 0))
             }
             Err(e) if e.is_unsafe_path() || matches!(e, IrCacheDbError::UnsupportedPlatform(_)) => {
                 Err(e.into_storage_error())
             }
-            Err(_) => Ok((None, None, CacheLoadOutcome::UnsafeResetBypass, 0)),
+            Err(_) => Ok((CacheLoadOutcome::UnsafeResetBypass, 0)),
         }
     }
 
-    fn validate_and_hydrate_snapshot(
-        snap: IrCacheSnapshotV2,
-        limits: IrCacheLimits,
-    ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
-        let mut manifests = BTreeMap::new();
-        for m in snap.manifests {
-            let actual_b3 = hex::encode(blake3::hash(&m.raw_bytes).as_bytes());
-            if actual_b3 != m.content_blake3 {
-                return Err(IrCacheError::Integrity(format!(
-                    "manifest '{}' content_blake3 mismatch",
-                    m.rel_path
-                )));
-            }
-            manifests.insert(m.rel_path, m.raw_bytes);
-        }
-
-        let mut deps_by_src: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (src, dst) in snap.file_deps {
-            deps_by_src.entry(src).or_default().insert(dst);
-        }
-        let mut waiters_by_file: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (wk, wf) in snap.unresolved_waiters {
-            waiters_by_file.entry(wf).or_default().insert(wk);
-        }
-
-        let mut file_set: BTreeSet<String> = BTreeSet::new();
-        let mut hydrated_files = Vec::with_capacity(snap.files.len());
-        for f in snap.files {
-            let expected_parsed_b3 = compute_framed_blob_blake3(
-                b"PARSED",
-                &f.rel_path,
-                &f.partition,
-                &f.content_blake3,
-                &f.body_fp,
-                &f.file_resolution_fp,
-                &f.resolution_fp,
-                &f.parse_status,
-                &f.resolution_completeness,
-                &f.parsed_payload,
-            );
-            if expected_parsed_b3 != f.parsed_payload_blake3 {
-                return Err(IrCacheError::Integrity(format!(
-                    "parsed_payload BLAKE3 mismatch for '{}'",
-                    f.rel_path
-                )));
-            }
-            let expected_resolved_b3 = compute_framed_blob_blake3(
-                b"RESOLVED",
-                &f.rel_path,
-                &f.partition,
-                &f.content_blake3,
-                &f.body_fp,
-                &f.file_resolution_fp,
-                &f.resolution_fp,
-                &f.parse_status,
-                &f.resolution_completeness,
-                &f.resolved_payload,
-            );
-            if expected_resolved_b3 != f.resolved_payload_blake3 {
-                return Err(IrCacheError::Integrity(format!(
-                    "resolved_payload BLAKE3 mismatch for '{}'",
-                    f.rel_path
-                )));
-            }
-
-            let expected_file_deps = deps_by_src.remove(&f.rel_path).unwrap_or_default();
-            let expected_waiter_keys = waiters_by_file.remove(&f.rel_path).unwrap_or_default();
-            file_set.insert(f.rel_path.clone());
-            hydrated_files.push(HydratedPartitionFile {
-                rel_path: f.rel_path,
-                partition: f.partition,
-                content_blake3: f.content_blake3,
-                body_fp: f.body_fp,
-                file_resolution_fp: f.file_resolution_fp,
-                resolution_fp: f.resolution_fp,
-                resolution_completeness: f.resolution_completeness,
-                parse_status: f.parse_status,
-                parse_error_count: f.parse_error_count,
-                has_wildcard_import: f.has_wildcard_import,
-                parsed_payload: f.parsed_payload,
-                resolved_payload: f.resolved_payload,
-                expected_file_deps,
-                expected_waiter_keys,
-            });
-        }
-
-        if !deps_by_src.is_empty() || !waiters_by_file.is_empty() {
-            return Err(IrCacheError::Integrity(
-                "orphan file_deps or unresolved_waiters rows referencing missing cached_files"
-                    .to_string(),
-            ));
-        }
-
-        for h in &hydrated_files {
-            for dst in &h.expected_file_deps {
-                if !file_set.contains(dst) {
-                    return Err(IrCacheError::Integrity(format!(
-                        "file_deps references missing dst '{}'",
-                        dst
-                    )));
+    #[allow(clippy::type_complexity)]
+    fn read_verified_cache_rows(
+        db: &IrCacheDb, compat_key: &IrCacheCompatKey,
+    ) -> Result<Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>, IrCacheDbError> {
+        let mut staged = None;
+        db.visit_snapshot_v2(|event| {
+            if let IrCacheSnapshotV2Row::Metadata(meta, counts) = event {
+                // An incompatible cache still completes the checked read so
+                // storage errors keep their existing precedence over graph checks.
+                let rows = compat_key.matches_meta_v2(&meta).then(|| Ok(ValidatedCacheRows {
+                    manifests: BTreeMap::new(),
+                    files: Vec::with_capacity(counts.files),
+                    orphan_membership: false,
+                }));
+                staged = Some((meta, rows));
+            } else if let Some((_, Some(Ok(rows)))) = &mut staged {
+                if let Err(error) = Self::accept_cache_row(rows, event) {
+                    staged.as_mut().expect("metadata precedes rows").1 = Some(Err(error));
                 }
             }
-        }
+            Ok(())
+        })?;
+        Ok(staged.map(|(meta, rows)| {
+            let rows = rows.map(|rows| rows.and_then(Self::finish_cache_rows));
+            (meta, rows)
+        }))
+    }
 
+    #[cfg(test)]
+    fn validate_and_hydrate_snapshot(
+        mut snap: IrCacheSnapshotV2,
+        limits: IrCacheLimits,
+    ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
+        let mut rows = ValidatedCacheRows {
+            manifests: BTreeMap::new(), files: Vec::with_capacity(snap.files.len()),
+            orphan_membership: false,
+        };
+        snap.files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        for event in snap.manifests.into_iter().map(IrCacheSnapshotV2Row::Manifest)
+            .chain(snap.files.into_iter().map(IrCacheSnapshotV2Row::File))
+            .chain(snap.file_deps.into_iter().map(|(s, d)| IrCacheSnapshotV2Row::Dependency(s, d)))
+            .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV2Row::Waiter(k, f)))
+        {
+            Self::accept_cache_row(&mut rows, event)?;
+        }
+        Self::hydrate_verified_cache_rows(Self::finish_cache_rows(rows)?, limits)
+    }
+
+    #[cfg(any(test, feature = "compact-test-support"))]
+    fn hydrate_verified_cache_rows(
+        rows: ValidatedCacheRows, limits: IrCacheLimits,
+    ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
         crate::workspace_ir::WorkspaceGraphBuilder::from_hydrated_snapshot(
-            &hydrated_files,
-            &manifests,
+            &rows.files,
+            &rows.manifests,
             limits.max_blob_bytes,
             limits.max_total_hydrated_bytes,
         )
     }
 
+    fn accept_cache_row(
+        rows: &mut ValidatedCacheRows, event: IrCacheSnapshotV2Row,
+    ) -> Result<(), IrCacheError> {
+        match event {
+            IrCacheSnapshotV2Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
+            IrCacheSnapshotV2Row::Manifest(m) => {
+                let actual_b3 = hex::encode(blake3::hash(&m.raw_bytes).as_bytes());
+                if actual_b3 != m.content_blake3 {
+                    return Err(IrCacheError::Integrity(format!(
+                        "manifest '{}' content_blake3 mismatch", m.rel_path,
+                    )));
+                }
+                rows.manifests.insert(m.rel_path, m.raw_bytes);
+            }
+            IrCacheSnapshotV2Row::File(file) => rows.files.push(Self::verify_file_row(file)?),
+            IrCacheSnapshotV2Row::Dependency(src, dst) => {
+                if let Some(file) = Self::cache_file_row(&rows.files, &src) {
+                    rows.files[file].expected_file_deps.insert(dst);
+                } else {
+                    rows.orphan_membership = true;
+                }
+            }
+            IrCacheSnapshotV2Row::Waiter(key, path) => {
+                if let Some(file) = Self::cache_file_row(&rows.files, &path) {
+                    rows.files[file].expected_waiter_keys.insert(key);
+                } else {
+                    rows.orphan_membership = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cache_file_row(files: &[HydratedPartitionFile], path: &str) -> Option<usize> {
+        files.binary_search_by(|file| file.rel_path.as_str().cmp(path)).ok()
+    }
+
+    fn verify_file_row(f: CachedFileRow) -> Result<HydratedPartitionFile, IrCacheError> {
+        let expected_parsed_b3 = compute_framed_blob_blake3(
+            b"PARSED",
+            &f.rel_path,
+            &f.partition,
+            &f.content_blake3,
+            &f.body_fp,
+            &f.file_resolution_fp,
+            &f.resolution_fp,
+            &f.parse_status,
+            &f.resolution_completeness,
+            &f.parsed_payload,
+        );
+        if expected_parsed_b3 != f.parsed_payload_blake3 {
+            return Err(IrCacheError::Integrity(format!(
+                "parsed_payload BLAKE3 mismatch for '{}'",
+                f.rel_path
+            )));
+        }
+        let expected_resolved_b3 = compute_framed_blob_blake3(
+            b"RESOLVED",
+            &f.rel_path,
+            &f.partition,
+            &f.content_blake3,
+            &f.body_fp,
+            &f.file_resolution_fp,
+            &f.resolution_fp,
+            &f.parse_status,
+            &f.resolution_completeness,
+            &f.resolved_payload,
+        );
+        if expected_resolved_b3 != f.resolved_payload_blake3 {
+            return Err(IrCacheError::Integrity(format!(
+                "resolved_payload BLAKE3 mismatch for '{}'",
+                f.rel_path
+            )));
+        }
+
+        Ok(HydratedPartitionFile {
+            rel_path: f.rel_path,
+            partition: f.partition,
+            content_blake3: f.content_blake3,
+            body_fp: f.body_fp,
+            file_resolution_fp: f.file_resolution_fp,
+            resolution_fp: f.resolution_fp,
+            resolution_completeness: f.resolution_completeness,
+            parse_status: f.parse_status,
+            parse_error_count: f.parse_error_count,
+            has_wildcard_import: f.has_wildcard_import,
+            parsed_payload: f.parsed_payload,
+            resolved_payload: f.resolved_payload,
+            expected_file_deps: BTreeSet::new(),
+            expected_waiter_keys: BTreeSet::new(),
+        })
+    }
+
+    fn finish_cache_rows(rows: ValidatedCacheRows) -> Result<ValidatedCacheRows, IrCacheError> {
+        if rows.orphan_membership {
+            return Err(IrCacheError::Integrity(
+                "orphan file_deps or unresolved_waiters rows referencing missing cached_files"
+                    .to_string(),
+            ));
+        }
+        for file in &rows.files {
+            for dst in &file.expected_file_deps {
+                if Self::cache_file_row(&rows.files, dst).is_none() {
+                    return Err(IrCacheError::Integrity(format!(
+                        "file_deps references missing dst '{}'", dst,
+                    )));
+                }
+            }
+        }
+        Ok(rows)
+    }
+
     #[allow(clippy::too_many_arguments)]
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub(crate) fn persist_snapshot(
         layout: &GraphWorktreeLayout,
         guard: &WorktreeCacheBuildGuard<'_>,
@@ -1485,8 +2103,27 @@ impl IrCache {
             }
         };
 
+        Self::persist_v2_rows(
+            layout, guard, compat_key, exported, builder.cached_manifests(), generation_id,
+            dirty_sig_hex, community_state, limits, already_reset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn persist_v2_rows(
+        layout: &GraphWorktreeLayout,
+        guard: &WorktreeCacheBuildGuard<'_>,
+        compat_key: &IrCacheCompatKey,
+        exported: impl IntoIterator<Item = ExportedPartitionFile>,
+        manifest_inputs: &BTreeMap<String, Vec<u8>>,
+        generation_id: u64,
+        dirty_sig_hex: &str,
+        community_state: Option<&crate::leiden::CommunityCacheState>,
+        limits: IrCacheLimits,
+        already_reset: bool,
+    ) -> Result<CacheWriteStatus, StorageError> {
         let mut manifests = Vec::new();
-        for (rel_path, raw_bytes) in builder.cached_manifests() {
+        for (rel_path, raw_bytes) in manifest_inputs {
             let Some(partition) = crate::workspace_ir::partition_name_for_manifest(rel_path) else {
                 continue;
             };
@@ -1498,15 +2135,16 @@ impl IrCache {
             });
         }
 
-        let mut files = Vec::with_capacity(exported.len());
+        let exported = exported.into_iter();
+        let mut files = Vec::with_capacity(exported.size_hint().0);
         let mut file_deps = Vec::new();
         let mut unresolved_waiters = Vec::new();
         for ef in exported {
-            for dst in &ef.forward_file_deps {
-                file_deps.push((ef.rel_path.clone(), dst.clone()));
+            for dst in ef.forward_file_deps {
+                file_deps.push((ef.rel_path.clone(), dst));
             }
-            for wk in &ef.unresolved_waiter_keys {
-                unresolved_waiters.push((wk.clone(), ef.rel_path.clone()));
+            for wk in ef.unresolved_waiter_keys {
+                unresolved_waiters.push((wk, ef.rel_path.clone()));
             }
             let parsed_payload_blake3 = compute_framed_blob_blake3(
                 b"PARSED",
@@ -1647,6 +2285,7 @@ impl IrCache {
     /// acquires `WorktreeCacheBuildLock::open(layout)`, and delegates directly to
     /// production `IrCache::persist_snapshot(...)` without bypassing any production path.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub fn persist_workspace_snapshot_for_test(
         layout: &GraphWorktreeLayout,
         compat_key: &IrCacheCompatKey,
@@ -1676,6 +2315,7 @@ impl IrCache {
     /// Mode 3/Mode 4 SQLite rehydration verification. Acquires `WorktreeCacheBuildLock::open(layout)`
     /// and delegates directly to production `IrCache::load_and_hydrate(...)` with `CachePolicy::Enabled`.
     #[doc(hidden)]
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub fn load_and_hydrate_workspace_for_test(
         layout: &GraphWorktreeLayout,
         compat_key: &IrCacheCompatKey,
@@ -4439,6 +5079,22 @@ mod go_hydrated_observation_tests {
                 hyd_py.graph(), Some(&comm_py), CommunityPolicy::default(), &LeidenConfig::default(),
             ).unwrap();
             assert!(!dec.recomputed, "Go-free V1 community state must satisfy hysteresis reuse");
+            #[cfg(feature = "compact-test-support")]
+            {
+                drop(guard);
+                fs::write(ws.join("a.py"), b"def f1():\n    return 2\ndef f2():\n    return f1()\n").unwrap();
+                let (result, trace) = crate::publish::observe_compact_publication_for_test(|| {
+                    GraphPublisher::publish_worktree_with_full_options(
+                        &ws, &graphs, &PublishOptions::default(), &mut PublishHooks::default(),
+                        scan_opts, CachePolicy::Enabled, IrCacheLimits::default(), CommunityPolicy::default(),
+                    ).unwrap()
+                });
+                assert!(trace.iter().any(|(phase, _)| *phase == "compact-publication-built"));
+                assert_eq!(result.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+                assert_eq!(result.cache_stats.reset_count, 0);
+                assert!(!result.cache_stats.community_recomputed);
+                assert_eq!(result.cache_stats.write_status, crate::CacheWriteStatus::Written);
+            }
             let _ = W_SEM;
         }
     }

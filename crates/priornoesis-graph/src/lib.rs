@@ -41,7 +41,7 @@ pub mod go_ir;
 pub mod go_lang;
 pub mod ir;
 pub mod ir_cache;
-#[cfg(any(feature = "lang-java", feature = "lang-kotlin", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
+#[cfg(any(feature = "lang-rust", feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-java", feature = "lang-kotlin", feature = "lang-go", feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"))]
 mod export_index;
 #[cfg(feature = "lang-java")]
 pub mod java_ir;
@@ -126,8 +126,11 @@ pub use csr::compile_graph_ir_to_csr_with_communities_and_index_limits_for_test;
 #[cfg(feature = "compact-test-support")]
 pub use csr::serialize_framed_snapshot_to_seekable_writer_for_test;
 
+#[cfg(any(test, feature = "compact-test-support"))]
+pub use csr::{compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities};
+
 pub use csr::{
-    compile_graph_ir_to_csr, compile_graph_ir_to_csr_with_communities, quantize_posting_score_q16,
+    quantize_posting_score_q16,
     compact_csr::compile_compact_store_to_csr_with_handoff,
     serialize_framed_snapshot, tokenize_index_terms, truncate_utf8_max_bytes,
     validate_framed_snapshot, CompactEdge, CompactFileCapability, CsrBuildError, CsrGraphSnapshot,
@@ -200,34 +203,47 @@ pub use mmap_view::{GraphOpenError, MmapCsrView, MAX_READER_GC_RETRIES};
 pub use publish::{GraphPublisher, PublishError, PublishOptions, PublishOutcome, PublishResult};
 
 #[cfg(feature = "lang-bash")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use bash_ir::BashGraphBuilder;
 #[cfg(feature = "lang-c")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use c_ir::CGraphBuilder;
 #[cfg(feature = "lang-cpp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use cpp_ir::CppGraphBuilder;
 #[cfg(feature = "lang-csharp")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use csharp_ir::CSharpGraphBuilder;
 #[cfg(feature = "lang-go")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use go_ir::GoGraphBuilder;
 #[cfg(feature = "lang-java")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use java_ir::JavaGraphBuilder;
 #[cfg(feature = "lang-kotlin")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use kotlin_ir::KotlinGraphBuilder;
 #[cfg(feature = "lang-swift")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use swift_ir::SwiftGraphBuilder;
 #[cfg(feature = "lang-swift")]
 pub use scanner::SwiftPhysicalInventory;
+#[cfg(any(test, feature = "compact-test-support"))]
+pub use ir::{GraphIr, IrEdge, IrNode};
 pub use ir::{
-    EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr,
-    IncrementalUpdateReport, InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError,
-    IrNode, IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
+    EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary,
+    IncrementalUpdateReport, InvalidationReason, IrIdentityStability, IrInvariantError,
+    IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference,
 };
 #[cfg(feature = "lang-python")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use python_ir::PythonGraphBuilder;
 #[cfg(feature = "lang-rust")]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use rust_ir::RustGraphBuilder;
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use ts_js_ir::TsJsGraphBuilder;
 pub use unified::UnifiedSymbolResolver;
 pub use scanner::{
@@ -249,6 +265,7 @@ pub use scanner::{
     feature = "lang-kotlin",
     feature = "lang-swift"
 ))]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub use workspace_ir::WorkspaceGraphBuilder;
 
 use serde::{Deserialize, Serialize};

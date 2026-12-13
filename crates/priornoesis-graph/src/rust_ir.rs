@@ -1,8 +1,16 @@
+use crate::compact_ir::PartitionEdge;
+use crate::export_index::SummaryLookup;
+use crate::partition_driver::{CompactResolverRows, ResolverKeys, ResolverOutputAdmission, ResolverRows};
+use crate::resource::{
+    allocate_admitted_vec, AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor,
+};
 use crate::ast_v2::{BoundedBufHasher, BOUNDED_HASH_BUF_CAP};
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
     framed_blake3_128_pair, hash_frame, union_dependency_index, verify_p1_ir_01_postcondition,
-    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
-    InvalidationReason, IrEdge, IrInvariantError, IrNode, IrResolutionCompleteness,
+    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, IncrementalUpdateReport,
+    InvalidationReason, IrInvariantError, IrResolutionCompleteness,
     NodeIdentityKind, ProbeOutcome, ProbedTarget, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference,
 };
@@ -346,29 +354,91 @@ where
     extract_rust_files_core(norm_sources, w_eff, schedule, panic_spec, parser_factory)
 }
 
-#[derive(Debug, Clone, Default)]
-struct DepSpec {
-    raw_target_pkg: Option<String>, // exact raw `package = "..."` without `-` -> `_` normalization
-    path: Option<String>,
+#[derive(Default)]
+struct DepSpec<'a> {
+    raw_target_pkg: Option<&'a str>,
+    path: Option<&'a str>,
     workspace: bool,
     unsupported: bool,
 }
 
-#[derive(Debug, Clone, Default)]
-struct ParsedCargoToml {
-    raw_pkg_name: Option<String>, // exact raw `[package] name` without `-` -> `_` normalization
+enum CargoParseRows<T> {
+    Ordinary(Vec<T>),
+    Governed(BudgetedVec<T>),
+}
+
+impl<T> Default for CargoParseRows<T> {
+    fn default() -> Self {
+        Self::Ordinary(Vec::new())
+    }
+}
+
+impl<T> CargoParseRows<T> {
+    fn new(scratch: &Option<CargoManifestScratch>, resource: &'static str) -> Result<Self, ResourceBudgetError> {
+        if let Some(owner) = scratch {
+            Ok(Self::Governed(owner.governor.budgeted_vec(
+                CapacityClass::TransientWorking, "compact-builder", resource,
+            )?))
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Governed(rows) => rows.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Governed(rows) => rows.as_mut_slice(),
+        }
+    }
+
+    fn insert(&mut self, index: usize, row: T) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(rows) => {
+                rows.insert(index, row);
+                Ok(())
+            }
+            Self::Governed(rows) => rows.try_insert(index, row),
+        }
+    }
+}
+
+type CargoParsedDeps<'a> = CargoParseRows<(&'a str, DepSpec<'a>)>;
+
+impl<'a> CargoParsedDeps<'a> {
+    fn position(&self, key: &str) -> Result<usize, usize> {
+        self.as_slice().binary_search_by_key(&key, |(raw, _)| *raw)
+    }
+
+    fn get(&self, key: &str) -> Option<&DepSpec<'a>> {
+        self.position(key).ok().map(|index| &self.as_slice()[index].1)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &'a str> + '_ {
+        self.as_slice().iter().map(|(key, _)| *key)
+    }
+}
+
+#[derive(Default)]
+struct ParsedCargoToml<'a> {
+    raw_pkg_name: Option<&'a str>,
     has_workspace_section: bool,
-    lib_path: Option<String>,
-    bin_paths: Vec<String>,
-    test_paths: Vec<String>,
-    build_script: Option<String>,
+    lib_path: Option<&'a str>,
+    bin_paths: Vec<&'a str>,
+    test_paths: Vec<&'a str>,
+    build_script: Option<&'a str>,
     workspace_members: Vec<String>,
-    workspace_deps: BTreeMap<String, DepSpec>,
-    duplicate_workspace_deps: BTreeSet<String>,
-    normal_deps: BTreeMap<String, DepSpec>,
-    dev_deps: BTreeMap<String, DepSpec>,
-    build_deps: BTreeMap<String, DepSpec>,
-    cfg_unknown_deps: BTreeSet<String>,
+    workspace_deps: CargoParsedDeps<'a>,
+    normal_deps: CargoParsedDeps<'a>,
+    dev_deps: CargoParsedDeps<'a>,
+    build_deps: CargoParsedDeps<'a>,
+    cfg_unknown_deps: CargoParseRows<&'a str>,
     unsupported_syntax: Option<String>,
 }
 
@@ -403,33 +473,71 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn quoted_toml(s: &str) -> Option<&str> {
+    let text = s.trim();
+    text.strip_prefix('"').and_then(|inner| inner.strip_suffix('"'))
+        .or_else(|| text.strip_prefix('\'').and_then(|inner| inner.strip_suffix('\'')))
+}
+
 fn unquote_toml(s: &str) -> Option<String> {
-    let t = s.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|x| x.strip_suffix('"')) {
-        Some(inner.to_string())
-    } else {
-        t.strip_prefix('\'')
-            .and_then(|x| x.strip_suffix('\''))
-            .map(ToString::to_string)
+    quoted_toml(s).map(str::to_owned)
+}
+
+struct CargoManifestScratch {
+    governor: ResourceGovernor,
+    retained: AdmissionGuard,
+}
+
+impl CargoManifestScratch {
+    fn admit(governor: &ResourceGovernor) -> Result<Self, ResourceBudgetError> {
+        let mut governor = governor.clone();
+        let retained = crate::partition_driver::admit_working_set(&mut governor, "cargo-parsed-manifests", &[])?;
+        Ok(Self { governor, retained })
+    }
+
+    fn rows<T>(&mut self, count: usize, resource: &'static str) -> Result<Vec<T>, ResourceBudgetError> {
+        let bytes = crate::partition_driver::mul_work(count, std::mem::size_of::<T>(), resource)?;
+        let permit = self.governor.try_admit_guard(
+            CapacityClass::TransientWorking, "compact-builder", resource, bytes as u64,
+        )?;
+        let rows = allocate_admitted_vec(count, "compact-builder", resource)?;
+        self.retained.absorb(permit);
+        Ok(rows)
     }
 }
 
-fn parse_toml_string_array(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
+fn cargo_rows<T>(
+    scratch: &mut Option<CargoManifestScratch>, count: usize, resource: &'static str,
+) -> Result<Vec<T>, ResourceBudgetError> {
+    if let Some(scratch) = scratch {
+        return scratch.rows(count, resource);
+    }
+    Ok(Vec::with_capacity(count))
+}
+
+fn parse_toml_string_array(
+    s: &str, scratch: &mut Option<CargoManifestScratch>,
+) -> Result<Vec<String>, ResourceBudgetError> {
     let inner = s.trim().trim_start_matches('[').trim_end_matches(']');
-    for part in inner.split(',') {
-        if let Some(v) = unquote_toml(part) {
-            out.push(v);
+    let items = inner.split(',').filter_map(quoted_toml);
+    let mut out = cargo_rows(scratch, items.clone().count(), "cargo-array-rows")?;
+    for value in items {
+        if let Some(scratch) = scratch {
+            let mut text = scratch.rows(value.len(), "cargo-array-text")?;
+            text.extend_from_slice(value.as_bytes());
+            out.push(String::from_utf8(text).expect("copied UTF-8 Cargo array entry"));
+        } else {
+            out.push(value.to_owned());
         }
     }
-    out
+    Ok(out)
 }
 
-fn unquote_or_trim_toml_key(k: &str) -> String {
-    unquote_toml(k).unwrap_or_else(|| k.trim().to_string())
+fn unquote_or_trim_toml_key(k: &str) -> &str {
+    quoted_toml(k).unwrap_or_else(|| k.trim())
 }
 
-fn parse_dep_spec(val: &str) -> DepSpec {
+fn parse_dep_spec(val: &str) -> DepSpec<'_> {
     let t = val.trim();
     if let Some(inner) = t.strip_prefix('{').and_then(|x| x.strip_suffix('}')) {
         let mut spec = DepSpec::default();
@@ -438,8 +546,8 @@ fn parse_dep_spec(val: &str) -> DepSpec {
                 continue;
             };
             match k.trim() {
-                "path" => spec.path = unquote_toml(v),
-                "package" => spec.raw_target_pkg = unquote_toml(v),
+                "path" => spec.path = quoted_toml(v),
+                "package" => spec.raw_target_pkg = quoted_toml(v),
                 "workspace" => spec.workspace = v.trim() == "true",
                 _ => {}
             }
@@ -448,7 +556,7 @@ fn parse_dep_spec(val: &str) -> DepSpec {
             spec.unsupported = true;
         }
         spec
-    } else if unquote_toml(t).is_some() {
+    } else if quoted_toml(t).is_some() {
         DepSpec::default() // registry version string, no local path
     } else {
         DepSpec {
@@ -458,13 +566,32 @@ fn parse_dep_spec(val: &str) -> DepSpec {
     }
 }
 
-fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
-    let mut out = ParsedCargoToml::default();
-    let mut section = String::new();
-    let mut pending_key: Option<String> = None;
+fn parse_static_cargo_toml<'a>(
+    raw: &'a str, scratch: &mut Option<CargoManifestScratch>,
+) -> Result<ParsedCargoToml<'a>, ResourceBudgetError> {
+    let path_sites = if scratch.is_some() {
+        raw.lines().map(strip_toml_comment).filter_map(|line| line.split_once('='))
+            .filter(|(key, value)| key.trim() == "path" && quoted_toml(value).is_some()).count()
+    } else {
+        0
+    };
+    let mut out = ParsedCargoToml {
+        bin_paths: cargo_rows(scratch, path_sites, "cargo-bin-path-rows")?,
+        test_paths: cargo_rows(scratch, path_sites, "cargo-test-path-rows")?,
+        workspace_deps: CargoParseRows::new(scratch, "rust-cargo-parsed-workspace-dependencies")?,
+        normal_deps: CargoParseRows::new(scratch, "rust-cargo-parsed-normal-dependencies")?,
+        dev_deps: CargoParseRows::new(scratch, "rust-cargo-parsed-dev-dependencies")?,
+        build_deps: CargoParseRows::new(scratch, "rust-cargo-parsed-build-dependencies")?,
+        cfg_unknown_deps: CargoParseRows::new(scratch, "rust-cargo-parsed-conditional-dependencies")?,
+        ..Default::default()
+    };
+    let mut section = "";
+    let mut array_section = false;
+    let mut pending_key: Option<&str> = None;
     let mut pending_arr = String::new();
 
-    for raw_line in raw.lines() {
+    let mut lines = raw.lines();
+    while let Some(raw_line) = lines.next() {
         let line = strip_toml_comment(raw_line).trim();
         if line.is_empty() {
             continue;
@@ -473,8 +600,8 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
             pending_arr.push(' ');
             pending_arr.push_str(line);
             if line.contains(']') {
-                let items = parse_toml_string_array(&pending_arr);
-                if section == "workspace" && pk == "members" {
+                let items = parse_toml_string_array(&pending_arr, scratch)?;
+                if !array_section && section == "workspace" && pk == "members" {
                     out.workspace_members = items;
                 }
                 pending_arr.clear();
@@ -484,76 +611,105 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
             continue;
         }
         if line.starts_with("[[") && line.ends_with("]]") {
-            section = format!("arr:{}", line[2..line.len() - 2].trim());
+            section = line[2..line.len() - 2].trim();
+            array_section = true;
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            section = line[1..line.len() - 1].trim().to_string();
-            if matches!(section.as_str(), "workspace" | "workspace.dependencies") {
+            section = line[1..line.len() - 1].trim();
+            array_section = false;
+            if matches!(section, "workspace" | "workspace.dependencies") {
                 out.has_workspace_section = true;
             }
             continue;
         }
         let Some((k_raw, v_raw)) = line.split_once('=') else {
-            out.unsupported_syntax = Some(format!("unrecognized Cargo.toml line: {line}"));
+            const RESOURCE: &str = "rust-cargo-parser-diagnostic";
+            let prefix = "unrecognized Cargo.toml line: ";
+            let width = crate::partition_driver::add_work(prefix.len(), line.len(), RESOURCE)?;
+            let mut bytes = cargo_rows(scratch, width, RESOURCE)?;
+            bytes.extend_from_slice(prefix.as_bytes());
+            bytes.extend_from_slice(line.as_bytes());
+            out.unsupported_syntax = Some(String::from_utf8(bytes).expect("copied UTF-8 Cargo diagnostic"));
             continue;
         };
         let k = k_raw.trim();
         let v = v_raw.trim();
 
         if v.starts_with('[') && !v.contains(']') {
-            pending_key = Some(k.to_string());
-            pending_arr = v.to_string();
+            pending_key = Some(k);
+            if scratch.is_some() {
+                const RESOURCE: &str = "cargo-multiline-array";
+                let mut width = v.len();
+                for continuation in lines.clone().map(strip_toml_comment).map(str::trim).filter(|line| !line.is_empty()) {
+                    width = crate::partition_driver::add_work(width, 1, RESOURCE)?;
+                    width = crate::partition_driver::add_work(width, continuation.len(), RESOURCE)?;
+                    if continuation.contains(']') {
+                        break;
+                    }
+                }
+                let mut text = cargo_rows(scratch, width, RESOURCE)?;
+                text.extend_from_slice(v.as_bytes());
+                pending_arr = String::from_utf8(text).expect("copied UTF-8 Cargo array");
+            } else {
+                pending_arr = v.to_string();
+            }
             continue;
         }
 
-        match section.as_str() {
-            "package" => {
+        match (array_section, section) {
+            (false, "package") => {
                 if k == "name" {
-                    out.raw_pkg_name = unquote_toml(v);
+                    out.raw_pkg_name = quoted_toml(v);
                 } else if k == "build" {
-                    out.build_script = unquote_toml(v);
+                    out.build_script = quoted_toml(v);
                 }
             }
-            "lib" => {
+            (false, "lib") => {
                 if k == "path" {
-                    out.lib_path = unquote_toml(v);
+                    out.lib_path = quoted_toml(v);
                 }
             }
-            "arr:bin" => {
+            (true, "bin") | (false, "arr:bin") => {
                 if k == "path" {
-                    if let Some(p) = unquote_toml(v) {
+                    if let Some(p) = quoted_toml(v) {
                         out.bin_paths.push(p);
                     }
                 }
             }
-            "arr:test" => {
+            (true, "test") | (false, "arr:test") => {
                 if k == "path" {
-                    if let Some(p) = unquote_toml(v) {
+                    if let Some(p) = quoted_toml(v) {
                         out.test_paths.push(p);
                     }
                 }
             }
-            "workspace" => {
+            (false, "workspace") => {
                 if k == "members" {
-                    out.workspace_members = parse_toml_string_array(v);
+                    out.workspace_members = parse_toml_string_array(v, scratch)?;
                 }
             }
-            "workspace.dependencies" | "dependencies" | "dev-dependencies" | "build-dependencies" => {
-                let is_ws_deps = section == "workspace.dependencies";
-                if let Some((dep_alias, sub_k)) = k.split_once('.') {
+            (false, "workspace.dependencies" | "dependencies" | "dev-dependencies" | "build-dependencies") => {
+                let target = match section {
+                    "workspace.dependencies" => &mut out.workspace_deps,
+                    "dependencies" => &mut out.normal_deps,
+                    "dev-dependencies" => &mut out.dev_deps,
+                    "build-dependencies" => &mut out.build_deps,
+                    _ => unreachable!(),
+                };
+                if let Some((dep_alias, sub_key)) = k.split_once('.') {
                     let raw_key = unquote_or_trim_toml_key(dep_alias);
-                    let target_map = match section.as_str() {
-                        "workspace.dependencies" => &mut out.workspace_deps,
-                        "dependencies" => &mut out.normal_deps,
-                        "dev-dependencies" => &mut out.dev_deps,
-                        "build-dependencies" => &mut out.build_deps,
-                        _ => unreachable!(),
+                    let position = match target.position(raw_key) {
+                        Ok(index) => index,
+                        Err(index) => {
+                            target.insert(index, (raw_key, DepSpec::default()))?;
+                            index
+                        }
                     };
-                    let entry = target_map.entry(raw_key).or_default();
-                    match sub_k.trim() {
-                        "path" => entry.path = unquote_toml(v),
-                        "package" => entry.raw_target_pkg = unquote_toml(v),
+                    let entry = &mut target.as_mut_slice()[position].1;
+                    match sub_key.trim() {
+                        "path" => entry.path = quoted_toml(v),
+                        "package" => entry.raw_target_pkg = quoted_toml(v),
                         "workspace" => entry.workspace = v == "true",
                         _ => {}
                     }
@@ -562,31 +718,24 @@ fn parse_static_cargo_toml(raw: &str) -> ParsedCargoToml {
                     }
                 } else {
                     let raw_key = unquote_or_trim_toml_key(k);
-                    let target_map = match section.as_str() {
-                        "workspace.dependencies" => &mut out.workspace_deps,
-                        "dependencies" => &mut out.normal_deps,
-                        "dev-dependencies" => &mut out.dev_deps,
-                        "build-dependencies" => &mut out.build_deps,
-                        _ => unreachable!(),
-                    };
-                    if let Some(existing) = target_map.get_mut(&raw_key) {
-                        if is_ws_deps {
-                            out.duplicate_workspace_deps.insert(raw_key);
-                        }
-                        existing.unsupported = true;
-                    } else {
-                        target_map.insert(raw_key, parse_dep_spec(v));
+                    match target.position(raw_key) {
+                        Ok(index) => target.as_mut_slice()[index].1.unsupported = true,
+                        Err(index) => target.insert(index, (raw_key, parse_dep_spec(v)))?,
                     }
                 }
             }
-            other if other.starts_with("target.") => {
-                let dep_alias = k.split('.').next().unwrap_or(k).trim().replace('-', "_");
-                out.cfg_unknown_deps.insert(dep_alias);
+            (false, other) if other.starts_with("target.") => {
+                let dep_alias = k.split('.').next().unwrap_or(k).trim();
+                if let Err(index) = out.cfg_unknown_deps.as_slice()
+                    .binary_search_by(|existing| cargo_alias_cmp(existing, dep_alias))
+                {
+                    out.cfg_unknown_deps.insert(index, dep_alias)?;
+                }
             }
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 fn parent_rel_dir(rel_path: &str) -> String {
@@ -594,24 +743,6 @@ fn parent_rel_dir(rel_path: &str) -> String {
         Some((d, _)) => d.to_string(),
         None => String::new(),
     }
-}
-
-fn join_rel(dir: &str, rel: &str) -> Option<String> {
-    let mut parts: Vec<String> = if dir.is_empty() {
-        Vec::new()
-    } else {
-        dir.split('/').filter(|s| !s.is_empty()).map(ToString::to_string).collect()
-    };
-    for seg in rel.replace('\\', "/").split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other.to_string()),
-        }
-    }
-    Some(parts.join("/"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -629,6 +760,29 @@ enum DepResolution {
     Unsupported,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CargoDependencies(Vec<(String, DepResolution)>);
+
+impl CargoDependencies {
+    fn get(&self, alias: &str) -> Option<&DepResolution> {
+        self.0.binary_search_by(|(key, _)| key.as_str().cmp(alias))
+            .ok().map(|index| &self.0[index].1)
+    }
+}
+
+fn cargo_alias_cmp(left: &str, right: &str) -> std::cmp::Ordering {
+    let normalize = |value| if value == b'-' { b'_' } else { value };
+    left.bytes().map(normalize).cmp(right.bytes().map(normalize))
+}
+
+fn copy_cargo_alias(
+    raw: &str, owner: &mut RustScratchBuffers, resource: &'static str,
+) -> Result<String, ResourceBudgetError> {
+    let mut bytes = owner.rows(raw.len(), resource)?;
+    bytes.extend(raw.bytes().map(|byte| if byte == b'-' { b'_' } else { byte }));
+    Ok(String::from_utf8(bytes).expect("normalizing ASCII hyphens preserves UTF-8"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CratePkg {
     crate_name: String,
@@ -636,10 +790,10 @@ struct CratePkg {
     bin_roots: Vec<String>,
     test_roots: Vec<String>,
     build_root: Option<String>,
-    normal_deps: BTreeMap<String, DepResolution>,
-    test_deps: BTreeMap<String, DepResolution>,
-    build_deps: BTreeMap<String, DepResolution>,
-    cfg_unknown_deps: BTreeSet<String>,
+    normal_deps: CargoDependencies,
+    test_deps: CargoDependencies,
+    build_deps: CargoDependencies,
+    cfg_unknown_deps: Vec<String>,
     unsupported_manifest: Option<String>,
 }
 
@@ -901,6 +1055,7 @@ fn collect_rust_calls_in_body_cursor(
     has_macro_or_cfg_unknown: &mut bool,
     macro_parser: &mut Parser,
     macro_parse_counter: &mut u64,
+    project_receiver: bool,
 ) {
     let node = cursor.node();
     let line = node.start_position().row as u32 + 1;
@@ -942,16 +1097,23 @@ fn collect_rust_calls_in_body_cursor(
                         func.child_by_field_name("value"),
                         func.child_by_field_name("field"),
                     ) {
+                        let receiver = node_str(val, src).trim();
+                        let receiver_types = if project_receiver {
+                            local_types.get_key_value(receiver).map(|(name, ty)| (name.clone(), ty.clone()))
+                                .into_iter().collect()
+                        } else {
+                            local_types.clone()
+                        };
                         calls.push(RustCallSite {
                             enclosing_key: enclosing_key.to_string(),
                             expr_kind: RustCallKind::Method {
-                                receiver: node_str(val, src).trim().to_string(),
+                                receiver: receiver.to_owned(),
                                 method: node_str(fld, src).trim().to_string(),
                             },
                             cfg: cfg.clone(),
                             in_test_ctx,
                             line,
-                            local_types: local_types.clone(),
+                            local_types: receiver_types,
                         });
                     }
                 } else {
@@ -961,7 +1123,7 @@ fn collect_rust_calls_in_body_cursor(
                         cfg: cfg.clone(),
                         in_test_ctx,
                         line,
-                        local_types: local_types.clone(),
+                        local_types: if project_receiver { BTreeMap::new() } else { local_types.clone() },
                     });
                 }
             }
@@ -1004,6 +1166,7 @@ fn collect_rust_calls_in_body_cursor(
                             ltypes: &BTreeMap<String, (String, bool)>,
                             line: u32,
                             out: &mut Vec<RustCallSite>,
+                            project_receiver: bool,
                         ) {
                             let mut depth = 0usize;
                             loop {
@@ -1017,7 +1180,7 @@ fn collect_rust_calls_in_body_cursor(
                                             cfg: cfg.clone(),
                                             in_test_ctx: in_test,
                                             line,
-                                            local_types: ltypes.clone(),
+                                            local_types: if project_receiver { BTreeMap::new() } else { ltypes.clone() },
                                         });
                                     }
                                 }
@@ -1047,6 +1210,7 @@ fn collect_rust_calls_in_body_cursor(
                             local_types,
                             line,
                             calls,
+                            project_receiver,
                         );
                     }
                 }
@@ -1058,7 +1222,7 @@ fn collect_rust_calls_in_body_cursor(
                     cfg: cfg.clone(),
                     in_test_ctx,
                     line,
-                    local_types: local_types.clone(),
+                    local_types: if project_receiver { BTreeMap::new() } else { local_types.clone() },
                 });
             }
             return;
@@ -1083,6 +1247,7 @@ fn collect_rust_calls_in_body_cursor(
                     has_macro_or_cfg_unknown,
                     macro_parser,
                     macro_parse_counter,
+                    project_receiver,
                 );
             }
             if !cursor.goto_next_sibling() {
@@ -1268,6 +1433,31 @@ fn parse_rust_file_with_ops<F>(
 where
     F: FnMut(&str) -> Option<Parser>,
 {
+    parse_rust_file_with_syntax(
+        rel_path, bytes, parser, local_init_attempts, local_init_successes, local_parse_calls,
+        local_macro_parse_calls, body_hash_buf, parser_factory, false, None, |_, _| Ok(()),
+    ).expect("unmetered Rust extraction")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_rust_file_with_syntax<F>(
+    rel_path: &str,
+    bytes: &[u8],
+    parser: &mut Option<Parser>,
+    local_init_attempts: &mut u64,
+    local_init_successes: &mut u64,
+    local_parse_calls: &mut u64,
+    local_macro_parse_calls: &mut u64,
+    body_hash_buf: &mut Vec<u8>,
+    parser_factory: &mut F,
+    project_receiver: bool,
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    admit_syntax: impl FnOnce(&tree_sitter::Tree, &mut crate::partition_driver::RustBatchScratch)
+        -> Result<(), ResourceBudgetError>,
+) -> Result<ParsedRustFile, ResourceBudgetError>
+where
+    F: FnMut(&str) -> Option<Parser>,
+{
     let parser_ref = match parser {
         Some(p) => Some(p),
         None => {
@@ -1282,7 +1472,7 @@ where
     let (extraction, tree) = match parser_ref {
         Some(p) => {
             *local_parse_calls += 1;
-            crate::rust_lang::extract_rust_file_with_parser(rel_path, bytes, p)
+            crate::rust_lang::extract_rust_file_with_syntax(rel_path, bytes, p, scratch, admit_syntax)?
         }
         None => (
             crate::rust_lang::extract_rust_file_from_tree(rel_path, bytes, None),
@@ -1314,6 +1504,7 @@ where
                 has_impl_or_trait: &mut bool,
                 macro_parser: &mut Parser,
                 macro_parse_counter: &mut u64,
+                project_receiver: bool,
             ) {
                 let mut c = parent.walk();
                 let mut scope_cfg = parent_cfg.clone();
@@ -1364,6 +1555,7 @@ where
                                         has_impl_or_trait,
                                         macro_parser,
                                         macro_parse_counter,
+                                        project_receiver,
                                     );
                                 } else {
                                     let mut path_attr = None;
@@ -1494,6 +1686,7 @@ where
                                                             has_macro_or_cfg_unknown,
                                                             macro_parser,
                                                             macro_parse_counter,
+                                        project_receiver,
                                                         );
                                                     }
                                                 }
@@ -1567,6 +1760,7 @@ where
                                             has_macro_or_cfg_unknown,
                                             macro_parser,
                                             macro_parse_counter,
+                                        project_receiver,
                                         );
                                     }
                                 }
@@ -1607,6 +1801,7 @@ where
                 &mut has_impl_or_trait,
                 macro_parser,
                 local_macro_parse_calls,
+                                        project_receiver,
             );
     }
 
@@ -1620,7 +1815,7 @@ where
         has_impl_or_trait,
     );
 
-    ParsedRustFile {
+    Ok(ParsedRustFile {
         extraction,
         mod_decls,
         uses,
@@ -1631,29 +1826,82 @@ where
         content_blake3,
         body_fp,
         file_resolution_fp,
-    }
+    })
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RustTopologyIndex {
-    crates: BTreeMap<String, CratePkg>,
-    file_crate: BTreeMap<String, String>,
-    file_target_kind: BTreeMap<String, TargetKind>,
-    file_crate_root: BTreeMap<String, String>,
-    file_parent_mod: BTreeMap<String, String>,
-    ambiguous_crate_roots: BTreeMap<String, Vec<String>>,
-    ambiguous_parent_mods: BTreeMap<String, Vec<String>>,
-    mod_child_map: BTreeMap<(String, String), String>,
+    crates: CargoPackages,
+    files: Vec<(String, FileTopology<String>)>,
+    ambiguous_crate_roots: ModuleAmbiguities,
+    ambiguous_parent_mods: ModuleAmbiguities,
+    module_children: Vec<(String, String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileTopology<Path> {
+    package: Option<Path>,
+    target_kind: TargetKind,
+    root: Option<Path>,
+    parent: Option<Path>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ModuleAmbiguities(Vec<(String, Vec<String>)>);
+
+impl ModuleAmbiguities {
+    fn get(&self, file: &str) -> Option<&Vec<String>> {
+        self.0.binary_search_by(|(key, _)| key.as_str().cmp(file))
+            .ok().map(|index| &self.0[index].1)
+    }
+
+    fn from_pairs(pairs: &ModulePairSet<'_>, owner: &mut RustScratchBuffers) -> Result<Self, ResourceBudgetError> {
+        let mut previous = None;
+        let count = pairs.iter().filter(|&(file, _)| {
+            previous.replace(file) != Some(file)
+        }).count();
+        let mut result = owner.rows(count, "rust-module-ambiguity-groups")?;
+        let mut remaining = pairs.iter().peekable();
+        const TEXT: &str = "rust-module-ambiguity-text";
+        while let Some(&(file, _)) = remaining.peek() {
+            let count = remaining.clone().take_while(|&(key, _)| key == file).count();
+            let mut candidates = owner.rows(count, "rust-module-ambiguity-candidates")?;
+            for (_, path) in remaining.by_ref().take(count) {
+                candidates.push(owner.text([path].into_iter(), TEXT)?);
+            }
+            result.push((owner.text([file].into_iter(), TEXT)?, candidates));
+        }
+        Ok(Self(result))
+    }
+}
+
+impl RustTopologyIndex {
+    fn file(&self, path: &str) -> Option<&FileTopology<String>> {
+        self.files.binary_search_by(|(key, _)| key.as_str().cmp(path))
+            .ok().map(|index| &self.files[index].1)
+    }
+
+    fn module_child(&self, parent: &str, name: &str) -> Option<&String> {
+        self.module_children.binary_search_by(|(file, module, _)| {
+            (file.as_str(), module.as_str()).cmp(&(parent, name))
+        }).ok().map(|index| &self.module_children[index].2)
+    }
+}
+
+fn rust_file_topology_changed(before: &RustTopologyIndex, after: &RustTopologyIndex, rel: &str) -> bool {
+    before.file(rel) != after.file(rel)
+        || before.ambiguous_crate_roots.get(rel) != after.ambiguous_crate_roots.get(rel)
+        || before.ambiguous_parent_mods.get(rel) != after.ambiguous_parent_mods.get(rel)
 }
 
 #[derive(Debug, Clone)]
-struct ResolvedRustFile {
+struct ResolvedRustFile<E = BTreeSet<PartitionEdge>, U = BTreeSet<UnresolvedReference>, D = BTreeSet<String>> {
     summary: FileIrSummary,
-    nodes: Vec<IrNode>,
-    edges: BTreeSet<IrEdge>,
-    unresolved_references: BTreeSet<UnresolvedReference>,
-    forward_file_deps: BTreeSet<String>,
-    unresolved_waiters: BTreeSet<String>,
+    nodes: Vec<crate::ir_cache::IrNodeDto>,
+    edges: E,
+    unresolved_references: U,
+    forward_file_deps: D,
+    unresolved_waiters: D,
     probed_targets: BTreeSet<ProbedTarget>,
     probed_mod_edges: BTreeSet<(String, String)>,
 }
@@ -1664,12 +1912,15 @@ struct RustFileCacheEntry {
     resolved: ResolvedRustFile,
 }
 
-fn compute_effective_rust_manifest_fp(manifests: &BTreeMap<String, Vec<u8>>) -> String {
+pub(crate) fn compute_effective_rust_manifest_fp<P: AsRef<str>, B: AsRef<[u8]>>(
+    manifests: impl IntoIterator<Item = (P, B)>,
+) -> String {
     let mut h = Hasher::new();
     for (mp, mbytes) in manifests {
+        let mp = mp.as_ref();
         if is_rust_manifest(mp) {
             hash_frame(&mut h, b"MP", mp.as_bytes());
-            hash_frame(&mut h, b"MB", blake3::hash(mbytes).as_bytes());
+            hash_frame(&mut h, b"MB", blake3::hash(mbytes.as_ref()).as_bytes());
         }
     }
     hex::encode(&h.finalize().as_bytes()[..16])
@@ -1681,6 +1932,7 @@ fn rust_is_approx(pf: &ParsedRustFile) -> bool {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct RustGraphBuilder {
     files: BTreeMap<String, RustFileCacheEntry>,
     manifests: BTreeMap<String, Vec<u8>>,
@@ -1688,6 +1940,7 @@ pub struct RustGraphBuilder {
     graph: GraphIr,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl RustGraphBuilder {
     pub fn graph(&self) -> &GraphIr {
         &self.graph
@@ -1995,18 +2248,7 @@ impl RustGraphBuilder {
         if !force_partition_resolve {
             // Diff old_topology vs new_topology per file (catches E0761, TargetKind, crate_root, parent_mod, mod_child_map)
             for rel in &source_set {
-                let topo_changed = self.topology.file_crate.get(rel)
-                    != new_topology.file_crate.get(rel)
-                    || self.topology.file_target_kind.get(rel)
-                        != new_topology.file_target_kind.get(rel)
-                    || self.topology.file_crate_root.get(rel)
-                        != new_topology.file_crate_root.get(rel)
-                    || self.topology.file_parent_mod.get(rel)
-                        != new_topology.file_parent_mod.get(rel)
-                    || self.topology.ambiguous_crate_roots.get(rel)
-                        != new_topology.ambiguous_crate_roots.get(rel)
-                    || self.topology.ambiguous_parent_mods.get(rel)
-                        != new_topology.ambiguous_parent_mods.get(rel);
+                let topo_changed = rust_file_topology_changed(&self.topology, &new_topology, rel);
                 if topo_changed {
                     dirty_resolve.insert(rel.clone());
                     rev_seeds.insert(rel.clone());
@@ -2029,7 +2271,7 @@ impl RustGraphBuilder {
                         .iter()
                         .any(|pt| added_or_deleted_paths.contains(&pt.probed_rel_path));
                 let mod_edge_hit = old_e.resolved.probed_mod_edges.iter().any(|k| {
-                    self.topology.mod_child_map.get(k) != new_topology.mod_child_map.get(k)
+                    self.topology.module_child(&k.0, &k.1) != new_topology.module_child(&k.0, &k.1)
                 });
                 if probe_hit || mod_edge_hit {
                     dirty_resolve.insert(rel.clone());
@@ -2196,132 +2438,171 @@ impl RustGraphBuilder {
     }
 }
 
-fn member_matches_pkg_dir(ws_dir: &str, member_pat: &str, pkg_dir: &str) -> bool {
-    let trimmed = member_pat
-        .trim()
-        .trim_start_matches("./")
-        .trim_end_matches('/');
+fn member_matches_pkg_dir(
+    ws_dir: &str, member_pat: &str, pkg_dir: &str, governor: Option<&ResourceGovernor>,
+) -> Result<bool, ResourceBudgetError> {
+    let trimmed = member_pat.trim().trim_start_matches("./").trim_end_matches('/');
+    let mut scratch = RustScratchBuffers::new(governor);
     if let Some(prefix) = trimmed.strip_suffix("/*") {
-        let Some(base) = join_rel(ws_dir, prefix) else {
-            return false;
+        let Some(base) = scratch.join_relative(ws_dir, prefix)? else {
+            return Ok(false);
         };
         if base.is_empty() {
-            !pkg_dir.is_empty() && !pkg_dir.contains('/')
+            Ok(!pkg_dir.is_empty() && !pkg_dir.contains('/'))
         } else {
-            pkg_dir
-                .strip_prefix(&format!("{base}/"))
-                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+            Ok(pkg_dir.strip_prefix(&base).and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|rest| !rest.is_empty() && !rest.contains('/')))
         }
     } else {
-        join_rel(ws_dir, trimmed).as_deref() == Some(pkg_dir)
+        Ok(scratch.join_relative(ws_dir, trimmed)?.as_deref() == Some(pkg_dir))
     }
 }
 
-fn discover_crates(
-    source_set: &BTreeSet<String>,
-    manifests: &BTreeMap<String, Vec<u8>>,
-) -> BTreeMap<String, CratePkg> {
-    let mut parsed_cargos = BTreeMap::new();
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CargoPackages(Vec<(String, CratePkg)>);
 
+impl CargoPackages {
+    fn get(&self, dir: &str) -> Option<&CratePkg> {
+        self.0.binary_search_by(|(key, _)| key.as_str().cmp(dir))
+            .ok().map(|index| &self.0[index].1)
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().map(|(dir, _)| dir)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &CratePkg> {
+        self.0.iter().map(|(_, package)| package)
+    }
+}
+
+fn cargo_root(
+    pkg_dir: &str, explicit: Option<&str>, default: &str, source_set: &BTreeSet<String>,
+    governor: Option<&ResourceGovernor>, retained: &mut RustScratchBuffers,
+) -> Result<Option<String>, ResourceBudgetError> {
+    let mut checking = RustScratchBuffers::new(governor);
+    if let Some(path) = explicit {
+        if let Some(path) = checking.join_relative(pkg_dir, path)? {
+            return retained.text([path.as_str()].into_iter(), "rust-cargo-package-root-text").map(Some);
+        }
+    }
+    let slash = if pkg_dir.is_empty() { "" } else { "/" };
+    let candidate = checking.text([pkg_dir, slash, default].into_iter(), "rust-cargo-root-probe")?;
+    source_set.get(&candidate).map(|path| {
+        retained.text([path.as_str()].into_iter(), "rust-cargo-package-root-text")
+    }).transpose()
+}
+
+fn cargo_root_list(
+    pkg_dir: &str, explicit: &[&str], default: Option<&str>, prefix: &str,
+    source_set: &BTreeSet<String>, governor: Option<&ResourceGovernor>, retained: &mut RustScratchBuffers,
+) -> Result<Vec<String>, ResourceBudgetError> {
+    let auto_roots = source_set.iter().filter(|path| {
+        let relative = if pkg_dir.is_empty() {
+            Some(path.as_str())
+        } else {
+            path.strip_prefix(pkg_dir).and_then(|rest| rest.strip_prefix('/'))
+        };
+        relative.is_some_and(|relative| relative.starts_with(prefix) && relative.ends_with(".rs"))
+    });
+    const ROWS: &str = "rust-cargo-package-root-rows";
+    const TEXT: &str = "rust-cargo-package-root-text";
+    let count = crate::partition_driver::add_work(explicit.len(), auto_roots.clone().count(), ROWS)?;
+    let count = crate::partition_driver::add_work(count, usize::from(default.is_some()), ROWS)?;
+    let mut roots = retained.rows(count, ROWS)?;
+    for path in explicit {
+        let mut checking = RustScratchBuffers::new(governor);
+        if let Some(path) = checking.join_relative(pkg_dir, path)? {
+            roots.push(retained.text([path.as_str()].into_iter(), TEXT)?);
+        }
+    }
+    if let Some(default) = default {
+        let mut checking = RustScratchBuffers::new(governor);
+        if let Some(path) = cargo_root(pkg_dir, None, default, source_set, governor, &mut checking)? {
+            if !roots.contains(&path) {
+                roots.push(retained.text([path.as_str()].into_iter(), TEXT)?);
+            }
+        }
+    }
+    for path in auto_roots {
+        if !roots.contains(path) {
+            roots.push(retained.text([path.as_str()].into_iter(), TEXT)?);
+        }
+    }
+    Ok(roots)
+}
+
+fn discover_crates<'a>(
+    source_set: &BTreeSet<String>,
+    manifests: impl ExactSizeIterator<Item = (&'a str, &'a [u8])>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<(CargoPackages, Option<AdmissionGuard>), ResourceBudgetError> {
+    let mut scratch = governor.filter(|governor| governor.uses_exact_vec_layouts())
+        .map(CargoManifestScratch::admit).transpose()?;
+    let mut catalog_owner = RustScratchBuffers::new(governor);
+    let mut parsed_cargos = catalog_owner.rows(manifests.len(), "rust-cargo-parsed-catalog")?;
     for (path, bytes) in manifests {
         if is_rust_manifest(path) {
-            let pkg_dir = parent_rel_dir(path);
+            let pkg_dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
             let parsed = match std::str::from_utf8(bytes) {
-                Ok(s) => parse_static_cargo_toml(s),
+                Ok(source) => parse_static_cargo_toml(source, &mut scratch)?,
                 Err(_) => ParsedCargoToml {
-                    unsupported_syntax: Some(format!("non-utf8 {path}")),
+                    unsupported_syntax: Some(catalog_owner.text(
+                        ["non-utf8 ", path].into_iter(), "rust-cargo-parser-diagnostic",
+                    )?),
                     ..Default::default()
                 },
             };
-            parsed_cargos.insert(pkg_dir, parsed);
-        }
-    }
-
-    let mut crates: BTreeMap<String, CratePkg> = BTreeMap::new();
-    if parsed_cargos.is_empty() {
-        // Standalone fixture dir without Cargo.toml (e.g. rust_mini/)
-        let lib_root = if source_set.contains("src/lib.rs") {
-            Some("src/lib.rs".to_string())
-        } else if source_set.contains("lib.rs") {
-            Some("lib.rs".to_string())
-        } else {
-            None
-        };
-        let mut bin_roots = Vec::new();
-        for c in ["src/main.rs", "main.rs"] {
-            if source_set.contains(c) {
-                bin_roots.push(c.to_string());
+            let row = (pkg_dir, parsed);
+            match parsed_cargos.binary_search_by_key(&pkg_dir, |(dir, _)| *dir) {
+                Ok(index) => parsed_cargos[index] = row,
+                Err(index) => parsed_cargos.insert(index, row),
             }
         }
-        crates.insert(
-            String::new(),
-            CratePkg {
-                crate_name: "crate_root".to_string(),
-                lib_root,
-                bin_roots,
-                test_roots: Vec::new(),
-                build_root: None,
-                normal_deps: BTreeMap::new(),
-                test_deps: BTreeMap::new(),
-                build_deps: BTreeMap::new(),
-                cfg_unknown_deps: BTreeSet::new(),
-                unsupported_manifest: None,
-            },
-        );
-        return crates;
     }
 
-    for (pkg_dir, pc) in &parsed_cargos {
+    let mut dependency_owner = RustScratchBuffers::new(governor);
+    let named_packages = parsed_cargos.iter().filter(|(_, parsed)| parsed.raw_pkg_name.is_some()).count();
+    let mut crates = dependency_owner.rows(
+        named_packages.max(usize::from(parsed_cargos.is_empty())), "rust-cargo-package-rows",
+    )?;
+    if parsed_cargos.is_empty() {
+        // Standalone fixtures retain the conventional root selections.
+        const TEXT: &str = "rust-cargo-package-root-text";
+        let lib_root = ["src/lib.rs", "lib.rs"].into_iter().find(|path| source_set.contains(*path))
+            .map(|path| dependency_owner.text([path].into_iter(), TEXT)).transpose()?;
+        let paths = ["src/main.rs", "main.rs"].into_iter().filter(|path| source_set.contains(*path));
+        let mut bin_roots = dependency_owner.rows(paths.clone().count(), "rust-cargo-package-root-rows")?;
+        for path in paths {
+            bin_roots.push(dependency_owner.text([path].into_iter(), TEXT)?);
+        }
+        crates.push((String::new(), CratePkg {
+            crate_name: dependency_owner.text(["crate_root"].into_iter(), "rust-cargo-package-text")?,
+            lib_root,
+            bin_roots,
+            test_roots: Vec::new(),
+            build_root: None,
+            normal_deps: CargoDependencies::default(),
+            test_deps: CargoDependencies::default(),
+            build_deps: CargoDependencies::default(),
+            cfg_unknown_deps: Vec::new(),
+            unsupported_manifest: None,
+        }));
+        return Ok((CargoPackages(crates), dependency_owner.admission));
+    }
+
+    for &(pkg_dir, ref pc) in &parsed_cargos {
         let Some(ref raw_cname) = pc.raw_pkg_name else {
             continue; // workspace-only virtual Cargo.toml
         };
-        let prefix = if pkg_dir.is_empty() {
-            String::new()
-        } else {
-            format!("{pkg_dir}/")
-        };
-        let lib_root = pc
-            .lib_path
-            .as_ref()
-            .and_then(|p| join_rel(pkg_dir, p))
-            .or_else(|| {
-                let d = format!("{prefix}src/lib.rs");
-                source_set.contains(&d).then_some(d)
-            });
-        let mut bin_roots = Vec::new();
-        for bp in &pc.bin_paths {
-            if let Some(j) = join_rel(pkg_dir, bp) {
-                bin_roots.push(j);
-            }
-        }
-        let dmain = format!("{prefix}src/main.rs");
-        if source_set.contains(&dmain) && !bin_roots.contains(&dmain) {
-            bin_roots.push(dmain);
-        }
-        for s in source_set {
-            if s.starts_with(&format!("{prefix}src/bin/")) && s.ends_with(".rs") && !bin_roots.contains(s) {
-                bin_roots.push(s.clone());
-            }
-        }
-        let mut test_roots = Vec::new();
-        for tp in &pc.test_paths {
-            if let Some(j) = join_rel(pkg_dir, tp) {
-                test_roots.push(j);
-            }
-        }
-        for s in source_set {
-            if s.starts_with(&format!("{prefix}tests/")) && s.ends_with(".rs") && !test_roots.contains(s) {
-                test_roots.push(s.clone());
-            }
-        }
-        let build_root = pc
-            .build_script
-            .as_ref()
-            .and_then(|p| join_rel(pkg_dir, p))
-            .or_else(|| {
-                let d = format!("{prefix}build.rs");
-                source_set.contains(&d).then_some(d)
-            });
+        let lib_root = cargo_root(pkg_dir, pc.lib_path.as_deref(), "src/lib.rs", source_set, governor, &mut dependency_owner)?;
+        let bin_roots = cargo_root_list(
+            pkg_dir, &pc.bin_paths, Some("src/main.rs"), "src/bin/", source_set, governor, &mut dependency_owner,
+        )?;
+        let test_roots = cargo_root_list(
+            pkg_dir, &pc.test_paths, None, "tests/", source_set, governor, &mut dependency_owner,
+        )?;
+        let build_root = cargo_root(pkg_dir, pc.build_script.as_deref(), "build.rs", source_set, governor, &mut dependency_owner)?;
 
         // Nearest enclosing workspace manifest for `workspace = true` inheritance.
         let enclosing_ws = parsed_cargos
@@ -2330,143 +2611,149 @@ fn discover_crates(
                 ws_pc.has_workspace_section
                     && (ws_dir.is_empty()
                         || pkg_dir == *ws_dir
-                        || pkg_dir.starts_with(&format!("{ws_dir}/")))
+                        || pkg_dir.strip_prefix(*ws_dir).is_some_and(|suffix| suffix.starts_with('/')))
             })
-            .max_by_key(|(ws_dir, _)| ws_dir.len())
-            .filter(|(ws_dir, ws_pc)| {
-                ws_pc.workspace_members.is_empty()
-                    || pkg_dir == *ws_dir
-                    || ws_pc
-                        .workspace_members
-                        .iter()
-                        .any(|m| member_matches_pkg_dir(ws_dir, m, pkg_dir))
-            });
-
-        let resolve_deps = |raw_deps: &BTreeMap<String, DepSpec>| -> BTreeMap<String, DepResolution> {
-            let mut alias_counts: BTreeMap<String, usize> = BTreeMap::new();
-            for raw_key in raw_deps.keys() {
-                *alias_counts.entry(raw_key.replace('-', "_")).or_insert(0) += 1;
-            }
-
-            let mut out: BTreeMap<String, DepResolution> = BTreeMap::new();
-            for (raw_key, sp) in raw_deps {
-                let rust_alias = raw_key.replace('-', "_");
-                if alias_counts.get(&rust_alias).copied().unwrap_or(0) > 1 {
-                    out.insert(rust_alias, DepResolution::Unsupported);
-                    continue;
+            .max_by_key(|(ws_dir, _)| ws_dir.len());
+        let enclosing_ws = if let Some((ws_dir, ws_pc)) = enclosing_ws {
+            let mut includes = ws_pc.workspace_members.is_empty() || pkg_dir == *ws_dir;
+            for member in &ws_pc.workspace_members {
+                if includes {
+                    break;
                 }
-                if sp.unsupported || (sp.workspace && sp.path.is_some()) {
-                    out.insert(rust_alias, DepResolution::Unsupported);
+                includes = member_matches_pkg_dir(ws_dir, member, pkg_dir, governor)?;
+            }
+            includes.then_some((ws_dir, ws_pc))
+        } else {
+            None
+        };
+
+        let resolve_deps = |raw_deps: &CargoParsedDeps<'_>, retained: &mut RustScratchBuffers| -> Result<CargoDependencies, ResourceBudgetError> {
+            let mut temporary = RustScratchBuffers::new(governor);
+            let mut order = temporary.rows(raw_deps.as_slice().len(), "rust-cargo-dependency-order")?;
+            order.extend(raw_deps.as_slice().iter().map(|(raw, dep)| (*raw, dep)));
+            order.sort_unstable_by(|(left, _), (right, _)| cargo_alias_cmp(left, right));
+            let groups = order.chunk_by(|(left, _), (right, _)| cargo_alias_cmp(left, right).is_eq());
+            let mut out = retained.rows(groups.clone().count(), "rust-cargo-dependency-rows")?;
+            for group in groups {
+                let (raw_key, sp) = group[0];
+                let rust_alias = copy_cargo_alias(raw_key, retained, "rust-cargo-dependency-alias-text")?;
+                if group.len() > 1 || sp.unsupported || (sp.workspace && sp.path.is_some()) {
+                    out.push((rust_alias, DepResolution::Unsupported));
                     continue;
                 }
 
                 let (eff_base_dir, eff_path, expected_raw_pkg) = if sp.workspace {
                     let Some((ws_dir, ws_pc)) = enclosing_ws else {
-                        out.insert(rust_alias, DepResolution::Unsupported);
+                        out.push((rust_alias, DepResolution::Unsupported));
                         continue;
                     };
-                    let ws_lookup = sp.raw_target_pkg.as_deref().unwrap_or(raw_key.as_str());
-                    if ws_pc.duplicate_workspace_deps.contains(ws_lookup) {
-                        out.insert(rust_alias, DepResolution::Unsupported);
-                        continue;
-                    }
+                    let ws_lookup = sp.raw_target_pkg.as_deref().unwrap_or(raw_key);
                     let Some(wsp) = ws_pc.workspace_deps.get(ws_lookup) else {
-                        out.insert(rust_alias, DepResolution::Unsupported);
+                        out.push((rust_alias, DepResolution::Unsupported));
                         continue;
                     };
                     if wsp.unsupported {
-                        out.insert(rust_alias, DepResolution::Unsupported);
+                        out.push((rust_alias, DepResolution::Unsupported));
                         continue;
                     }
                     if sp.raw_target_pkg.is_some()
                         && wsp.raw_target_pkg.is_some()
                         && sp.raw_target_pkg != wsp.raw_target_pkg
                     {
-                        out.insert(rust_alias, DepResolution::Unsupported);
+                        out.push((rust_alias, DepResolution::Unsupported));
                         continue;
                     }
                     let expected = wsp.raw_target_pkg.as_deref().unwrap_or(ws_lookup);
-                    (ws_dir.as_str(), wsp.path.as_deref(), expected)
+                    (*ws_dir, wsp.path.as_deref(), expected)
                 } else {
-                    let expected = sp.raw_target_pkg.as_deref().unwrap_or(raw_key.as_str());
-                    (pkg_dir.as_str(), sp.path.as_deref(), expected)
+                    let expected = sp.raw_target_pkg.as_deref().unwrap_or(raw_key);
+                    (pkg_dir, sp.path.as_deref(), expected)
                 };
 
                 if let Some(p) = eff_path {
-                    let verified_target = join_rel(eff_base_dir, p).and_then(|target_dir| {
-                        let target_pc = parsed_cargos.get(&target_dir)?;
-                        if target_pc.raw_pkg_name.as_deref() == Some(expected_raw_pkg) {
-                            Some(target_dir)
-                        } else {
-                            None
-                        }
+                    let mut path_owner = RustScratchBuffers::new(governor);
+                    let candidate = path_owner.join_relative(eff_base_dir, p)?;
+                    let verified = candidate.as_deref().filter(|target_dir| {
+                        parsed_cargos.binary_search_by_key(target_dir, |(dir, _)| *dir).ok()
+                            .is_some_and(|index| parsed_cargos[index].1.raw_pkg_name.as_deref() == Some(expected_raw_pkg))
                     });
-                    if let Some(target_dir) = verified_target {
-                        out.insert(rust_alias, DepResolution::Local(target_dir));
-                    } else {
-                        // Explicit path dependency that cannot be verified (missing path or
-                        // raw package identity mismatch) MUST fail closed — never fall back by name.
-                        out.insert(rust_alias, DepResolution::Unsupported);
-                    }
+                    let resolution = match verified {
+                        Some(target_dir) => DepResolution::Local(
+                            retained.text([target_dir].into_iter(), "rust-cargo-dependency-target-text")?,
+                        ),
+                        None => DepResolution::Unsupported,
+                    };
+                    out.push((rust_alias, resolution));
                 } else {
                     // Preserve occupancy for registry-only / non-local declarations so they
                     // participate in normalized alias collision and test-context checks.
-                    out.insert(rust_alias, DepResolution::External);
+                    out.push((rust_alias, DepResolution::External));
                 }
             }
-            out
+            Ok(CargoDependencies(out))
         };
 
-        let normal_deps = resolve_deps(&pc.normal_deps);
-        let dev_deps = resolve_deps(&pc.dev_deps);
-        let build_deps = resolve_deps(&pc.build_deps);
+        let normal_deps = resolve_deps(&pc.normal_deps, &mut dependency_owner)?;
+        let build_deps = resolve_deps(&pc.build_deps, &mut dependency_owner)?;
+        let mut test_scratch = RustScratchBuffers::new(governor);
+        let dev_deps = resolve_deps(&pc.dev_deps, &mut test_scratch)?;
 
-        let mut test_raw_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for raw_key in pc.normal_deps.keys().chain(pc.dev_deps.keys()) {
-            test_raw_keys
-                .entry(raw_key.replace('-', "_"))
-                .or_default()
-                .insert(raw_key.clone());
-        }
-        let mut test_deps: BTreeMap<String, DepResolution> = BTreeMap::new();
-        for (alias, raw_keys) in test_raw_keys {
-            if raw_keys.len() > 1 {
-                test_deps.insert(alias, DepResolution::Unsupported);
-                continue;
-            }
-            let res = match (normal_deps.get(&alias), dev_deps.get(&alias)) {
-                (Some(nr), Some(dr)) => {
-                    if nr == dr && matches!(nr, DepResolution::Local(_)) {
-                        nr.clone()
-                    } else {
-                        DepResolution::Unsupported
-                    }
+        let test_key_count = crate::partition_driver::add_work(
+            pc.normal_deps.as_slice().len(), pc.dev_deps.as_slice().len(), "rust-cargo-test-dependency-order",
+        )?;
+        let mut test_raw_keys = test_scratch.rows(test_key_count, "rust-cargo-test-dependency-order")?;
+        test_raw_keys.extend(pc.normal_deps.keys().chain(pc.dev_deps.keys()));
+        test_raw_keys.sort_unstable_by(|left, right| cargo_alias_cmp(left, right));
+        let groups = test_raw_keys.chunk_by(|left, right| cargo_alias_cmp(left, right).is_eq());
+        let mut test_rows = dependency_owner.rows(groups.clone().count(), "rust-cargo-test-dependency-rows")?;
+        for group in groups {
+            let raw = group[0];
+            let alias = copy_cargo_alias(raw, &mut dependency_owner, "rust-cargo-dependency-alias-text")?;
+            let resolved = if group.iter().all(|&other| other == raw) {
+                match (normal_deps.get(&alias), dev_deps.get(&alias)) {
+                    (Some(normal), Some(dev)) if normal == dev && matches!(normal, DepResolution::Local(_)) => normal,
+                    (Some(_), Some(_)) => &DepResolution::Unsupported,
+                    (Some(normal), None) => normal,
+                    (None, Some(dev)) => dev,
+                    (None, None) => unreachable!("every key comes from a resolved dependency map"),
                 }
-                (Some(nr), None) => nr.clone(),
-                (None, Some(dr)) => dr.clone(),
-                (None, None) => unreachable!(),
+            } else {
+                &DepResolution::Unsupported
             };
-            test_deps.insert(alias, res);
+            let resolution = match resolved {
+                DepResolution::Local(target) => DepResolution::Local(dependency_owner.text(
+                    [target.as_str()].into_iter(), "rust-cargo-dependency-target-text",
+                )?),
+                DepResolution::External => DepResolution::External,
+                DepResolution::Unsupported => DepResolution::Unsupported,
+            };
+            test_rows.push((alias, resolution));
         }
+        let test_deps = CargoDependencies(test_rows);
 
-        crates.insert(
-            pkg_dir.clone(),
-            CratePkg {
-                crate_name: raw_cname.replace('-', "_"),
-                lib_root,
-                bin_roots,
-                test_roots,
-                build_root,
-                normal_deps,
-                test_deps,
-                build_deps,
-                cfg_unknown_deps: pc.cfg_unknown_deps.clone(),
-                unsupported_manifest: pc.unsupported_syntax.clone(),
-            },
-        );
+        const TEXT: &str = "rust-cargo-package-text";
+        let mut cfg_unknown_deps = dependency_owner.rows(pc.cfg_unknown_deps.as_slice().len(), "rust-cargo-cfg-rows")?;
+        for alias in pc.cfg_unknown_deps.as_slice() {
+            cfg_unknown_deps.push(copy_cargo_alias(alias, &mut dependency_owner, TEXT)?);
+        }
+        let unsupported_manifest = pc.unsupported_syntax.as_deref()
+            .map(|text| dependency_owner.text([text].into_iter(), TEXT)).transpose()?;
+        let package_dir = dependency_owner.text([pkg_dir].into_iter(), TEXT)?;
+        crates.push((package_dir, CratePkg {
+            crate_name: copy_cargo_alias(raw_cname, &mut dependency_owner, TEXT)?,
+            lib_root,
+            bin_roots,
+            test_roots,
+            build_root,
+            normal_deps,
+            test_deps,
+            build_deps,
+            cfg_unknown_deps,
+            unsupported_manifest,
+        }));
     }
 
-    crates
+    Ok((CargoPackages(crates), dependency_owner.admission))
 }
 
 enum ModResolve {
@@ -2476,19 +2763,113 @@ enum ModResolve {
     Missing,
 }
 
+struct RustScratchBuffers {
+    governor: Option<ResourceGovernor>,
+    admission: Option<AdmissionGuard>,
+}
+
+impl RustScratchBuffers {
+    fn new(governor: Option<&ResourceGovernor>) -> Self {
+        Self {
+            governor: governor.filter(|governor| governor.uses_exact_vec_layouts()).cloned(),
+            admission: None,
+        }
+    }
+
+    fn rows<T>(&mut self, count: usize, resource: &'static str) -> Result<Vec<T>, ResourceBudgetError> {
+        let Some(governor) = self.governor.as_mut() else { return Ok(Vec::new()) };
+        let reservation = crate::partition_driver::admit_working_set(
+            governor, resource, &[(count, std::mem::size_of::<T>())],
+        )?;
+        let rows = allocate_admitted_vec(count, "compact-builder", resource)?;
+        match &mut self.admission {
+            Some(owner) => owner.absorb(reservation),
+            None => self.admission = Some(reservation),
+        }
+        Ok(rows)
+    }
+
+    fn text<'a>(
+        &mut self, parts: impl Iterator<Item = &'a str> + Clone, resource: &'static str,
+    ) -> Result<String, ResourceBudgetError> {
+        let width = parts.clone().try_fold(0, |len, part| {
+            crate::partition_driver::add_work(len, part.len(), resource)
+        })?;
+        let mut bytes = self.rows(width, resource)?;
+        for part in parts {
+            bytes.extend_from_slice(part.as_bytes());
+        }
+        Ok(String::from_utf8(bytes).expect("copied UTF-8 module path"))
+    }
+
+    fn matching_symbols<'a>(
+        &mut self, candidates: impl Iterator<Item = &'a RustSymbol> + Clone,
+    ) -> Result<Vec<&'a RustSymbol>, ResourceBudgetError> {
+        let mut matches = self.rows(candidates.clone().count(), "rust-call-matching-symbols")?;
+        matches.extend(candidates);
+        Ok(matches)
+    }
+
+    fn candidate_keys<'a>(
+        &mut self, candidates: impl Iterator<Item = &'a RustSymbol> + Clone,
+    ) -> Result<Vec<String>, ResourceBudgetError> {
+        let mut keys = self.rows(candidates.clone().count(), "rust-resolver-candidate-rows")?;
+        for symbol in candidates {
+            keys.push(self.text(symbol.key.canonical_parts().into_iter(), "rust-resolver-candidate-text")?);
+        }
+        Ok(keys)
+    }
+
+    fn topology_candidates(&mut self, paths: &[String]) -> Result<Vec<String>, ResourceBudgetError> {
+        let mut candidates = self.rows(paths.len(), "rust-resolver-topology-candidate-rows")?;
+        for path in paths {
+            candidates.push(self.text([path.as_str()].into_iter(), "rust-resolver-topology-candidate-text")?);
+        }
+        Ok(candidates)
+    }
+
+    fn join_relative(
+        &mut self, dir: &str, relative: &str,
+    ) -> Result<Option<String>, ResourceBudgetError> {
+        let base = dir.split('/').filter(|segment| !segment.is_empty());
+        let relative = relative.split(['/', '\\']);
+        let resource = "rust-module-path-segments";
+        let count = crate::partition_driver::add_work(base.clone().count(), relative.clone().count(), resource)?;
+        let mut segments = self.rows(count, resource)?;
+        segments.extend(base);
+        for segment in relative {
+            match segment {
+                "" | "." => {},
+                ".." => {
+                    if segments.pop().is_none() {
+                        return Ok(None);
+                    }
+                }
+                _ => segments.push(segment),
+            }
+        }
+        self.text(segments.iter().enumerate().flat_map(|(index, &segment)| {
+            [if index == 0 { "" } else { "/" }, segment]
+        }), "rust-module-path-text").map(Some)
+    }
+}
+
 fn resolve_mod_decl_with_probes(
     declaring_file: &str,
     md: &ModDecl,
     source_set: &BTreeSet<String>,
     mut probes: Option<&mut BTreeSet<ProbedTarget>>,
-) -> ModResolve {
+    buffers: &mut RustScratchBuffers,
+) -> Result<ModResolve, ResourceBudgetError> {
+    const TEXT: &str = "rust-module-path-text";
     if md.has_non_literal_path {
-        return ModResolve::Unsupported("non-literal #[path]".to_string());
+        return Ok(ModResolve::Unsupported(buffers.text(["non-literal #[path]"].into_iter(), TEXT)?));
     }
-    let dir = parent_rel_dir(declaring_file);
+    let (dir, file_name) = declaring_file.rsplit_once('/').unwrap_or(("", declaring_file));
     if let Some(ref p) = md.path_attr {
-        let Some(joined) = join_rel(&dir, p) else {
-            return ModResolve::Unsupported(format!("#[path = \"{p}\"] escapes worktree"));
+        let Some(joined) = buffers.join_relative(dir, p)? else {
+            let parts = ["#[path = \"", p, "\"] escapes worktree"];
+            return Ok(ModResolve::Unsupported(buffers.text(parts.into_iter(), TEXT)?));
         };
         let exists = source_set.contains(&joined);
         if let Some(ref mut pr) = probes {
@@ -2502,36 +2883,16 @@ fn resolve_mod_decl_with_probes(
                 },
             });
         }
-        return if exists {
-            ModResolve::Resolved(joined)
-        } else {
-            ModResolve::Missing
-        };
+        return Ok(if exists { ModResolve::Resolved(joined) } else { ModResolve::Missing });
     }
 
-    let file_name = declaring_file.rsplit('/').next().unwrap_or(declaring_file);
     let is_dir_root = matches!(file_name, "lib.rs" | "main.rs" | "mod.rs");
-    let base_dir = if is_dir_root {
-        dir
-    } else {
-        let stem = file_name.strip_suffix(".rs").unwrap_or(file_name);
-        if dir.is_empty() {
-            stem.to_string()
-        } else {
-            format!("{dir}/{stem}")
-        }
-    };
-
-    let cand_rs = if base_dir.is_empty() {
-        format!("{}.rs", md.name)
-    } else {
-        format!("{base_dir}/{}.rs", md.name)
-    };
-    let cand_mod = if base_dir.is_empty() {
-        format!("{}/mod.rs", md.name)
-    } else {
-        format!("{base_dir}/{}/mod.rs", md.name)
-    };
+    let stem = if is_dir_root { "" } else { file_name.strip_suffix(".rs").unwrap_or(file_name) };
+    let before_stem = if dir.is_empty() || is_dir_root { "" } else { "/" };
+    let after_base = if dir.is_empty() && stem.is_empty() { "" } else { "/" };
+    let basename = [dir, before_stem, stem, after_base, &md.name];
+    let cand_rs = buffers.text(basename.into_iter().chain([".rs"]), TEXT)?;
+    let cand_mod = buffers.text(basename.into_iter().chain(["/mod.rs"]), TEXT)?;
 
     let has_rs = source_set.contains(&cand_rs);
     let has_mod = source_set.contains(&cand_mod);
@@ -2554,144 +2915,277 @@ fn resolve_mod_decl_with_probes(
         });
     }
 
-    match (has_rs, has_mod) {
-        (true, true) => ModResolve::Ambiguous(vec![cand_rs, cand_mod]),
+    Ok(match (has_rs, has_mod) {
+        (true, true) => {
+            let mut candidates = buffers.rows(2, "rust-module-ambiguous-paths")?;
+            candidates.extend([cand_rs, cand_mod]);
+            ModResolve::Ambiguous(candidates)
+        }
         (true, false) => ModResolve::Resolved(cand_rs),
         (false, true) => ModResolve::Resolved(cand_mod),
         (false, false) => ModResolve::Missing,
-    }
+    })
 }
 
 fn compute_rust_topology(
     source_set: &BTreeSet<String>,
-    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
+    parsed_by_file: &impl SummaryLookup<ParsedRustFile>,
     manifests: &BTreeMap<String, Vec<u8>>,
 ) -> RustTopologyIndex {
-    let crates = discover_crates(source_set, manifests);
-    let mut file_crate: BTreeMap<String, String> = BTreeMap::new();
-    let mut file_target_kind: BTreeMap<String, TargetKind> = BTreeMap::new();
-    let mut file_crate_root: BTreeMap<String, String> = BTreeMap::new();
-    let mut file_parent_mod: BTreeMap<String, String> = BTreeMap::new();
-    let mut ambiguous_crate_roots: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut ambiguous_parent_mods: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut mod_child_map: BTreeMap<(String, String), String> = BTreeMap::new();
+    let (crates, _) = discover_crates(source_set, manifests.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())), None)
+        .expect("ordinary Cargo discovery has no resource governor");
+    compute_rust_topology_from_crates(source_set, parsed_by_file, crates, None)
+        .expect("ordinary Rust module traversal has no resource governor")
+        .index
+}
 
-    for f in source_set.iter() {
-        let mut best_dir: Option<&String> = None;
-        for pkg_dir in crates.keys() {
-            if (pkg_dir.is_empty() || f.starts_with(&format!("{pkg_dir}/")))
-                && best_dir.is_none_or(|b| pkg_dir.len() > b.len())
-            {
-                best_dir = Some(pkg_dir);
-            }
-        }
-        if let Some(bd) = best_dir {
-            file_crate.insert(f.clone(), bd.clone());
-        }
-        file_target_kind.insert(f.clone(), TargetKind::OrphanOrUnknown);
+struct ComputedRustTopology {
+    index: RustTopologyIndex,
+    _relationships: Option<AdmissionGuard>,
+}
+
+type ModuleWalkEntry<'a> = (&'a str, &'a str, TargetKind);
+
+struct ModulePairSet<'a> {
+    ordinary: BTreeSet<(&'a str, &'a str)>,
+    exact: Option<BudgetedVec<(&'a str, &'a str)>>,
+}
+
+impl<'a> ModulePairSet<'a> {
+    fn new(governor: Option<&ResourceGovernor>, resource: &'static str) -> Result<Self, ResourceBudgetError> {
+        let exact = governor.map(|governor| governor.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", resource,
+        )).transpose()?;
+        Ok(Self { ordinary: BTreeSet::new(), exact })
     }
 
-    let mut walk_queue: std::collections::VecDeque<(String, String, TargetKind)> =
-        std::collections::VecDeque::new();
+    fn insert(&mut self, row: (&'a str, &'a str)) -> Result<bool, ResourceBudgetError> {
+        let Some(exact) = self.exact.as_mut() else {
+            return Ok(self.ordinary.insert(row));
+        };
+        match exact.as_slice().binary_search(&row) {
+            Ok(_) => Ok(false),
+            Err(index) => {
+                exact.try_insert(index, row)?;
+                Ok(true)
+            }
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + Clone + '_ {
+        self.ordinary.iter().chain(self.exact.iter().flat_map(|rows| rows.iter())).copied()
+    }
+}
+
+enum ModuleFrontier<'a> {
+    Ordinary(std::collections::VecDeque<ModuleWalkEntry<'a>>),
+    Governed {
+        active: BudgetedVec<ModuleWalkEntry<'a>>,
+        pending: BudgetedVec<ModuleWalkEntry<'a>>,
+    },
+}
+
+impl<'a> ModuleFrontier<'a> {
+    fn new(governor: Option<&ResourceGovernor>) -> Result<Self, ResourceBudgetError> {
+        let Some(governor) = governor else {
+            return Ok(Self::Ordinary(std::collections::VecDeque::new()));
+        };
+        let queue = || governor.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", "rust-module-frontier",
+        );
+        Ok(Self::Governed { active: queue()?, pending: queue()? })
+    }
+
+    fn push(&mut self, entry: ModuleWalkEntry<'a>) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(queue) => {
+                queue.push_back(entry);
+                Ok(())
+            }
+            Self::Governed { pending, .. } => pending.try_push(entry),
+        }
+    }
+
+    fn pop(&mut self) -> Option<ModuleWalkEntry<'a>> {
+        match self {
+            Self::Ordinary(queue) => queue.pop_front(),
+            Self::Governed { active, pending } => {
+                if active.is_empty() {
+                    pending.as_mut_slice().reverse();
+                    std::mem::swap(active, pending);
+                }
+                active.pop()
+            }
+        }
+    }
+}
+
+fn compute_rust_topology_from_crates(
+    source_set: &BTreeSet<String>,
+    parsed_by_file: &impl SummaryLookup<ParsedRustFile>,
+    crates: CargoPackages,
+    governor: Option<&ResourceGovernor>,
+) -> Result<ComputedRustTopology, ResourceBudgetError> {
+    let governor = governor.filter(|governor| governor.uses_exact_vec_layouts());
+    let mut ambiguous_roots = ModulePairSet::new(governor, "rust-module-ambiguous-root-pairs")?;
+    let mut ambiguous_parents = ModulePairSet::new(governor, "rust-module-ambiguous-parent-pairs")?;
+    let resource = "rust-module-child-order";
+    let child_capacity = if governor.is_some() {
+        parsed_by_file.iter_items().try_fold(0, |count, (_, parsed)| {
+            crate::partition_driver::add_work(count, parsed.mod_decls.len(), resource)
+        })?
+    } else {
+        0
+    };
+    let mut order_buffers = RustScratchBuffers::new(governor);
+    let mut child_order = order_buffers.rows(child_capacity, resource)?;
+
+    let mut file_order_owner = RustScratchBuffers::new(governor);
+    let mut file_order = file_order_owner.rows(source_set.len(), "rust-file-topology-order")?;
+    for f in source_set {
+        let mut best_dir: Option<&str> = None;
+        for pkg_dir in crates.keys() {
+            if (pkg_dir.is_empty() || f.strip_prefix(pkg_dir)
+                .is_some_and(|tail| tail.starts_with('/')))
+                && best_dir.is_none_or(|b| pkg_dir.len() > b.len())
+            {
+                best_dir = Some(pkg_dir.as_str());
+            }
+        }
+        file_order.push((f.as_str(), FileTopology {
+            package: best_dir,
+            target_kind: TargetKind::OrphanOrUnknown,
+            root: None,
+            parent: None,
+        }));
+    }
+
+    let mut walk_queue = ModuleFrontier::new(governor)?;
     for pkg in crates.values() {
         if let Some(ref lr) = pkg.lib_root {
-            if source_set.contains(lr) {
-                walk_queue.push_back((lr.clone(), lr.clone(), TargetKind::Normal));
+            if let Some(root) = source_set.get(lr) {
+                walk_queue.push((root, root, TargetKind::Normal))?;
             }
         }
         for br in &pkg.bin_roots {
-            if source_set.contains(br) {
-                walk_queue.push_back((br.clone(), br.clone(), TargetKind::Normal));
+            if let Some(root) = source_set.get(br) {
+                walk_queue.push((root, root, TargetKind::Normal))?;
             }
         }
         for tr in &pkg.test_roots {
-            if source_set.contains(tr) {
-                walk_queue.push_back((tr.clone(), tr.clone(), TargetKind::IntegrationTest));
+            if let Some(root) = source_set.get(tr) {
+                walk_queue.push((root, root, TargetKind::IntegrationTest))?;
             }
         }
         if let Some(ref bld) = pkg.build_root {
-            if source_set.contains(bld) {
-                walk_queue.push_back((bld.clone(), bld.clone(), TargetKind::BuildScript));
+            if let Some(root) = source_set.get(bld) {
+                walk_queue.push((root, root, TargetKind::BuildScript))?;
             }
         }
     }
 
-    let mut visited_pair: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut visited_mods = BTreeSet::new();
-    while let Some((cur_file, root_file, tk)) = walk_queue.pop_front() {
-        if let Some(prev_root) = file_crate_root.get(&cur_file) {
-            if prev_root != &root_file {
-                let entry = ambiguous_crate_roots.entry(cur_file.clone()).or_default();
-                if !entry.contains(prev_root) {
-                    entry.push(prev_root.clone());
-                }
-                if !entry.contains(&root_file) {
-                    entry.push(root_file.clone());
-                }
-                entry.sort();
-            }
-        } else {
-            file_crate_root.insert(cur_file.clone(), root_file.clone());
-            file_target_kind.insert(cur_file.clone(), tk);
-        }
-        if !visited_pair.insert((cur_file.clone(), root_file.clone())) {
+    let mut visits = ModulePairSet::new(governor, "rust-module-visited-pairs")?;
+    while let Some((cur_file, root_file, tk)) = walk_queue.pop() {
+        // A shared file can be reached from several roots.
+        if !visits.insert((cur_file, root_file))? {
             continue;
         }
-        let first_visit_of_file = visited_mods.insert(cur_file.clone());
-        if let Some(pf) = parsed_by_file.get(&cur_file) {
+        let file_index = file_order.binary_search_by_key(&cur_file, |(path, _)| *path)
+            .expect("module file is in the source inventory");
+        let current = &mut file_order[file_index].1;
+        let first_visit_of_file = if let Some(prev_root) = current.root {
+            if prev_root != root_file {
+                ambiguous_roots.insert((cur_file, prev_root))?;
+                ambiguous_roots.insert((cur_file, root_file))?;
+            }
+            false
+        } else {
+            current.root = Some(root_file);
+            current.target_kind = tk;
+            true
+        };
+        if let Some(pf) = parsed_by_file.get(cur_file) {
             for md in &pf.mod_decls {
                 if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
                     continue;
                 }
+                let mut paths = RustScratchBuffers::new(governor);
                 if let ModResolve::Resolved(child_file) =
-                    resolve_mod_decl_with_probes(&cur_file, md, source_set, None)
+                    resolve_mod_decl_with_probes(cur_file, md, source_set, None, &mut paths)?
                 {
+                    let child = source_set.get(&child_file).expect("resolved module is in the source set");
                     if first_visit_of_file {
-                        mod_child_map
-                            .insert((cur_file.clone(), md.name.clone()), child_file.clone());
-                    }
-                    if let Some(prev_parent) = file_parent_mod.get(&child_file) {
-                        if prev_parent != &cur_file {
-                            let entry =
-                                ambiguous_parent_mods.entry(child_file.clone()).or_default();
-                            if !entry.contains(prev_parent) {
-                                entry.push(prev_parent.clone());
+                        child_order.push((cur_file, md.name.as_str(), child_order.len(), child.as_str()));
+                        let child_index = file_order.binary_search_by_key(&child.as_str(), |(path, _)| *path)
+                            .expect("module child is in the source inventory");
+                        let child_topology = &mut file_order[child_index].1;
+                        if let Some(prev_parent) = child_topology.parent {
+                            if prev_parent != cur_file {
+                                ambiguous_parents.insert((child, prev_parent))?;
+                                ambiguous_parents.insert((child, cur_file))?;
                             }
-                            if !entry.contains(&cur_file) {
-                                entry.push(cur_file.clone());
-                            }
-                            entry.sort();
+                        } else {
+                            child_topology.parent = Some(cur_file);
                         }
-                    } else {
-                        file_parent_mod.insert(child_file.clone(), cur_file.clone());
                     }
                     let child_tk = if matches!(md.cfg, CfgStatus::CfgTest) {
                         TargetKind::IntegrationTest
                     } else {
                         tk
                     };
-                    walk_queue.push_back((child_file, root_file.clone(), child_tk));
+                    walk_queue.push((child, root_file, child_tk))?;
                 }
             }
         }
     }
 
-    RustTopologyIndex {
-        crates,
-        file_crate,
-        file_target_kind,
-        file_crate_root,
-        file_parent_mod,
-        ambiguous_crate_roots,
-        ambiguous_parent_mods,
-        mod_child_map,
+    // Canonicalize duplicate declarations using the last discovery ordinal.
+    child_order.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| b.2.cmp(&a.2)));
+    child_order.dedup_by(|a, b| (a.0, a.1) == (b.0, b.1));
+    drop(visits);
+    drop(walk_queue);
+
+    let mut retained = RustScratchBuffers::new(governor);
+    let mut files = retained.rows(file_order.len(), "rust-file-topology-rows")?;
+    for (path, file) in file_order {
+        let mut copy = |value| retained.text([value].into_iter(), "rust-file-topology-text");
+        files.push((copy(path)?, FileTopology {
+            package: file.package.map(&mut copy).transpose()?,
+            target_kind: file.target_kind,
+            root: file.root.map(&mut copy).transpose()?,
+            parent: file.parent.map(&mut copy).transpose()?,
+        }));
     }
+    drop(file_order_owner);
+    let ambiguous_crate_roots = ModuleAmbiguities::from_pairs(&ambiguous_roots, &mut retained)?;
+    drop(ambiguous_roots);
+    let ambiguous_parent_mods = ModuleAmbiguities::from_pairs(&ambiguous_parents, &mut retained)?;
+    drop(ambiguous_parents);
+    let mut module_children = retained.rows(child_order.len(), "rust-module-child-rows")?;
+    const TEXT: &str = "rust-module-child-text";
+    for &(file, module, _, child) in &child_order {
+        module_children.push((
+            retained.text([file].into_iter(), TEXT)?,
+            retained.text([module].into_iter(), TEXT)?,
+            retained.text([child].into_iter(), TEXT)?,
+        ));
+    }
+    Ok(ComputedRustTopology {
+        index: RustTopologyIndex {
+            crates,
+            files,
+            ambiguous_crate_roots,
+            ambiguous_parent_mods,
+            module_children,
+        },
+        _relationships: retained.admission,
+    })
 }
 
 fn rust_ck_is_ordinal(
     ck: &str,
     pf: &ParsedRustFile,
-    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
+    parsed_by_file: &impl SummaryLookup<ParsedRustFile>,
 ) -> bool {
     let Some((target_file, _)) = ck.split_once("::") else {
         return false;
@@ -2709,91 +3203,176 @@ fn rust_ck_is_ordinal(
         .is_some_and(|s| s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly)
 }
 
+fn declaration_fields<'a>(
+    parsed: &'a ParsedRustFile,
+    resolution_fp: &'a str,
+    key: &'a str,
+    symbol: Option<&'a crate::rust_lang::RustSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    let module_name = &parsed.extraction.module_name;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name,
+            container: symbol.container.as_deref(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: &symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            resolution_fp,
+            docstring: symbol.docstring.as_deref(),
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name,
+            container: None,
+            name: "<module>",
+            qualified_name: module_name,
+            kind: "module",
+            start_line: 1,
+            end_line: 1,
+            identity_kind: NodeIdentityKind::Module,
+            identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
+            has_parse_error: parsed.extraction.parse_status == RustParseStatus::Failed,
+            ast_v2_fp: None,
+            resolution_fp,
+            docstring: None,
+        }
+    }
+}
+
+fn rust_cache_declarations<'a>(
+    rel: &'a str, parsed: &'a ParsedRustFile, resolution_fp: &'a str,
+) -> impl Iterator<Item = crate::ir_cache::IrNodeDto> + 'a {
+    std::iter::once(None)
+        .chain(parsed.extraction.symbols.iter().map(Some))
+        .map(move |symbol| {
+            let key = symbol.map(|symbol| symbol.key.to_canonical_string())
+                .unwrap_or_else(|| format!("{rel}::<module>#module"));
+            let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| value.as_storage_string());
+            crate::ir_cache::IrNodeDto::from_compact_fields(
+                rel, declaration_fields(parsed, resolution_fp, &key, symbol, fingerprint.as_deref()),
+            )
+        })
+}
+
 fn resolve_rust_file(
     rel: &str,
     pf: &ParsedRustFile,
-    parsed_by_file: &BTreeMap<String, ParsedRustFile>,
+    parsed_by_file: &impl SummaryLookup<ParsedRustFile>,
     source_set: &BTreeSet<String>,
     topology: &RustTopologyIndex,
     effective_manifest_fp: &str,
 ) -> ResolvedRustFile {
-    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
-    let mod_ck = format!("{rel}::<module>#module");
-    let mut nodes = Vec::new();
-    nodes.push(IrNode {
-        canonical_key: mod_ck.clone(),
-        file_path: rel.to_string(),
-        module_name: pf.extraction.module_name.clone(),
-        container: None,
-        name: "<module>".to_string(),
-        qualified_name: pf.extraction.module_name.clone(),
-        kind: "module".to_string(),
-        start_line: 1,
-        end_line: 1,
-        identity_kind: NodeIdentityKind::Module,
-        identity_stability: crate::ir::IrIdentityStability::DurableCanonical,
-        has_parse_error: pf.extraction.parse_status == RustParseStatus::Failed,
-        ast_v2_fp: None,
-        resolution_fp: resolution_fp.clone(),
-        docstring: None,
-    });
-    for sym in &pf.extraction.symbols {
-        let ck = sym.key.to_canonical_string();
-        nodes.push(IrNode {
-            canonical_key: ck,
-            file_path: rel.to_string(),
-            module_name: pf.extraction.module_name.clone(),
-            container: sym.container.clone(),
-            name: sym.name.clone(),
-            qualified_name: sym.qualified_name.clone(),
-            kind: sym.kind.clone(),
-            start_line: sym.start_line,
-            end_line: sym.end_line,
-            identity_kind: NodeIdentityKind::Symbol,
-            identity_stability: sym.identity_stability,
-            has_parse_error: sym.has_parse_error,
-            ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-            resolution_fp: resolution_fp.clone(),
-            docstring: sym.docstring.clone(),
-        });
+    resolve_rust_file_with_output(
+        rel, pf, parsed_by_file, source_set, topology, effective_manifest_fp, true, None,
+    ).expect("ordinary Rust resolution has no budget admission")
+}
+
+fn matches_inline_module(container: Option<&str>, segments: &[&str]) -> bool {
+    match container {
+        None => segments.is_empty(),
+        Some(container) => container.split('.').eq(segments.iter().copied()),
+    }
+}
+
+struct RustImportLookup<'a, T> {
+    rows: Vec<(&'a str, T, Option<AdmissionGuard>)>,
+    _rows: Option<AdmissionGuard>,
+}
+
+impl<'a, T> RustImportLookup<'a, T> {
+    fn new(
+        capacity: usize, governor: Option<&ResourceGovernor>, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        let mut storage = RustScratchBuffers::new(governor);
+        let rows = storage.rows(capacity, resource)?;
+        Ok(Self { rows, _rows: storage.admission })
     }
 
-    let tk = topology
-        .file_target_kind
-        .get(rel)
-        .copied()
-        .unwrap_or(TargetKind::OrphanOrUnknown);
-    let owner_pkg = topology
-        .file_crate
-        .get(rel)
-        .and_then(|d| topology.crates.get(d));
-    let mut edges = BTreeSet::new();
-    let mut unresolved_references = BTreeSet::new();
-    let mut fdeps = BTreeSet::new();
-    let mut unresolved_waiters = BTreeSet::new();
+    fn get(&self, name: &str) -> Option<&T> {
+        self.rows.binary_search_by_key(&name, |(local, _, _)| *local)
+            .ok().map(|index| &self.rows[index].1)
+    }
+
+    fn insert(&mut self, name: &'a str, value: T, owner: Option<AdmissionGuard>) {
+        let row = (name, value, owner);
+        match self.rows.binary_search_by_key(&name, |(local, _, _)| *local) {
+            Ok(index) => self.rows[index] = row,
+            Err(index) => self.rows.insert(index, row),
+        }
+    }
+}
+
+fn resolve_rust_file_with_output<E, U, D>(
+    rel: &str,
+    pf: &ParsedRustFile,
+    parsed_by_file: &impl SummaryLookup<ParsedRustFile>,
+    source_set: &BTreeSet<String>,
+    topology: &RustTopologyIndex,
+    effective_manifest_fp: &str,
+    emit_cache_rows: bool,
+    mut output: Option<&mut ResolverOutputAdmission>,
+) -> Result<ResolvedRustFile<E, U, D>, ResourceBudgetError>
+where
+    E: ResolverRows<PartitionEdge>,
+    U: ResolverRows<UnresolvedReference>,
+    D: ResolverKeys,
+{
+    let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
+    let mod_ck = format!("{rel}::<module>#module");
+    let nodes = if emit_cache_rows {
+        rust_cache_declarations(rel, pf, &resolution_fp).collect()
+    } else {
+        Vec::new()
+    };
+
+    let current_topology = topology.file(rel);
+    let tk = current_topology.map_or(TargetKind::OrphanOrUnknown, |file| file.target_kind);
+    let owner_crate = current_topology.and_then(|file| file.package.as_ref());
+    let owner_pkg = owner_crate.and_then(|directory| topology.crates.get(directory));
+    let mut edges = E::empty(output.as_deref(), "resolver-edges")?;
+    let mut unresolved_references = U::empty(output.as_deref(), "resolver-unresolved")?;
+    let mut fdeps = D::empty(output.as_deref(), "resolver-dependency-files")?;
+    let mut unresolved_waiters = D::empty(output.as_deref(), "resolver-dependency-waiters")?;
     let mut probes = BTreeSet::new();
     let mut probed_mod_edges = BTreeSet::new();
-    let mut imported_symbols: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    let mut imported_types: BTreeMap<String, (String, bool)> = BTreeMap::new();
-    let mut imported_modules: BTreeMap<String, (String, Option<String>, bool)> = BTreeMap::new();
-    let mut glob_sources: Vec<(String, Option<String>, bool)> = Vec::new();
+    let query_governor = output.as_deref().map(ResolverOutputAdmission::governor).cloned();
+    let query_governor = query_governor.as_ref();
+    let mut imported_symbols = RustImportLookup::new(pf.uses.len(), query_governor, "rust-imported-symbols")?;
+    let mut imported_modules = RustImportLookup::new(pf.uses.len(), query_governor, "rust-imported-modules")?;
+    const IMPORT_TEXT: &str = "rust-imported-binding-text";
+    let mut glob_owner = RustScratchBuffers::new(query_governor);
+    let glob_count = pf.uses.iter().filter(|import| import.is_glob).count();
+    let mut glob_sources = glob_owner.rows(glob_count, "rust-imported-glob-rows")?;
 
     for md in &pf.mod_decls {
         if matches!(md.cfg, CfgStatus::CfgUnknown(_)) {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: md.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: md.name.clone(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
+            })?;
             continue;
         }
-        match resolve_mod_decl_with_probes(rel, md, source_set, Some(&mut probes)) {
+        let mut paths = RustScratchBuffers::new(output.as_deref().map(ResolverOutputAdmission::governor));
+        let cache_probes = emit_cache_rows.then_some(&mut probes);
+        match resolve_mod_decl_with_probes(rel, md, source_set, cache_probes, &mut paths)? {
             ModResolve::Resolved(target_file) => {
-                fdeps.insert(target_file.clone());
-                edges.insert(IrEdge::new(
+                fdeps.record("", &target_file, &mut output)?;
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     RelationKind::ImportsFrom,
@@ -2801,20 +3380,20 @@ fn resolve_rust_file(
                     rel.to_string(),
                     md.line,
                     vec![md.name.clone()],
-                ));
+                ))?;
             }
             ModResolve::Ambiguous(candidates) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: md.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: md.name.clone(),
                     reason: UnresolvedRefReason::AmbiguousTarget { candidates },
-                });
+                })?;
             }
             ModResolve::Unsupported(detail) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: md.line,
@@ -2825,108 +3404,96 @@ fn resolve_rust_file(
                     } else {
                         UnresolvedRefReason::UnsupportedBuildConfig { detail }
                     },
-                });
+                })?;
             }
             ModResolve::Missing => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: md.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: md.name.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
-                unresolved_waiters.insert(format!("rs:{}", md.name));
+                })?;
+                unresolved_waiters.record("rs:", &md.name, &mut output)?;
             }
         }
     }
 
-    let step_super = |cur_file: &mut String, cur_inline: &mut Vec<String>| -> Result<(), UnresolvedRefReason> {
-        if !cur_inline.is_empty() {
-            cur_inline.pop();
-            return Ok(());
-        }
-        if let Some(cands) = topology.ambiguous_parent_mods.get(cur_file.as_str()) {
-            return Err(UnresolvedRefReason::AmbiguousTarget {
-                candidates: cands.clone(),
-            });
-        }
-        if let Some(parent) = topology.file_parent_mod.get(cur_file.as_str()) {
-            *cur_file = parent.clone();
-            Ok(())
-        } else {
-            Err(UnresolvedRefReason::ExternalOrMissingModule)
-        }
-    };
-
     for u in &pf.uses {
         let use_in_test = tk == TargetKind::IntegrationTest || matches!(u.cfg, CfgStatus::CfgTest);
         if matches!(u.cfg, CfgStatus::CfgUnknown(_)) {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: u.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: u.prefix.clone(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
+            })?;
             continue;
         }
         if tk == TargetKind::OrphanOrUnknown && !matches!(u.prefix.as_str(), "self" | "super") {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: u.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: u.prefix.clone(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
+            })?;
             continue;
         }
 
         let mut cur_file_opt: Option<String> = None;
-        let mut cur_inline_segs: Vec<String> = u
-            .enclosing_container
-            .as_deref()
-            .map(|c| c.split('.').map(str::to_string).collect())
-            .unwrap_or_default();
+        let mut buffers = RustScratchBuffers::new(output.as_deref().map(ResolverOutputAdmission::governor));
+        let enclosing = u.enclosing_container.iter().flat_map(|name| name.split('.'));
+        let resource = "rust-use-inline-segments";
+        let segment_count = crate::partition_driver::add_work(u.segments.len(), 1, resource)?;
+        let inline_capacity = crate::partition_driver::add_work(enclosing.clone().count(), segment_count, resource)?;
+        let mut cur_inline_segs = buffers.rows(inline_capacity, resource)?;
+        cur_inline_segs.extend(enclosing);
         let mut rem_segs: &[String] = &u.segments;
         let mut init_err: Option<UnresolvedRefReason> = None;
         match u.prefix.as_str() {
             "self" => cur_file_opt = Some(rel.to_string()),
             "super" => {
-                let mut cf = rel.to_string();
-                match step_super(&mut cf, &mut cur_inline_segs) {
-                    Ok(()) => {
-                        while rem_segs.first().map(String::as_str) == Some("super") {
-                            rem_segs = &rem_segs[1..];
-                            if let Err(reason) = step_super(&mut cf, &mut cur_inline_segs) {
-                                init_err = Some(reason);
-                                break;
-                            }
+                let mut current = rel;
+                loop {
+                    if cur_inline_segs.pop().is_none() {
+                        if let Some(candidates) = topology.ambiguous_parent_mods.get(current) {
+                            init_err = Some(UnresolvedRefReason::AmbiguousTarget {
+                                candidates: buffers.topology_candidates(candidates)?,
+                            });
+                            break;
                         }
-                        if init_err.is_none() {
-                            cur_file_opt = Some(cf);
-                        }
+                        let Some(parent) = topology.file(current).and_then(|file| file.parent.as_ref()) else {
+                            init_err = Some(UnresolvedRefReason::ExternalOrMissingModule);
+                            break;
+                        };
+                        current = parent;
                     }
-                    Err(reason) => init_err = Some(reason),
+                    if rem_segs.first().map(String::as_str) != Some("super") {
+                        cur_file_opt = Some(current.to_owned());
+                        break;
+                    }
+                    rem_segs = &rem_segs[1..];
                 }
             }
             "crate" => {
-                if let Some(cands) = topology.ambiguous_crate_roots.get(rel) {
+                if let Some(candidates) = topology.ambiguous_crate_roots.get(rel) {
                     init_err = Some(UnresolvedRefReason::AmbiguousTarget {
-                        candidates: cands.clone(),
+                        candidates: buffers.topology_candidates(candidates)?,
                     });
                 } else {
                     cur_inline_segs.clear();
-                    cur_file_opt = topology.file_crate_root.get(rel).cloned();
+                    cur_file_opt = current_topology.and_then(|file| file.root.clone());
                 }
             }
             other => {
-                let inline_container =
-                    (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
                 let inline_hit = pf.extraction.symbols.iter().find(|s| {
-                    s.kind == "mod" && s.container == inline_container && s.name == other
+                    s.kind == "mod" && s.name == other
+                        && matches_inline_module(s.container.as_deref(), &cur_inline_segs)
                 });
                 if let Some(msym) = inline_hit {
                     if matches!(msym.cfg_status, CfgStatus::CfgUnknown(_))
@@ -2934,29 +3501,29 @@ fn resolve_rust_file(
                     {
                         init_err = Some(UnresolvedRefReason::MacroOrCfgUnsupported);
                     } else {
-                        cur_inline_segs.push(other.to_string());
+                        cur_inline_segs.push(other);
                         cur_file_opt = Some(rel.to_string());
                     }
                 } else {
-                    if cur_inline_segs.is_empty() {
+                    if emit_cache_rows && cur_inline_segs.is_empty() {
                         probed_mod_edges.insert((rel.to_string(), other.to_string()));
                     }
                     if let Some(child) = cur_inline_segs
                         .is_empty()
-                        .then(|| topology.mod_child_map.get(&(rel.to_string(), other.to_string())))
+                        .then(|| topology.module_child(rel, other))
                         .flatten()
                     {
                         cur_file_opt = Some(child.clone());
                     } else if let Some(pkg) = owner_pkg {
-                        if pkg.cfg_unknown_deps.contains(other) {
-                            unresolved_references.insert(UnresolvedReference {
+                        if pkg.cfg_unknown_deps.binary_search_by(|alias| alias.as_str().cmp(other)).is_ok() {
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(mod_ck.clone()),
                                 line: u.line,
                                 kind: UnresolvedRefKind::Import,
                                 raw_target: other.to_string(),
                                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                            });
+                            })?;
                             continue;
                         }
                         let dep_opt = match tk {
@@ -2974,8 +3541,10 @@ fn resolve_rust_file(
                                         Some(DepResolution::Unsupported)
                                     )
                                 {
-                                    if let Some(own_id) = topology.file_crate.get(rel) {
-                                        record_absent_crate_root_probe(&mut probes, own_id, pkg, source_set);
+                                    if emit_cache_rows {
+                                        if let Some(own_id) = owner_crate {
+                                            record_absent_crate_root_probe(&mut probes, own_id, pkg, source_set);
+                                        }
                                     }
                                     cur_inline_segs.clear();
                                     cur_file_opt = pkg.lib_root.clone();
@@ -2989,7 +3558,7 @@ fn resolve_rust_file(
                         };
                         match dep_opt {
                             Some(DepResolution::Unsupported) => {
-                                unresolved_references.insert(UnresolvedReference {
+                                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                     file: rel.to_string(),
                                     enclosing_symbol: Some(mod_ck.clone()),
                                     line: u.line,
@@ -2998,12 +3567,14 @@ fn resolve_rust_file(
                                     reason: UnresolvedRefReason::UnsupportedBuildConfig {
                                         detail: format!("unsupported or ambiguous dep spec '{other}'"),
                                     },
-                                });
+                                })?;
                                 continue;
                             }
                             Some(DepResolution::Local(crate_id)) => {
                                 if let Some(target_pkg) = topology.crates.get(crate_id) {
-                                    record_absent_crate_root_probe(&mut probes, crate_id, target_pkg, source_set);
+                                    if emit_cache_rows {
+                                        record_absent_crate_root_probe(&mut probes, crate_id, target_pkg, source_set);
+                                    }
                                     cur_inline_segs.clear();
                                     cur_file_opt = target_pkg.lib_root.clone();
                                 }
@@ -3019,31 +3590,31 @@ fn resolve_rust_file(
         }
 
         if let Some(reason) = init_err {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: u.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
                 reason,
-            });
+            })?;
             continue;
         }
 
         let Some(mut target_file) = cur_file_opt else {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: u.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
                 reason: UnresolvedRefReason::ExternalOrMissingModule,
-            });
+            })?;
             continue;
         };
 
         if target_file != *rel {
-            fdeps.insert(target_file.clone());
+            fdeps.record("", &target_file, &mut output)?;
         }
 
         // Walk verified module segments (external files or inline `mod` items); never skip unverified prefixes
@@ -3057,12 +3628,11 @@ fn resolve_rust_file(
         let mut stopped_at_type_parent = false;
         while seg_idx < mod_step_limit {
             let seg = &rem_segs[seg_idx];
-            let inline_c = (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
             let inline_mod = parsed_by_file.get(&target_file).and_then(|tpf| {
-                tpf.extraction
-                    .symbols
-                    .iter()
-                    .find(|s| s.kind == "mod" && s.container == inline_c && s.name == *seg)
+                tpf.extraction.symbols.iter().find(|s| {
+                    s.kind == "mod" && s.name == *seg
+                        && matches_inline_module(s.container.as_deref(), &cur_inline_segs)
+                })
             });
             if let Some(msym) = inline_mod {
                 if matches!(msym.cfg_status, CfgStatus::CfgUnknown(_))
@@ -3071,17 +3641,18 @@ fn resolve_rust_file(
                     walk_err = Some(UnresolvedRefReason::MacroOrCfgUnsupported);
                     break;
                 }
-                cur_inline_segs.push(seg.clone());
+                cur_inline_segs.push(seg);
                 seg_idx += 1;
                 continue;
             }
             if cur_inline_segs.is_empty() {
-                let key = (target_file.clone(), seg.clone());
-                probed_mod_edges.insert(key.clone());
-                if let Some(next_f) = topology.mod_child_map.get(&key) {
+                if emit_cache_rows {
+                    probed_mod_edges.insert((target_file.clone(), seg.clone()));
+                }
+                if let Some(next_f) = topology.module_child(&target_file, seg) {
                     target_file = next_f.clone();
                     if target_file != *rel {
-                        fdeps.insert(target_file.clone());
+                        fdeps.record("", &target_file, &mut output)?;
                     }
                     seg_idx += 1;
                     continue;
@@ -3092,7 +3663,7 @@ fn resolve_rust_file(
                 let is_type_sym = parsed_by_file.get(&target_file).is_some_and(|tpf| {
                     tpf.extraction.symbols.iter().any(|s| {
                         s.kind != "mod"
-                            && s.container == inline_c
+                            && matches_inline_module(s.container.as_deref(), &cur_inline_segs)
                             && s.name == *seg
                             && match &s.cfg_status {
                                 CfgStatus::Unconditional => true,
@@ -3111,23 +3682,33 @@ fn resolve_rust_file(
         }
 
         if let Some(reason) = walk_err {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck.clone()),
                 line: u.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: format!("{}::{}", u.prefix, u.segments.join("::")),
                 reason,
-            });
+            })?;
             continue;
         }
 
-        let target_container = (!cur_inline_segs.is_empty()).then(|| cur_inline_segs.join("."));
+        let target_container = if cur_inline_segs.is_empty() {
+            None
+        } else {
+            let parts = cur_inline_segs.iter().enumerate().flat_map(|(index, &name)| {
+                [if index == 0 { "" } else { "." }, name]
+            });
+            Some(buffers.text(parts, "rust-use-inline-text")?)
+        };
 
         if u.is_glob {
-            glob_sources.push((target_file.clone(), target_container.clone(), use_in_test));
+            let file = glob_owner.text([target_file.as_str()].into_iter(), IMPORT_TEXT)?;
+            let container = target_container.as_deref()
+                .map(|text| glob_owner.text([text].into_iter(), IMPORT_TEXT)).transpose()?;
+            glob_sources.push((file, container, use_in_test));
             if target_file != *rel {
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     RelationKind::ImportsFrom,
@@ -3135,7 +3716,7 @@ fn resolve_rust_file(
                     rel.to_string(),
                     u.line,
                     vec![u.prefix.clone()],
-                ));
+                ))?;
             }
             continue;
         }
@@ -3147,11 +3728,15 @@ fn resolve_rust_file(
         } else {
             // Bare module import (`use foo;` or `use super;`)
             let req_test = matches!(u.cfg, CfgStatus::CfgTest);
-            imported_modules
-                .entry(u.local_alias.clone())
-                .or_insert((target_file.clone(), target_container.clone(), req_test));
+            if imported_modules.get(&u.local_alias).is_none() {
+                let mut owner = RustScratchBuffers::new(query_governor);
+                let file = owner.text([target_file.as_str()].into_iter(), IMPORT_TEXT)?;
+                let container = target_container.as_deref()
+                    .map(|text| owner.text([text].into_iter(), IMPORT_TEXT)).transpose()?;
+                imported_modules.insert(&u.local_alias, (file, container, req_test), owner.admission);
+            }
             if target_file != *rel {
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     RelationKind::ImportsFrom,
@@ -3163,7 +3748,7 @@ fn resolve_rust_file(
                     rel.to_string(),
                     u.line,
                     vec![u.prefix.clone()],
-                ));
+                ))?;
             }
             continue;
         };
@@ -3181,27 +3766,24 @@ fn resolve_rust_file(
                     CfgStatus::CfgUnknown(_) => false,
                 };
                 if !allowed {
-                    unresolved_references.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(mod_ck.clone()),
                         line: u.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: target_sym_name,
                         reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                    });
+                    })?;
                     continue;
                 }
-                let next_inline = match &target_container {
-                    Some(c) => format!("{c}.{target_sym_name}"),
-                    None => target_sym_name.clone(),
-                };
+                let mut owner = RustScratchBuffers::new(query_governor);
+                let prefix = target_container.as_deref().into_iter().flat_map(|container| [container, "."]);
+                let next_inline = owner.text(prefix.chain([target_sym_name.as_str()]), IMPORT_TEXT)?;
+                let path = owner.text([target_file.as_str()].into_iter(), IMPORT_TEXT)?;
                 let req_test = matches!(u.cfg, CfgStatus::CfgTest);
-                imported_modules.insert(
-                    u.local_alias.clone(),
-                    (target_file.clone(), Some(next_inline), req_test),
-                );
+                imported_modules.insert(&u.local_alias, (path, Some(next_inline), req_test), owner.admission);
                 if target_file != *rel {
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         mod_ck.clone(),
                         inline_mod_sym.key.to_canonical_string(),
                         RelationKind::ImportsFrom,
@@ -3213,19 +3795,22 @@ fn resolve_rust_file(
                         rel.to_string(),
                         u.line,
                         vec![u.prefix.clone()],
-                    ));
+                    ))?;
                 }
                 continue;
             }
             if target_container.is_none() {
-                let key = (target_file.clone(), target_sym_name.clone());
-                probed_mod_edges.insert(key.clone());
-                if let Some(next_f) = topology.mod_child_map.get(&key) {
-                    fdeps.insert(next_f.clone());
+                if emit_cache_rows {
+                    probed_mod_edges.insert((target_file.clone(), target_sym_name.clone()));
+                }
+                if let Some(next_f) = topology.module_child(&target_file, &target_sym_name) {
+                    fdeps.record("", &next_f, &mut output)?;
                     let req_test = matches!(u.cfg, CfgStatus::CfgTest);
-                    imported_modules.insert(u.local_alias.clone(), (next_f.clone(), None, req_test));
+                    let mut owner = RustScratchBuffers::new(query_governor);
+                    let path = owner.text([next_f.as_str()].into_iter(), IMPORT_TEXT)?;
+                    imported_modules.insert(&u.local_alias, (path, None, req_test), owner.admission);
                     if next_f != rel {
-                        edges.insert(IrEdge::new(
+                        ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                             mod_ck.clone(),
                             format!("{next_f}::<module>#module"),
                             RelationKind::ImportsFrom,
@@ -3237,7 +3822,7 @@ fn resolve_rust_file(
                             rel.to_string(),
                             u.line,
                             vec![u.prefix.clone()],
-                        ));
+                        ))?;
                     }
                     continue;
                 }
@@ -3245,52 +3830,44 @@ fn resolve_rust_file(
         }
 
         if let Some(tpf) = parsed_by_file.get(&target_file) {
-            let matching: Vec<_> = tpf
-                .extraction
-                .symbols
-                .iter()
-                .filter(|s| {
-                    s.kind != "mod"
-                        && s.container == target_container
-                        && s.name == target_sym_name
-                })
-                .collect();
-            if matching.len() > 1 {
-                unresolved_references.insert(UnresolvedReference {
+            let mut matching = tpf.extraction.symbols.iter().filter(|s| {
+                s.kind != "mod" && s.container == target_container && s.name == target_sym_name
+            });
+            let first = matching.next();
+            if let Some(second) = matching.next() {
+                let mut buffers = RustScratchBuffers::new(output.as_deref().map(ResolverOutputAdmission::governor));
+                let candidates = buffers.candidate_keys(first.into_iter().chain([second]).chain(matching))?;
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(mod_ck.clone()),
                     line: u.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: target_sym_name,
-                    reason: UnresolvedRefReason::AmbiguousTarget {
-                        candidates: matching
-                            .iter()
-                            .map(|s| s.key.to_canonical_string())
-                            .collect(),
-                    },
-                });
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                })?;
                 continue;
             }
-            if let Some(tsym) = matching.first() {
+            if let Some(tsym) = first {
                 let allowed = match &tsym.cfg_status {
                     CfgStatus::Unconditional => true,
                     CfgStatus::CfgTest => use_in_test,
                     CfgStatus::CfgUnknown(_) => false,
                 };
                 if !allowed {
-                    unresolved_references.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(mod_ck.clone()),
                         line: u.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: target_sym_name,
                         reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                    });
+                    })?;
                     continue;
                 }
-                let tck = tsym.key.to_canonical_string();
+                let mut edge_owner = RustScratchBuffers::new(query_governor);
+                let tck = edge_owner.text(tsym.key.canonical_parts().into_iter(), IMPORT_TEXT)?;
                 if !u.is_pub && tsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly {
-                    unresolved_references.insert(UnresolvedReference {
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(mod_ck.clone()),
                         line: u.line,
@@ -3299,7 +3876,7 @@ fn resolve_rust_file(
                         reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                             candidates: vec![tck],
                         },
-                    });
+                    })?;
                     continue;
                 }
                 let req_test = matches!(u.cfg, CfgStatus::CfgTest);
@@ -3307,16 +3884,12 @@ fn resolve_rust_file(
                     .get(&u.local_alias)
                     .is_some_and(|(_, existing_req)| !existing_req)
                 {
-                    imported_symbols.insert(u.local_alias.clone(), (tck.clone(), req_test));
-                }
-                if !imported_types
-                    .get(&u.local_alias)
-                    .is_some_and(|(_, existing_req)| !existing_req)
-                {
-                    imported_types.insert(u.local_alias.clone(), (tck.clone(), req_test));
+                    let mut owner = RustScratchBuffers::new(query_governor);
+                    let key = owner.text([tck.as_str()].into_iter(), IMPORT_TEXT)?;
+                    imported_symbols.insert(&u.local_alias, (key, req_test), owner.admission);
                 }
                 if target_file != *rel {
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         mod_ck.clone(),
                         tck,
                         RelationKind::ImportsFrom,
@@ -3328,10 +3901,10 @@ fn resolve_rust_file(
                         rel.to_string(),
                         u.line,
                         vec![u.prefix.clone()],
-                    ));
+                    ))?;
                 }
             } else if target_file != *rel {
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     mod_ck.clone(),
                     format!("{target_file}::<module>#module"),
                     RelationKind::ImportsFrom,
@@ -3339,7 +3912,7 @@ fn resolve_rust_file(
                     rel.to_string(),
                     u.line,
                     vec![u.prefix.clone()],
-                ));
+                ))?;
             }
         }
     }
@@ -3356,52 +3929,48 @@ fn resolve_rust_file(
             .find(|s| s.container.is_none() && s.name == im.type_name)
             .map(|s| s.key.to_canonical_string())
             .or_else(|| {
-                imported_types
+                imported_symbols
                     .get(&im.type_name)
                     .filter(|(_, req_t)| !*req_t || im_in_test)
                     .map(|(k, _)| k.clone())
             });
-        let local_traits: Vec<_> = pf
-            .extraction
-            .symbols
-            .iter()
-            .filter(|s| s.container.is_none() && s.name == *tr_name)
-            .map(|s| s.key.to_canonical_string())
-            .collect();
-        let tr_ck = if local_traits.len() > 1 {
+        let mut local_traits = pf.extraction.symbols.iter()
+            .filter(|s| s.container.is_none() && s.name == *tr_name);
+        let first = local_traits.next();
+        let tr_ck = if let Some(second) = local_traits.next() {
             if let Some(src_k) = ty_ck {
-                unresolved_references.insert(UnresolvedReference {
+                let mut buffers = RustScratchBuffers::new(output.as_deref().map(ResolverOutputAdmission::governor));
+                let candidates = buffers.candidate_keys(first.into_iter().chain([second]).chain(local_traits))?;
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(src_k),
                     line: im.line,
                     kind: UnresolvedRefKind::Inheritance,
                     raw_target: tr_name.clone(),
-                    reason: UnresolvedRefReason::AmbiguousTarget {
-                        candidates: local_traits,
-                    },
-                });
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                })?;
             }
             continue;
-        } else if let Some(tk_ck) = local_traits.into_iter().next() {
-            Some(tk_ck)
+        } else if let Some(symbol) = first {
+            Some(symbol.key.to_canonical_string())
         } else {
-            imported_types
+            imported_symbols
                 .get(tr_name)
                 .filter(|(_, req_t)| !*req_t || im_in_test)
                 .map(|(k, _)| k.clone())
         };
         if let (Some(src_k), Some(dst_k)) = (ty_ck, tr_ck) {
             if matches!(im.cfg, CfgStatus::CfgUnknown(_)) {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(src_k),
                     line: im.line,
                     kind: UnresolvedRefKind::Inheritance,
                     raw_target: tr_name.clone(),
                     reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                });
+                })?;
             } else if rust_ck_is_ordinal(&dst_k, pf, parsed_by_file) {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(src_k),
                     line: im.line,
@@ -3410,14 +3979,14 @@ fn resolve_rust_file(
                     reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                         candidates: vec![dst_k],
                     },
-                });
+                })?;
             } else {
                 if let Some((tf, _)) = dst_k.split_once("::") {
                     if tf != rel {
-                        fdeps.insert(tf.to_string());
+                        fdeps.record("", tf, &mut output)?;
                     }
                 }
-                edges.insert(IrEdge::new(
+                ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                     src_k,
                     dst_k,
                     RelationKind::Inherits,
@@ -3425,7 +3994,7 @@ fn resolve_rust_file(
                     rel.to_string(),
                     im.line,
                     vec![tr_name.clone()],
-                ));
+                ))?;
             }
         }
     }
@@ -3433,38 +4002,37 @@ fn resolve_rust_file(
     for call in &pf.calls {
         let call_in_test = call.in_test_ctx || tk == TargetKind::IntegrationTest;
         if matches!(call.cfg, CfgStatus::CfgUnknown(_)) {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(call.enclosing_key.clone()),
                 line: call.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: "cfg_unknown_call_site".to_string(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
+            })?;
             continue;
         }
         match &call.expr_kind {
             RustCallKind::UnsupportedMacro(mname) => {
-                unresolved_references.insert(UnresolvedReference {
+                ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
                     enclosing_symbol: Some(call.enclosing_key.clone()),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: mname.clone(),
                     reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                });
+                })?;
             }
             RustCallKind::Path(path_expr) | RustCallKind::MacroArgPath(path_expr) => {
                 let is_macro_arg = matches!(call.expr_kind, RustCallKind::MacroArgPath(_));
-                let target_syms: Vec<&RustSymbol> = if path_expr.contains("::") {
-                    let segs: Vec<&str> = path_expr
-                        .split("::")
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect();
+                let mut scratch = RustScratchBuffers::new(query_governor);
+                let target_syms = if path_expr.contains("::") {
+                    let segments = path_expr.split("::").map(str::trim).filter(|s| !s.is_empty());
+                    let mut segs = scratch.rows(segments.clone().count(), "rust-call-path-segments")?;
+                    segs.extend(segments);
                     let mut resolved: Vec<&RustSymbol> = Vec::new();
                     let mut handled_as_module_path = false;
-                    let mut ambig_cands: Option<Vec<String>> = None;
+                    let mut ambig_cands = None;
 
                     if segs.len() >= 2 {
                         let first = segs[0];
@@ -3473,9 +4041,7 @@ fn resolve_rust_file(
                             .symbols
                             .iter()
                             .any(|s| s.kind == "mod" && s.container.is_none() && s.name == first);
-                        let is_child_mod = topology
-                            .mod_child_map
-                            .contains_key(&(rel.to_string(), first.to_string()));
+                        let is_child_mod = topology.module_child(rel, first).is_some();
                         let imp_mod = imported_modules
                             .get(first)
                             .filter(|(_, _, req_t)| !*req_t || call_in_test);
@@ -3486,27 +4052,32 @@ fn resolve_rust_file(
                             || imp_mod.is_some()
                         {
                             handled_as_module_path = true;
-                            let mut cur_file_opt: Option<String> = None;
-                            let mut cur_inline: Vec<String> = Vec::new();
+                            let mut cur_file_opt: Option<&str> = None;
+                            let imported_container = imp_mod.and_then(|(_, container, _)| container.as_deref());
+                            let prefix_count = imported_container.map_or(0, |name| name.split('.').count());
+                            let capacity = crate::partition_driver::add_work(
+                                segs.len(), prefix_count, "rust-call-inline-segments",
+                            )?;
+                            let mut cur_inline = scratch.rows(capacity, "rust-call-inline-segments")?;
                             let mut rest = &segs[1..];
                             match first {
-                                "self" => cur_file_opt = Some(rel.to_string()),
+                                "self" => cur_file_opt = Some(rel),
                                 "super" => {
-                                    let mut cf = rel.to_string();
+                                    let mut cf = rel;
                                     let mut ok = true;
                                     let mut step = || -> bool {
                                         if !cur_inline.is_empty() {
                                             cur_inline.pop();
                                             true
                                         } else if let Some(cands) =
-                                            topology.ambiguous_parent_mods.get(cf.as_str())
+                                            topology.ambiguous_parent_mods.get(cf)
                                         {
-                                            ambig_cands = Some(cands.clone());
+                                            ambig_cands = Some(cands.as_slice());
                                             false
                                         } else if let Some(p) =
-                                            topology.file_parent_mod.get(cf.as_str())
+                                            topology.file(cf).and_then(|file| file.parent.as_deref())
                                         {
-                                            cf = p.clone();
+                                            cf = p;
                                             true
                                         } else {
                                             false
@@ -3529,58 +4100,57 @@ fn resolve_rust_file(
                                 }
                                 "crate" => {
                                     if let Some(cands) = topology.ambiguous_crate_roots.get(rel) {
-                                        ambig_cands = Some(cands.clone());
+                                        ambig_cands = Some(cands.as_slice());
                                     } else {
-                                        cur_file_opt = topology.file_crate_root.get(rel).cloned();
+                                        cur_file_opt = current_topology.and_then(|file| file.root.as_deref());
                                     }
                                 }
                                 _ => {
                                     if let Some((mf, mi, _)) = imp_mod {
-                                        cur_file_opt = Some(mf.clone());
+                                        cur_file_opt = Some(mf.as_str());
                                         if let Some(ic) = mi {
-                                            cur_inline = ic.split('.').map(str::to_string).collect();
+                                            cur_inline.extend(ic.split('.'));
                                         }
                                     } else if is_inline_mod {
-                                        cur_file_opt = Some(rel.to_string());
-                                        cur_inline.push(first.to_string());
+                                        cur_file_opt = Some(rel);
+                                        cur_inline.push(first);
                                     } else if let Some(next_f) =
-                                        topology.mod_child_map.get(&(rel.to_string(), first.to_string()))
+                                        topology.module_child(rel, first)
                                     {
-                                        cur_file_opt = Some(next_f.clone());
+                                        cur_file_opt = Some(next_f.as_str());
                                     }
                                 }
                             }
                             if let Some(mut tf) = cur_file_opt {
                                 let mut path_ok = !rest.is_empty();
                                 let mut sidx = 0usize;
-                                let mut type_container: Option<String> = None;
+                                let mut type_container = None;
                                 while path_ok && sidx + 1 < rest.len() {
                                     let seg = rest[sidx];
-                                    let ic = (!cur_inline.is_empty()).then(|| cur_inline.join("."));
-                                    let inl = parsed_by_file.get(&tf).and_then(|tpf| {
-                                        tpf.extraction
-                                            .symbols
-                                            .iter()
-                                            .find(|s| s.kind == "mod" && s.container == ic && s.name == seg)
+                                    let inl = parsed_by_file.get(tf).is_some_and(|tpf| {
+                                        tpf.extraction.symbols.iter().any(|s| {
+                                            s.kind == "mod" && s.name == seg
+                                                && matches_inline_module(s.container.as_deref(), &cur_inline)
+                                        })
                                     });
-                                    if inl.is_some() {
-                                        cur_inline.push(seg.to_string());
+                                    if inl {
+                                        cur_inline.push(seg);
                                         sidx += 1;
                                     } else if cur_inline.is_empty() {
                                         if let Some(nf) =
-                                            topology.mod_child_map.get(&(tf.clone(), seg.to_string()))
+                                            topology.module_child(tf, seg)
                                         {
-                                            tf = nf.clone();
+                                            tf = nf;
                                             sidx += 1;
                                         } else if sidx + 2 == rest.len() {
-                                            type_container = Some(seg.to_string());
+                                            type_container = Some(seg);
                                             sidx += 1;
                                             break;
                                         } else {
                                             path_ok = false;
                                         }
                                     } else if sidx + 2 == rest.len() {
-                                        type_container = Some(seg.to_string());
+                                        type_container = Some(seg);
                                         sidx += 1;
                                         break;
                                     } else {
@@ -3589,139 +4159,102 @@ fn resolve_rust_file(
                                 }
                                 if path_ok && sidx + 1 == rest.len() {
                                     let leaf = rest[sidx];
-                                    let container_match = match (cur_inline.is_empty(), type_container) {
-                                        (true, None) => None,
-                                        (false, None) => Some(cur_inline.join(".")),
-                                        (true, Some(t)) => Some(t),
-                                        (false, Some(t)) => Some(format!("{}.{t}", cur_inline.join("."))),
-                                    };
-                                    if let Some(tpf) = parsed_by_file.get(&tf) {
-                                        resolved = tpf
-                                            .extraction
-                                            .symbols
-                                            .iter()
-                                            .filter(|s| {
-                                                s.kind != "mod"
-                                                    && s.container == container_match
-                                                    && s.name == leaf
-                                            })
-                                            .collect();
+                                    cur_inline.extend(type_container);
+                                    if let Some(tpf) = parsed_by_file.get(tf) {
+                                        resolved = scratch.matching_symbols(tpf.extraction.symbols.iter().filter(|s| {
+                                            s.kind != "mod" && s.name == leaf
+                                                && matches_inline_module(s.container.as_deref(), &cur_inline)
+                                        }))?;
                                     }
                                 }
                             }
                         }
                     }
 
-                    if let Some(cands) = ambig_cands {
-                        unresolved_references.insert(UnresolvedReference {
+                    if let Some(paths) = ambig_cands {
+                        let mut buffers = RustScratchBuffers::new(output.as_deref().map(ResolverOutputAdmission::governor));
+                        let candidates = buffers.topology_candidates(paths)?;
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
-                            reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                        });
+                            reason: UnresolvedRefReason::AmbiguousTarget { candidates },
+                        })?;
                         continue;
                     }
 
                     if !handled_as_module_path && segs.len() == 2 {
                         let ty_base = segs[0];
                         let fn_part = segs[1];
-                        let local: Vec<_> = pf
-                            .extraction
-                            .symbols
-                            .iter()
-                            .filter(|s| s.container.as_deref() == Some(ty_base) && s.name == fn_part)
-                            .collect();
-                        if !local.is_empty() {
-                            resolved = local;
+                        let local = pf.extraction.symbols.iter().filter(|symbol| {
+                            symbol.container.as_deref() == Some(ty_base) && symbol.name == fn_part
+                        });
+                        resolved = if local.clone().next().is_some() {
+                            scratch.matching_symbols(local)?
+                        } else if let Some(imported) = imported_symbols.get(ty_base)
+                            .filter(|(_, req_t)| !*req_t || call_in_test)
+                            .and_then(|(key, _)| key.split_once("::"))
+                            .and_then(|(path, _)| parsed_by_file.get(path))
+                        {
+                            scratch.matching_symbols(imported.extraction.symbols.iter().filter(|symbol| {
+                                symbol.container.as_deref() == Some(ty_base) && symbol.name == fn_part
+                            }))?
                         } else {
-                            resolved = imported_symbols
-                                .get(ty_base)
-                                .filter(|(_, req_t)| !*req_t || call_in_test)
-                                .and_then(|(ck, _)| {
-                                    let (tf, _) = ck.split_once("::")?;
-                                    Some(
-                                        parsed_by_file
-                                            .get(tf)?
-                                            .extraction
-                                            .symbols
-                                            .iter()
-                                            .filter(|s| {
-                                                s.container.as_deref() == Some(ty_base)
-                                                    && s.name == fn_part
-                                            })
-                                            .collect::<Vec<_>>(),
-                                    )
-                                })
-                                .unwrap_or_default();
-                        }
+                            Vec::new()
+                        };
                     }
                     resolved
                 } else {
-                    let local: Vec<_> = pf
-                        .extraction
-                        .symbols
-                        .iter()
-                        .filter(|s| s.container.is_none() && s.name == *path_expr)
-                        .collect();
-                    if !local.is_empty() {
-                        local
+                    let local = pf.extraction.symbols.iter()
+                        .filter(|symbol| symbol.container.is_none() && symbol.name == *path_expr);
+                    if local.clone().next().is_some() {
+                        scratch.matching_symbols(local)?
                     } else {
-                        let imp: Vec<_> = imported_symbols
-                            .get(path_expr)
+                        let imported = imported_symbols.get(path_expr)
                             .filter(|(_, req_t)| !*req_t || call_in_test)
-                            .and_then(|(ck, _)| {
-                                let (tf, _) = ck.split_once("::")?;
-                                Some(
-                                    parsed_by_file
-                                        .get(tf)?
-                                        .extraction
-                                        .symbols
-                                        .iter()
-                                        .filter(|s| s.key.to_canonical_string() == *ck)
-                                        .collect::<Vec<_>>(),
-                                )
-                            })
-                            .unwrap_or_default();
-                        if !imp.is_empty() {
-                            imp
+                            .and_then(|(key, _)| {
+                                let (path, _) = key.split_once("::")?;
+                                Some((parsed_by_file.get(path)?, key))
+                            }).into_iter()
+                            .flat_map(|(parsed, key)| parsed.extraction.symbols.iter().filter(move |symbol| {
+                                symbol.key.canonical_parts().into_iter().try_fold(
+                                    key.as_str(), |rest, part| rest.strip_prefix(part),
+                                ) == Some("")
+                            }));
+                        if imported.clone().next().is_some() {
+                            scratch.matching_symbols(imported)?
                         } else {
-                            glob_sources
-                                .iter()
+                            let globs = glob_sources.iter()
                                 .filter(|(_, _, req_t)| !*req_t || call_in_test)
-                                .flat_map(|(gf, gf_container, _)| {
-                                    parsed_by_file
-                                        .get(gf)
-                                        .into_iter()
-                                        .flat_map(move |gpf| {
-                                            gpf.extraction.symbols.iter().filter(move |s| {
-                                                s.container == *gf_container && s.name == *path_expr
-                                            })
+                                .flat_map(|(file, container, _)| {
+                                    parsed_by_file.get(file).into_iter().flat_map(move |parsed| {
+                                        parsed.extraction.symbols.iter().filter(move |symbol| {
+                                            symbol.container == *container && symbol.name == *path_expr
                                         })
-                                })
-                                .collect()
+                                    })
+                                });
+                            scratch.matching_symbols(globs)?
                         }
                     }
                 };
 
                 if target_syms.len() > 1 {
-                    unresolved_references.insert(UnresolvedReference {
+                    let candidates = scratch.candidate_keys(target_syms.iter().copied())?;
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(call.enclosing_key.clone()),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: path_expr.clone(),
                         reason: UnresolvedRefReason::AmbiguousTarget {
-                            candidates: target_syms
-                                .iter()
-                                .map(|s| s.key.to_canonical_string())
-                                .collect(),
+                            candidates,
                         },
-                    });
+                    })?;
                 } else if let Some(tsym) = target_syms.first() {
                     if tsym.key.rel_path != *rel {
-                        fdeps.insert(tsym.key.rel_path.clone());
+                        fdeps.record("", &tsym.key.rel_path, &mut output)?;
                     }
                     let allowed = match &tsym.cfg_status {
                         CfgStatus::Unconditional => true,
@@ -3729,20 +4262,20 @@ fn resolve_rust_file(
                         CfgStatus::CfgUnknown(_) => false,
                     };
                     if !allowed {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
                             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                        });
+                        })?;
                         continue;
                     }
                     if !is_macro_arg
                         && tsym.identity_stability == IrIdentityStability::SnapshotOrdinalOnly
                     {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
@@ -3751,7 +4284,7 @@ fn resolve_rust_file(
                             reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                 candidates: vec![tsym.key.to_canonical_string()],
                             },
-                        });
+                        })?;
                         continue;
                     }
                     let prov = if is_macro_arg {
@@ -3763,7 +4296,7 @@ fn resolve_rust_file(
                     } else {
                         EdgeProvenanceKind::ImportedDirectCall
                     };
-                    edges.insert(IrEdge::new(
+                    ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                         call.enclosing_key.clone(),
                         tsym.key.to_canonical_string(),
                         RelationKind::Calls,
@@ -3771,61 +4304,57 @@ fn resolve_rust_file(
                         rel.to_string(),
                         call.line,
                         vec![path_expr.clone()],
-                    ));
+                    ))?;
                 }
             }
             RustCallKind::Method { receiver, method } => {
                 let Some((ty_name, is_dyn)) = call.local_types.get(receiver) else {
                     continue;
                 };
-                let mut search_files: Vec<String> = vec![rel.to_string()];
+                let mut scratch = RustScratchBuffers::new(query_governor);
+                let resource = "rust-method-search-files";
+                let capacity = crate::partition_driver::add_work(glob_sources.len(), 2, resource)?;
+                let mut search_files = scratch.rows(capacity, resource)?;
+                search_files.push(rel);
                 if let Some((ck, req_t)) = imported_symbols.get(ty_name) {
                     if !*req_t || call_in_test {
-                        if let Some((tf, _)) = ck.split_once("::") {
-                            if !search_files.contains(&tf.to_string()) {
-                                search_files.push(tf.to_string());
+                        if let Some((file, _)) = ck.split_once("::") {
+                            if !search_files.contains(&file) {
+                                search_files.push(file);
                             }
                         }
                     }
                 }
-                for (gf, _, req_t) in &glob_sources {
-                    if (!*req_t || call_in_test) && !search_files.contains(gf) {
-                        search_files.push(gf.clone());
+                for (file, _, needs_test) in &glob_sources {
+                    if (!*needs_test || call_in_test) && !search_files.contains(&file.as_str()) {
+                        search_files.push(file.as_str());
                     }
                 }
+                let matching = search_files.iter()
+                    .filter_map(|file| parsed_by_file.get(file))
+                    .flat_map(|parsed| parsed.extraction.symbols.iter())
+                    .filter(|symbol| symbol.container.as_deref() == Some(ty_name.as_str()) && symbol.name == *method);
 
                 if *is_dyn {
-                    let mut matches = Vec::new();
-                    for sf in &search_files {
-                        if let Some(spf) = parsed_by_file.get(sf) {
-                            for s in &spf.extraction.symbols {
-                                if s.container.as_deref() == Some(ty_name.as_str())
-                                    && s.name == *method
-                                    && s.kind == "trait_method"
-                                {
-                                    matches.push(s);
-                                }
-                            }
-                        }
-                    }
-                    if matches.len() == 1 {
-                        let s = matches[0];
+                    let mut trait_methods = matching.filter(|symbol| symbol.kind == "trait_method");
+                    let first = trait_methods.next();
+                    if let Some(s) = first.filter(|_| trait_methods.next().is_none()) {
                         if s.key.rel_path != *rel {
-                            fdeps.insert(s.key.rel_path.clone());
+                            fdeps.record("", &s.key.rel_path, &mut output)?;
                         }
                         if matches!(s.cfg_status, CfgStatus::CfgUnknown(_))
                             || (matches!(s.cfg_status, CfgStatus::CfgTest) && !call_in_test)
                         {
-                            unresolved_references.insert(UnresolvedReference {
+                            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
                                 enclosing_symbol: Some(call.enclosing_key.clone()),
                                 line: call.line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: format!("{ty_name}::{method}"),
                                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                            });
+                            })?;
                         } else {
-                            edges.insert(IrEdge::new(
+                            ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                                 call.enclosing_key.clone(),
                                 s.key.to_canonical_string(),
                                 RelationKind::Calls,
@@ -3833,77 +4362,58 @@ fn resolve_rust_file(
                                 rel.to_string(),
                                 call.line,
                                 vec![format!("{receiver}.{method}")],
-                            ));
+                            ))?;
                         }
                     }
                     continue;
                 }
 
-                let mut inherent_matches = Vec::new();
-                let mut trait_impl_matches = Vec::new();
-                for sf in &search_files {
-                    if let Some(spf) = parsed_by_file.get(sf) {
-                        for s in &spf.extraction.symbols {
-                            if s.container.as_deref() == Some(ty_name.as_str())
-                                && s.name == *method
-                                && s.kind == "method"
-                            {
-                                if s.impl_trait.is_none() {
-                                    inherent_matches.push(s);
-                                } else {
-                                    trait_impl_matches.push(s);
-                                }
-                            }
-                        }
-                    }
-                }
-                let chosen = if !inherent_matches.is_empty() {
-                    (inherent_matches, EdgeProvenanceKind::ConstructorBindingMethodDispatch)
-                } else {
-                    (trait_impl_matches, EdgeProvenanceKind::RustTraitMethodDispatch)
-                };
-                if chosen.0.len() == 1 {
-                    let s = chosen.0[0];
+                let methods = matching.filter(|symbol| symbol.kind == "method");
+                let prefer_inherent = methods.clone().any(|symbol| symbol.impl_trait.is_none());
+                let mut chosen = methods.filter(|symbol| symbol.impl_trait.is_none() == prefer_inherent);
+                let first = chosen.next();
+                if let Some(s) = first.filter(|_| chosen.clone().next().is_none()) {
                     if s.key.rel_path != *rel {
-                        fdeps.insert(s.key.rel_path.clone());
+                        fdeps.record("", &s.key.rel_path, &mut output)?;
                     }
                     if matches!(s.cfg_status, CfgStatus::CfgUnknown(_))
                         || (matches!(s.cfg_status, CfgStatus::CfgTest) && !call_in_test)
                     {
-                        unresolved_references.insert(UnresolvedReference {
+                        ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
                             enclosing_symbol: Some(call.enclosing_key.clone()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: format!("{ty_name}::{method}"),
                             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                        });
+                        })?;
                     } else {
-                        edges.insert(IrEdge::new(
+                        ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
                             call.enclosing_key.clone(),
                             s.key.to_canonical_string(),
                             RelationKind::Calls,
-                            chosen.1,
+                            if prefer_inherent {
+                                EdgeProvenanceKind::ConstructorBindingMethodDispatch
+                            } else {
+                                EdgeProvenanceKind::RustTraitMethodDispatch
+                            },
                             rel.to_string(),
                             call.line,
                             vec![format!("{receiver}.{method}")],
-                        ));
+                        ))?;
                     }
-                } else if chosen.0.len() > 1 {
-                    unresolved_references.insert(UnresolvedReference {
+                } else if let Some(first) = first {
+                    let candidates = scratch.candidate_keys([first].into_iter().chain(chosen))?;
+                    ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
                         enclosing_symbol: Some(call.enclosing_key.clone()),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: format!("{ty_name}::{method}"),
                         reason: UnresolvedRefReason::AmbiguousTarget {
-                            candidates: chosen
-                                .0
-                                .into_iter()
-                                .map(|s| s.key.to_canonical_string())
-                                .collect(),
+                            candidates,
                         },
-                    });
+                    })?;
                 }
             }
         }
@@ -3911,7 +4421,7 @@ fn resolve_rust_file(
 
     if let Some(pkg) = owner_pkg {
         if let Some(ref err) = pkg.unsupported_manifest {
-            unresolved_references.insert(UnresolvedReference {
+            ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
                 enclosing_symbol: Some(mod_ck),
                 line: 1,
@@ -3920,14 +4430,14 @@ fn resolve_rust_file(
                 reason: UnresolvedRefReason::UnsupportedBuildConfig {
                     detail: err.clone(),
                 },
-            });
+            })?;
         }
     }
 
-    fdeps.remove(rel);
+    fdeps.retain_keys(|key| key != rel);
 
     let mut cap = pf.extraction.capability.clone();
-    cap.unresolved_references = unresolved_references.len() as u32;
+    cap.unresolved_references = unresolved_references.iter_rows().len() as u32;
     let has_glob = pf.uses.iter().any(|u| u.is_glob);
     let completeness = if rust_is_approx(pf) {
         IrResolutionCompleteness::ConservativeApproximate
@@ -3947,7 +4457,7 @@ fn resolve_rust_file(
         capability: cap,
     };
 
-    ResolvedRustFile {
+    Ok(ResolvedRustFile {
         summary,
         nodes,
         edges,
@@ -3956,7 +4466,7 @@ fn resolve_rust_file(
         unresolved_waiters,
         probed_targets: probes,
         probed_mod_edges,
-    }
+    })
 }
 
 /// Crate-name-rooted paths (`use my_crate::..` from an integration test, or a local workspace dependency)
@@ -3984,15 +4494,16 @@ fn record_absent_crate_root_probe(
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr {
     let _ = MAX_EXPORT_DEPTH;
     let mut ir = GraphIr::default();
     for (rel, entry) in files {
         ir.files.insert(rel.clone(), entry.resolved.summary.clone());
         for node in &entry.resolved.nodes {
-            ir.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
+            ir.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone().into()));
         }
-        ir.edges.extend(entry.resolved.edges.iter().cloned().map(std::sync::Arc::new));
+        ir.edges.extend(entry.resolved.edges.iter().map(PartitionEdge::to_legacy_edge).map(std::sync::Arc::new));
         ir.unresolved_references
             .extend(entry.resolved.unresolved_references.iter().cloned().map(std::sync::Arc::new));
         ir.dependencies
@@ -4158,7 +4669,7 @@ mod cache_codec {
         probed_mod_edges: Vec<(String, String)>,
     }
 
-    fn encode_parsed(p: &ParsedRustFile) -> Result<Vec<u8>, IrCacheError> {
+    pub(super) fn encode_parsed(p: &ParsedRustFile) -> Result<Vec<u8>, IrCacheError> {
         let dto = ParsedRustFileDto {
             extraction: RustFileExtractionDto {
                 rel_path: p.extraction.rel_path.clone(),
@@ -4262,13 +4773,16 @@ mod cache_codec {
         encode_rkyv(&dto)
     }
 
-    fn decode_parsed(
+    pub(super) fn decode_parsed(
         bytes: &[u8],
         max_blob: usize,
         max_total: usize,
         acc: &mut usize,
     ) -> Result<ParsedRustFile, IrCacheError> {
-        let d: ParsedRustFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
+        parsed_from_dto(decode_rkyv(bytes, max_blob, max_total, acc)?)
+    }
+
+    fn parsed_from_dto(d: ParsedRustFileDto) -> Result<ParsedRustFile, IrCacheError> {
         Ok(ParsedRustFile {
             extraction: RustFileExtraction {
                 rel_path: d.extraction.rel_path,
@@ -4368,14 +4882,16 @@ mod cache_codec {
         })
     }
 
-    pub(super) fn encode_resolved(r: &ResolvedRustFile) -> Result<Vec<u8>, IrCacheError> {
+    pub(super) fn encode_resolved<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
+        r: &ResolvedRustFile<E, U, D>,
+    ) -> Result<Vec<u8>, IrCacheError> {
         let dto = ResolvedRustFileDto {
             summary: (&r.summary).into(),
-            nodes: r.nodes.iter().map(Into::into).collect(),
-            edges: r.edges.iter().map(Into::into).collect(),
-            unresolved_references: r.unresolved_references.iter().map(Into::into).collect(),
-            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
-            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+            nodes: r.nodes.clone(),
+            edges: r.edges.iter_rows().map(IrEdgeDto::from_partition_edge).collect(),
+            unresolved_references: r.unresolved_references.iter_rows().map(Into::into).collect(),
+            forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            unresolved_waiters: r.unresolved_waiters.iter_rows().cloned().collect(),
             probed_targets: r.probed_targets.iter().map(Into::into).collect(),
             probed_mod_edges: r.probed_mod_edges.iter().cloned().collect(),
         };
@@ -4391,8 +4907,8 @@ mod cache_codec {
         let d: ResolvedRustFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
         Ok(ResolvedRustFile {
             summary: d.summary.into(),
-            nodes: d.nodes.into_iter().map(Into::into).collect(),
-            edges: d.edges.into_iter().map(Into::into).collect(),
+            nodes: d.nodes,
+            edges: d.edges.into_iter().map(IrEdgeDto::into_partition_edge).collect(),
             unresolved_references: d.unresolved_references.into_iter().map(Into::into).collect(),
             forward_file_deps: d.forward_file_deps.into_iter().collect(),
             unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
@@ -4401,33 +4917,258 @@ mod cache_codec {
         })
     }
 
+    pub(super) fn encode_cache_row<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
+        p: &ParsedRustFile, r: &ResolvedRustFile<E, U, D>,
+    ) -> Result<ExportedPartitionFile, IrCacheError> {
+        let has_glob = p.uses.iter().any(|u| u.is_glob);
+        Ok(ExportedPartitionFile {
+            rel_path: p.extraction.rel_path.clone(),
+            partition: "rust",
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+            resolution_fp: r.summary.resolution_fp.clone(),
+            resolution_completeness: completeness_str(r.summary.resolution_completeness),
+            parse_status: p.extraction.parse_status.as_str().to_string(),
+            parse_error_count: p.extraction.parse_error_count,
+            has_wildcard_import: has_glob,
+            parsed_payload: encode_parsed(p)?,
+            resolved_payload: encode_resolved(r)?,
+            forward_file_deps: r.forward_file_deps.iter_rows().cloned().collect(),
+            unresolved_waiter_keys: r.unresolved_waiters.iter_rows().cloned().collect(),
+        })
+    }
+
+    pub(super) fn validate_cached_file(
+        h: &HydratedPartitionFile,
+        parsed: &ParsedRustFile,
+        resolved: &ResolvedRustFile,
+        effective_manifest_fp: &str,
+    ) -> Result<(), IrCacheError> {
+        if h.partition != "rust" {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "hydrated rust entry '{}' has partition '{}'",
+                h.rel_path, h.partition
+            )));
+        }
+        let expected_file_res_fp = compute_rust_file_resolution_fp(
+            &parsed.extraction,
+            &parsed.mod_decls,
+            &parsed.uses,
+            &parsed.impls,
+            parsed.has_macro_or_cfg_unknown,
+            parsed.has_impl_or_trait,
+        );
+        let expected_res_fp =
+            framed_blake3_128_pair(&expected_file_res_fp, effective_manifest_fp);
+        if parsed.file_resolution_fp != expected_file_res_fp
+            || h.file_resolution_fp != expected_file_res_fp
+            || resolved.summary.resolution_fp != expected_res_fp
+            || h.resolution_fp != expected_res_fp
+        {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "stale or mismatched rust cache fingerprint for '{}'",
+                h.rel_path
+            )));
+        }
+        if h.rel_path != normalize_rust_rel_path(&h.rel_path)
+            || !h.rel_path.ends_with(".rs")
+            || parsed.extraction.rel_path != h.rel_path
+            || resolved.summary.rel_path != h.rel_path
+            || parsed.content_blake3 != h.content_blake3
+            || resolved.summary.content_blake3 != h.content_blake3
+            || parsed.body_fp != h.body_fp
+            || resolved.summary.body_fp != h.body_fp
+            || parsed.extraction.parse_status.as_str() != h.parse_status
+            || parsed.extraction.parse_error_count != h.parse_error_count
+            || resolved.forward_file_deps != h.expected_file_deps
+            || resolved.unresolved_waiters != h.expected_waiter_keys
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated rust metadata mismatch for '{}'",
+                h.rel_path
+            )));
+        }
+        let expected_glob = parsed.uses.iter().any(|u| u.is_glob);
+        let expected_completeness = if rust_is_approx(parsed) {
+            IrResolutionCompleteness::ConservativeApproximate
+        } else {
+            IrResolutionCompleteness::Complete
+        };
+        if h.has_wildcard_import != expected_glob
+            || resolved.summary.has_wildcard_import != expected_glob
+            || resolved.summary.resolution_completeness != expected_completeness
+            || completeness_str(resolved.summary.resolution_completeness)
+                != h.resolution_completeness
+            || resolved.summary.module_name != parsed.extraction.module_name
+            || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
+            || resolved.summary.capability.language != parsed.extraction.capability.language
+            || resolved.summary.capability.analysis_tier
+                != parsed.extraction.capability.analysis_tier
+            || resolved.summary.capability.parse_status
+                != parsed.extraction.capability.parse_status
+            || resolved.summary.capability.symbol_resolution
+                != parsed.extraction.capability.symbol_resolution
+            || resolved.summary.capability.call_graph
+                != parsed.extraction.capability.call_graph
+            || resolved.summary.capability.unresolved_references as usize
+                != resolved.unresolved_references.len()
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated rust summary/completeness mismatch for '{}'",
+                h.rel_path
+            )));
+        }
+        let expected_prefix = format!("{}::", h.rel_path);
+        for n in &resolved.nodes {
+            if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust node ownership mismatch for '{}': '{}'",
+                    h.rel_path, n.canonical_key
+                )));
+            }
+        }
+        for e in &resolved.edges {
+            if e.site_file != h.rel_path {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust edge site_file mismatch for '{}': '{}' -> '{}' (site '{}')",
+                    h.rel_path, e.src, e.dst, e.site_file
+                )));
+            }
+            let Some(src_key) = priornoesis_symbol::SymbolKey::from_canonical_string(&e.src) else {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust edge invalid src key for '{}': '{}'",
+                    h.rel_path, e.src
+                )));
+            };
+            let Some(dst_key) = priornoesis_symbol::SymbolKey::from_canonical_string(&e.dst) else {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust edge invalid dst key for '{}': '{}'",
+                    h.rel_path, e.dst
+                )));
+            };
+            if e.src.starts_with(&expected_prefix) {
+                if src_key.rel_path != h.rel_path {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated rust edge src rel_path mismatch for '{}': '{}'",
+                        h.rel_path, e.src
+                    )));
+                }
+            } else {
+                let valid_foreign_trait_impl =
+                    e.fields().kind == EdgeProvenanceKind::RustTraitImpl
+                        && e.fields().relation == RelationKind::Inherits
+                        && e.fields().confidence == e.fields().kind.expected_confidence()
+                        && src_key.rel_path != h.rel_path
+                        && src_key.rel_path.ends_with(".rs")
+                        && resolved.forward_file_deps.contains(&src_key.rel_path);
+                if !valid_foreign_trait_impl {
+                    return Err(IrCacheError::Integrity(format!(
+                        "hydrated rust edge ownership mismatch for '{}': '{}' -> '{}' ({:?}/{:?})",
+                        h.rel_path, e.src, e.dst, e.fields().relation, e.fields().kind
+                    )));
+                }
+            }
+            if dst_key.rel_path != h.rel_path
+                && e.fields().kind == EdgeProvenanceKind::RustTraitImpl
+                && !resolved.forward_file_deps.contains(&dst_key.rel_path)
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust RustTraitImpl missing dst dependency '{}' for '{}'",
+                    dst_key.rel_path, h.rel_path
+                )));
+            }
+        }
+        for u in &resolved.unresolved_references {
+            if u.file != h.rel_path {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated rust unresolved ownership mismatch for '{}': '{}'",
+                    h.rel_path, u.file
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_provider_summary(
+        bytes: &[u8], gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<ParsedRustFile, crate::ir_cache::CompactCacheLoadError> {
+        fn field<T>(
+            archived: &impl rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
+        ) -> Result<T, IrCacheError> {
+            rkyv::deserialize::<T, rkyv::rancor::Error>(archived).map_err(|error| IrCacheError::Codec(error.to_string()))
+        }
+
+        // File fingerprints and cache compatibility depend on declarations and
+        // configuration. Caller-local body sites can stay in the V2 archive.
+        crate::ir_cache::with_checked_cache_archive::<ParsedRustFileDto, _>(
+            bytes, gov, "rust-parsed-cache", |archive| parsed_from_dto(ParsedRustFileDto {
+                extraction: field(&archive.extraction)?,
+                mod_decls: field(&archive.mod_decls)?,
+                uses: field(&archive.uses)?,
+                impls: field(&archive.impls)?,
+                calls: Vec::new(),
+                has_macro_or_cfg_unknown: field(&archive.has_macro_or_cfg_unknown)?,
+                has_impl_or_trait: field(&archive.has_impl_or_trait)?,
+                content_blake3: field(&archive.content_blake3)?,
+                body_fp: field(&archive.body_fp)?,
+                file_resolution_fp: field(&archive.file_resolution_fp)?,
+            }),
+        )
+    }
+
+    pub(crate) fn emit_cached_rust(
+        rows: &[HydratedPartitionFile],
+        manifest_fp: &str,
+        limits: priornoesis_storage::IrCacheLimits,
+        sink: &mut crate::compact_ir::CompactGraphSink,
+        mut relationships: Option<&mut crate::partition_driver::DependencySink>,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+        use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+        use crate::workspace_ir::PartitionKind;
+
+        let mut decoded = 0usize;
+        for row in rows {
+            let _scratch = admit_working_set(gov, "rust-cached-file", &[
+                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
+            ])?;
+            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            if let Some(deps) = relationships.as_deref_mut() {
+                for edge in &resolved.edges {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+                }
+                for reference in &resolved.unresolved_references {
+                    sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, PartitionKind::Rust, &row.rel_path,
+                    resolved.forward_file_deps.iter().map(String::as_str),
+                    resolved.unresolved_waiters.iter().map(String::as_str), true, gov)?;
+            } else {
+                decoded = decoded.checked_add(row.parsed_payload.len()).filter(|&total| {
+                    row.parsed_payload.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+                }).ok_or_else(|| IrCacheError::CapExceeded("rust parsed cache exceeds byte cap".into()))?;
+                let parsed = read_provider_summary(&row.parsed_payload, gov)?;
+                validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
+                visit_borrowed_declarations(
+                    &resolved.nodes, |node| node.canonical_key.as_str(), gov,
+                    |key, node, gov| sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, feature = "compact-test-support"))]
     impl RustGraphBuilder {
         pub(crate) fn export_cache_entries(
             &self,
         ) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-            let mut out = Vec::with_capacity(self.files.len());
-            for (rel_path, entry) in &self.files {
-                let p = &entry.parsed;
-                let r = &entry.resolved;
-                let has_glob = p.uses.iter().any(|u| u.is_glob);
-                out.push(ExportedPartitionFile {
-                    rel_path: rel_path.clone(),
-                    partition: "rust",
-                    content_blake3: p.content_blake3.clone(),
-                    body_fp: p.body_fp.clone(),
-                    file_resolution_fp: p.file_resolution_fp.clone(),
-                    resolution_fp: r.summary.resolution_fp.clone(),
-                    resolution_completeness: completeness_str(r.summary.resolution_completeness),
-                    parse_status: p.extraction.parse_status.as_str().to_string(),
-                    parse_error_count: p.extraction.parse_error_count,
-                    has_wildcard_import: has_glob,
-                    parsed_payload: encode_parsed(p)?,
-                    resolved_payload: encode_resolved(r)?,
-                    forward_file_deps: r.forward_file_deps.clone(),
-                    unresolved_waiter_keys: r.unresolved_waiters.clone(),
-                });
-            }
-            Ok(out)
+            self.files.values()
+                .map(|entry| encode_cache_row(&entry.parsed, &entry.resolved))
+                .collect()
         }
 
         pub(crate) fn from_hydrated_entries(
@@ -4448,151 +5189,10 @@ mod cache_codec {
             let mut files = BTreeMap::new();
             let mut parsed_by_file = BTreeMap::new();
             for h in entries {
-                if h.partition != "rust" {
-                    return Err(IrCacheError::IncompatiblePartition(format!(
-                        "hydrated rust entry '{}' has partition '{}'",
-                        h.rel_path, h.partition
-                    )));
-                }
                 let parsed = decode_parsed(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
                 let resolved =
                     decode_resolved(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
-                let expected_file_res_fp = compute_rust_file_resolution_fp(
-                    &parsed.extraction,
-                    &parsed.mod_decls,
-                    &parsed.uses,
-                    &parsed.impls,
-                    parsed.has_macro_or_cfg_unknown,
-                    parsed.has_impl_or_trait,
-                );
-                let expected_res_fp =
-                    framed_blake3_128_pair(&expected_file_res_fp, &effective_manifest_fp);
-                if parsed.file_resolution_fp != expected_file_res_fp
-                    || h.file_resolution_fp != expected_file_res_fp
-                    || resolved.summary.resolution_fp != expected_res_fp
-                    || h.resolution_fp != expected_res_fp
-                {
-                    return Err(IrCacheError::IncompatiblePartition(format!(
-                        "stale or mismatched rust cache fingerprint for '{}'",
-                        h.rel_path
-                    )));
-                }
-                if h.rel_path != normalize_rust_rel_path(&h.rel_path)
-                    || !h.rel_path.ends_with(".rs")
-                    || parsed.extraction.rel_path != h.rel_path
-                    || resolved.summary.rel_path != h.rel_path
-                    || parsed.content_blake3 != h.content_blake3
-                    || resolved.summary.content_blake3 != h.content_blake3
-                    || parsed.body_fp != h.body_fp
-                    || resolved.summary.body_fp != h.body_fp
-                    || parsed.extraction.parse_status.as_str() != h.parse_status
-                    || parsed.extraction.parse_error_count != h.parse_error_count
-                    || resolved.forward_file_deps != h.expected_file_deps
-                    || resolved.unresolved_waiters != h.expected_waiter_keys
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated rust metadata mismatch for '{}'",
-                        h.rel_path
-                    )));
-                }
-                let expected_glob = parsed.uses.iter().any(|u| u.is_glob);
-                let expected_completeness = if rust_is_approx(&parsed) {
-                    IrResolutionCompleteness::ConservativeApproximate
-                } else {
-                    IrResolutionCompleteness::Complete
-                };
-                if h.has_wildcard_import != expected_glob
-                    || resolved.summary.has_wildcard_import != expected_glob
-                    || resolved.summary.resolution_completeness != expected_completeness
-                    || completeness_str(resolved.summary.resolution_completeness)
-                        != h.resolution_completeness
-                    || resolved.summary.module_name != parsed.extraction.module_name
-                    || resolved.summary.parse_error_count != parsed.extraction.parse_error_count
-                    || resolved.summary.capability.language != parsed.extraction.capability.language
-                    || resolved.summary.capability.analysis_tier
-                        != parsed.extraction.capability.analysis_tier
-                    || resolved.summary.capability.parse_status
-                        != parsed.extraction.capability.parse_status
-                    || resolved.summary.capability.symbol_resolution
-                        != parsed.extraction.capability.symbol_resolution
-                    || resolved.summary.capability.call_graph
-                        != parsed.extraction.capability.call_graph
-                    || resolved.summary.capability.unresolved_references as usize
-                        != resolved.unresolved_references.len()
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated rust summary/completeness mismatch for '{}'",
-                        h.rel_path
-                    )));
-                }
-                let expected_prefix = format!("{}::", h.rel_path);
-                for n in &resolved.nodes {
-                    if n.file_path != h.rel_path || !n.canonical_key.starts_with(&expected_prefix) {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust node ownership mismatch for '{}': '{}'",
-                            h.rel_path, n.canonical_key
-                        )));
-                    }
-                }
-                for e in &resolved.edges {
-                    if e.provenance.site_file != h.rel_path {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust edge site_file mismatch for '{}': '{}' -> '{}' (site '{}')",
-                            h.rel_path, e.src, e.dst, e.provenance.site_file
-                        )));
-                    }
-                    let Some(src_key) = priornoesis_symbol::SymbolKey::from_canonical_string(&e.src) else {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust edge invalid src key for '{}': '{}'",
-                            h.rel_path, e.src
-                        )));
-                    };
-                    let Some(dst_key) = priornoesis_symbol::SymbolKey::from_canonical_string(&e.dst) else {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust edge invalid dst key for '{}': '{}'",
-                            h.rel_path, e.dst
-                        )));
-                    };
-                    if e.src.starts_with(&expected_prefix) {
-                        if src_key.rel_path != h.rel_path {
-                            return Err(IrCacheError::Integrity(format!(
-                                "hydrated rust edge src rel_path mismatch for '{}': '{}'",
-                                h.rel_path, e.src
-                            )));
-                        }
-                    } else {
-                        let valid_foreign_trait_impl =
-                            e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
-                                && e.relation == RelationKind::Inherits
-                                && e.confidence == e.provenance.kind.expected_confidence()
-                                && src_key.rel_path != h.rel_path
-                                && src_key.rel_path.ends_with(".rs")
-                                && resolved.forward_file_deps.contains(&src_key.rel_path);
-                        if !valid_foreign_trait_impl {
-                            return Err(IrCacheError::Integrity(format!(
-                                "hydrated rust edge ownership mismatch for '{}': '{}' -> '{}' ({:?}/{:?})",
-                                h.rel_path, e.src, e.dst, e.relation, e.provenance.kind
-                            )));
-                        }
-                    }
-                    if dst_key.rel_path != h.rel_path
-                        && e.provenance.kind == EdgeProvenanceKind::RustTraitImpl
-                        && !resolved.forward_file_deps.contains(&dst_key.rel_path)
-                    {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust RustTraitImpl missing dst dependency '{}' for '{}'",
-                            dst_key.rel_path, h.rel_path
-                        )));
-                    }
-                }
-                for u in &resolved.unresolved_references {
-                    if u.file != h.rel_path {
-                        return Err(IrCacheError::Integrity(format!(
-                            "hydrated rust unresolved ownership mismatch for '{}': '{}'",
-                            h.rel_path, u.file
-                        )));
-                    }
-                }
+                validate_cached_file(h, &parsed, &resolved, &effective_manifest_fp)?;
                 parsed_by_file.insert(h.rel_path.clone(), parsed.clone());
                 files.insert(
                     h.rel_path.clone(),
@@ -4905,6 +5505,7 @@ mod tests {
             &mut mac_opt,
             &mut mp_opt,
             &mut cnt_opt,
+            false,
         );
 
         assert_eq!(calls_opt, calls_ref);
@@ -5654,8 +6255,10 @@ mod tests {
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
                 if e.src == "src/a.rs::Foo#struct" {
-                    e.provenance.kind = EdgeProvenanceKind::RustPathCall;
-                    e.confidence = e.provenance.kind.expected_confidence();
+                    e.set_classification(
+                        e.fields().relation, EdgeProvenanceKind::RustPathCall,
+                        EdgeProvenanceKind::RustPathCall.expected_confidence(),
+                    );
                 }
                 new_edges.insert(e);
             }
@@ -5676,7 +6279,7 @@ mod tests {
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
                 if e.src == "src/a.rs::Foo#struct" {
-                    e.relation = RelationKind::Calls;
+                    e.set_classification(RelationKind::Calls, e.fields().kind, e.fields().confidence);
                 }
                 new_edges.insert(e);
             }
@@ -5697,7 +6300,7 @@ mod tests {
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
                 if e.src == "src/a.rs::Foo#struct" {
-                    e.provenance.site_file = "src/a.rs".to_string();
+                    e.site_file = "src/a.rs".to_string();
                 }
                 new_edges.insert(e);
             }
@@ -5725,4 +6328,508 @@ mod tests {
             ));
         }
     }
+}
+
+mod compact_driver {
+    use super::*;
+    use crate::compact_ir::CompactGraphSink;
+    use crate::export_index::{FileExportSummaries, SummaryCapacity};
+    use crate::ir_cache::CacheRowVisitor;
+    use crate::partition_driver::{
+        admit_partition_index, admit_working_set, compact_error, declaration_file,
+        DependencySink, LanguagePartitionDriver, PartitionManifests, RustBatchScratch, SourceBatch, SourceBatches,
+    };
+    use crate::publish::PublishError;
+    use crate::resource::{AdmissionGuard, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+    use std::mem::size_of;
+
+    struct CrateInputs {
+        paths: BTreeSet<String>,
+        fingerprint: String,
+        crates: CargoPackages,
+        _dependencies: Option<AdmissionGuard>,
+        _admission: AdmissionGuard,
+    }
+
+    #[derive(Default)]
+    pub(crate) struct RustPartitionDriver {
+        parser: Option<Parser>,
+        inputs: Option<CrateInputs>,
+        exports: FileExportSummaries<ParsedRustFile>,
+    }
+
+    fn tree_row<K, V>() -> usize {
+        12 * (size_of::<(K, V)>() + size_of::<usize>()) + 128
+    }
+
+    fn cfg_bytes(bytes: &mut SummaryCapacity, cfg: &CfgStatus) -> Result<(), ResourceBudgetError> {
+        if let CfgStatus::CfgUnknown(predicates) = cfg {
+            bytes.strings(predicates)?;
+        }
+        Ok(())
+    }
+
+    fn summary_capacity(pf: &ParsedRustFile) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut bytes = SummaryCapacity::default();
+        let ext = &pf.extraction;
+        bytes.texts([&ext.rel_path, &ext.module_name, &pf.content_blake3, &pf.body_fp, &pf.file_resolution_fp])?;
+        bytes.texts([&ext.capability.language, &ext.capability.parse_status,
+            &ext.capability.symbol_resolution, &ext.capability.call_graph])?;
+        bytes.rows(&ext.symbols)?;
+        for sym in &ext.symbols {
+            bytes.key(&sym.key)?;
+            bytes.texts([&sym.name, &sym.qualified_name, &sym.kind])?;
+            bytes.texts(sym.container.iter().chain(&sym.impl_trait))?;
+            bytes.fingerprint(&sym.fingerprint)?;
+            cfg_bytes(&mut bytes, &sym.cfg_status)?;
+        }
+        bytes.rows(&pf.mod_decls)?;
+        for item in &pf.mod_decls {
+            bytes.text(&item.name)?;
+            bytes.texts(&item.path_attr)?;
+            cfg_bytes(&mut bytes, &item.cfg)?;
+        }
+        Ok(bytes)
+    }
+
+    fn crate_inputs(
+        batches: &SourceBatches<'_>, gov: &mut ResourceGovernor,
+    ) -> Result<CrateInputs, PublishError> {
+        const RESOURCE: &str = "rust-crate-inputs";
+        let manifests = PartitionManifests::load(batches, gov, is_rust_manifest,
+            |path| path.trim().trim_start_matches("./"))?;
+        let mut paths = SummaryCapacity::default();
+        for entry in batches.entries(PartitionKind::Rust) {
+            paths.add(tree_row::<String, ()>() + 2 * size_of::<String>())?;
+            paths.text(&entry.rel_path)?;
+        }
+        // Cargo may retain all parsed manifests while checking workspace
+        // membership and dependency path declarations.
+        let parsed_bytes = manifests.parse_working_bytes()?;
+        let _parser = admit_working_set(gov, RESOURCE, &[(1, parsed_bytes), (1, paths.bytes())])?;
+        let admission = admit_partition_index(gov, RESOURCE, &[
+            (1, parsed_bytes), (1, paths.bytes()), (manifests.iter().len().max(1), tree_row::<String, CratePkg>()),
+        ])?;
+        let paths = batches.entries(PartitionKind::Rust).map(|entry| entry.rel_path.clone()).collect();
+        let (crates, dependencies) = discover_crates(&paths, manifests.iter(), Some(gov))?;
+        let fingerprint = compute_effective_rust_manifest_fp(manifests.iter());
+        Ok(CrateInputs { paths, fingerprint, crates, _dependencies: dependencies, _admission: admission })
+    }
+
+    fn topology_bytes(files: &FileExportSummaries<ParsedRustFile>) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let longest = files.iter().map(|(path, _)| path.len()).max().unwrap_or(0);
+        let mut bytes = SummaryCapacity::default();
+        for (path, pf) in files.iter() {
+            // File ownership, target class, crate root and parent maps. The
+            // ambiguity and child tables also own one row per mod declaration.
+            bytes.add(4 * tree_row::<String, String>() + 4 * longest)?;
+            bytes.text(path)?;
+            for decl in &pf.mod_decls {
+                bytes.add(tree_row::<(String, String), String>() + 3 * size_of::<String>() + 3 * longest)?;
+                bytes.text(&decl.name)?;
+                bytes.texts(&decl.path_attr)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static INJECT_BATCH_PANIC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(test)]
+    pub(crate) const COMPACT_BATCH_PANIC: &str = "injected compact Rust batch panic";
+
+    #[cfg(test)]
+    pub(crate) fn with_test_rust_batch_panic<T>(operation: impl FnOnce() -> T) -> T {
+        struct Reset(bool);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                INJECT_BATCH_PANIC.set(self.0);
+            }
+        }
+        let _reset = Reset(INJECT_BATCH_PANIC.replace(true));
+        operation()
+    }
+
+    impl RustPartitionDriver {
+        fn parse(
+            &mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch, compact_receiver_types: bool,
+        ) -> Result<ParsedRustFile, ResourceBudgetError> {
+            let mut body_hash_buf = Vec::new();
+            let parsed = parse_rust_file_with_syntax(
+                &batch.entry.rel_path, batch.bytes(), &mut self.parser,
+                &mut 0, &mut 0, &mut 0, &mut 0, &mut body_hash_buf,
+                &mut |_| crate::rust_lang::new_rust_parser(), compact_receiver_types, Some(scratch),
+                |tree, scratch| scratch.admit_syntax(tree.root_node(), |site| match site.kind() {
+                    "function_item" | "struct_item" | "enum_item" | "trait_item" | "type_item"
+                    | "const_item" | "static_item" | "mod_item" =>
+                        size_of::<crate::rust_lang::RustSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>() + size_of::<ModDecl>(),
+                    "use_declaration" | "use_as_clause" | "use_wildcard" => size_of::<UseDecl>(),
+                    "use_list" => site.named_child_count() * size_of::<UseDecl>(),
+                    "impl_item" => size_of::<ImplDecl>(),
+                    "call_expression" | "macro_invocation" =>
+                        size_of::<RustCallSite>() + tree_row::<String, (String, bool)>(),
+                    "let_declaration" | "parameter" | "constrained_type_parameter" =>
+                        size_of::<(String, (String, bool))>(),
+                    "attribute_item" => size_of::<Node<'_>>(),
+                    _ => 0,
+                }, |kind| matches!(kind, "scoped_identifier" | "field_expression" | "token_tree"
+                    | "generic_type" | "attribute" | "reference_type")),
+            )?;
+            if let Some(parser) = &mut self.parser {
+                parser.reset();
+            }
+            #[cfg(test)]
+            if INJECT_BATCH_PANIC.replace(false) {
+                std::panic::panic_any(COMPACT_BATCH_PANIC);
+            }
+            Ok(parsed)
+        }
+    }
+
+    fn retain_provider_summary(parsed: &mut ParsedRustFile) {
+        parsed.calls = Vec::new();
+        parsed.uses = Vec::new();
+        parsed.impls = Vec::new();
+        for sym in &mut parsed.extraction.symbols {
+            sym.docstring = None;
+        }
+    }
+
+    fn rust_lookup_capacity(
+        exports: &FileExportSummaries<ParsedRustFile>,
+    ) -> Result<SummaryCapacity, ResourceBudgetError> {
+        let mut lookup = SummaryCapacity::default();
+        for (path, file) in exports.iter() {
+            lookup.add(tree_row::<String, ()>())?;
+            lookup.text(path)?;
+            for sym in &file.extraction.symbols {
+                lookup.add(2 * size_of::<String>() + size_of::<&crate::rust_lang::RustSymbol>())?;
+                lookup.key(&sym.key)?;
+            }
+        }
+        Ok(lookup)
+    }
+
+    pub(crate) fn resolve_cached_rust_edits(
+        rows: &mut Vec<crate::ir_cache::HydratedPartitionFile>,
+        batches: &SourceBatches<'_>,
+        old_manifests: &BTreeMap<String, Vec<u8>>,
+        limits: priornoesis_storage::IrCacheLimits,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize, String), crate::ir_cache::CompactCacheLoadError> {
+        use crate::ir_cache::CachedEditClosure;
+        use cache_codec::{decode_parsed, decode_resolved, encode_cache_row, encode_parsed,
+            read_provider_summary, validate_cached_file};
+
+        let inputs = crate_inputs(batches, gov)?;
+        let old_manifest_fp = compute_effective_rust_manifest_fp(old_manifests);
+        let previous = std::mem::take(rows);
+        let mut path_capacity = SummaryCapacity::default();
+        for row in &previous {
+            path_capacity.add(tree_row::<String, ()>())?;
+            path_capacity.text(&row.rel_path)?;
+        }
+        let _plan = admit_working_set(gov, "rust-cache-edit-plan", &[
+            (1, path_capacity.bytes()),
+            (previous.len(), size_of::<&str>() + tree_row::<u32, ()>() * 2),
+            (inputs.paths.len(), size_of::<&str>() + size_of::<crate::ir_cache::HydratedPartitionFile>()
+                + 4 * tree_row::<usize, ()>() + tree_row::<usize, (Vec<u8>, AdmissionGuard)>()),
+        ])?;
+        let old_paths: Vec<_> = previous.iter().map(|row| row.rel_path.as_str()).collect();
+        let new_paths: Vec<_> = inputs.paths.iter().map(String::as_str).collect();
+        let mut closure = CachedEditClosure::new(&previous, &old_paths, &new_paths, gov)?;
+        let old_source_set: BTreeSet<_> = old_paths.iter().map(|path| (*path).to_owned()).collect();
+        let mut old_exports = FileExportSummaries::default();
+        let mut decoded = 0;
+        for row in &previous {
+            let _scratch = admit_working_set(gov, "rust-cached-file", &[
+                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
+            ])?;
+            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let mut parsed = read_provider_summary(&row.parsed_payload, gov)?;
+            validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
+            retain_provider_summary(&mut parsed);
+            parsed.extraction.symbols = Vec::new();
+            let capacity = summary_capacity(&parsed)?;
+            old_exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+        }
+        let old_topology_bytes = topology_bytes(&old_exports)?.bytes();
+        let manifest_units = old_manifests.iter().filter(|(path, _)| is_rust_manifest(path))
+            .map(|(_, bytes)| (bytes.len(), bytes.iter().filter(|&&byte| matches!(byte,
+                b',' | b':' | b'[' | b'{' | b'=' | b'\n')).count()));
+        let mut manifest_capacity = SummaryCapacity::default();
+        for (text, rows) in manifest_units {
+            manifest_capacity.add(text)?;
+            manifest_capacity.add(crate::partition_driver::mul_work(rows, 192, "rust-cache-crates")?)?;
+            manifest_capacity.add(tree_row::<String, CratePkg>())?;
+        }
+        let old_crates_bytes = crate::partition_driver::add_work(
+            manifest_capacity.bytes(), path_capacity.bytes(), "rust-cache-crates",
+        )?;
+        let _old_topology = admit_partition_index(gov, "rust-cached-topology", &[
+            (1, old_topology_bytes), (1, old_crates_bytes),
+        ])?;
+        let old_topology = {
+            let _queue = admit_working_set(gov, "rust-cached-topology", &[
+                (1, old_topology_bytes), (1, old_crates_bytes),
+            ])?;
+            compute_rust_topology(&old_source_set, &old_exports, old_manifests)
+        };
+        drop(old_exports);
+
+        let mut driver = RustPartitionDriver::default();
+        let mut exports = FileExportSummaries::default();
+        let mut edits = BTreeMap::new();
+        // Build the current module catalog before comparing any cached probes.
+        for (index, entry) in batches.entries(PartitionKind::Rust).enumerate() {
+            let old = old_paths.binary_search(&entry.rel_path.as_str()).ok().map(|index| &previous[index]);
+            let unchanged = old.is_some_and(|row| {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entry.content_blake3
+            });
+            if let Some(row) = old.filter(|_| unchanged) {
+                let _scratch = admit_working_set(gov, "rust-cached-provider", &[(4, row.parsed_payload.len())])?;
+                let mut parsed = read_provider_summary(&row.parsed_payload, gov)?;
+                retain_provider_summary(&mut parsed);
+                let capacity = summary_capacity(&parsed)?;
+                exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+            } else {
+                let batch = batches.read_batch(entry, gov)?;
+                let mut scratch = batch.rust_scratch(gov)?;
+                let mut parsed = driver.parse(&batch, &mut scratch, false)?;
+                let payload = encode_parsed(&parsed)?;
+                let hold = admit_working_set(gov, "rust-cached-edited-payload", &[(1, payload.capacity())])?;
+                edits.insert(index, (payload, hold));
+                if let Some(row) = old {
+                    let surface = row.file_resolution_fp != parsed.file_resolution_fp;
+                    let propagate = surface || row.parse_status != parsed.extraction.parse_status.as_str()
+                        || row.has_wildcard_import || parsed.uses.iter().any(|use_decl| use_decl.is_glob);
+                    let approximate = (row.resolution_completeness == "conservative_approximate"
+                        || rust_is_approx(&parsed)) && (row.body_fp != parsed.body_fp || surface);
+                    closure.dirty_file(index, propagate, approximate);
+                } else {
+                    closure.added_file(index);
+                }
+                retain_provider_summary(&mut parsed);
+                let capacity = summary_capacity(&parsed)?;
+                exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+            }
+        }
+        let new_topology_bytes = topology_bytes(&exports)?.bytes();
+        let _new_topology = admit_partition_index(gov, "rust-module-topology", &[(1, new_topology_bytes)])?;
+        let topology = {
+            let _queue = admit_working_set(gov, "rust-module-queue", &[(1, new_topology_bytes)])?;
+            compute_rust_topology_from_crates(&inputs.paths, &exports, inputs.crates, None)?.index
+        };
+        let force = old_manifest_fp != inputs.fingerprint || old_topology.crates.values()
+            .chain(topology.crates.values()).any(|item| item.unsupported_manifest.is_some());
+        if !force {
+            for (index, path) in new_paths.iter().enumerate() {
+                if rust_file_topology_changed(&old_topology, &topology, path) {
+                    closure.dirty_file(index, true, false);
+                }
+            }
+        }
+        let mut decoded = 0;
+        for (index, row) in previous.iter().enumerate() {
+            let probe_changed = if !force && inputs.paths.contains(&row.rel_path) {
+                let _scratch = admit_working_set(gov, "rust-cached-probes", &[(4, row.resolved_payload.len())])?;
+                let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                resolved.probed_targets.iter().any(|probe| {
+                    let path = probe.probed_rel_path.as_str();
+                    old_paths.binary_search(&path).is_ok() != new_paths.binary_search(&path).is_ok()
+                }) || resolved.probed_mod_edges.iter().any(|edge| {
+                    old_topology.module_child(&edge.0, &edge.1) != topology.module_child(&edge.0, &edge.1)
+                })
+            } else {
+                false
+            };
+            closure.previous_file(index, probe_changed, row.resolution_completeness == "conservative_approximate");
+        }
+        drop(old_topology);
+        drop(_old_topology);
+        drop(old_paths);
+        let mut previous = previous.into_iter().peekable();
+        for &path in &new_paths {
+            while previous.peek().is_some_and(|row| row.rel_path.as_str() < path) {
+                previous.next();
+            }
+            rows.push(previous.next_if(|row| row.rel_path == path).unwrap_or_else(|| {
+                crate::ir_cache::HydratedPartitionFile::pending(path.to_owned(), PartitionKind::Rust)
+            }));
+        }
+        drop(previous);
+
+        let parsed_count = edits.len();
+        let lookup = rust_lookup_capacity(&exports)?;
+        let resolved = closure.resolve(&new_paths, rows, force, gov, |index, row, gov| {
+            let changed = edits.remove(&index);
+            let bytes = changed.as_ref().map_or(row.parsed_payload.as_slice(), |(payload, _)| payload.as_slice());
+            let _decode = admit_working_set(gov, "rust-cache-resolve-edit", &[(4, bytes.len())])?;
+            let parsed = decode_parsed(bytes,
+                if changed.is_some() { usize::MAX } else { limits.max_blob_bytes },
+                limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let _query = admit_working_set(gov, "rust-resolver", &[
+                (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
+            ])?;
+            let mut output = ResolverOutputAdmission::new(gov)?;
+            let resolved = resolve_rust_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
+                &row.rel_path, &parsed, &exports, &inputs.paths, &topology,
+                &inputs.fingerprint, true, Some(&mut output),
+            )?;
+            Ok(encode_cache_row(&parsed, &resolved)?.into_hydrated())
+        })?;
+        Ok((parsed_count, resolved, inputs.fingerprint))
+    }
+
+    fn emit_declarations(
+        file: u32, parsed: &ParsedRustFile, resolution_fp: &str,
+        sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+    ) -> Result<(), PublishError> {
+        let extracted = &parsed.extraction;
+        crate::partition_driver::visit_keyed_declarations(
+            &extracted.rel_path, &extracted.symbols, |symbol| &symbol.key, gov,
+            |key, symbol, gov| {
+                let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                    .map(|value| value.as_storage_string());
+                let fields = declaration_fields(parsed, resolution_fp, key, symbol, fingerprint.as_deref());
+                sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+            },
+        )
+    }
+
+    impl LanguagePartitionDriver for RustPartitionDriver {
+        fn kind(&self) -> PartitionKind { PartitionKind::Rust }
+
+        fn extract_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let kind = self.kind();
+            if batches.entries(kind).next().is_none() {
+                return Ok(());
+            }
+            self.inputs = Some(crate_inputs(batches, gov)?);
+            batches.process(kind, gov, |batch, gov| self.extract_batch(batch, sink, gov))
+        }
+
+        fn extract_batch(
+            &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
+        ) -> Result<(), PublishError> {
+            let mut scratch = batch.rust_scratch(gov)?;
+            let mut parsed = self.parse(batch, &mut scratch, true)?;
+            let inputs = self.inputs.as_ref().expect("Rust crate inputs loaded");
+            let path = &parsed.extraction.rel_path;
+            let fp = framed_blake3_128_pair(&parsed.file_resolution_fp, &inputs.fingerprint);
+            let summary = declaration_file(path, &parsed.extraction.module_name, &parsed.content_blake3);
+            let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
+            emit_declarations(file, &parsed, &fp, sink, gov)?;
+            retain_provider_summary(&mut parsed);
+            let bytes = summary_capacity(&parsed)?;
+            self.exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), bytes, gov)?;
+            Ok(())
+        }
+
+        fn resolve_partition(
+            &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
+            deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
+        ) -> Result<(), PublishError> {
+            let Some(inputs) = self.inputs.take() else { return Ok(()) };
+            let exports = std::mem::take(&mut self.exports);
+            let topology_bytes = if gov.uses_exact_vec_layouts() { 0 } else { topology_bytes(&exports)?.bytes() };
+            let _topology = admit_partition_index(gov, "rust-module-topology", &[(1, topology_bytes)])?;
+            let computed = {
+                let _queue = admit_working_set(gov, "rust-module-queue", &[(1, topology_bytes)])?;
+                compute_rust_topology_from_crates(&inputs.paths, &exports, inputs.crates, Some(gov))?
+            };
+            let topology = &computed.index;
+            let lookup = rust_lookup_capacity(&exports)?;
+            let kind = self.kind();
+            batches.process(kind, gov, |batch, gov| {
+                let mut scratch = batch.rust_scratch(gov)?;
+                let parsed = self.parse(batch, &mut scratch, cache_rows.is_none())?;
+                let path = parsed.extraction.rel_path.as_str();
+                let _query = admit_working_set(gov, "rust-resolver", &[
+                    (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
+                    (1, batch.bytes().len()),
+                ])?;
+                let mut output = ResolverOutputAdmission::new(gov)?;
+                let resolved = resolve_rust_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
+                    path, &parsed, &exports, &inputs.paths, topology,
+                    &inputs.fingerprint, cache_rows.is_some(), Some(&mut output),
+                )?;
+                sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
+                for edge in resolved.edges.iter_rows() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+                }
+                for unresolved in resolved.unresolved_references.iter_rows() {
+                    sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
+                }
+                deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
+                    resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    if !capture(cache_codec::encode_cache_row(&parsed, &resolved)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+pub(crate) use cache_codec::emit_cached_rust;
+#[cfg(test)]
+pub(crate) use compact_driver::{with_test_rust_batch_panic, COMPACT_BATCH_PANIC};
+pub(crate) use compact_driver::{resolve_cached_rust_edits, RustPartitionDriver};
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3d_rust_streaming_projection() {
+
+    let root = tempfile::tempdir().unwrap();
+    let sources = BTreeMap::from([
+        ("src/lib.rs".to_owned(), b"#[path = \"provider.rs\"] pub mod item;\nuse crate::item::Item;\npub fn use_item(x: Item) -> i32 { x.ready() }".to_vec()),
+        ("src/provider.rs".to_owned(), b"pub struct Item;\nimpl Item { pub fn ready(&self) -> i32 { 1 } }".to_vec()),
+    ]);
+    let manifests = BTreeMap::from([
+        ("Cargo.toml".to_owned(), b"[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n".to_vec()),
+    ]);
+    for (path, bytes) in sources.iter().chain(&manifests) {
+        let target = root.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, bytes).unwrap();
+    }
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &manifests,
+    ).unwrap();
+    let opts = crate::scanner::ScanOptions::default();
+    let inventory = crate::scanner::scan_workspace_inventory_with_options(root.path(), &Default::default(), opts).unwrap();
+    let mut governor = crate::resource::ResourceGovernor::new(crate::resource::ResourceBudgetConfig::default());
+    let compact = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish(
+        root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
+    ).unwrap();
+    assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    assert!(legacy.graph().edges.iter().any(|edge|
+        edge.relation == RelationKind::Calls && edge.provenance.site_file == "src/lib.rs"));
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

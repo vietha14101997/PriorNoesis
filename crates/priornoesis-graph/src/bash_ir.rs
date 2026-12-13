@@ -1,11 +1,15 @@
 //! Bounded Phase 2B.4: Bash Graph IR builder, direct one-hop source resolution,
 //! execution-order command binding, incremental invalidation, and BASHIRV v1 rkyv cache codec.
 
+use crate::compact_ir::PartitionEdge;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::Parser;
 
+use crate::export_index::SummaryLookup;
+use crate::partition_driver::{DependencyKeyRows, DependencyKeySet, ResolverVec};
+use crate::resource::{ResourceBudgetError, ResourceGovernor};
 use crate::bash_lang::{
     bash_has_non_subshell_dynamic_exec, bash_has_source_or_dot_shadow,
     extract_bash_file_from_tree, is_bash_builtin, new_bash_parser, normalize_bash_rel_path,
@@ -13,10 +17,12 @@ use crate::bash_lang::{
     recompute_bash_resolution_fp, BashCallKind, BashCallSite, BashFileExtraction, BashParseStatus,
     BashSourceKind, BashSourceSite, BashSymbol, BashUnrepresentableFunc,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
-    verify_p1_ir_01_postcondition, EdgeProvenance, EdgeProvenanceKind, FileInvalidationRecord,
-    FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason, IrEdge,
-    IrIdentityStability, IrInvariantError, IrNode, IrResolutionCompleteness, NodeIdentityKind,
+    verify_p1_ir_01_postcondition, EdgeProvenanceKind, FileInvalidationRecord,
+    FileIrSummary, IncrementalUpdateReport, InvalidationReason,
+    IrIdentityStability, IrInvariantError, IrResolutionCompleteness, NodeIdentityKind,
     ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ir_cache::{
@@ -33,25 +39,60 @@ fn bash_module_canonical_key(rel_path: &str, _module_name: &str) -> String {
     format!("{rel_path}::<module>#module")
 }
 
-#[derive(Debug, Clone)]
-struct ProviderCandidate {
-    file: String,
-    canonical_key: String,
+struct ProviderCandidate<'a> {
+    file: &'a str,
+    symbol: &'a BashSymbol,
     established_end_byte: usize,
-    eligible: bool,
+}
+
+fn compare_bash_targets(left: &BashSymbol, right: &BashSymbol) -> std::cmp::Ordering {
+    left.key.canonical_parts().into_iter().flat_map(str::bytes)
+        .cmp(right.key.canonical_parts().into_iter().flat_map(str::bytes))
+}
+
+struct BashQueryRows<T> {
+    rows: Vec<T>,
+    _admission: Option<crate::resource::AdmissionGuard>,
+}
+
+impl<T> BashQueryRows<T> {
+    fn new(
+        governor: Option<&ResourceGovernor>, count: usize, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        if let Some(governor) = governor {
+            let admission = crate::partition_driver::admit_working_set(
+                &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+            )?;
+            let rows = crate::resource::allocate_admitted_vec(count, "compact-builder", resource)?;
+            return Ok(Self { rows, _admission: Some(admission) });
+        }
+        Ok(Self { rows: Vec::new(), _admission: None })
+    }
+}
+
+fn bash_query_copy(
+    parts: &[&str], governor: Option<&ResourceGovernor>, resource: &'static str,
+) -> Result<(String, Option<crate::resource::AdmissionGuard>), ResourceBudgetError> {
+    let len = parts.iter().try_fold(0, |len, part| crate::partition_driver::add_work(len, part.len(), resource))?;
+    let BashQueryRows { mut rows, _admission } = BashQueryRows::<u8>::new(governor, len, resource)?;
+    for part in parts {
+        rows.extend_from_slice(part.as_bytes());
+    }
+    Ok((String::from_utf8(rows).expect("copied UTF-8 Bash key"), _admission))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct PerFileResolution {
-    nodes: BTreeMap<String, IrNode>,
-    edges: Vec<IrEdge>,
-    unresolved: Vec<UnresolvedReference>,
+struct PerFileResolution<E = Vec<PartitionEdge>, U = Vec<UnresolvedReference>, D = BTreeSet<String>> {
+    nodes: BTreeMap<String, BashNodeDto>,
+    edges: E,
+    unresolved: U,
     file_summary: Option<FileIrSummary>,
-    deps: BTreeSet<String>,
-    waiters: BTreeSet<String>,
+    deps: D,
+    waiters: D,
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct BashGraphBuilder {
     raw_sources: BTreeMap<String, Vec<u8>>,
     extractions: BTreeMap<String, BashFileExtraction>,
@@ -78,6 +119,7 @@ fn local_blocks_source_admission(ext: &BashFileExtraction) -> bool {
         || bash_has_non_subshell_dynamic_exec(ext)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl BashGraphBuilder {
     pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
         let mut raw_sources = BTreeMap::new();
@@ -143,23 +185,12 @@ impl BashGraphBuilder {
         let mut parse_call_count: u64 = 0;
         let mut parser = new_bash_parser();
 
-        let is_file_approx_or_tainted = |ext: &BashFileExtraction, res_opt: Option<&PerFileResolution>| {
-            !ext.provider_complete
-                || ext.parse_error_count > 0
-                || file_taints_caller_source_env(ext)
-                || res_opt
-                    .and_then(|r| r.file_summary.as_ref())
-                    .is_some_and(|s| {
-                        s.resolution_completeness == IrResolutionCompleteness::ConservativeApproximate
-                    })
-        };
-
         for raw_rem in removed_sources {
             let rel = normalize_bash_rel_path(raw_rem);
             if let Some(old_ext) = staged.extractions.remove(&rel) {
                 let old_res = staged.per_file.remove(&rel);
                 staged.raw_sources.remove(&rel);
-                if is_file_approx_or_tainted(&old_ext, old_res.as_ref()) {
+                if is_file_approx_or_tainted(&old_ext, old_res.as_ref().and_then(|row| row.file_summary.as_ref())) {
                     approx_changed.insert(rel.clone());
                 }
                 removed_files.insert(rel.clone());
@@ -180,7 +211,7 @@ impl BashGraphBuilder {
                 if let Some(old_ext) = staged.extractions.remove(&rel) {
                     let old_res = staged.per_file.remove(&rel);
                     staged.raw_sources.remove(&rel);
-                    if is_file_approx_or_tainted(&old_ext, old_res.as_ref()) {
+                    if is_file_approx_or_tainted(&old_ext, old_res.as_ref().and_then(|row| row.file_summary.as_ref())) {
                         approx_changed.insert(rel.clone());
                     }
                     removed_files.insert(rel.clone());
@@ -207,7 +238,7 @@ impl BashGraphBuilder {
             let old_was_approx = staged
                 .extractions
                 .get(&rel)
-                .is_some_and(|e| is_file_approx_or_tainted(e, staged.per_file.get(&rel)));
+                .is_some_and(|e| is_file_approx_or_tainted(e, staged.per_file.get(&rel).and_then(|row| row.file_summary.as_ref())));
             let old_prov_fp = staged.extractions.get(&rel).map(|e| e.provider_fp.clone());
             parse_call_count += 1;
             let new_ext = parse_bash_file_with_parser(parser.as_mut(), &rel, bytes);
@@ -456,10 +487,10 @@ impl BashGraphBuilder {
 
         for (file, res) in &self.per_file {
             for (k, node) in &res.nodes {
-                graph.nodes.insert(k.clone(), std::sync::Arc::new(node.clone()));
+                graph.nodes.insert(k.clone(), std::sync::Arc::new(node.compact_fields().to_legacy_node(&node.file_path)));
             }
             for e in &res.edges {
-                graph.edges.insert(std::sync::Arc::new(e.clone()));
+                graph.edges.insert(std::sync::Arc::new(e.to_legacy_edge()));
             }
             for u in &res.unresolved {
                 graph.unresolved_references.insert(std::sync::Arc::new(u.clone()));
@@ -490,29 +521,7 @@ impl BashGraphBuilder {
             let res = self.per_file.get(rel).ok_or_else(|| {
                 IrCacheError::Integrity(format!("missing resolved data for '{rel}'"))
             })?;
-            let parsed_payload = encode_bash_parsed_v1(ext)?;
-            let resolved_payload = encode_bash_resolved_v1(res)?;
-            let summary = res.file_summary.as_ref().ok_or_else(|| {
-                IrCacheError::Integrity(format!("missing FileIrSummary for '{rel}'"))
-            })?;
-            out.push(ExportedPartitionFile {
-                rel_path: rel.clone(),
-                partition: "bash",
-                content_blake3: ext.body_fp.clone(),
-                body_fp: ext.body_fp.clone(),
-                file_resolution_fp: ext.provider_fp.clone(),
-                resolution_fp: ext.resolution_fp.clone(),
-                resolution_completeness: crate::ir_cache::completeness_str(
-                    summary.resolution_completeness,
-                ),
-                parse_status: ext.parse_status.as_str().to_string(),
-                parse_error_count: ext.parse_error_count,
-                has_wildcard_import: false,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps: res.deps.clone(),
-                unresolved_waiter_keys: res.waiters.clone(),
-            });
+            out.push(encode_cache_row(rel, ext, res)?);
         }
         Ok(out)
     }
@@ -528,108 +537,9 @@ impl BashGraphBuilder {
         let mut per_file = BTreeMap::new();
 
         for entry in entries {
-            if entry.partition != "bash" {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "hydrated Bash entry '{}' has partition '{}'",
-                    entry.rel_path, entry.partition
-                )));
-            }
-            let ext = decode_bash_parsed_v1(
-                &entry.parsed_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
+            let (ext, res) = decode_verified_cache_file(
+                entry, max_blob_bytes, max_total_bytes, decoded_acc,
             )?;
-            let res = decode_bash_resolved_v1(
-                &entry.resolved_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
-            )?;
-            let expected_pc = recompute_bash_provider_complete(&ext);
-            let expected_pfp = recompute_bash_provider_fp(&ext);
-            let expected_rfp = recompute_bash_resolution_fp(&ext);
-            if ext.provider_complete != expected_pc
-                || ext.provider_fp != expected_pfp
-                || ext.resolution_fp != expected_rfp
-                || entry.file_resolution_fp != expected_pfp
-                || entry.resolution_fp != expected_rfp
-            {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "stale or mismatched Bash cache metadata for '{}'",
-                    entry.rel_path
-                )));
-            }
-            if !ext.is_admitted || !crate::scanner::is_bash_candidate_path(&entry.rel_path) {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash entry '{}' does not satisfy source admission",
-                    entry.rel_path
-                )));
-            }
-            if ext.rel_path != entry.rel_path
-                || ext.body_fp != entry.body_fp
-                || ext.body_fp != entry.content_blake3
-                || ext.parse_status.as_str() != entry.parse_status
-                || ext.parse_error_count != entry.parse_error_count
-                || res.deps != entry.expected_file_deps
-                || res.waiters != entry.expected_waiter_keys
-            {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash metadata mismatch for '{}'",
-                    entry.rel_path
-                )));
-            }
-            let Some(ref sum) = res.file_summary else {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash missing FileIrSummary for '{}'",
-                    entry.rel_path
-                )));
-            };
-            if sum.rel_path != entry.rel_path
-                || sum.module_name != ext.module_name
-                || sum.content_blake3 != entry.content_blake3
-                || sum.body_fp != entry.body_fp
-                || sum.resolution_fp != expected_rfp
-                || crate::ir_cache::completeness_str(sum.resolution_completeness)
-                    != entry.resolution_completeness
-                || sum.capability.parse_status != ext.parse_status.as_str()
-                || sum.parse_error_count != ext.parse_error_count
-                || sum.capability.unresolved_references as usize != res.unresolved.len()
-            {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Bash summary mismatch for '{}'",
-                    entry.rel_path
-                )));
-            }
-            let expected_prefix = format!("{}::", entry.rel_path);
-            for (nk, n) in &res.nodes {
-                if n.file_path != entry.rel_path
-                    || !n.canonical_key.starts_with(&expected_prefix)
-                    || n.canonical_key != *nk
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated Bash node ownership mismatch for '{}': '{}'",
-                        entry.rel_path, n.canonical_key
-                    )));
-                }
-            }
-            for e in &res.edges {
-                if e.provenance.site_file != entry.rel_path || !e.src.starts_with(&expected_prefix)
-                {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated Bash edge ownership mismatch for '{}': '{}' -> '{}'",
-                        entry.rel_path, e.src, e.dst
-                    )));
-                }
-            }
-            for u in &res.unresolved {
-                if u.file != entry.rel_path {
-                    return Err(IrCacheError::Integrity(format!(
-                        "hydrated Bash unresolved ownership mismatch for '{}': '{}'",
-                        entry.rel_path, u.file
-                    )));
-                }
-            }
             extractions.insert(entry.rel_path.clone(), ext);
             per_file.insert(entry.rel_path.clone(), res);
         }
@@ -645,6 +555,127 @@ impl BashGraphBuilder {
         builder.graph.validate_invariants()?;
         Ok(builder)
     }
+}
+
+fn decode_verified_cache_file(
+    entry: &HydratedPartitionFile,
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(BashFileExtraction, PerFileResolution), IrCacheError> {
+    if entry.partition != "bash" {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "hydrated Bash entry '{}' has partition '{}'",
+            entry.rel_path, entry.partition
+        )));
+    }
+    let ext = decode_bash_parsed_v1(
+        &entry.parsed_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    let res = decode_bash_resolved_v1(
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    let expected_pc = recompute_bash_provider_complete(&ext);
+    let expected_pfp = recompute_bash_provider_fp(&ext);
+    let expected_rfp = recompute_bash_resolution_fp(&ext);
+    if ext.provider_complete != expected_pc
+        || ext.provider_fp != expected_pfp
+        || ext.resolution_fp != expected_rfp
+        || entry.file_resolution_fp != expected_pfp
+        || entry.resolution_fp != expected_rfp
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "stale or mismatched Bash cache metadata for '{}'",
+            entry.rel_path
+        )));
+    }
+    if !ext.is_admitted || !crate::scanner::is_bash_candidate_path(&entry.rel_path) {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Bash entry '{}' does not satisfy source admission",
+            entry.rel_path
+        )));
+    }
+    if ext.rel_path != entry.rel_path
+        || ext.body_fp != entry.body_fp
+        || ext.body_fp != entry.content_blake3
+        || ext.parse_status.as_str() != entry.parse_status
+        || ext.parse_error_count != entry.parse_error_count
+        || res.deps != entry.expected_file_deps
+        || res.waiters != entry.expected_waiter_keys
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Bash metadata mismatch for '{}'",
+            entry.rel_path
+        )));
+    }
+    let Some(ref sum) = res.file_summary else {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Bash missing FileIrSummary for '{}'",
+            entry.rel_path
+        )));
+    };
+    if sum.rel_path != entry.rel_path
+        || sum.module_name != ext.module_name
+        || sum.content_blake3 != entry.content_blake3
+        || sum.body_fp != entry.body_fp
+        || sum.resolution_fp != expected_rfp
+        || crate::ir_cache::completeness_str(sum.resolution_completeness)
+            != entry.resolution_completeness
+        || sum.capability.parse_status != ext.parse_status.as_str()
+        || sum.parse_error_count != ext.parse_error_count
+        || sum.capability.unresolved_references as usize != res.unresolved.len()
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Bash summary mismatch for '{}'",
+            entry.rel_path
+        )));
+    }
+    let expected_prefix = format!("{}::", entry.rel_path);
+    for (nk, n) in &res.nodes {
+        if n.file_path != entry.rel_path
+            || !n.canonical_key.starts_with(&expected_prefix)
+            || n.canonical_key != *nk
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated Bash node ownership mismatch for '{}': '{}'",
+                entry.rel_path, n.canonical_key
+            )));
+        }
+    }
+    for e in &res.edges {
+        if e.site_file != entry.rel_path || !e.src.starts_with(&expected_prefix)
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated Bash edge ownership mismatch for '{}': '{}' -> '{}'",
+                entry.rel_path, e.src, e.dst
+            )));
+        }
+    }
+    for u in &res.unresolved {
+        if u.file != entry.rel_path {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated Bash unresolved ownership mismatch for '{}': '{}'",
+                entry.rel_path, u.file
+            )));
+        }
+    }
+    Ok((ext, res))
+}
+
+fn is_file_approx_or_tainted(ext: &BashFileExtraction, summary: Option<&FileIrSummary>) -> bool {
+    !ext.provider_complete
+        || ext.parse_error_count > 0
+        || file_taints_caller_source_env(ext)
+        || summary
+            .is_some_and(|s| {
+                s.resolution_completeness == IrResolutionCompleteness::ConservativeApproximate
+            })
 }
 
 fn parse_bash_file_with_parser(
@@ -680,122 +711,172 @@ impl<'a> BashProvider<'a> {
     }
 }
 
-fn compute_bash_cycles<'a, T: 'a>(
-    files: &'a BTreeMap<String, T>,
-    provider: impl Fn(&'a T) -> BashProvider<'a>,
-) -> BTreeSet<String> {
-    let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (f, ext) in files {
-        let entry = adj.entry(f.as_str()).or_default();
-        let ext = provider(ext);
-        if ext.blocks_sources {
-            continue;
-        }
-        let mut prior_tainted = false;
-        for ss in ext.source_sites {
-            if prior_tainted {
-                break;
-            }
-            match &ss.kind {
-                BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
-                    if let Some(target_ext) = files.get(resolved_rel_path) {
-                        entry.insert(resolved_rel_path.as_str());
-                        if provider(target_ext).taints_caller {
-                            prior_tainted = true;
-                        }
-                    } else {
-                        prior_tainted = true;
-                    }
-                }
-                BashSourceKind::Unsupported { .. } => {
-                    prior_tainted = true;
-                }
-            }
-        }
-    }
-    let mut cycling = BTreeSet::new();
-    for start in adj.keys().copied() {
-        let mut visited = BTreeSet::new();
-        let mut q = VecDeque::new();
-        if let Some(neighbors) = adj.get(start) {
-            for &n in neighbors {
-                if n == start {
-                    cycling.insert(start.to_string());
-                    break;
-                }
-                if visited.insert(n) {
-                    q.push_back(n);
-                }
-            }
-        }
-        while let Some(cur) = q.pop_front() {
-            if let Some(neighbors) = adj.get(cur) {
-                for &n in neighbors {
-                    if n == start {
-                        cycling.insert(start.to_string());
-                        q.clear();
-                        break;
-                    }
-                    if visited.insert(n) {
-                        q.push_back(n);
-                    }
-                }
-            }
-        }
-    }
-    cycling
+trait BashCycleMembership {
+    fn contains_path(&self, path: &str) -> bool;
 }
 
-fn bash_declaration_nodes(ext: &BashFileExtraction) -> BTreeMap<String, IrNode> {
-    let rel_path = &ext.rel_path;
-    let mod_key = bash_module_canonical_key(rel_path, &ext.module_name);
-    let mut nodes = BTreeMap::new();
-    nodes.insert(
-        mod_key.clone(),
-        IrNode {
-            canonical_key: mod_key.clone(),
-            file_path: rel_path.clone(),
-            module_name: ext.module_name.clone(),
+impl BashCycleMembership for BTreeSet<String> {
+    fn contains_path(&self, path: &str) -> bool {
+        self.contains(path)
+    }
+}
+
+struct BashCycleRows<'a> {
+    paths: BashQueryRows<&'a str>,
+    flags: BashQueryRows<bool>,
+}
+
+impl BashCycleMembership for BashCycleRows<'_> {
+    fn contains_path(&self, path: &str) -> bool {
+        self.paths.rows.binary_search(&path).ok().is_some_and(|index| self.flags.rows[index])
+    }
+}
+
+fn compute_bash_cycles<'a, T: 'a>(
+    files: &'a impl SummaryLookup<T>,
+    provider: impl Fn(&'a T) -> BashProvider<'a>,
+) -> BTreeSet<String> {
+    let cycles = compute_bash_cycle_rows(files, provider, None).expect("unmetered Bash source traversal");
+    cycles.paths.rows.iter().zip(&cycles.flags.rows)
+        .filter_map(|(&path, &cycles)| cycles.then(|| path.to_owned()))
+        .collect()
+}
+
+fn compute_bash_cycle_rows<'a, T: 'a>(
+    files: &'a impl SummaryLookup<T>,
+    provider: impl Fn(&'a T) -> BashProvider<'a>,
+    governor: Option<&ResourceGovernor>,
+) -> Result<BashCycleRows<'a>, ResourceBudgetError> {
+    let governor = governor.filter(|owner| owner.uses_exact_vec_layouts());
+    let count = files.iter_items().count();
+    let mut paths = BashQueryRows::new(governor, count, "bash-cycle-paths")?;
+    paths.rows.extend(files.iter_items().map(|(path, _)| path.as_str()));
+    paths.rows.sort_unstable();
+    let mut adjacency = BashQueryRows::new(governor, count, "bash-cycle-adjacency")?;
+    let mut flags = BashQueryRows::new(governor, count, "bash-cycle-membership")?;
+    flags.rows.resize(count, false);
+    for path in &paths.rows {
+        let ext = provider(files.get(path).expect("Bash cycle path came from the inventory"));
+        let capacity = if ext.blocks_sources { 0 } else { ext.source_sites.len() };
+        let mut neighbors = BashQueryRows::new(governor, capacity, "bash-cycle-neighbors")?;
+        for site in ext.source_sites.iter().take(capacity) {
+            match &site.kind {
+                BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
+                    let Ok(target) = paths.rows.binary_search(&resolved_rel_path.as_str()) else {
+                        break;
+                    };
+                    neighbors.rows.push(target);
+                    if files.get(resolved_rel_path).is_some_and(|target| provider(target).taints_caller) {
+                        break;
+                    }
+                }
+                BashSourceKind::Unsupported { .. } => break,
+            }
+        }
+        neighbors.rows.sort_unstable();
+        neighbors.rows.dedup();
+        adjacency.rows.push(neighbors);
+    }
+    let mut visited = BashQueryRows::new(governor, count, "bash-cycle-visited")?;
+    visited.rows.resize(count, false);
+    let mut queue = BashQueryRows::new(governor, count, "bash-cycle-frontier")?;
+    for start in 0..count {
+        visited.rows.fill(false);
+        queue.rows.clear();
+        queue.rows.push(start);
+        visited.rows[start] = true;
+        let mut next = 0;
+        'search: while let Some(&current) = queue.rows.get(next) {
+            for &target in &adjacency.rows[current].rows {
+                if target == start {
+                    flags.rows[start] = true;
+                    break 'search;
+                }
+                if !visited.rows[target] {
+                    queue.rows.push(target);
+                    visited.rows[target] = true;
+                }
+            }
+            next += 1;
+        }
+    }
+    Ok(BashCycleRows { paths, flags })
+}
+
+fn bash_declaration_nodes(ext: &BashFileExtraction) -> BTreeMap<String, BashNodeDto> {
+    bash_declaration_rows(ext).map(|node| (node.canonical_key.clone(), node)).collect()
+}
+
+fn bash_node_fields<'a>(
+    ext: &'a BashFileExtraction,
+    key: &'a str,
+    symbol: Option<&'a crate::bash_lang::BashSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: &ext.module_name,
             container: None,
-            name: "<module>".to_string(),
-            qualified_name: ext.module_name.clone(),
-            kind: "module".to_string(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: &symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            resolution_fp: &ext.resolution_fp,
+            docstring: None,
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: &ext.module_name,
+            container: None,
+            name: "<module>",
+            qualified_name: &ext.module_name,
+            kind: "module",
             start_line: 1,
             end_line: 1,
             identity_kind: NodeIdentityKind::Module,
             identity_stability: IrIdentityStability::DurableCanonical,
             has_parse_error: ext.parse_error_count > 0,
             ast_v2_fp: None,
-            resolution_fp: ext.resolution_fp.clone(),
+            resolution_fp: &ext.resolution_fp,
             docstring: None,
-        },
-    );
-
-    for sym in &ext.symbols {
-        let ckey = sym.key.to_canonical_string();
-        nodes.insert(
-            ckey.clone(),
-            IrNode {
-                canonical_key: ckey,
-                file_path: rel_path.clone(),
-                module_name: ext.module_name.clone(),
-                container: None,
-                name: sym.name.clone(),
-                qualified_name: sym.qualified_name.clone(),
-                kind: sym.kind.clone(),
-                start_line: sym.start_line,
-                end_line: sym.end_line,
-                identity_kind: NodeIdentityKind::Symbol,
-                identity_stability: sym.identity_stability,
-                has_parse_error: sym.has_parse_error,
-                ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-                resolution_fp: ext.resolution_fp.clone(),
-                docstring: None,
-            },
-        );
+        }
     }
+}
 
-    nodes
+fn bash_declaration_rows<'a>(ext: &'a BashFileExtraction) -> impl Iterator<Item = BashNodeDto> + 'a {
+    let path = &ext.rel_path;
+    std::iter::once(None)
+        .chain(ext.symbols.iter().map(Some))
+        .map(move |symbol| {
+            let key = symbol.map(|symbol| symbol.key.to_canonical_string())
+                .unwrap_or_else(|| format!("{path}::<module>#module"));
+            let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| value.as_storage_string());
+            let fields = bash_node_fields(ext, &key, symbol, fingerprint.as_deref());
+            BashNodeDto {
+                file_path: path.to_owned(),
+                module_name: fields.module_name.to_owned(),
+                name: fields.name.to_owned(),
+                qualified_name: fields.qualified_name.to_owned(),
+                kind: fields.kind.to_owned(),
+                start_line: fields.start_line,
+                end_line: fields.end_line,
+                is_module: fields.identity_kind == NodeIdentityKind::Module,
+                is_durable: fields.identity_stability == IrIdentityStability::DurableCanonical,
+                has_parse_error: fields.has_parse_error,
+                resolution_fp: fields.resolution_fp.to_owned(),
+                ast_v2_fp: fingerprint,
+                canonical_key: key,
+            }
+        })
 }
 
 fn resolve_single_bash_file(
@@ -803,35 +884,49 @@ fn resolve_single_bash_file(
     all_exts: &BTreeMap<String, BashFileExtraction>,
     cycle_files: &BTreeSet<String>,
 ) -> PerFileResolution {
-    resolve_bash_file(ext, |path| all_exts.get(path).map(BashProvider::from_extraction), cycle_files, None)
-        .expect("unmetered Bash resolution")
+    let resolved = resolve_bash_file(ext, |path| all_exts.get(path).map(BashProvider::from_extraction), cycle_files, None)
+        .expect("unmetered Bash resolution");
+    PerFileResolution {
+        nodes: resolved.nodes,
+        edges: resolved.edges.into_unmetered_rows(),
+        unresolved: resolved.unresolved.into_unmetered_rows(),
+        file_summary: resolved.file_summary,
+        deps: resolved.deps.into_unmetered_keys(),
+        waiters: resolved.waiters.into_unmetered_keys(),
+    }
 }
 
+type CompactBashResolution = PerFileResolution<ResolverVec<PartitionEdge>, ResolverVec<UnresolvedReference>, DependencyKeySet>;
+
 fn resolve_bash_file<'a>(
-    ext: &BashFileExtraction,
+    ext: &'a BashFileExtraction,
     provider: impl Fn(&str) -> Option<BashProvider<'a>>,
-    cycle_files: &BTreeSet<String>,
-    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
-) -> Result<PerFileResolution, crate::resource::ResourceBudgetError> {
-    use crate::partition_driver::ResolverOutputAdmission;
-    let mut res = PerFileResolution::default();
+    cycle_files: &impl BashCycleMembership,
+    mut governor: Option<&mut ResourceGovernor>,
+) -> Result<CompactBashResolution, ResourceBudgetError> {
+    let query_governor = governor.as_deref().filter(|owner| owner.uses_exact_vec_layouts()).cloned();
+    let query_governor = query_governor.as_ref();
+    let mut res = PerFileResolution {
+        nodes: if governor.is_none() { bash_declaration_nodes(ext) } else { BTreeMap::new() },
+        edges: ResolverVec::new(governor.as_deref_mut(), "resolver-edges")?,
+        unresolved: ResolverVec::new(governor.as_deref_mut(), "resolver-unresolved")?,
+        file_summary: None,
+        deps: DependencyKeySet::new(governor.as_deref_mut(), "resolver-dependency-files")?,
+        waiters: DependencyKeySet::new(governor, "resolver-dependency-waiters")?,
+    };
     let rel_path = &ext.rel_path;
     let mod_key = bash_module_canonical_key(rel_path, &ext.module_name);
 
-    if admission.is_none() {
-        res.nodes = bash_declaration_nodes(ext);
-    }
-
     for uf in &ext.unrepresentable_funcs {
-        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
-        res.unresolved.push(UnresolvedReference {
+
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.clone(),
             enclosing_symbol: None,
             line: uf.line,
             kind: UnresolvedRefKind::Reference,
             raw_target: uf.raw_name.clone(),
             reason: UnresolvedRefReason::UnrepresentableSymbolName,
-        });
+        })?;
     }
 
     // Track earliest tainted byte offset from incomplete/missing/unsupported source sites
@@ -843,39 +938,41 @@ fn resolve_bash_file<'a>(
         note_taint_at(eb);
     }
 
-    let mut direct_providers: BTreeMap<String, usize> = BTreeMap::new(); // provider_file -> source_end_byte
-    let in_cycle = cycle_files.contains(rel_path);
+    let mut direct_providers = BashQueryRows::<(&str, usize)>::new(
+        query_governor, ext.source_sites.len(), "bash-resolver-source-providers",
+    )?;
+    let in_cycle = cycle_files.contains_path(rel_path);
     let mut prior_provider_tainted_source_env = false;
 
     for ss in &ext.source_sites {
-        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
+
         match &ss.kind {
             BashSourceKind::StaticScriptRelative { resolved_rel_path } => {
                 if local_blocks_source_admission(ext) || prior_provider_tainted_source_env {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: None,
                         line: ss.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: ss.raw_target.clone(),
                         reason: UnresolvedRefReason::DynamicImportOrRequire,
-                    });
+                    })?;
                     note_taint_at(ss.start_byte);
                     continue;
                 }
                 if resolved_rel_path == rel_path
-                    || (in_cycle && cycle_files.contains(resolved_rel_path))
+                    || (in_cycle && cycle_files.contains_path(resolved_rel_path))
                 {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: None,
                         line: ss.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: ss.raw_target.clone(),
                         reason: UnresolvedRefReason::ReExportCycle,
-                    });
+                    })?;
                     if *resolved_rel_path != *rel_path {
-                        res.deps.insert(resolved_rel_path.clone());
+                        res.deps.record(&[resolved_rel_path])?;
                     }
                     note_taint_at(ss.start_byte);
                     prior_provider_tainted_source_env = true;
@@ -883,13 +980,13 @@ fn resolve_bash_file<'a>(
                 }
                 if let Some(target_ext) = provider(resolved_rel_path) {
                     if target_ext.taints_caller
-                        || cycle_files.contains(resolved_rel_path)
+                        || cycle_files.contains_path(resolved_rel_path)
                     {
                         prior_provider_tainted_source_env = true;
                     }
                     let target_mod_key =
                         bash_module_canonical_key(resolved_rel_path, target_ext.module_name);
-                    res.edges.push(IrEdge::new(
+                    res.edges.try_push(PartitionEdge::new(
                         mod_key.clone(),
                         target_mod_key,
                         RelationKind::ImportsFrom,
@@ -897,30 +994,33 @@ fn resolve_bash_file<'a>(
                         rel_path.clone(),
                         ss.line,
                         vec![ss.raw_target.clone()],
-                    ));
+                    ))?;
                     if *resolved_rel_path != *rel_path {
-                        res.deps.insert(resolved_rel_path.clone());
+                        res.deps.record(&[resolved_rel_path])?;
                     }
                     if target_ext.provider_complete
-                        && !cycle_files.contains(resolved_rel_path)
+                        && !cycle_files.contains_path(resolved_rel_path)
                     {
-                        direct_providers
-                            .entry(resolved_rel_path.clone())
-                            .and_modify(|cur| *cur = (*cur).min(ss.end_byte))
-                            .or_insert(ss.end_byte);
+                        match direct_providers.rows.binary_search_by_key(&resolved_rel_path.as_str(), |(file, _)| *file) {
+                            Ok(index) => {
+                                let first_end = &mut direct_providers.rows[index].1;
+                                *first_end = (*first_end).min(ss.end_byte);
+                            }
+                            Err(index) => direct_providers.rows.insert(index, (resolved_rel_path.as_str(), ss.end_byte)),
+                        }
                     } else {
                         note_taint_at(ss.start_byte);
                     }
                 } else {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: None,
                         line: ss.line,
                         kind: UnresolvedRefKind::Import,
                         raw_target: ss.raw_target.clone(),
                         reason: UnresolvedRefReason::ExternalOrMissingModule,
-                    });
-                    res.waiters.insert(format!("bash:path:{resolved_rel_path}"));
+                    })?;
+                    res.waiters.record(&["bash:path:", resolved_rel_path])?;
                     note_taint_at(ss.start_byte);
                     prior_provider_tainted_source_env = true;
                 }
@@ -929,7 +1029,7 @@ fn resolve_bash_file<'a>(
                 is_external_or_missing,
                 ..
             } => {
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.clone(),
                     enclosing_symbol: None,
                     line: ss.line,
@@ -940,45 +1040,40 @@ fn resolve_bash_file<'a>(
                     } else {
                         UnresolvedRefReason::DynamicImportOrRequire
                     },
-                });
+                })?;
                 note_taint_at(ss.start_byte);
                 prior_provider_tainted_source_env = true;
             }
         }
     }
 
-    // Collect direct one-hop candidate declarations by function name (caller + complete direct providers)
-    let mut candidates_by_name: BTreeMap<String, Vec<ProviderCandidate>> = BTreeMap::new();
-    for s in &ext.symbols {
-        candidates_by_name
-            .entry(s.name.clone())
-            .or_default()
-            .push(ProviderCandidate {
-                file: rel_path.clone(),
-                canonical_key: s.key.to_canonical_string(),
-                established_end_byte: s.stmt_end_byte,
-                eligible: s.eligible_callable_target,
-            });
-    }
-    let mut poisoned_names: BTreeSet<String> = ext.unset_names.clone();
-    for (pfile, &src_end_b) in &direct_providers {
-        if let Some(pext) = provider(pfile) {
-            for u in pext.unset_names {
-                poisoned_names.insert(u.clone());
-            }
-            for s in pext.symbols {
-                candidates_by_name
-                    .entry(s.name.clone())
-                    .or_default()
-                    .push(ProviderCandidate {
-                        file: pfile.clone(),
-                        canonical_key: s.key.to_canonical_string(),
-                        established_end_byte: src_end_b,
-                        eligible: s.eligible_callable_target,
-                    });
-            }
+    // Keep one borrowed declaration per eligible source row, including duplicates.
+    let mut candidate_count = ext.symbols.len();
+    for &(path, _) in &direct_providers.rows {
+        if let Some(provided) = provider(path) {
+            candidate_count = crate::partition_driver::add_work(
+                candidate_count, provided.symbols.len(), "bash-resolver-candidate-index",
+            )?;
         }
     }
+    let mut candidates = BashQueryRows::new(query_governor, candidate_count, "bash-resolver-candidate-index")?;
+    candidates.rows.extend(ext.symbols.iter().map(|symbol| ProviderCandidate {
+        file: rel_path, symbol, established_end_byte: symbol.stmt_end_byte,
+    }));
+    for &(file, source_end) in &direct_providers.rows {
+        if let Some(provided) = provider(file) {
+            candidates.rows.extend(provided.symbols.iter().map(|symbol| ProviderCandidate {
+                file, symbol, established_end_byte: source_end,
+            }));
+        }
+    }
+    candidates.rows.sort_unstable_by(|left, right| left.symbol.name.cmp(&right.symbol.name)
+        .then_with(|| compare_bash_targets(left.symbol, right.symbol)));
+    let is_poisoned = |name: &str| {
+        ext.unset_names.contains(name) || direct_providers.rows.iter().any(|&(file, _)| {
+            provider(file).is_some_and(|provided| provided.unset_names.contains(name))
+        })
+    };
 
     let file_globally_tainted = ext.has_eval
         || ext.has_alias_or_expand_aliases
@@ -1005,7 +1100,7 @@ fn resolve_bash_file<'a>(
     };
 
     for call in &ext.call_sites {
-        ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
+
         let enc_sym = call
             .enclosing_symbol_idx
             .and_then(|idx| ext.symbols.get(idx))
@@ -1013,37 +1108,37 @@ fn resolve_bash_file<'a>(
         let src_key = enc_sym.clone().unwrap_or_else(|| mod_key.clone());
 
         if call.has_parse_error {
-            res.unresolved.push(UnresolvedReference {
+            res.unresolved.try_push(UnresolvedReference {
                 file: rel_path.clone(),
                 enclosing_symbol: enc_sym,
                 line: call.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: call.raw_target.clone(),
                 reason: UnresolvedRefReason::ParseErrorInSite,
-            });
+            })?;
             continue;
         }
 
         match &call.kind {
             BashCallKind::Dynamic(_) => {
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.clone(),
                     enclosing_symbol: enc_sym,
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.raw_target.clone(),
                     reason: UnresolvedRefReason::DynamicCallee,
-                });
+                })?;
             }
             BashCallKind::PathQualified(_) => {
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.clone(),
                     enclosing_symbol: enc_sym,
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.raw_target.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                })?;
             }
             BashCallKind::WrapperDispatch {
                 wrapper,
@@ -1053,76 +1148,90 @@ fn resolve_bash_file<'a>(
                 if wrapper == "builtin" && *inner_is_known_builtin {
                     continue;
                 }
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.clone(),
                     enclosing_symbol: enc_sym,
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.raw_target.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                })?;
             }
             BashCallKind::StaticWord(name) => {
-                let cands = candidates_by_name.get(name);
+                let start = candidates.rows.partition_point(|candidate| candidate.symbol.name.as_str() < name.as_str());
+                let count = candidates.rows[start..].partition_point(|candidate| candidate.symbol.name == *name);
+                let cand_list = &candidates.rows[start..start + count];
                 if is_bash_builtin(name) {
-                    if cands.is_none_or(Vec::is_empty) {
+                    if cand_list.is_empty() {
                         // Supported builtin invocation without shadowing function: skip cleanly
                         continue;
                     }
                     // Ambiguous builtin shadowing: fail closed as unresolved
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: enc_sym,
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::UnboundName,
-                    });
+                    })?;
                     continue;
                 }
 
-                let Some(cand_list) = cands else {
+                if cand_list.is_empty() {
                     // External / unknown command (D-SH-4 Option U1)
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: enc_sym,
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::ExternalOrMissingModule,
-                    });
+                    })?;
                     continue;
-                };
+                }
 
                 if cand_list.len() > 1 {
-                    let mut keys: Vec<String> =
-                        cand_list.iter().map(|c| c.canonical_key.clone()).collect();
-                    keys.sort();
-                    keys.dedup();
-                    res.unresolved.push(UnresolvedReference {
+                    let distinct = cand_list.chunk_by(|left, right| compare_bash_targets(left.symbol, right.symbol).is_eq());
+                    let mut text_owner: Option<crate::resource::AdmissionGuard> = None;
+                    let mut keys = BashQueryRows::new(query_governor, distinct.clone().count(), "bash-resolver-candidate-keys")?;
+                    for group in distinct {
+                        let (key, pending) = bash_query_copy(
+                            &group[0].symbol.key.canonical_parts(), query_governor, "bash-resolver-candidate-text",
+                        )?;
+                        if let Some(pending) = pending {
+                            if let Some(owner) = &mut text_owner {
+                                owner.absorb(pending);
+                            } else {
+                                text_owner = Some(pending);
+                            }
+                        }
+                        keys.rows.push(key);
+                    }
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: enc_sym,
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
-                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: keys },
-                    });
+                        reason: UnresolvedRefReason::AmbiguousTarget { candidates: keys.rows },
+                    })?;
                     continue;
                 }
 
                 let target = &cand_list[0];
-                if !target.eligible
-                    || poisoned_names.contains(name)
+                if !target.symbol.eligible_callable_target
+                    || is_poisoned(name)
                     || is_site_tainted(call.byte_offset, call.enclosing_symbol_idx.is_some())
                 {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: enc_sym,
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::UnboundName,
-                    });
+                    })?;
                     continue;
                 }
 
@@ -1131,7 +1240,7 @@ fn resolve_bash_file<'a>(
                     let caller_fn = &ext.symbols[caller_idx];
                     if is_site_tainted(caller_fn.decl_start_byte, false) {
                         false
-                    } else if target.canonical_key == caller_fn.key.to_canonical_string() {
+                    } else if compare_bash_targets(target.symbol, caller_fn).is_eq() {
                         true // direct self-recursion inside untainted function
                     } else {
                         target.established_end_byte < caller_fn.decl_start_byte
@@ -1141,38 +1250,39 @@ fn resolve_bash_file<'a>(
                 };
 
                 if !order_ok {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.clone(),
                         enclosing_symbol: enc_sym,
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::UnboundName,
-                    });
+                    })?;
                     continue;
                 }
 
-                let prov_kind = if target.file == *rel_path {
+                let prov_kind = if target.file == rel_path.as_str() {
                     EdgeProvenanceKind::LexicalDirectCall
                 } else {
                     EdgeProvenanceKind::ImportedDirectCall
                 };
-                res.edges.push(IrEdge::new(
+                let (target_key, _target_owner) = bash_query_copy(
+                    &target.symbol.key.canonical_parts(), query_governor, "bash-resolver-candidate-text",
+                )?;
+                res.edges.try_push(PartitionEdge::new(
                     src_key,
-                    target.canonical_key.clone(),
+                    target_key,
                     RelationKind::Calls,
                     prov_kind,
                     rel_path.clone(),
                     call.line,
                     vec![name.clone()],
-                ));
+                ))?;
             }
         }
     }
 
-    ResolverOutputAdmission::record_step(&mut admission, &res.edges, &res.unresolved)?;
-    res.unresolved.sort();
-    res.unresolved.dedup();
+    res.unresolved.sort_and_dedup();
     let completeness = if ext.parse_error_count == 0
         && !file_globally_tainted
         && tainted_after_byte.is_none()
@@ -1418,7 +1528,7 @@ impl BashFileExtractDto {
     }
 }
 
-#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+#[derive(Eq, PartialEq, Clone, Debug, Archive, RkyvSerialize, RkyvDeserialize)]
 struct BashNodeDto {
     canonical_key: String,
     file_path: String,
@@ -1434,6 +1544,32 @@ struct BashNodeDto {
     ast_v2_fp: Option<String>,
     resolution_fp: String,
 }
+
+impl BashNodeDto {
+    fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: None,
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: if self.is_module { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol },
+            identity_stability: if self.is_durable {
+                IrIdentityStability::DurableCanonical
+            } else {
+                IrIdentityStability::SnapshotOrdinalOnly
+            },
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: None,
+        }
+    }
+}
+
 
 #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
 struct BashEdgeDto {
@@ -1490,6 +1626,34 @@ fn validate_bash_header(bytes: &[u8]) -> Result<&[u8], IrCacheError> {
     Ok(&bytes[BASH_IR_CACHE_HEADER_LEN..])
 }
 
+fn encode_cache_row(
+    rel: &str, ext: &BashFileExtraction, res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let parsed_payload = encode_bash_parsed_v1(ext)?;
+    let resolved_payload = encode_bash_resolved_v1(res)?;
+    let summary = res.file_summary.as_ref().ok_or_else(|| {
+        IrCacheError::Integrity(format!("missing FileIrSummary for '{rel}'"))
+    })?;
+    Ok(ExportedPartitionFile {
+        rel_path: rel.to_owned(),
+        partition: "bash",
+        content_blake3: ext.body_fp.clone(),
+        body_fp: ext.body_fp.clone(),
+        file_resolution_fp: ext.provider_fp.clone(),
+        resolution_fp: ext.resolution_fp.clone(),
+        resolution_completeness: crate::ir_cache::completeness_str(
+            summary.resolution_completeness,
+        ),
+        parse_status: ext.parse_status.as_str().to_string(),
+        parse_error_count: ext.parse_error_count,
+        has_wildcard_import: false,
+        parsed_payload,
+        resolved_payload,
+        forward_file_deps: res.deps.keys().cloned().collect(),
+        unresolved_waiter_keys: res.waiters.keys().cloned().collect(),
+    })
+}
+
 fn encode_bash_parsed_v1(ext: &BashFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = BashFileExtractDto::from_extraction(ext);
     let body = encode_rkyv(&dto)?;
@@ -1537,51 +1701,35 @@ fn decode_bash_parsed_v1(
     dto.into_extraction()
 }
 
-fn encode_bash_resolved_v1(res: &PerFileResolution) -> Result<Vec<u8>, IrCacheError> {
+fn encode_bash_resolved_v1(res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>) -> Result<Vec<u8>, IrCacheError> {
     let summary = res.file_summary.as_ref().ok_or_else(|| {
         IrCacheError::Integrity("missing FileIrSummary during BASHIRV encode".to_string())
     })?;
     let dto = BashFileResolvedDto {
-        nodes: res
-            .nodes
-            .values()
-            .map(|n| BashNodeDto {
-                canonical_key: n.canonical_key.clone(),
-                file_path: n.file_path.clone(),
-                module_name: n.module_name.clone(),
-                name: n.name.clone(),
-                qualified_name: n.qualified_name.clone(),
-                kind: n.kind.clone(),
-                start_line: n.start_line,
-                end_line: n.end_line,
-                is_module: n.identity_kind == NodeIdentityKind::Module,
-                is_durable: n.identity_stability == IrIdentityStability::DurableCanonical,
-                has_parse_error: n.has_parse_error,
-                ast_v2_fp: n.ast_v2_fp.clone(),
-                resolution_fp: n.resolution_fp.clone(),
-            })
-            .collect(),
+        nodes: res.nodes.values().cloned().collect(),
         edges: res
             .edges
+            .as_ref()
             .iter()
             .map(|e| BashEdgeDto {
                 src: e.src.clone(),
                 dst: e.dst.clone(),
-                relation: e.relation as u8,
-                confidence: e.confidence as u8,
-                prov_kind: match e.provenance.kind {
+                relation: e.fields().relation as u8,
+                confidence: e.fields().confidence as u8,
+                prov_kind: match e.fields().kind {
                     EdgeProvenanceKind::LexicalDirectCall => 0,
                     EdgeProvenanceKind::ImportedDirectCall => 1,
                     EdgeProvenanceKind::RelativeImportModule => 2,
                     _ => 0,
                 },
-                site_file: e.provenance.site_file.clone(),
-                site_line: e.provenance.site_line,
-                evidence: e.provenance.evidence.clone(),
+                site_file: e.site_file.clone(),
+                site_line: e.site_line,
+                evidence: e.evidence.clone(),
             })
             .collect(),
         unresolved: res
             .unresolved
+            .as_ref()
             .iter()
             .map(|u| {
                 let (tag, text, cands) = match &u.reason {
@@ -1620,8 +1768,8 @@ fn encode_bash_resolved_v1(res: &PerFileResolution) -> Result<Vec<u8>, IrCacheEr
         parse_status: summary.capability.parse_status.clone(),
         parse_error_count: summary.parse_error_count,
         unresolved_count: summary.capability.unresolved_references,
-        module_deps: res.deps.iter().cloned().collect(),
-        waiters: res.waiters.iter().cloned().collect(),
+        module_deps: res.deps.keys().cloned().collect(),
+        waiters: res.waiters.keys().cloned().collect(),
     };
     let body = encode_rkyv(&dto)?;
     let mut out = Vec::with_capacity(BASH_IR_CACHE_HEADER_LEN + body.len());
@@ -1641,37 +1789,10 @@ fn decode_bash_resolved_v1(
         validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let dto: BashFileResolvedDto =
         decode_rkyv(body, rem_blob, max_total_bytes, decoded_acc)?;
-    let mut nodes = BTreeMap::new();
-    for n in dto.nodes {
-        nodes.insert(
-            n.canonical_key.clone(),
-            IrNode {
-                canonical_key: n.canonical_key,
-                file_path: n.file_path,
-                module_name: n.module_name,
-                container: None,
-                name: n.name,
-                qualified_name: n.qualified_name,
-                kind: n.kind,
-                start_line: n.start_line,
-                end_line: n.end_line,
-                identity_kind: if n.is_module {
-                    NodeIdentityKind::Module
-                } else {
-                    NodeIdentityKind::Symbol
-                },
-                identity_stability: if n.is_durable {
-                    IrIdentityStability::DurableCanonical
-                } else {
-                    IrIdentityStability::SnapshotOrdinalOnly
-                },
-                has_parse_error: n.has_parse_error,
-                ast_v2_fp: n.ast_v2_fp,
-                resolution_fp: n.resolution_fp,
-                docstring: None,
-            },
-        );
-    }
+    let nodes = dto.nodes.into_iter().map(|node| {
+        (node.canonical_key.clone(), node)
+    }).collect();
+
     let mut edges = Vec::with_capacity(dto.edges.len());
     for e in dto.edges {
         let relation = match e.relation {
@@ -1702,18 +1823,9 @@ fn decode_bash_resolved_v1(
                 )))
             }
         };
-        edges.push(IrEdge {
-            src: e.src,
-            dst: e.dst,
-            relation,
-            confidence,
-            provenance: EdgeProvenance {
-                kind: prov_kind,
-                site_file: e.site_file,
-                site_line: e.site_line,
-                evidence: e.evidence,
-            },
-        });
+        edges.push(PartitionEdge::new(
+            e.src, e.dst, relation, prov_kind, e.site_file, e.site_line, e.evidence,
+        ).with_confidence(confidence));
     }
     let mut unresolved = Vec::with_capacity(dto.unresolved.len());
     for u in dto.unresolved {
@@ -1874,8 +1986,8 @@ struct BashExport {
 }
 
 impl BashExport {
-    fn from_extraction(ext: BashFileExtraction) -> Self {
-        Self {
+    fn from_extraction(ext: BashFileExtraction) -> (String, Self) {
+        let export = Self {
             blocks_sources: local_blocks_source_admission(&ext),
             taints_caller: file_taints_caller_source_env(&ext),
             module_name: ext.module_name,
@@ -1883,7 +1995,8 @@ impl BashExport {
             unset_names: ext.unset_names,
             source_sites: ext.source_sites,
             provider_complete: ext.provider_complete,
-        }
+        };
+        (ext.rel_path, export)
     }
 
     fn view(&self) -> BashProvider<'_> {
@@ -1902,10 +2015,11 @@ impl BashExport {
 mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
-    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::export_index::{FileExportSummaries, SummaryCapacity};
+    use crate::ir_cache::CacheRowVisitor;
     use crate::partition_driver::{
         admit_working_set, compact_error, declaration_file,
-        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
+        DependencySink, LanguagePartitionDriver, RustBatchScratch,
         SourceBatch, SourceBatches,
     };
     use crate::publish::PublishError;
@@ -1915,12 +2029,12 @@ mod compact_driver {
 
     pub(crate) struct BashPartitionDriver {
         parser: Option<Parser>,
-        exports: ExportSummaryIndex<BashExport>,
+        exports: FileExportSummaries<BashExport>,
     }
 
     impl Default for BashPartitionDriver {
         fn default() -> Self {
-            Self { parser: new_bash_parser(), exports: ExportSummaryIndex::default() }
+            Self { parser: new_bash_parser(), exports: FileExportSummaries::default() }
         }
     }
 
@@ -1947,7 +2061,7 @@ mod compact_driver {
             let tree = parse_bash_tree(self.parser.as_mut(), batch.bytes());
             if let Some(tree) = &tree {
                 scratch.admit_syntax(tree.root_node(), |node| match node.kind() {
-                    "function_definition" => size_of::<BashSymbol>() + size_of::<IrNode>()
+                    "function_definition" => size_of::<BashSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>()
                         + size_of::<BashUnrepresentableFunc>() + 2 * size_of::<String>(),
                     "command" | "declaration_command" | "unset_command" =>
                         size_of::<BashCallSite>() + size_of::<BashSourceSite>() + size_of::<String>(),
@@ -1956,13 +2070,274 @@ mod compact_driver {
                 }, |kind| matches!(kind, "command_name" | "concatenation" | "raw_string" | "string"
                     | "command_substitution" | "expansion" | "simple_expansion"))?;
             }
-            let ext = extract_bash_file_from_tree(&batch.entry.rel_path, batch.bytes(), tree.as_ref());
+            let ext = crate::bash_lang::extract_bash_file_from_tree_admitted(
+                &batch.entry.rel_path, batch.bytes(), tree.as_ref(), Some(scratch),
+            );
             drop(tree);
             if let Some(parser) = self.parser.as_mut() {
                 parser.reset();
             }
-            Ok(ext)
+            ext
         }
+    }
+
+    fn insert_bash_export(
+        exports: &mut FileExportSummaries<BashExport>, ext: BashFileExtraction, gov: &mut ResourceGovernor,
+    ) -> Result<(), ResourceBudgetError> {
+        let (path, export) = BashExport::from_extraction(ext);
+        let mut bytes = provider_capacity(export.view())?;
+        bytes.text(&export.module_name)?;
+        let symbol_slack = export.symbols.capacity() - export.symbols.len();
+        bytes.add(crate::partition_driver::mul_work(symbol_slack, size_of::<BashSymbol>(), "bash-symbol-slack")?)?;
+        bytes.rows(&export.source_sites)?;
+        for site in &export.source_sites {
+            bytes.text(&site.raw_target)?;
+            if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
+                bytes.text(resolved_rel_path)?;
+            }
+        }
+        exports.insert(export, |_| std::borrow::Cow::Owned(path), bytes, gov)
+    }
+
+    fn admit_bash_cycles(
+        exports: &FileExportSummaries<BashExport>, gov: &mut ResourceGovernor,
+    ) -> Result<crate::resource::AdmissionGuard, ResourceBudgetError> {
+        let mut cycle_capacity = SummaryCapacity::default();
+        for (path, export) in exports.iter() {
+            cycle_capacity.add(path.len() + 2 * size_of::<String>() + 192)?;
+            cycle_capacity.add(crate::partition_driver::mul_work(export.source_sites.len(), 96, "bash-cycle")?)?;
+        }
+        admit_working_set(gov, "bash-source-cycle", &[(1, cycle_capacity.bytes())])
+    }
+
+    fn admit_bash_resolution(
+        ext: &BashFileExtraction, exports: &FileExportSummaries<BashExport>, source_len: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<crate::resource::AdmissionGuard, ResourceBudgetError> {
+        if gov.uses_exact_vec_layouts() {
+            const RESOURCE: &str = "bash-resolver";
+            use crate::partition_driver::{add_work, mul_work};
+            let module_key = |path: &str| {
+                let len = add_work(path.len(), "::<module>#module".len(), RESOURCE)?;
+                Ok::<_, ResourceBudgetError>(mul_work(2, len, RESOURCE)?.max(8))
+            };
+            let local_module = module_key(&ext.rel_path)?;
+            let longest_caller = ext.symbols.iter().try_fold(local_module, |max, symbol| {
+                let width = symbol.key.canonical_parts().into_iter()
+                    .try_fold(0, |len, part| add_work(len, part.len(), RESOURCE))?;
+                Ok::<_, ResourceBudgetError>(max.max(width))
+            })?;
+            let mut longest_target = 0;
+            let mut spelling = 0;
+            for site in &ext.source_sites {
+                spelling = spelling.max(site.raw_target.len());
+                if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
+                    if exports.get(resolved_rel_path).is_some() {
+                        longest_target = longest_target.max(module_key(resolved_rel_path)?);
+                    }
+                }
+            }
+            for site in &ext.call_sites {
+                spelling = spelling.max(site.raw_target.len());
+                if let BashCallKind::StaticWord(name) = &site.kind {
+                    spelling = spelling.max(name.len());
+                }
+            }
+            for symbol in &ext.unrepresentable_funcs {
+                spelling = spelling.max(symbol.raw_name.len());
+            }
+            let mut summary = SummaryCapacity::default();
+            summary.texts([&ext.rel_path, &ext.module_name, &ext.body_fp, &ext.body_fp, &ext.resolution_fp])?;
+            for text in ["bash", "ast_v2_local", "bash_ast_v2_cross_file", ext.parse_status.as_str()] {
+                summary.add(text.len())?;
+            }
+            // One current edge or diagnostic can coexist with the module key
+            // and the two current caller spellings. Candidate buffers and
+            // transferred output have their own owners.
+            return admit_working_set(gov, RESOURCE, &[
+                (1, local_module), (2, longest_caller), (1, longest_target),
+                (1, ext.rel_path.len()), (1, spelling), (1, size_of::<String>()),
+                (1, summary.bytes()),
+            ]);
+        }
+        let mut providers = provider_capacity(BashProvider::from_extraction(ext))?;
+        for site in &ext.source_sites {
+            if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
+                if let Some(export) = exports.get(resolved_rel_path) {
+                    providers.add(provider_capacity(export.view())?.bytes())?;
+                }
+            }
+        }
+        admit_working_set(gov, "bash-resolver", &[
+            (4, providers.bytes()), (4, source_len),
+            (ext.source_sites.len(), 2 * ext.rel_path.len() + 160),
+        ])
+    }
+
+    pub(crate) fn resolve_cached_bash_edits(
+        rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
+        limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
+        use crate::dep_store::{CompactFileId, DependencyStore, GenerationFileReconciliation};
+        use crate::ir_cache::{cache_reconcile_error, cached_explicit_dependencies};
+        use crate::resource::AdmissionGuard;
+
+        let previous = std::mem::take(rows);
+        let live_count = batches.entries(PartitionKind::Bash).count();
+        let _plan = admit_working_set(gov, "bash-cached-edit-plan", &[
+            (previous.len(), size_of::<&str>() + size_of::<bool>() + 192),
+            (live_count, size_of::<HydratedPartitionFile>() + size_of::<&str>()
+                + size_of::<(Vec<u8>, AdmissionGuard)>() + 768),
+        ])?;
+        let old_paths: Vec<_> = previous.iter().map(|row| row.rel_path.as_str()).collect();
+        let live: Vec<_> = batches.entries(PartitionKind::Bash).collect();
+        let new_paths: Vec<_> = live.iter().map(|entry| entry.rel_path.as_str()).collect();
+        let names = GenerationFileReconciliation::from_sorted_canonical_paths(&old_paths, &new_paths, gov)
+            .map_err(cache_reconcile_error)?;
+        let surviving = names.surviving_new_file_bitset(gov).map_err(cache_reconcile_error)?;
+        let old_deps = cached_explicit_dependencies(&old_paths,
+            previous.iter().enumerate().map(|(index, row)| (index, &row.expected_file_deps)), gov)?;
+        let old_shared = |i| names.old_to_shared(CompactFileId(i as u32)).expect("bound old Bash path");
+        let new_shared = |i| names.new_to_shared(CompactFileId(i as u32)).expect("bound current Bash path");
+        let to_new = |shared| names.shared_to_new(shared).map(|file| file.0 as usize);
+        let shared_path = |path: &str| new_paths.binary_search(&path).ok().map(new_shared)
+            .or_else(|| old_paths.binary_search(&path).ok().map(old_shared));
+
+        let mut old_approximate = Vec::with_capacity(previous.len());
+        let mut old_exports = FileExportSummaries::default();
+        let mut decoded = 0;
+        for row in &previous {
+            let _scratch = admit_working_set(gov, "bash-cached-file", &[
+                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
+            ])?;
+            let (ext, resolved) = decode_verified_cache_file(
+                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            )?;
+            old_approximate.push(is_file_approx_or_tainted(&ext, resolved.file_summary.as_ref()));
+            insert_bash_export(&mut old_exports, ext, gov)?;
+        }
+        let old_cycle_hold = admit_bash_cycles(&old_exports, gov)?;
+        let old_cycles = compute_bash_cycles(&old_exports, BashExport::view);
+        drop(old_exports);
+
+        let mut providers = BTreeSet::new();
+        let mut approximate = BTreeSet::new();
+        for (index, path) in old_paths.iter().enumerate() {
+            if new_paths.binary_search(path).is_err() {
+                providers.insert(old_shared(index));
+                if old_approximate[index] {
+                    approximate.insert(old_shared(index));
+                }
+            }
+        }
+        let mut parser = BashPartitionDriver::default();
+        let mut exports = FileExportSummaries::default();
+        let mut edits = BTreeMap::new();
+        let mut dirty = BTreeSet::new();
+        for (index, entry) in live.into_iter().enumerate() {
+            let old = old_paths.binary_search(&entry.rel_path.as_str()).ok();
+            let cached = old.map(|old| &previous[old]);
+            let unchanged = cached.is_some_and(|row| {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entry.content_blake3
+            });
+            if let Some(row) = cached.filter(|_| unchanged) {
+                let _scratch = admit_working_set(gov, "bash-cached-provider", &[(4, row.parsed_payload.len())])?;
+                let ext = decode_bash_parsed_v1(
+                    &row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0,
+                )?;
+                insert_bash_export(&mut exports, ext, gov)?;
+            } else {
+                let batch = batches.read_batch(entry, gov)?;
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = parser.parse(&batch, &mut scratch)?;
+                if cached.is_none_or(|row| row.file_resolution_fp != ext.provider_fp) {
+                    providers.insert(new_shared(index));
+                }
+                if old.is_some_and(|i| old_approximate[i]) || is_file_approx_or_tainted(&ext, None) {
+                    approximate.insert(new_shared(index));
+                }
+                let payload = encode_bash_parsed_v1(&ext)?;
+                let hold = admit_working_set(gov, "bash-cached-edited-payload", &[(1, payload.capacity())])?;
+                edits.insert(index, (payload, hold));
+                dirty.insert(index);
+                insert_bash_export(&mut exports, ext, gov)?;
+            }
+        }
+        let _cycle_hold = admit_bash_cycles(&exports, gov)?;
+        let cycles = compute_bash_cycles(&exports, BashExport::view);
+        let cycle_changes: BTreeSet<_> = old_cycles.symmetric_difference(&cycles)
+            .filter_map(|path| shared_path(path)).collect();
+        drop(old_cycles);
+        drop(old_cycle_hold);
+
+        for (index, row) in previous.iter().enumerate() {
+            let Some(current) = to_new(old_shared(index)) else { continue };
+            let dependency = row.expected_file_deps.iter().any(|path| {
+                shared_path(path).is_some_and(|shared| providers.contains(&shared))
+            });
+            let waiter = row.expected_waiter_keys.iter().any(|key| {
+                key.strip_prefix("bash:path:").and_then(shared_path).is_some_and(|shared| providers.contains(&shared))
+            });
+            if dependency || waiter {
+                dirty.insert(current);
+            }
+        }
+        let parsed_count = edits.len();
+        drop(old_paths);
+        let mut previous = previous.into_iter().peekable();
+        for &path in &new_paths {
+            while previous.peek().is_some_and(|row| row.rel_path.as_str() < path) {
+                previous.next();
+            }
+            rows.push(previous.next_if(|row| row.rel_path == path)
+                .unwrap_or_else(|| HydratedPartitionFile::pending(path.to_owned(), PartitionKind::Bash)));
+        }
+        drop(previous);
+
+        let mut resolved = BTreeSet::new();
+        loop {
+            let wave: BTreeSet<_> = dirty.difference(&resolved).copied().collect();
+            for &index in &wave {
+                let row = &mut rows[index];
+                let parsed = edits.remove(&index);
+                let payload = parsed.as_ref().map_or(row.parsed_payload.as_slice(), |(bytes, _)| bytes.as_slice());
+                let _decode = admit_working_set(gov, "bash-cached-edit", &[(4, payload.len())])?;
+                let cap = if parsed.is_some() { usize::MAX } else { limits.max_blob_bytes };
+                let ext = decode_bash_parsed_v1(payload, cap, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+                let _query = admit_bash_resolution(&ext, &exports, payload.len(), gov)?;
+
+                let mut result = resolve_bash_file(
+                    &ext, |path| exports.get(path).map(BashExport::view), &cycles, Some(gov),
+                )?;
+                result.nodes = bash_declaration_nodes(&ext);
+                if parsed.is_some() && is_file_approx_or_tainted(&ext, result.file_summary.as_ref()) {
+                    approximate.insert(new_shared(index));
+                }
+                *row = encode_cache_row(&ext.rel_path, &ext, &result)?.into_hydrated();
+            }
+            resolved.extend(wave);
+            let next = cached_explicit_dependencies(&new_paths,
+                rows.iter().enumerate().map(|(i, row)| (i, &row.expected_file_deps)), gov)?;
+            for &provider in &providers {
+                if let Some(id) = names.shared_to_new(provider) {
+                    dirty.extend(next.explicit_reverse_deps(id).iter().map(|dep| dep.0 as usize));
+                }
+            }
+            let seeds: Vec<_> = cycle_changes.union(&approximate).copied().collect();
+            dirty.extend(seeds.iter().filter_map(|&seed| to_new(seed)));
+            if !seeds.is_empty() {
+                let expanded = DependencyStore::expand_transitive_dependents_union(
+                    &old_deps, &next, &names, &seeds, &surviving, names.shared_count(),
+                ).map_err(cache_reconcile_error)?;
+                dirty.extend(expanded.iter().filter_map(|&id| to_new(id)));
+            }
+            if dirty.is_subset(&resolved) {
+                break;
+            }
+        }
+        Ok((parsed_count, resolved.len()))
     }
 
     impl LanguagePartitionDriver for BashPartitionDriver {
@@ -1979,38 +2354,27 @@ mod compact_driver {
             let ext = self.parse(batch, &mut scratch)?;
             let summary = declaration_file(&ext.rel_path, &ext.module_name, &ext.body_fp);
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
-            for (key, node) in bash_declaration_nodes(&ext) {
-                sink.emit_node(file, &key, &node, gov).map_err(compact_error)?;
-            }
-            let path = ext.rel_path.clone();
-            let export = BashExport::from_extraction(ext);
-            let mut bytes = provider_capacity(export.view())?;
-            bytes.text(&export.module_name)?;
-            let symbol_slack = export.symbols.capacity() - export.symbols.len();
-            bytes.add(crate::partition_driver::mul_work(symbol_slack, size_of::<BashSymbol>(), "bash-symbol-slack")?)?;
-            bytes.rows(&export.source_sites)?;
-            for site in &export.source_sites {
-                bytes.text(&site.raw_target)?;
-                if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
-                    bytes.text(resolved_rel_path)?;
-                }
-            }
-            self.exports.insert(path, export, bytes, gov)?;
+            crate::partition_driver::visit_keyed_declarations(
+                &ext.rel_path, &ext.symbols, |symbol| &symbol.key, gov,
+                |key, symbol, gov| {
+                    let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                        .map(|value| value.as_storage_string());
+                    let fields = bash_node_fields(&ext, key, symbol, fingerprint.as_deref());
+                    sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+                },
+            )?;
+            insert_bash_export(&mut self.exports, ext, gov)?;
             Ok(())
         }
 
         fn resolve_partition(
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
         ) -> Result<(), PublishError> {
             let exports = std::mem::take(&mut self.exports);
-            let mut cycle_capacity = SummaryCapacity::default();
-            for (path, export) in exports.entries() {
-                cycle_capacity.add(path.len() + 2 * size_of::<String>() + 192)?;
-                cycle_capacity.add(crate::partition_driver::mul_work(export.source_sites.len(), 96, "bash-cycle")?)?;
-            }
-            let _cycle = admit_working_set(gov, "bash-source-cycle", &[(1, cycle_capacity.bytes())])?;
-            let cycles = compute_bash_cycles(exports.entries(), BashExport::view);
+            let _cycle = if gov.uses_exact_vec_layouts() { None } else { Some(admit_bash_cycles(&exports, gov)?) };
+            let cycles = compute_bash_cycle_rows(&exports, BashExport::view, Some(gov))?;
             let kind = self.kind();
             batches.process(kind, gov, |batch, gov| {
                 if !is_bash_source_admitted(&batch.entry.rel_path, batch.bytes()) {
@@ -2018,41 +2382,81 @@ mod compact_driver {
                 }
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.parse(batch, &mut scratch)?;
-                let mut providers = provider_capacity(BashProvider::from_extraction(&ext))?;
-                for site in &ext.source_sites {
-                    if let BashSourceKind::StaticScriptRelative { resolved_rel_path } = &site.kind {
-                        if let Some(export) = exports.entries().get(resolved_rel_path) {
-                            providers.add(provider_capacity(export.view())?.bytes())?;
-                        }
-                    }
-                }
-                let _resolution = admit_working_set(gov, "bash-resolver", &[
-                    (4, providers.bytes()), (4, batch.bytes().len()),
-                    (ext.source_sites.len(), 2 * ext.rel_path.len() + 160),
-                ])?;
-                let mut output = ResolverOutputAdmission::new(gov)?;
-                let resolved = resolve_bash_file(&ext,
-                    |path| exports.entries().get(path).map(BashExport::view), &cycles, Some(&mut output))?;
+                let _resolution = admit_bash_resolution(&ext, &exports, batch.bytes().len(), gov)?;
+
+                let mut resolved = resolve_bash_file(&ext,
+                    |path| exports.get(path).map(BashExport::view), &cycles, Some(gov))?;
                 let summary = resolved.file_summary.as_ref().expect("Bash resolution has a file summary");
                 sink.update_file(summary, gov).map_err(compact_error)?;
-                for edge in &resolved.edges {
-                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                for edge in resolved.edges.iter() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
                 }
-                for unresolved in &resolved.unresolved {
+                for unresolved in resolved.unresolved.iter() {
                     sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
                 }
-                deps.emit(sink, kind, &ext.rel_path, resolved.deps.iter().map(String::as_str),
-                    resolved.waiters.iter().map(String::as_str), false, gov)
+                deps.emit(sink, kind, &ext.rel_path, resolved.deps.keys().map(String::as_str),
+                    resolved.waiters.keys().map(String::as_str), false, gov)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    resolved.nodes = bash_declaration_nodes(&ext);
+                    if !capture(encode_cache_row(&ext.rel_path, &ext, &resolved)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
             })
         }
     }
 }
 
-pub(crate) use compact_driver::BashPartitionDriver;
+pub(crate) fn emit_cached_bash(
+    rows: &[HydratedPartitionFile],
+    limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink,
+    mut relationships: Option<&mut crate::partition_driver::DependencySink>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::workspace_ir::PartitionKind;
+
+    let mut decoded = 0;
+    for row in rows {
+        let _scratch = admit_working_set(gov, "bash-cached-file", &[
+            (4, row.resolved_payload.len()),
+            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
+        ])?;
+        if let Some(deps) = relationships.as_deref_mut() {
+            let resolved = decode_bash_resolved_v1(
+                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            )?;
+            for edge in resolved.edges.iter() {
+                sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+            }
+            for reference in &resolved.unresolved {
+                sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+            }
+            deps.emit(sink, PartitionKind::Bash, &row.rel_path,
+                resolved.deps.iter().map(String::as_str),
+                resolved.waiters.iter().map(String::as_str), false, gov)?;
+        } else {
+            let (_, resolved) = decode_verified_cache_file(
+                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            )?;
+            let summary = resolved.file_summary.as_ref().expect("validated Bash summary");
+            let file = sink.emit_file(summary, gov).map_err(compact_error)?;
+            for (key, node) in &resolved.nodes {
+                sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) use compact_driver::{resolve_cached_bash_edits, BashPartitionDriver};
 
 #[cfg(all(test, feature = "compact-test-support"))]
 #[test]
 fn s3c_bash_streaming_projection() {
+
     let root = tempfile::tempdir().unwrap();
     let scripts = [
         ("consumer.bash", "source \"$(dirname \"${BASH_SOURCE[0]}\")/provider.bash\"\nserved\n"),
@@ -2077,5 +2481,16 @@ fn s3c_bash_streaming_projection() {
     assert_eq!(crate::bash_lang::bash_thread_parse_stats().file_parse_calls, 8);
     assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

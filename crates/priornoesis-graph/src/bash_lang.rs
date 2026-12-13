@@ -8,7 +8,11 @@ use priornoesis_symbol::{Fingerprint, SymbolKey};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::ast_v2::{compute_bash_ast_v2_reusing, BASH_GRAMMAR_EPOCH};
+use crate::ast_v2::{compute_bash_ast_v2_reusing, BASH_GRAMMAR_EPOCH, BOUNDED_HASH_BUF_CAP};
+use crate::partition_driver::{
+    count_extraction_rows, count_extraction_sites, reserve_extraction_rows, RustBatchScratch,
+};
+use crate::resource::ResourceBudgetError;
 use crate::ir::IrIdentityStability;
 use crate::scanner::is_bash_source_admitted;
 
@@ -1057,13 +1061,23 @@ pub fn extract_bash_file_from_tree(
     source_bytes: &[u8],
     tree: Option<&Tree>,
 ) -> BashFileExtraction {
+    extract_bash_file_from_tree_admitted(rel_path, source_bytes, tree, None)
+        .unwrap_or_else(|never| unreachable!("ordinary Bash extraction has no governor: {never}"))
+}
+
+pub(crate) fn extract_bash_file_from_tree_admitted(
+    rel_path: &str,
+    source_bytes: &[u8],
+    tree: Option<&Tree>,
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<BashFileExtraction, ResourceBudgetError> {
     let norm_path = normalize_bash_rel_path(rel_path);
     let module_name = module_name_from_bash_rel_path(&norm_path);
     let admitted = is_bash_source_admitted(&norm_path, source_bytes);
 
     if !admitted {
         let h = blake3::hash(source_bytes).to_hex().to_string();
-        return BashFileExtraction {
+        return Ok(BashFileExtraction {
             rel_path: norm_path,
             module_name,
             is_admitted: false,
@@ -1092,12 +1106,12 @@ pub fn extract_bash_file_from_tree(
             body_fp: h.clone(),
             provider_fp: h.clone(),
             resolution_fp: h,
-        };
+        });
     }
 
     let Some(t) = tree else {
         let h = blake3::hash(source_bytes).to_hex().to_string();
-        return BashFileExtraction {
+        return Ok(BashFileExtraction {
             rel_path: norm_path,
             module_name,
             is_admitted: true,
@@ -1126,7 +1140,7 @@ pub fn extract_bash_file_from_tree(
             body_fp: h.clone(),
             provider_fp: h.clone(),
             resolution_fp: h,
-        };
+        });
     };
 
     let root = t.root_node();
@@ -1137,12 +1151,29 @@ pub fn extract_bash_file_from_tree(
         BashParseStatus::PartialError
     };
 
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let (functions, commands, taint_spans) = if exact {
+        const CENSUS: &str = "bash-extraction-census";
+        (
+            count_extraction_sites(root, |kind| kind == "function_definition", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "command", CENSUS)?,
+            count_extraction_rows(root, |node| match node.kind() {
+                "command" => 1,
+                "unset_command" => node.named_child_count(),
+                _ => 0,
+            }, CENSUS)?,
+        )
+    } else {
+        (0, 0, 0)
+    };
+    // A command can emit one site of each kind, including wrapper dispatch
+    // of a source command. An unset can emit one taint span per target.
     let mut state = ExtractState {
         rel_path: norm_path.clone(),
-        symbols: Vec::new(),
-        unrepresentable_funcs: Vec::new(),
-        source_sites: Vec::new(),
-        call_sites: Vec::new(),
+        symbols: reserve_extraction_rows(scratch.as_deref_mut(), functions, "bash-extraction-symbols")?,
+        unrepresentable_funcs: reserve_extraction_rows(scratch.as_deref_mut(), functions, "bash-extraction-unrepresentable")?,
+        source_sites: reserve_extraction_rows(scratch.as_deref_mut(), commands, "bash-extraction-sources")?,
+        call_sites: reserve_extraction_rows(scratch.as_deref_mut(), commands, "bash-extraction-calls")?,
         first_cd_byte: None,
         has_eval: false,
         first_eval_byte: None,
@@ -1154,14 +1185,16 @@ pub fn extract_bash_file_from_tree(
         has_dynamic_unset: false,
         has_any_subshell_unset: false,
         unset_names: BTreeSet::new(),
-        subshell_taint_spans: Vec::new(),
+        subshell_taint_spans: reserve_extraction_rows(scratch.as_deref_mut(), taint_spans, "bash-extraction-taint-spans")?,
         has_nested_or_conditional_or_dup_func: false,
         has_dirname_shadow: false,
         has_top_level_parse_error: false,
     };
 
     let mut ts_cursor = root.walk();
-    let mut ast_buf = Vec::with_capacity(4096);
+    let mut ast_buf = reserve_extraction_rows(
+        scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "bash-extraction-hash",
+    )?;
     state.walk_stmt(
         root,
         source_bytes,
@@ -1255,7 +1288,7 @@ pub fn extract_bash_file_from_tree(
     ext.provider_complete = recompute_bash_provider_complete(&ext);
     ext.provider_fp = recompute_bash_provider_fp(&ext);
     ext.resolution_fp = recompute_bash_resolution_fp(&ext);
-    ext
+    Ok(ext)
 }
 
 pub fn bash_has_source_or_dot_shadow(ext: &BashFileExtraction) -> bool {

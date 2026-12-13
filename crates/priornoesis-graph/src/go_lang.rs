@@ -1,5 +1,6 @@
+use crate::partition_driver::{count_extraction_rows, count_extraction_sites, reserve_extraction_rows};
 use crate::ast_v2::{
-    assign_sig_hashes, compute_go_ast_v2_reusing, is_allowlisted_go_directive, GoAstContext,
+    assign_sig_hashes_admitted, compute_go_ast_v2_reusing, is_allowlisted_go_directive, GoAstContext,
     SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
@@ -388,6 +389,10 @@ pub(crate) fn extract_named_type_ref(raw_type: &str) -> Option<String> {
 /// (possibly `pkg.Type` or `Type`), retaining predeclared spellings so semantic resolution can
 /// check for user-declared shadowing before falling back to Go universe types.
 pub(crate) fn extract_named_type_ref_allow_predeclared(raw_type: &str) -> Option<String> {
+    borrowed_named_type_ref_allow_predeclared(raw_type).map(str::to_owned)
+}
+
+pub(crate) fn borrowed_named_type_ref_allow_predeclared(raw_type: &str) -> Option<&str> {
     let mut s = raw_type.trim();
     loop {
         if let Some(rest) = s.strip_prefix('*') {
@@ -402,7 +407,7 @@ pub(crate) fn extract_named_type_ref_allow_predeclared(raw_type: &str) -> Option
     if s.is_empty() || s.contains(' ') || s.contains('{') || s.contains('(') {
         return None;
     }
-    Some(s.to_string())
+    Some(s)
 }
 
 pub(crate) fn is_go_builtin_type_name(s: &str) -> bool {
@@ -1476,30 +1481,57 @@ fn count_syntax_errors(root: Node<'_>) -> u32 {
     count
 }
 
-fn extract_leading_docstring(root: Node<'_>, decl_start_byte: usize, source: &[u8]) -> Option<String> {
-    let mut lines = Vec::new();
-    let mut c = root.walk();
-    for ch in root.children(&mut c) {
-        if ch.end_byte() > decl_start_byte {
-            break;
+fn extract_leading_docstring(
+    root: Node<'_>,
+    decl_start_byte: usize,
+    source: &[u8],
+    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+) -> Result<Option<String>, crate::resource::ResourceBudgetError> {
+    const RESOURCE: &str = "go-extraction-doc-comment";
+    let comment = |node: Node<'_>| {
+        if node.kind() != "comment" {
+            return None;
         }
-        if ch.kind() == "comment" {
-            let txt = node_text(ch, source).trim();
-            if !txt.starts_with("//go:build")
-                && !txt.starts_with("// +build")
-                && is_allowlisted_go_directive(txt).is_none()
-            {
-                lines.push(txt.to_string());
-            }
-        } else if !ch.is_extra() {
-            lines.clear();
+        let text = node_text(node, source).trim();
+        (!text.starts_with("//go:build")
+            && !text.starts_with("// +build")
+            && crate::ast_v2::allowlisted_go_directive(text).is_none()).then_some(text)
+    };
+    let mut start = 0;
+    let mut bytes = 0;
+    let mut has_lines = false;
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor).take_while(|child| child.end_byte() <= decl_start_byte) {
+        if let Some(text) = comment(child) {
+            bytes = crate::partition_driver::add_work(bytes, text.len(), RESOURCE)?;
+            bytes = crate::partition_driver::add_work(bytes, usize::from(has_lines), RESOURCE)?;
+            has_lines = true;
+        } else if child.kind() != "comment" && !child.is_extra() {
+            start = child.end_byte();
+            bytes = 0;
+            has_lines = false;
         }
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
+    if !has_lines {
+        return Ok(None);
     }
+    if let Some(scratch) = scratch {
+        scratch.admit_extraction_payload(RESOURCE, &[(1, bytes)])?;
+    }
+    let mut result = String::with_capacity(bytes);
+    let mut separate = false;
+    for text in root.children(&mut cursor)
+        .take_while(|child| child.end_byte() <= decl_start_byte)
+        .filter(|child| child.start_byte() >= start)
+        .filter_map(comment)
+    {
+        if separate {
+            result.push('\n');
+        }
+        result.push_str(text);
+        separate = true;
+    }
+    Ok(Some(result))
 }
 
 pub fn extract_go_file(rel_path: &str, source_bytes: &[u8]) -> GoFileExtraction {
@@ -1528,7 +1560,7 @@ fn extract_go_file_impl(
     rel_path: &str,
     source_bytes: &[u8],
     parser: Option<&mut Parser>,
-    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    mut scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
 ) -> Result<GoFileExtraction, crate::resource::ResourceBudgetError> {
     GO_FILE_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
     let norm_rel = normalize_go_rel_path(rel_path);
@@ -1570,16 +1602,20 @@ fn extract_go_file_impl(
     };
 
     let root = tree.root_node();
-    if let Some(scratch) = scratch {
+    if let Some(scratch) = scratch.as_deref_mut() {
         use std::mem::size_of;
         let symbol = size_of::<GoSymbol>() + size_of::<SigCandidate>()
-            + size_of::<crate::ir::IrNode>();
+            + size_of::<crate::compact_ir::CompactNodeFields<'_>>();
         let event = size_of::<GoBodyEvent>();
         scratch.admit_syntax(root, |node| match node.kind() {
             "function_declaration" | "method_declaration" =>
                 symbol + size_of::<GoFunctionBodyEvents>(),
-            "type_spec" | "type_alias" | "var_spec" | "const_spec" | "method_elem" =>
-                symbol + size_of::<GoExplicitIfaceAssertion>(),
+            "type_spec" | "type_alias" | "method_elem" => symbol,
+            "var_spec" | "const_spec" => {
+                let mut cursor = node.walk();
+                let names = node.children_by_field_name("name", &mut cursor).count();
+                names * symbol + size_of::<GoExplicitIfaceAssertion>()
+            }
             "field_declaration" => size_of::<GoStructFieldType>() + size_of::<GoEmbedEdgeSpec>(),
             "parameter_declaration" | "variadic_parameter_declaration" =>
                 size_of::<(String, String)>() + event,
@@ -1602,24 +1638,42 @@ fn extract_go_file_impl(
     }
     let parse_error_count = count_syntax_errors(root);
 
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let (declarations, callable_sites, import_sites) = if exact {
+        (
+            count_extraction_rows(root, |node| match node.kind() {
+                "function_declaration" | "method_declaration" | "type_spec"
+                | "type_alias" | "method_elem" => 1,
+                // A grouped variable or constant specification can declare
+                // several names, all among its direct named children.
+                "var_spec" | "const_spec" => {
+                    let mut cursor = node.walk();
+                    node.children_by_field_name("name", &mut cursor).count()
+                }
+                _ => 0,
+            }, "go-extraction-census")?,
+            count_extraction_sites(root, |kind| matches!(kind, "function_declaration" | "method_declaration"), "go-extraction-census")?,
+            count_extraction_sites(root, |kind| kind == "import_spec", "go-extraction-census")?,
+        )
+    } else { (0, 0, 0) };
     let mut package_name = String::new();
     let mut package_line_span: Option<(u32, u32)> = None;
     let mut build_constraints = Vec::new();
     let mut seen_pkg = false;
-    let mut imports = Vec::new();
-    let mut raw_symbols: Vec<GoSymbol> = Vec::new();
-    let mut sig_candidates: Vec<SigCandidate> = Vec::new();
+    let mut imports = reserve_extraction_rows(scratch.as_deref_mut(), import_sites, "go-extraction-imports")?;
+    let mut raw_symbols = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "go-extraction-symbols")?;
+    let mut sig_candidates = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "go-extraction-signatures")?;
     let mut embeds = Vec::new();
     let mut struct_fields = Vec::new();
     let mut interface_assertions = Vec::new();
     let mut type_refs = Vec::new();
-    let mut body_events = Vec::new();
-    let mut body_sym_indices: Vec<usize> = Vec::new();
+    let mut body_events = reserve_extraction_rows(scratch.as_deref_mut(), callable_sites, "go-extraction-bodies")?;
+    let mut body_sym_indices = reserve_extraction_rows(scratch.as_deref_mut(), callable_sites, "go-extraction-body-symbols")?;
     let mut decl_type_params_by_idx: Vec<(usize, Vec<String>)> = Vec::new();
 
     let mut cursor = root.walk();
     let mut ast_cursor = root.walk();
-    let mut ast_buf = Vec::with_capacity(BOUNDED_HASH_BUF_CAP);
+    let mut ast_buf = reserve_extraction_rows(scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "go-extraction-hash")?;
 
     for ch in root.children(&mut cursor) {
         match ch.kind() {
@@ -1764,7 +1818,7 @@ fn extract_go_file_impl(
                     identity_stability: IrIdentityStability::DurableCanonical,
                     has_parse_error: has_err,
                     fingerprint: fp,
-                    docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
+                    docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes, scratch.as_deref_mut())?,
                     exported: false,
                     receiver_base_type: None,
                     receiver_is_pointer: false,
@@ -1900,7 +1954,7 @@ fn extract_go_file_impl(
                     identity_stability: IrIdentityStability::DurableCanonical,
                     has_parse_error: has_err,
                     fingerprint: fp,
-                    docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
+                    docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes, scratch.as_deref_mut())?,
                     exported: is_go_exported(&name),
                     receiver_base_type: Some(container.clone()),
                     receiver_is_pointer: recv_ptr,
@@ -2001,7 +2055,7 @@ fn extract_go_file_impl(
                             identity_stability: IrIdentityStability::DurableCanonical,
                             has_parse_error: spec.has_error() || spec.is_missing(),
                             fingerprint: fp,
-                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
+                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes, scratch.as_deref_mut())?,
                             exported: is_go_exported(&name),
                             receiver_base_type: None,
                             receiver_is_pointer: false,
@@ -2301,7 +2355,7 @@ fn extract_go_file_impl(
                             identity_stability: IrIdentityStability::DurableCanonical,
                             has_parse_error: spec.has_error() || spec.is_missing(),
                             fingerprint: fp,
-                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
+                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes, scratch.as_deref_mut())?,
                             exported: is_go_exported(&name),
                             receiver_base_type: None,
                             receiver_is_pointer: false,
@@ -2441,7 +2495,7 @@ fn extract_go_file_impl(
                             identity_stability: IrIdentityStability::DurableCanonical,
                             has_parse_error: spec.has_error() || spec.is_missing(),
                             fingerprint: fp.clone(),
-                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes),
+                            docstring: extract_leading_docstring(root, ch.start_byte(), source_bytes, scratch.as_deref_mut())?,
                             exported: is_go_exported(&name),
                             receiver_base_type: None,
                             receiver_is_pointer: false,
@@ -2466,7 +2520,7 @@ fn extract_go_file_impl(
         }
     }
 
-    let sig_res = assign_sig_hashes(&sig_candidates);
+    let sig_res = assign_sig_hashes_admitted(&sig_candidates, scratch.as_deref_mut())?;
     for (idx, (sh, is_ord)) in sig_res.into_iter().enumerate() {
         raw_symbols[idx].key.sig_hash = sh;
         if is_ord {

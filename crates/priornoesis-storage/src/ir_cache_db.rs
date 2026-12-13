@@ -203,6 +203,24 @@ pub struct IrCacheSnapshotV2 {
     pub unresolved_waiters: Vec<(String, String)>,
 }
 
+/// Row counts from the checked V2 read transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IrCacheSnapshotV2Counts {
+    pub manifests: usize,
+    pub files: usize,
+    pub file_deps: usize,
+    pub unresolved_waiters: usize,
+}
+
+/// A V2 read yields metadata first, then each table in its canonical order.
+pub enum IrCacheSnapshotV2Row {
+    Metadata(IrCacheMetaV2, IrCacheSnapshotV2Counts),
+    Manifest(CachedManifestRow),
+    File(CachedFileRow),
+    Dependency(String, String),
+    Waiter(String, String),
+}
+
 pub fn encode_canonical_grammar_epochs(
     epochs: &BTreeMap<String, u32>,
 ) -> Result<String, IrCacheDbError> {
@@ -1168,8 +1186,43 @@ impl<'g> IrCacheDb<'g> {
     }
 
     pub fn load_snapshot_v2(&self) -> Result<Option<IrCacheSnapshotV2>, IrCacheDbError> {
+        let mut snapshot = None;
+        self.visit_snapshot_v2(|row| {
+            let Some(snap) = &mut snapshot else {
+                let IrCacheSnapshotV2Row::Metadata(meta, counts) = row else {
+                    unreachable!("V2 metadata precedes all data rows");
+                };
+                snapshot = Some(IrCacheSnapshotV2 {
+                    meta,
+                    manifests: Vec::with_capacity(counts.manifests),
+                    files: Vec::with_capacity(counts.files),
+                    file_deps: Vec::with_capacity(counts.file_deps),
+                    unresolved_waiters: Vec::with_capacity(counts.unresolved_waiters),
+                });
+                return Ok(());
+            };
+            match row {
+                IrCacheSnapshotV2Row::Metadata(..) => unreachable!("V2 metadata is unique"),
+                IrCacheSnapshotV2Row::Manifest(row) => snap.manifests.push(row),
+                IrCacheSnapshotV2Row::File(row) => snap.files.push(row),
+                IrCacheSnapshotV2Row::Dependency(src, dst) => snap.file_deps.push((src, dst)),
+                IrCacheSnapshotV2Row::Waiter(key, file) => snap.unresolved_waiters.push((key, file)),
+            }
+            Ok(())
+        })?;
+        Ok(snapshot)
+    }
+
+    /// Visit rows from one read transaction after the existing V2 cap checks.
+    /// A missing metadata row yields no events. Callers own their staging and
+    /// commit it only after the full visit succeeds.
+    pub fn visit_snapshot_v2(
+        &self,
+        visit: impl FnMut(IrCacheSnapshotV2Row) -> Result<(), IrCacheDbError>,
+    ) -> Result<(), IrCacheDbError> {
         #[cfg(not(unix))]
         {
+            let _ = visit;
             Err(IrCacheDbError::UnsupportedPlatform(
                 "IR cache requires Unix".to_string(),
             ))
@@ -1183,17 +1236,18 @@ impl<'g> IrCacheDb<'g> {
 
             conn.execute_batch("BEGIN DEFERRED;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-            let res = self.load_snapshot_tx(conn);
+            let res = self.visit_snapshot_tx(conn, visit);
             let _ = conn.execute_batch("ROLLBACK;");
             res
         }
     }
 
     #[cfg(unix)]
-    fn load_snapshot_tx(
+    fn visit_snapshot_tx(
         &self,
         conn: &Connection,
-    ) -> Result<Option<IrCacheSnapshotV2>, IrCacheDbError> {
+        mut visit: impl FnMut(IrCacheSnapshotV2Row) -> Result<(), IrCacheDbError>,
+    ) -> Result<(), IrCacheDbError> {
         let mut meta_stmt = conn
             .prepare(
                 "SELECT worktree_id, builder_semantics_ver, ir_codec_version, normalizer_ver,
@@ -1213,7 +1267,7 @@ impl<'g> IrCacheDb<'g> {
             .next()
             .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
         else {
-            return Ok(None);
+            return Ok(());
         };
 
         let worktree_id: String = row
@@ -1451,7 +1505,12 @@ impl<'g> IrCacheDb<'g> {
             )));
         }
 
-        let mut manifests = Vec::with_capacity(man_cnt_usize);
+        visit(IrCacheSnapshotV2Row::Metadata(meta_v2, IrCacheSnapshotV2Counts {
+            manifests: man_cnt_usize,
+            files: file_cnt_usize,
+            file_deps: dep_cnt_usize,
+            unresolved_waiters: wait_cnt_usize,
+        }))?;
         {
             let mut stmt = conn
                 .prepare(
@@ -1466,18 +1525,17 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                manifests.push(CachedManifestRow {
+                visit(IrCacheSnapshotV2Row::Manifest(CachedManifestRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     content_blake3: r
                         .get(2)
                         .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     raw_bytes: r.get(3).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                });
+                }))?;
             }
         }
 
-        let mut files = Vec::with_capacity(file_cnt_usize);
         {
             let mut stmt = conn
                 .prepare(
@@ -1496,7 +1554,7 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                files.push(CachedFileRow {
+                visit(IrCacheSnapshotV2Row::File(CachedFileRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     content_blake3: r
@@ -1544,11 +1602,10 @@ impl<'g> IrCacheDb<'g> {
                         "cached_files.updated_at_unix",
                         false,
                     )?,
-                });
+                }))?;
             }
         }
 
-        let mut file_deps = Vec::with_capacity(dep_cnt_usize);
         {
             let mut stmt = conn
                 .prepare("SELECT src_file, dst_file FROM file_deps ORDER BY src_file, dst_file")
@@ -1560,14 +1617,13 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                file_deps.push((
+                visit(IrCacheSnapshotV2Row::Dependency(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                ));
+                ))?;
             }
         }
 
-        let mut unresolved_waiters = Vec::with_capacity(wait_cnt_usize);
         {
             let mut stmt = conn
                 .prepare(
@@ -1581,20 +1637,14 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
-                unresolved_waiters.push((
+                visit(IrCacheSnapshotV2Row::Waiter(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
-                ));
+                ))?;
             }
         }
 
-        Ok(Some(IrCacheSnapshotV2 {
-            meta: meta_v2,
-            manifests,
-            files,
-            file_deps,
-            unresolved_waiters,
-        }))
+        Ok(())
     }
 
     /// Legacy compatibility projection accepting `IrCacheSnapshotData` for existing callers/tests.
@@ -2333,6 +2383,25 @@ mod reset_probe_classification_tests {
 
         let snap_good = make_valid_v2_snapshot("wt_write_guard", 7);
         db.write_snapshot_v2(&snap_good, &guard).unwrap();
+
+        let mut saw_metadata = false;
+        let stopped = db.visit_snapshot_v2(|row| match row {
+            IrCacheSnapshotV2Row::Metadata(meta, counts) => {
+                assert!(!saw_metadata);
+                assert_eq!(meta, snap_good.meta);
+                assert_eq!(counts.manifests, 1);
+                saw_metadata = true;
+                Ok(())
+            }
+            IrCacheSnapshotV2Row::Manifest(manifest) => {
+                assert!(saw_metadata);
+                assert_eq!(manifest, snap_good.manifests[0]);
+                Err(IrCacheDbError::TransientIo("visitor stopped".into()))
+            }
+            _ => panic!("unexpected row"),
+        });
+        assert!(matches!(stopped, Err(IrCacheDbError::TransientIo(reason)) if reason == "visitor stopped"));
+        assert_eq!(db.load_snapshot_v2().unwrap().unwrap(), snap_good);
 
         let mut bad_zero = snap_good.clone();
         bad_zero.meta.grammar_epochs_blake3 = "0".repeat(64);

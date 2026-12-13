@@ -1,5 +1,7 @@
+use crate::partition_driver::{count_extraction_rows, count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use crate::ast_v2::{
-    assign_sig_hashes, compute_java_ast_v2_reusing, has_java_parse_error_in_subtree_or_scope,
+    assign_sig_hashes_admitted, compute_java_ast_v2_reusing, has_java_parse_error_in_subtree_or_scope,
     JavaAstContext, SigCandidate, BOUNDED_HASH_BUF_CAP,
 };
 use crate::ir::IrIdentityStability;
@@ -993,7 +995,7 @@ fn erased_params_may_collide(a: &[ErasedParam], b: &[ErasedParam]) -> bool {
     true
 }
 
-struct ExtractCtx<'a> {
+struct ExtractCtx<'a, 's> {
     rel_path: &'a str,
     source: &'a [u8],
     cursor: tree_sitter::TreeCursor<'a>,
@@ -1004,6 +1006,7 @@ struct ExtractCtx<'a> {
     heritage: Vec<JavaHeritageSpec>,
     raw_type_refs: Vec<(Option<usize>, JavaTypeRefSite)>,
     raw_body_events: Vec<(usize, JavaCallableBodyEvents)>,
+    scratch: Option<&'s mut RustBatchScratch>,
 }
 
 fn collect_named_type_refs_from_node(
@@ -1142,8 +1145,18 @@ fn classify_receiver_node(obj_opt: Option<Node<'_>>, source: &[u8]) -> JavaCallR
     }
 }
 
-fn classify_arg_expr(arg: Node<'_>, source: &[u8]) -> JavaArgExpr {
-    match arg.kind() {
+fn java_body_text(
+    text: &str, scratch: Option<&mut RustBatchScratch>,
+) -> Result<String, ResourceBudgetError> {
+    let mut bytes = reserve_extraction_rows(scratch, text.len(), "java-extraction-body-text")?;
+    bytes.extend_from_slice(text.as_bytes());
+    Ok(String::from_utf8(bytes).expect("copied UTF-8 Java body text"))
+}
+
+fn classify_arg_expr(
+    arg: Node<'_>, source: &[u8], scratch: Option<&mut RustBatchScratch>,
+) -> Result<JavaArgExpr, ResourceBudgetError> {
+    Ok(match arg.kind() {
         "decimal_integer_literal"
         | "hex_integer_literal"
         | "octal_integer_literal"
@@ -1167,7 +1180,7 @@ fn classify_arg_expr(arg: Node<'_>, source: &[u8]) -> JavaArgExpr {
         "character_literal" => JavaArgExpr::CharLit,
         "string_literal" => JavaArgExpr::StringLit,
         "null_literal" => JavaArgExpr::NullLit,
-        "identifier" => JavaArgExpr::Ident(node_text(arg, source).trim().to_string()),
+        "identifier" => JavaArgExpr::Ident(java_body_text(node_text(arg, source).trim(), scratch)?),
         "array_creation_expression" => {
             let elem_type = arg
                 .child_by_field_name("type")
@@ -1189,24 +1202,52 @@ fn classify_arg_expr(arg: Node<'_>, source: &[u8]) -> JavaArgExpr {
             }
         }
         _ => JavaArgExpr::Unknown,
-    }
+    })
 }
 
-fn extract_arg_list(args_node_opt: Option<Node<'_>>, source: &[u8]) -> Vec<JavaArgExpr> {
-    let Some(args_node) = args_node_opt else {
-        return Vec::new();
+fn extract_arg_list(
+    args_node_opt: Option<Node<'_>>, source: &[u8], mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<Vec<JavaArgExpr>, ResourceBudgetError> {
+    let Some(args_node) = args_node_opt else { return Ok(Vec::new()) };
+    let is_argument = |node: &Node<'_>| !matches!(node.kind(), "line_comment" | "block_comment");
+    let count = args_node.named_children(&mut args_node.walk()).filter(is_argument).count();
+    let mut out = reserve_extraction_rows(scratch.as_deref_mut(), count, "java-extraction-argument-rows")?;
+    let mut cursor = args_node.walk();
+    for argument in args_node.named_children(&mut cursor).filter(is_argument) {
+        out.push(classify_arg_expr(argument, source, scratch.as_deref_mut())?);
+    }
+    Ok(out)
+}
+
+fn body_event_buffer(
+    body: Node<'_>, parameter_count: usize, scratch: Option<&mut RustBatchScratch>,
+) -> Result<Vec<JavaBodyEvent>, ResourceBudgetError> {
+    const RESOURCE: &str = "java-extraction-body-event-rows";
+    let body_events = if scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts()) {
+        count_extraction_rows(body, |node| match node.kind() {
+            "block" => 2, // Entry and exit.
+            "local_variable_declaration" => {
+                1 + node.children_by_field_name("declarator", &mut node.walk()).count()
+            }
+            "enhanced_for_statement" => 4, // Entry, type, binding and exit.
+            "object_creation_expression" => 3, // Type, call and possible anonymous class.
+            "class_literal" => node.named_child_count(),
+            "lambda_expression" | "class_declaration" | "interface_declaration"
+            | "enum_declaration" | "record_declaration" | "annotation_type_declaration"
+            | "method_invocation" | "method_reference" | "field_access"
+            | "cast_expression" | "instanceof_expression" => 1,
+            _ => 0,
+        }, RESOURCE)?
+    } else {
+        0
     };
-    let mut out = Vec::new();
-    let mut cur = args_node.walk();
-    for ch in args_node.named_children(&mut cur) {
-        if !matches!(ch.kind(), "line_comment" | "block_comment") {
-            out.push(classify_arg_expr(ch, source));
-        }
-    }
-    out
+    let count = crate::partition_driver::add_work(body_events, parameter_count, RESOURCE)?;
+    reserve_extraction_rows(scratch, count, RESOURCE)
 }
 
-fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>) {
+fn walk_body_node(
+    node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>, mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<(), ResourceBudgetError> {
     let line = (node.start_position().row + 1) as u32;
     match node.kind() {
         "line_comment" | "block_comment" => {}
@@ -1218,7 +1259,7 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
         | "record_declaration"
         | "annotation_type_declaration" => {
             events.push(JavaBodyEvent::UnsupportedScopeBarrier {
-                kind: node.kind().to_string(),
+                kind: java_body_text(node.kind(), scratch.as_deref_mut())?,
                 line,
             });
         }
@@ -1226,7 +1267,7 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
             events.push(JavaBodyEvent::ScopeEnter);
             let mut cur = node.walk();
             for ch in node.named_children(&mut cur) {
-                walk_body_node(ch, source, events);
+                walk_body_node(ch, source, events, scratch.as_deref_mut())?;
             }
             events.push(JavaBodyEvent::ScopeExit);
         }
@@ -1234,7 +1275,7 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
             let mut type_expr = String::new();
             if let Some(ty) = node.child_by_field_name("type") {
                 let sp = normalize_java_type_node(ty, source, 0);
-                type_expr = sp.normalized_source.clone();
+                type_expr = sp.normalized_source;
                 if !sp.base_raw_type.is_empty() && sp.base_raw_type != "var" && !sp.is_primitive {
                     events.push(JavaBodyEvent::TypeRef {
                         type_expr: sp.base_raw_type,
@@ -1245,14 +1286,14 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
             let mut dcur = node.walk();
             for decl in node.children_by_field_name("declarator", &mut dcur) {
                 if let Some(val) = decl.child_by_field_name("value") {
-                    walk_body_node(val, source, events);
+                    walk_body_node(val, source, events, scratch.as_deref_mut())?;
                 }
                 if let Some(name_n) = decl.child_by_field_name("name") {
-                    let name = node_text(name_n, source).trim().to_string();
+                    let name = node_text(name_n, source).trim();
                     if !name.is_empty() && !type_expr.is_empty() {
                         events.push(JavaBodyEvent::LocalBind {
-                            name,
-                            type_expr: type_expr.clone(),
+                            name: java_body_text(name, scratch.as_deref_mut())?,
+                            type_expr: java_body_text(&type_expr, scratch.as_deref_mut())?,
                         });
                     }
                 }
@@ -1261,7 +1302,7 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
         "enhanced_for_statement" => {
             events.push(JavaBodyEvent::ScopeEnter);
             if let Some(val) = node.child_by_field_name("value") {
-                walk_body_node(val, source, events);
+                walk_body_node(val, source, events, scratch.as_deref_mut())?;
             }
             if let (Some(ty), Some(name_n)) = (
                 node.child_by_field_name("type"),
@@ -1274,41 +1315,41 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
                         line,
                     });
                 }
-                let name = node_text(name_n, source).trim().to_string();
+                let name = node_text(name_n, source).trim();
                 if !name.is_empty() && !sp.normalized_source.is_empty() {
                     events.push(JavaBodyEvent::LocalBind {
-                        name,
+                        name: java_body_text(name, scratch.as_deref_mut())?,
                         type_expr: sp.normalized_source,
                     });
                 }
             }
             if let Some(body) = node.child_by_field_name("body") {
-                walk_body_node(body, source, events);
+                walk_body_node(body, source, events, scratch.as_deref_mut())?;
             }
             events.push(JavaBodyEvent::ScopeExit);
         }
         "method_invocation" => {
             let obj = node.child_by_field_name("object");
             if let Some(o) = obj {
-                walk_body_node(o, source, events);
+                walk_body_node(o, source, events, scratch.as_deref_mut())?;
             }
             let args_n = node.child_by_field_name("arguments");
             if let Some(an) = args_n {
                 let mut acur = an.walk();
                 for a in an.named_children(&mut acur) {
-                    walk_body_node(a, source, events);
+                    walk_body_node(a, source, events, scratch.as_deref_mut())?;
                 }
             }
             let receiver = classify_receiver_node(obj, source);
             let method_name = node
                 .child_by_field_name("name")
-                .map(|n| node_text(n, source).trim().to_string())
+                .map(|n| node_text(n, source).trim())
                 .unwrap_or_default();
             if !method_name.is_empty() {
                 events.push(JavaBodyEvent::MethodCall {
                     receiver,
-                    method_name,
-                    args: extract_arg_list(args_n, source),
+                    method_name: java_body_text(method_name, scratch.as_deref_mut())?,
+                    args: extract_arg_list(args_n, source, scratch.as_deref_mut())?,
                     line,
                 });
             }
@@ -1318,7 +1359,7 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
             if let Some(an) = args_n {
                 let mut acur = an.walk();
                 for a in an.named_children(&mut acur) {
-                    walk_body_node(a, source, events);
+                    walk_body_node(a, source, events, scratch.as_deref_mut())?;
                 }
             }
             let mut has_anon_body = false;
@@ -1332,62 +1373,65 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
                 let sp = normalize_java_type_node(ty, source, 0);
                 if !sp.base_raw_type.is_empty() {
                     events.push(JavaBodyEvent::TypeRef {
-                        type_expr: sp.base_raw_type.clone(),
+                        type_expr: java_body_text(&sp.base_raw_type, scratch.as_deref_mut())?,
                         line,
                     });
                     events.push(JavaBodyEvent::ConstructorCall {
                         target_type: sp.base_raw_type,
                         is_anonymous: has_anon_body,
-                        args: extract_arg_list(args_n, source),
+                        args: extract_arg_list(args_n, source, scratch.as_deref_mut())?,
                         line,
                     });
                 }
             }
             if has_anon_body {
                 events.push(JavaBodyEvent::UnsupportedScopeBarrier {
-                    kind: "anonymous_class_body".to_string(),
+                    kind: java_body_text("anonymous_class_body", scratch.as_deref_mut())?,
                     line,
                 });
             }
         }
         "method_reference" => {
             // Never emit MethodCall from method_reference.
-            let mut target = String::new();
-            let mut method_name = String::new();
-            let mut cur = node.walk();
-            let children: Vec<Node<'_>> = node
-                .children(&mut cur)
-                .filter(|c| !matches!(c.kind(), "line_comment" | "block_comment"))
-                .collect();
-            if let Some(sep_pos) = children.iter().position(|c| c.kind() == "::") {
-                if sep_pos > 0 {
-                    target = node_text(children[sep_pos - 1], source).trim().to_string();
+            let mut cursor = node.walk();
+            let mut previous = None;
+            let mut separator_seen = false;
+            let mut target = None;
+            for child in node.children(&mut cursor).filter(|child| {
+                !matches!(child.kind(), "line_comment" | "block_comment")
+            }) {
+                if !separator_seen && child.kind() == "::" {
+                    target = previous;
+                    separator_seen = true;
                 }
-                if let Some(last) = children.last() {
-                    if last.kind() == "identifier" || last.kind() == "new" {
-                        method_name = node_text(*last, source).trim().to_string();
+                previous = Some(child);
+            }
+            if let (Some(target), Some(last)) = (target, previous) {
+                if matches!(last.kind(), "identifier" | "new") {
+                    let target = node_text(target, source).trim();
+                    let method_name = node_text(last, source).trim();
+                    if !target.is_empty() && !method_name.is_empty() {
+                        events.push(JavaBodyEvent::MethodRef {
+                            target: java_body_text(target, scratch.as_deref_mut())?,
+                            method_name: java_body_text(method_name, scratch.as_deref_mut())?,
+                            line,
+                        });
                     }
                 }
             }
-            if !target.is_empty() && !method_name.is_empty() {
-                events.push(JavaBodyEvent::MethodRef {
-                    target,
-                    method_name,
-                    line,
-                });
-            }
         }
+
         "field_access" => {
             if let Some(o) = node.child_by_field_name("object") {
-                walk_body_node(o, source, events);
+                walk_body_node(o, source, events, scratch.as_deref_mut())?;
             }
             let receiver = classify_receiver_node(node.child_by_field_name("object"), source);
             if let Some(f) = node.child_by_field_name("field") {
-                let fname = node_text(f, source).trim().to_string();
+                let fname = node_text(f, source).trim();
                 if !fname.is_empty() && fname != "this" {
                     events.push(JavaBodyEvent::FieldRef {
                         receiver,
-                        field_name: fname,
+                        field_name: java_body_text(fname, scratch.as_deref_mut())?,
                         line,
                     });
                 }
@@ -1418,12 +1462,12 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
                 }
             }
             if let Some(val) = node.child_by_field_name("value") {
-                walk_body_node(val, source, events);
+                walk_body_node(val, source, events, scratch.as_deref_mut())?;
             }
         }
         "instanceof_expression" => {
             if let Some(left) = node.child_by_field_name("left") {
-                walk_body_node(left, source, events);
+                walk_body_node(left, source, events, scratch.as_deref_mut())?;
             }
             if let Some(right) = node.child_by_field_name("right") {
                 let sp = normalize_java_type_node(right, source, 0);
@@ -1438,34 +1482,35 @@ fn walk_body_node(node: Node<'_>, source: &[u8], events: &mut Vec<JavaBodyEvent>
         _ => {
             let mut cur = node.walk();
             for ch in node.named_children(&mut cur) {
-                walk_body_node(ch, source, events);
+                walk_body_node(ch, source, events, scratch.as_deref_mut())?;
             }
         }
     }
+    Ok(())
 }
 
 fn walk_type_decl<'a>(
-    ctx: &mut ExtractCtx<'a>,
+    ctx: &mut ExtractCtx<'a, '_>,
     decl_node: Node<'a>,
     parent_node: Node<'a>,
     container_stack: &[String],
     inherited_tparams: &BTreeMap<String, Vec<String>>,
     inside_interface: bool,
-) {
+) -> Result<(), ResourceBudgetError> {
     let kind_str = match decl_node.kind() {
         "class_declaration" => "class",
         "interface_declaration" => "interface",
         "enum_declaration" => "enum",
         "record_declaration" => "record",
         "annotation_type_declaration" => "annotation",
-        _ => return,
+        _ => return Ok(()),
     };
     let Some(name_node) = decl_node.child_by_field_name("name") else {
-        return;
+        return Ok(());
     };
     let name = node_text(name_node, ctx.source).trim().to_string();
     if name.is_empty() {
-        return;
+        return Ok(());
     }
 
     let mut modifiers = extract_modifiers(decl_node, ctx.source, inside_interface);
@@ -1575,7 +1620,7 @@ fn walk_type_decl<'a>(
     }
 
     let Some(body_node) = decl_node.child_by_field_name("body") else {
-        return;
+        return Ok(());
     };
     let mut next_stack = container_stack.to_vec();
     next_stack.push(name);
@@ -1597,18 +1642,19 @@ fn walk_type_decl<'a>(
         body_is_iface,
         record_params_node,
         ctx.raw_symbols[sym_idx].record_components.clone(),
-    );
+    )?;
+    Ok(())
 }
 
 fn walk_type_body<'a>(
-    ctx: &mut ExtractCtx<'a>,
+    ctx: &mut ExtractCtx<'a, '_>,
     body_node: Node<'a>,
     container_stack: &[String],
     enclosing_tparams: &BTreeMap<String, Vec<String>>,
     inside_interface: bool,
     record_params_node: Option<Node<'a>>,
     record_components: Vec<JavaParamSpec>,
-) {
+) -> Result<(), ResourceBudgetError> {
     let container_str = container_stack.join(".");
     let mut bcur = body_node.walk();
     for member in body_node.named_children(&mut bcur) {
@@ -1622,7 +1668,7 @@ fn walk_type_body<'a>(
                     false,
                     None,
                     Vec::new(),
-                );
+                )?;
             }
             "enum_constant" => {
                 let Some(name_node) = member.child_by_field_name("name") else {
@@ -1702,7 +1748,7 @@ fn walk_type_body<'a>(
                     container_stack,
                     enclosing_tparams,
                     inside_interface,
-                );
+                )?;
             }
             "field_declaration" | "constant_declaration" => {
                 let modifiers = extract_modifiers(member, ctx.source, inside_interface);
@@ -1817,8 +1863,8 @@ fn walk_type_body<'a>(
                         );
                     }
                     if let Some(val_n) = decl.child_by_field_name("value") {
-                        let mut fevents = Vec::new();
-                        walk_body_node(val_n, ctx.source, &mut fevents);
+                        let mut fevents = body_event_buffer(val_n, 0, ctx.scratch.as_deref_mut())?;
+                        walk_body_node(val_n, ctx.source, &mut fevents, ctx.scratch.as_deref_mut())?;
                         if !fevents.is_empty() {
                             ctx.raw_body_events.push((
                                 fsym_idx,
@@ -1975,18 +2021,18 @@ fn walk_type_body<'a>(
                     }
                 }
                 if let Some(body_n) = member.child_by_field_name("body") {
-                    let mut events = Vec::new();
+                    let mut events = body_event_buffer(body_n, m_params_for_bind.len(), ctx.scratch.as_deref_mut())?;
                     for p in &m_params_for_bind {
                         if let Some(pn) = &p.name {
                             if !p.ty.normalized_source.is_empty() {
                                 events.push(JavaBodyEvent::LocalBind {
-                                    name: pn.clone(),
-                                    type_expr: p.ty.normalized_source.clone(),
+                                    name: java_body_text(pn, ctx.scratch.as_deref_mut())?,
+                                    type_expr: java_body_text(&p.ty.normalized_source, ctx.scratch.as_deref_mut())?,
                                 });
                             }
                         }
                     }
-                    walk_body_node(body_n, ctx.source, &mut events);
+                    walk_body_node(body_n, ctx.source, &mut events, ctx.scratch.as_deref_mut())?;
                     ctx.raw_body_events.push((
                         m_sym_idx,
                         JavaCallableBodyEvents {
@@ -2107,18 +2153,18 @@ fn walk_type_body<'a>(
                     );
                 }
                 if let Some(body_n) = member.child_by_field_name("body") {
-                    let mut events = Vec::new();
+                    let mut events = body_event_buffer(body_n, c_params_for_bind.len(), ctx.scratch.as_deref_mut())?;
                     for p in &c_params_for_bind {
                         if let Some(pn) = &p.name {
                             if !p.ty.normalized_source.is_empty() {
                                 events.push(JavaBodyEvent::LocalBind {
-                                    name: pn.clone(),
-                                    type_expr: p.ty.normalized_source.clone(),
+                                    name: java_body_text(pn, ctx.scratch.as_deref_mut())?,
+                                    type_expr: java_body_text(&p.ty.normalized_source, ctx.scratch.as_deref_mut())?,
                                 });
                             }
                         }
                     }
-                    walk_body_node(body_n, ctx.source, &mut events);
+                    walk_body_node(body_n, ctx.source, &mut events, ctx.scratch.as_deref_mut())?;
                     ctx.raw_body_events.push((
                         c_sym_idx,
                         JavaCallableBodyEvents {
@@ -2133,6 +2179,7 @@ fn walk_type_body<'a>(
             _ => {}
         }
     }
+    Ok(())
 }
 
 pub fn extract_java_file(rel_path: &str, source_bytes: &[u8]) -> JavaFileExtraction {
@@ -2160,7 +2207,7 @@ fn extract_java_file_impl(
     parser_opt: Option<&mut Parser>,
     rel_path: &str,
     source_bytes: &[u8],
-    scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
+    mut scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
 ) -> Result<JavaFileExtraction, crate::resource::ResourceBudgetError> {
     let norm_path = normalize_java_rel_path(rel_path);
     let file_name = Path::new(&norm_path)
@@ -2198,10 +2245,10 @@ fn extract_java_file_impl(
     };
 
     let root = tree.root_node();
-    if let Some(scratch) = scratch {
+    if let Some(scratch) = scratch.as_deref_mut() {
         use std::mem::size_of;
         let symbol = size_of::<JavaSymbol>() + size_of::<SigCandidate>()
-            + size_of::<Vec<String>>() + size_of::<crate::ir::IrNode>();
+            + size_of::<Vec<String>>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>();
         scratch.admit_syntax(root, |node| {
             let body_event = size_of::<JavaBodyEvent>();
             let rows = match node.kind() {
@@ -2239,21 +2286,38 @@ fn extract_java_file_impl(
         })?;
     }
     let parse_error_count = count_parse_errors(root);
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let (declarations, import_sites, body_sites) = if exact {
+        (
+            count_extraction_sites(root, |kind| matches!(kind,
+                "class_declaration" | "interface_declaration" | "enum_declaration"
+                | "record_declaration" | "annotation_type_declaration" | "enum_constant"
+                | "variable_declarator" | "method_declaration" | "annotation_type_element_declaration"
+                | "constructor_declaration" | "compact_constructor_declaration"
+            ), "java-extraction-census")?,
+            count_extraction_sites(root, |kind| kind == "import_declaration", "java-extraction-census")?,
+            count_extraction_sites(root, |kind| matches!(kind,
+                "variable_declarator" | "method_declaration" | "annotation_type_element_declaration"
+                | "constructor_declaration" | "compact_constructor_declaration"
+            ), "java-extraction-census")?,
+        )
+    } else { (0, 0, 0) };
     let mut package_name: Option<String> = None;
-    let mut imports = Vec::new();
+    let mut imports = reserve_extraction_rows(scratch.as_deref_mut(), import_sites, "java-extraction-imports")?;
     let mut jpms_module: Option<JavaJpmsModuleInfo> = None;
 
     let mut ctx = ExtractCtx {
         rel_path: &norm_path,
         source: source_bytes,
         cursor: root.walk(),
-        hash_buf: Vec::with_capacity(BOUNDED_HASH_BUF_CAP),
-        raw_symbols: Vec::new(),
-        sig_candidates: Vec::new(),
-        in_scope_tparams_per_sym: Vec::new(),
+        hash_buf: reserve_extraction_rows(scratch.as_deref_mut(), BOUNDED_HASH_BUF_CAP, "java-extraction-hash")?,
+        raw_symbols: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "java-extraction-symbols")?,
+        sig_candidates: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "java-extraction-signatures")?,
+        in_scope_tparams_per_sym: reserve_extraction_rows(scratch.as_deref_mut(), declarations, "java-extraction-type-parameters")?,
         heritage: Vec::new(),
         raw_type_refs: Vec::new(),
-        raw_body_events: Vec::new(),
+        raw_body_events: reserve_extraction_rows(scratch.as_deref_mut(), body_sites, "java-extraction-raw-bodies")?,
+        scratch: scratch.as_deref_mut(),
     };
 
     let empty_tparams = BTreeMap::new();
@@ -2305,14 +2369,15 @@ fn extract_java_file_impl(
             | "enum_declaration"
             | "record_declaration"
             | "annotation_type_declaration" => {
-                walk_type_decl(&mut ctx, ch, root, &[], &empty_tparams, false);
+                walk_type_decl(&mut ctx, ch, root, &[], &empty_tparams, false)?;
             }
             _ => {}
         }
     }
 
+    let mut scratch = ctx.scratch.take();
     // 1. Apply shared assign_sig_hashes (exact source-signature hashing & duplicate ordinals)
-    let sig_res = assign_sig_hashes(&ctx.sig_candidates);
+    let sig_res = assign_sig_hashes_admitted(&ctx.sig_candidates, scratch.as_deref_mut())?;
     for (idx, (sh, is_ord)) in sig_res.into_iter().enumerate() {
         ctx.raw_symbols[idx].key.sig_hash = sh;
         if is_ord {
@@ -2321,32 +2386,48 @@ fn extract_java_file_impl(
     }
 
     // 2. Conservative erased-signature collision detection per (container, name, kind) callable group
-    let mut callable_groups: BTreeMap<(Option<String>, String, String), Vec<usize>> =
-        BTreeMap::new();
-    for (idx, sym) in ctx.raw_symbols.iter().enumerate() {
-        if matches!(sym.kind.as_str(), "method" | "constructor") {
-            callable_groups
-                .entry((sym.container.clone(), sym.name.clone(), sym.kind.clone()))
-                .or_default()
-                .push(idx);
-        }
+    // Borrow declaration keys to group by container, name and kind. The
+    // extraction ordinal preserves the original order within each group.
+    fn callable_key(symbol: &JavaSymbol) -> (Option<&str>, &str, &str) {
+        (symbol.container.as_deref(), &symbol.name, &symbol.kind)
     }
-    for indices in callable_groups.values() {
+    let is_callable = |symbol: &JavaSymbol| matches!(symbol.kind.as_str(), "method" | "constructor");
+    let mut callable_order = reserve_extraction_rows(
+        scratch.as_deref_mut(),
+        ctx.raw_symbols.iter().filter(|symbol| is_callable(symbol)).count(),
+        "java-extraction-callable-order",
+    )?;
+    callable_order.extend(ctx.raw_symbols.iter().enumerate().filter_map(|(index, symbol)| {
+        is_callable(symbol).then_some(index)
+    }));
+    callable_order.sort_unstable_by(|&left, &right| {
+        callable_key(&ctx.raw_symbols[left]).cmp(&callable_key(&ctx.raw_symbols[right]))
+            .then_with(|| left.cmp(&right))
+    });
+    let mut start = 0;
+    while start < callable_order.len() {
+        let key = callable_key(&ctx.raw_symbols[callable_order[start]]);
+        let len = callable_order[start..].partition_point(|&index| callable_key(&ctx.raw_symbols[index]) == key);
+        let indices = &callable_order[start..start + len];
+        start += len;
         if indices.len() <= 1 {
             continue;
         }
-        let erased_list: Vec<Vec<ErasedParam>> = indices
-            .iter()
-            .map(|&idx| {
-                let sym = &ctx.raw_symbols[idx];
-                let tparams = &ctx.in_scope_tparams_per_sym[idx];
-                match &sym.callable {
-                    Some(c) => compute_erased_params(c, tparams, sym.has_parse_error),
-                    None => vec![ErasedParam::Indeterminate],
-                }
-            })
-            .collect();
-        let mut collides = vec![false; indices.len()];
+        let mut erased_list = reserve_extraction_rows(
+            scratch.as_deref_mut(), indices.len(), "java-extraction-erased-signatures",
+        )?;
+        erased_list.extend(indices.iter().map(|&index| {
+            let symbol = &ctx.raw_symbols[index];
+            let tparams = &ctx.in_scope_tparams_per_sym[index];
+            match &symbol.callable {
+                Some(callable) => compute_erased_params(callable, tparams, symbol.has_parse_error),
+                None => vec![ErasedParam::Indeterminate],
+            }
+        }));
+        let mut collides = reserve_extraction_rows(
+            scratch.as_deref_mut(), indices.len(), "java-extraction-erased-collisions",
+        )?;
+        collides.resize(indices.len(), false);
         for i in 0..indices.len() {
             for j in (i + 1)..indices.len() {
                 if ctx.sig_candidates[indices[i]].full_sig
@@ -2564,14 +2645,18 @@ fn extract_java_file_impl(
 
     let symbols = std::mem::take(&mut ctx.raw_symbols);
     let heritage = std::mem::take(&mut ctx.heritage);
-    let mut type_refs = Vec::with_capacity(ctx.raw_type_refs.len());
+    let mut type_refs = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.raw_type_refs.len(), "java-extraction-type-references",
+    )?;
     for (idx_opt, mut tr) in std::mem::take(&mut ctx.raw_type_refs) {
         tr.enclosing_symbol = idx_opt
             .and_then(|i| symbols.get(i))
             .map(|s| s.key.to_canonical_string());
         type_refs.push(tr);
     }
-    let mut body_events = Vec::with_capacity(ctx.raw_body_events.len());
+    let mut body_events = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.raw_body_events.len(), "java-extraction-bodies",
+    )?;
     for (idx, mut be) in std::mem::take(&mut ctx.raw_body_events) {
         if let Some(sym) = symbols.get(idx) {
             be.enclosing_key = sym.key.to_canonical_string();

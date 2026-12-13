@@ -1,6 +1,8 @@
 pub mod compact_csr;
 
-use crate::ir::{GraphIr, IrInvariantError, NodeIdentityKind};
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
+use crate::ir::{IrInvariantError, NodeIdentityKind};
 use crate::{
     allocate_two_way_partition_hits, docstring_hit_estimated_bytes,
     normalize_docstring_query_terms, AggregateImpactBudgetState, BoundedEdgeEntry,
@@ -667,6 +669,7 @@ fn extract_ast_fp_prefix(ast_v2_fp: Option<&str>, has_parse_error: bool, is_modu
 }
 
 /// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot` without communities.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn compile_graph_ir_to_csr(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,
@@ -1153,6 +1156,7 @@ pub(crate) fn tokenize_field_streaming(
     (emitted, truncated)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn file_has_valid_module_node(
     rel_path: &str,
     file_nodes: Option<&Vec<&crate::ir::IrNode>>,
@@ -1258,6 +1262,7 @@ type BuiltInvertedIndex = (
     Vec<u16>,
 );
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn build_inverted_index(
     ir: &GraphIr,
     nodes_by_file: &BTreeMap<&str, Vec<&crate::ir::IrNode>>,
@@ -1550,6 +1555,7 @@ fn build_inverted_index(
 }
 
 /// Compile a validated `GraphIr` into a deterministic `CsrGraphSnapshot` with optional Leiden communities.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn compile_graph_ir_to_csr_with_communities(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,
@@ -1589,6 +1595,7 @@ pub fn compile_graph_ir_to_csr_with_communities_and_index_limits_for_test(
     )
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn compile_graph_ir_to_csr_with_communities_and_limits(
     ir: &GraphIr,
     meta: CsrHeaderMetadata,

@@ -8,13 +8,15 @@ use priornoesis_symbol::{Fingerprint, SymbolKey};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::ast_v2::{assign_sig_hashes, compute_c_ast_v2_reusing, SigCandidate};
+use crate::ast_v2::{assign_sig_hashes_admitted, compute_c_ast_v2_reusing, SigCandidate};
 use crate::cc_preproc::{
     detect_canonical_include_guard, is_c_header_path, is_c_source_admitted, is_pragma_once,
     normalize_cc_rel_path, parse_quoted_include_literal, resolve_relative_include_path,
     screen_c_lexical, C_ADMISSION_RULE_VER,
 };
 use crate::ir::IrIdentityStability;
+use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 
 thread_local! {
     static C_FILE_PARSE_CALLS: Cell<u64> = const { Cell::new(0) };
@@ -1636,20 +1638,17 @@ pub fn extract_c_file_with_parser(
     rel_path: &str,
     source_bytes: &[u8],
 ) -> CFileExtraction {
-    match extract_c_file_with_syntax(parser_opt, rel_path, source_bytes, |_| {
-        Ok::<_, std::convert::Infallible>(())
-    }) {
-        Ok(extraction) => extraction,
-        Err(never) => match never {},
-    }
+    extract_c_file_with_syntax(parser_opt, rel_path, source_bytes, None, |_, _| Ok(()))
+        .unwrap_or_else(|never| unreachable!("ordinary C extraction has no governor: {never}"))
 }
 
-pub(crate) fn extract_c_file_with_syntax<E>(
+pub(crate) fn extract_c_file_with_syntax(
     parser_opt: Option<&mut Parser>,
     rel_path: &str,
     source_bytes: &[u8],
-    admit_syntax: impl FnOnce(&Tree) -> Result<(), E>,
-) -> Result<CFileExtraction, E> {
+    mut scratch: Option<&mut RustBatchScratch>,
+    admit_syntax: impl FnOnce(&mut RustBatchScratch, &Tree) -> Result<(), ResourceBudgetError>,
+) -> Result<CFileExtraction, ResourceBudgetError> {
     let norm_path = normalize_cc_rel_path(rel_path);
     let module_name = c_module_name_from_path(&norm_path);
     let is_header = is_c_header_path(&norm_path);
@@ -1713,8 +1712,10 @@ pub(crate) fn extract_c_file_with_syntax<E>(
         return Ok(ext);
     };
 
-    admit_syntax(&tree)?;
-    Ok(extract_c_file_from_tree_inner(
+    if let Some(scratch) = scratch.as_deref_mut() {
+        admit_syntax(scratch, &tree)?;
+    }
+    extract_c_file_from_tree_inner(
         &norm_path,
         &module_name,
         is_header,
@@ -1722,7 +1723,8 @@ pub(crate) fn extract_c_file_with_syntax<E>(
         source_bytes,
         &tree,
         body_fp,
-    ))
+        scratch,
+    )
 }
 
 fn extract_c_file_from_tree_inner(
@@ -1733,7 +1735,8 @@ fn extract_c_file_from_tree_inner(
     source_bytes: &[u8],
     tree: &Tree,
     body_fp: String,
-) -> CFileExtraction {
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<CFileExtraction, ResourceBudgetError> {
     let root = tree.root_node();
     let (parse_error_count, has_top_level_parse_error) = count_parse_errors(root);
     let parse_status = if parse_error_count == 0 {
@@ -1750,14 +1753,21 @@ fn extract_c_file_from_tree_inner(
 
     // Determine ordered top-level AST nodes to process (unwrap canonical guard body if present),
     // and record ONLY the exact byte spans of the validated canonical guard directives.
-    let mut top_nodes: Vec<Node<'_>> = Vec::new();
-    let mut excluded_guard_spans: Vec<(usize, usize)> = Vec::new();
+    let guard_node = canonical_include_guard.as_ref().and_then(|_| {
+        let mut cursor = root.walk();
+        let guard = root.children(&mut cursor)
+            .find(|child| child.kind() == "preproc_ifdef");
+        guard
+    });
+    let exact = scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts());
+    let top_count = if exact { guard_node.unwrap_or(root).named_child_count() } else { 0 };
+    let mut top_nodes = reserve_extraction_rows(scratch.as_deref_mut(), top_count, "c-extraction-top-nodes")?;
+    // The validated guard contributes its opening name, definition and closing directive.
+    let mut excluded_guard_spans = reserve_extraction_rows(
+        scratch.as_deref_mut(), if guard_node.is_some() && exact { 3 } else { 0 }, "c-extraction-guard-spans",
+    )?;
     if let Some(ref guard_name) = canonical_include_guard {
-        let mut rcur = root.walk();
-        let ifdef_opt = root
-            .children(&mut rcur)
-            .find(|c| c.kind() != "comment" && c.kind() == "preproc_ifdef");
-        if let Some(ifdef_node) = ifdef_opt {
+        if let Some(ifdef_node) = guard_node {
             if let Some(name_node) = ifdef_node.child_by_field_name("name") {
                 excluded_guard_spans.push((ifdef_node.start_byte(), name_node.end_byte()));
             }
@@ -1803,8 +1813,17 @@ fn extract_c_file_from_tree_inner(
     let mut has_pragma_once = false;
     let mut raw_syms: Vec<RawCSymbol> = Vec::new();
     let mut top_level_items: Vec<CTopLevelItem> = Vec::new();
-    let mut func_defs: Vec<CFuncDefInfo> = Vec::new();
-    let mut call_sites: Vec<CCallSite> = Vec::new();
+    let (function_sites, call_expressions) = if exact {
+        const CENSUS: &str = "c-extraction-census";
+        (
+            count_extraction_sites(root, |kind| kind == "function_definition", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "call_expression", CENSUS)?,
+        )
+    } else {
+        (0, 0)
+    };
+    let mut func_defs = reserve_extraction_rows(scratch.as_deref_mut(), function_sites, "c-extraction-bodies")?;
+    let mut call_sites = reserve_extraction_rows(scratch.as_deref_mut(), call_expressions, "c-extraction-calls")?;
 
     for node in top_nodes {
         process_top_level_node(
@@ -1821,19 +1840,23 @@ fn extract_c_file_from_tree_inner(
     }
 
     // Assign canonical SymbolKeys and AST-v2 fingerprints (reusing the same single-parse Tree!).
-    let sig_candidates: Vec<SigCandidate> = raw_syms
-        .iter()
-        .map(|rs| SigCandidate {
-            group_key: (None, rs.name.clone(), rs.kind.clone()),
-            always_hash: rs.is_conditional,
-            full_sig: format!("{}:{}", rs.kind, rs.name),
-        })
-        .collect();
-    let assigned = assign_sig_hashes(&sig_candidates);
+    let mut sig_candidates = reserve_extraction_rows(
+        scratch.as_deref_mut(), raw_syms.len(), "c-extraction-signatures",
+    )?;
+    sig_candidates.extend(raw_syms.iter().map(|rs| SigCandidate {
+        group_key: (None, rs.name.clone(), rs.kind.clone()),
+        always_hash: rs.is_conditional,
+        full_sig: format!("{}:{}", rs.kind, rs.name),
+    }));
+    let assigned = assign_sig_hashes_admitted(&sig_candidates, scratch.as_deref_mut())?;
 
-    let mut symbols = Vec::with_capacity(raw_syms.len());
+    let mut symbols = reserve_extraction_rows(
+        scratch.as_deref_mut(), raw_syms.len(), "c-extraction-symbols",
+    )?;
     let mut cursor = root.walk();
-    let mut hash_buf = Vec::with_capacity(16 * 1024);
+    let mut hash_buf = reserve_extraction_rows(
+        scratch.as_deref_mut(), crate::ast_v2::BOUNDED_HASH_BUF_CAP, "c-extraction-hash",
+    )?;
 
     for (idx, rs) in raw_syms.into_iter().enumerate() {
         let (mut sig_hash, mut is_ordinal) = assigned[idx].clone();
@@ -1903,7 +1926,7 @@ fn extract_c_file_from_tree_inner(
         resolution_fp: String::new(),
     };
     recompute_c_fps(&mut ext);
-    ext
+    Ok(ext)
 }
 
 fn collect_c_referenced_idents(

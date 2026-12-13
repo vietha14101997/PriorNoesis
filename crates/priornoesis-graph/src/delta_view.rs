@@ -326,6 +326,13 @@ impl DirtyChangeSet {
         &self.digest_hex
     }
 
+    pub(crate) fn upserted_entries(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.ops.iter().filter_map(|(path, op)| match op {
+            NormalizedOp::Upsert(bytes) => Some((path.as_str(), bytes.as_slice())),
+            NormalizedOp::Tombstone => None,
+        })
+    }
+
     pub fn upserted_sources(&self) -> BTreeMap<String, Vec<u8>> {
         let mut out = BTreeMap::new();
         for (rel, op) in &self.ops {
@@ -336,32 +343,11 @@ impl DirtyChangeSet {
         out
     }
 
-    /// The overlay admits lengths and map blocks before materialization.
-    /// Copy the entry payloads with the same exact-layout allocator used by
-    /// its later stages.
-    #[allow(dead_code)]
-    fn fallible_upserted_sources(&self) -> Result<BTreeMap<String, Vec<u8>>, crate::resource::ResourceBudgetError> {
-        use crate::resource::allocate_admitted_vec;
-        const PHASE: &str = "dirty-overlay";
-        let mut out = BTreeMap::new();
-        for (rel, op) in &self.ops {
-            if let NormalizedOp::Upsert(bytes) = op {
-                let mut path = allocate_admitted_vec(rel.len(), PHASE, "dirty-source-path")?;
-                path.extend_from_slice(rel.as_bytes());
-                let path = String::from_utf8(path).expect("copied UTF-8 path");
-                let mut content = allocate_admitted_vec(bytes.len(), PHASE, "dirty-source-content")?;
-                content.extend_from_slice(bytes);
-                out.insert(path, content);
-            }
-        }
-        Ok(out)
-    }
-
     pub fn tombstone_paths(&self) -> BTreeSet<String> {
         self.ops
             .iter()
-            .filter_map(|(k, op)| match op {
-                NormalizedOp::Tombstone => Some(k.clone()),
+            .filter_map(|(path, op)| match op {
+                NormalizedOp::Tombstone => Some(path.clone()),
                 NormalizedOp::Upsert(_) => None,
             })
             .collect()
@@ -2285,6 +2271,7 @@ pub fn compute_effective_generation_id_v2(
 #[doc(hidden)]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DirtyOverlayResourceTrace {
+    pub captured_inventory_bytes: u64,
     pub source_clone_admission_bytes: u64,
     pub legacy_ir_envelope_bytes: u64,
     pub persistent_after_compact_conversion_bytes: u64,
@@ -2340,8 +2327,8 @@ fn waiter_control<'a>(
 fn overlay_unbounded_production_resource_config() -> crate::resource::ResourceBudgetConfig {
     let mut config = crate::resource::ResourceBudgetConfig::default();
     // compile_dirty_overlay previously performed no governor admission at all.
-    // The production entrypoint therefore uses unlimited logical ceilings so the
-    // temporary S2D adapter does not silently introduce stricter input acceptance.
+    // The production entrypoint preserves its prior unlimited logical ceilings.
+    // The independent OverlayBudgets still govern accepted dirty changes.
     // Development measurement uses the explicit finite test-support entrypoint.
     config.max_working_buffer_bytes = u64::MAX;
     config.max_managed_allocation_bytes = u64::MAX;
@@ -2405,6 +2392,7 @@ fn checked_mul_u64(
 /// (key/content bytes) on top of this bound. Empty containers allocate
 /// no block.
 #[allow(dead_code)]
+#[cfg(test)]
 fn btree_container_upper(
     entries: u64,
     entry_size: u64,
@@ -2463,6 +2451,7 @@ fn btree_container_upper(
 /// paths are accounted by their true byte count. No arbitrary path-length
 /// limit is imposed anywhere in this accounting.
 #[allow(dead_code)]
+#[cfg(test)]
 struct OverlayInputAccounting {
     /// Sum of upserted source content bytes (`S`).
     source_content_bytes: u64,
@@ -2505,6 +2494,7 @@ struct OverlayInputAccounting {
 }
 
 #[allow(dead_code)]
+#[cfg(test)]
 fn overlay_input_accounting(
     changes: &DirtyChangeSet,
     manifests: &BTreeMap<String, Vec<u8>>,
@@ -2595,6 +2585,7 @@ fn overlay_input_accounting(
 /// The previous fixed 128-bytes-per-upsert proxy is gone; actual key bytes
 /// are always accounted.
 #[allow(dead_code)]
+#[cfg(test)]
 fn dirty_source_clone_admission_bytes(
     accounting: &OverlayInputAccounting,
 ) -> Result<u64, crate::resource::ResourceBudgetError> {
@@ -2728,6 +2719,7 @@ fn dirty_source_clone_admission_bytes(
 /// not byte-exact physical memory enforcement: tree-sitter's C allocator and
 /// the global Rust allocator remain outside the ledger (see `resource.rs`).
 #[allow(dead_code)]
+#[cfg(test)]
 fn legacy_dirty_ir_envelope(
     accounting: &OverlayInputAccounting,
     changes: &DirtyChangeSet,
@@ -3406,81 +3398,35 @@ where
         }
     }
 
-    // R1: account actual path-key, content, shadowed-path, and manifest
-    // key/value bytes (checked) and admit the source clone BEFORE cloning.
-    // Manifest budget validation above intentionally remains value-bytes
-    // only, preserving its structured error fields and precedence; manifest
-    // key bytes enter the resource envelopes below, not that validation.
-    let accounting = overlay_input_accounting(changes, manifests)?;
-    let clone_bytes = dirty_source_clone_admission_bytes(&accounting)?;
-    if let Some(t) = trace.as_mut() {
-        t.source_clone_admission_bytes = clone_bytes;
-    }
-    let source_clone_reservation = gov.try_admit_guard(
-        crate::resource::CapacityClass::TransientWorking,
-        "dirty-overlay",
-        "dirty-source-clone",
-        clone_bytes,
-    )?;
-    let sources = changes.fallible_upserted_sources()?;
-
-    // R2: pre-construction envelope from source-derived bounds only. The
-    // post-build max_delta_nodes/max_delta_edges budgets are not consulted
-    // here; they are applied below as logical validators after construction.
-    let legacy_ir_bytes = legacy_dirty_ir_envelope(&accounting, changes)?;
-    if let Some(t) = trace.as_mut() {
-        t.legacy_ir_envelope_bytes = legacy_ir_bytes;
-    }
-    let legacy_ir_reservation = gov.try_admit_guard(
-        crate::resource::CapacityClass::TransientWorking,
-        "dirty-overlay",
-        "legacy-dirty-ir-envelope",
-        legacy_ir_bytes,
-    )?;
-    let built = crate::WorkspaceGraphBuilder::build_dirty_workspace(
-        &sources, manifests, &gov,
+    let (store, captured_inventory_bytes) = crate::workspace_ir::build_compact_for_overlay(
+        changes, manifests, &mut gov,
     ).map_err(|error| match error {
-        crate::workspace_ir::DirtyWorkspaceError::Invariant(error) => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(error.to_string())),
-        crate::workspace_ir::DirtyWorkspaceError::Resource(error) => error.into(),
+        crate::publish::PublishError::ResourceBudget(error) => DirtyOverlayFailure::Resource(error),
+        crate::publish::PublishError::IrInvariant(error) =>
+            DeltaViewError::CsrBuild(error.to_string()).into(),
+        error => DeltaViewError::CsrBuild(error.to_string()).into(),
     })?;
-    #[cfg(feature = "lang-go")]
-    let go_waiters = built.go_waiters;
-    #[cfg(feature = "lang-python")]
-    let python_output = built.python_output;
-    let ir = built.ir;
-    drop(sources);
-    drop(source_clone_reservation);
-    if ir.nodes.len() > budgets.max_delta_nodes {
+    if let Some(t) = trace.as_mut() {
+        t.captured_inventory_bytes = captured_inventory_bytes;
+    }
+    if store.nodes.len() > budgets.max_delta_nodes {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_nodes",
-            actual: ir.nodes.len(),
+            actual: store.nodes.len(),
             limit: budgets.max_delta_nodes,
         }.into());
     }
-    if ir.edges.len() > budgets.max_delta_edges {
+    if store.edges.len() > budgets.max_delta_edges {
         return Err(DeltaViewError::BudgetExceeded {
             resource: "max_delta_edges",
-            actual: ir.edges.len(),
+            actual: store.edges.len(),
             limit: budgets.max_delta_edges,
         }.into());
     }
-
-    // Temporary S2D vertical adapter: the legacy dirty subset exists only inside
-    // this call, is pre-admitted above, is never retained or published, and is
-    // destroyed deterministically immediately after compact conversion. S3 must
-    // retire this adapter when language builders emit compact records directly.
-    let store = crate::compact_ir::CompactGraphStore::from_legacy_dirty_overlay_subset_for_overlay(
-        &ir,
-        &mut gov,
-        #[cfg(feature = "lang-go")]
-        go_waiters.as_ref(),
-    )
-    .map_err(|e| match e {
-        crate::compact_ir::CompactIrError::Resource(error) => error.into(),
-        other => DirtyOverlayFailure::Legacy(DeltaViewError::CsrBuild(format!("compact dirty-overlay conversion failed: {other}"))),
-    })?;
     if let Some(t) = trace.as_mut() {
-        t.persistent_after_compact_conversion_bytes = gov.ledger_snapshot().persistent_graph_bytes;
+        let ledger = gov.ledger_snapshot();
+        t.persistent_after_compact_conversion_bytes = ledger.persistent_graph_bytes;
+        t.transient_after_legacy_release_bytes = ledger.transient_working_bytes;
         #[cfg(all(test, feature = "lang-go"))]
         {
             let deps = &store.dependencies;
@@ -3494,16 +3440,6 @@ where
                 )
             }));
         }
-
-    }
-    #[cfg(feature = "lang-go")]
-    drop(go_waiters);
-    drop(ir);
-    #[cfg(feature = "lang-python")]
-    drop(python_output);
-    drop(legacy_ir_reservation);
-    if let Some(t) = trace.as_mut() {
-        t.transient_after_legacy_release_bytes = gov.ledger_snapshot().transient_working_bytes;
     }
 
     let handoff = crate::leiden::CompactLeidenHandoff::overlay_zero_community_handoff(
@@ -3563,6 +3499,9 @@ where
             limit: budgets.max_delta_postings as usize,
         }.into());
     }
+    drop(zero_assignment);
+    drop(handoff);
+    drop(store);
     let envelope = serialization_envelope(&snap)?;
     let scratch_upper = envelope.scratch_upper;
     if let Some(t) = trace.as_mut() {
@@ -3621,12 +3560,16 @@ where
             "serialization scratch envelope proof incomplete".to_string(),
         ).into());
     }
-    // Keep the input frame, aligned copy allowance, and validation workspace
-    // covered through validation. The view separately reserves and owns its
-    // retained aligned blocks and generation metadata.
+    // Keep the input frame and module flags charged through validation.
+    // The view admits the aligned blocks and generation metadata in its own
+    // reservation before allocating them.
+    let module_flags = checked_mul_u64(
+        u64::try_from(file_count).map_err(|_| overlay_capacity_overflow())?,
+        std::mem::size_of::<bool>() as u64,
+        "validation-module-flags",
+    )?;
     let keep_transient = serialized_len
-        .checked_add(envelope.aligned_frame_upper)
-        .and_then(|v| v.checked_add(envelope.validation_upper))
+        .checked_add(module_flags)
         .ok_or_else(overlay_capacity_overflow)?;
     if keep_transient > scratch_upper {
         return Err(DeltaViewError::CsrBuild(
@@ -4080,8 +4023,8 @@ mod governed_go_overlay_tests {
         }
         for (phase, resource, skip) in [
             ("go-resolution", "waiter-key-bytes", 12),
-            ("go-partition", "waiter-memberships", 1),
-            ("workspace-merge", "go-waiter-file-ids", 1),
+            ("go-resolution", "waiter-key-rows", 1),
+            ("compact-builder", "waiters", 1),
             ("dependency-store", "waiter-keys-replacement", 1),
         ] {
             let mut called = false;
@@ -4110,6 +4053,338 @@ mod governed_go_overlay_tests {
     #[test]
     fn governed_go_overlay_preserves_duplicate_members_and_mixed_namespaces() {
         verify(true);
+    }
+}
+
+#[cfg(all(test, feature = "lang-rust", feature = "lang-typescript", feature = "lang-java"))]
+#[test]
+fn governed_resolver_rows_release_on_exact_allocation_failure() {
+    let budgets = OverlayBudgets::default();
+    for (path, source) in [
+        ("lib.rs", "mod missing; mod dual;\n#[path = \"nested/../explicit.rs\"] mod explicit;\nuse crate::explicit::Item; use crate::explicit::provided as provider_fn; use crate::explicit as alias; use crate::explicit::*;\nmod nested { pub struct Member; }\nuse self::nested::Member;\nstruct Receiver; impl Receiver { fn method(&self) {} }\nfn found() {} pub fn caller() { found(); provider_fn(); alias::provided(); let recv: Receiver = Receiver; recv.method(); }"),
+        ("entry.ts", "import { missing } from './missing';\nimport './dual'; import '@fixture/known'; import { picked } from './barrel';\nimport { known } from '@fixture/known'; import * as catalog from '@fixture/known';\nclass Parent {} class Child extends Parent {}\nclass Choice {} interface Choice {} class Ambiguous extends Choice {}\nfunction found() {} export function caller() { found(); known(); catalog.known(); }"),
+        ("src/main/java/Main.java", "import helper.Service;\nimport missing.lib.Absent;\nclass Base { void shared(String x) {} } class Main extends Base { void found() {} void shared(String x) {} void caller() { int value = 1; { String text = \"v\"; pair(text); shared(text); } found(); pair(value); } void pair(String x) {} void pair(int x) {} }"),
+        #[cfg(feature = "lang-swift")]
+        ("main.swift", "private class Parent {}\nprivate class Child: Parent {}\nprivate class Choice {}\nprivate struct Choice {}\nprivate class Ambiguous: Choice {}\nprivate func found() {}\nprivate func caller(_ input: Int?) { if let input = input, input > 0 { found() }; missing() }"),
+        #[cfg(feature = "lang-kotlin")]
+        ("src/main/kotlin/Main.kt", "import kotlin.String\nopen class Parent\nclass Child: Parent { constructor(): super() {} }\nprivate fun found(x: Int) { fun hidden() {} }\nprivate fun duplicate() {}\nprivate fun duplicate() {}\nfun caller() { val x: Int = 1; found(x); found(1_000); missing() }"),
+        #[cfg(feature = "lang-bash")]
+        ("entry.sh", r#"#!/bin/bash
+source "$(dirname "${BASH_SOURCE[0]}")/known.sh"
+tie() { :; }
+tie
+source "$(dirname "${BASH_SOURCE[0]}")/missing.sh"
+"#),
+        #[cfg(feature = "lang-c")]
+        ("entry.c", "#include \"known.h\"\n#include \"missing.h\"\n#define shadow() 1\nstatic int answer(const char *text) { return 42; }\nint caller(void) { return answer(\"v\") + shadow(); }\n"),
+        #[cfg(feature = "lang-cpp")]
+        ("entry.cpp", "#include \"benign.hpp\"\n#include \"known.hpp\"\n#include \"missing.hpp\"\nclass Service { public: int Member(); };\nint Service::Member() { return 42; }\nint answer() { return 42; }\nint caller() { return answer(); }\n#if FEATURE\nint optional() { return 0; }\n#endif\n"),
+        #[cfg(feature = "lang-csharp")]
+        ("src/Entry.cs", "using System; class Entry { static int Found() { return 1; } static int Caller() { return Found(); } static int Other() { return Missing(); } static int Clash(object x) { return 1; } static int Clash(dynamic x) { return 2; } }"),
+        #[cfg(feature = "lang-go")]
+        ("entry.go", "package demo\nimport \"example.test/demo/helper\"\nfunc caller(){ helper.Found(); missing() }\n"),
+    ] {
+        let mut changes = vec![DirtyFileChange::Added {
+            rel_path: path.into(), new_bytes: source.as_bytes().to_vec(),
+        }];
+        let provider = if path.ends_with(".c") {
+            Some(("known.h", "#ifndef KNOWN_H\n#define KNOWN_H\n#endif\n"))
+        } else if path.ends_with(".cpp") {
+            Some(("known.hpp", "#pragma once\n"))
+        } else if path.ends_with(".sh") {
+            Some(("known.sh", "#!/bin/bash\nfound() { :; }\ntie() { :; }\n"))
+        } else if path.ends_with(".go") {
+            Some(("helper/known.go", "package helper\nfunc Found() {}\n"))
+        } else if path.ends_with(".java") {
+            Some(("src/main/java/helper/Service.java", "package helper; public class Service {}"))
+        } else if path.ends_with(".swift") {
+            Some(("imports.swift", "import Foundation\n"))
+        } else {
+            None
+        };
+        if let Some((provider, source)) = provider {
+            changes.push(DirtyFileChange::Added {
+                rel_path: provider.into(), new_bytes: source.as_bytes().to_vec(),
+            });
+        }
+        if path == "entry.cpp" {
+            changes.push(DirtyFileChange::Added {
+                rel_path: "other/known.hpp".into(), new_bytes: b"#pragma once\n".to_vec(),
+            });
+            changes.push(DirtyFileChange::Added {
+                rel_path: "benign.hpp".into(), new_bytes: b"#pragma once\n".to_vec(),
+            });
+        }
+        if path == "lib.rs" {
+            for rel in ["dual.rs", "dual/mod.rs", "explicit.rs", "bin.rs"] {
+                changes.push(DirtyFileChange::Added {
+                    rel_path: rel.into(), new_bytes: if rel == "explicit.rs" {
+                        b"pub enum Item {} pub fn Item() {} pub fn provided() {} use crate::missing; use super::undefined;".to_vec()
+                    } else if rel == "bin.rs" {
+                        br#"#[path = "explicit.rs"] mod explicit; fn main() {}"#.to_vec()
+                    } else {
+                        b"pub fn provided() {}".to_vec()
+                    },
+                });
+            }
+        }
+        if path == "entry.ts" {
+            for (rel, text) in [
+                ("dual.ts", "export function typed() {}"),
+                ("dual.js", "export function plain() {}"),
+                ("fixture/known.ts", "export function known() {}"),
+                ("strict.mts", "import './dual';"),
+                ("barrel.ts", "export * from './one'; export * from './two';"),
+                ("one.ts", "export function picked() {}"),
+                ("two.ts", "export function picked() {}"),
+            ] {
+                changes.push(DirtyFileChange::Added {
+                    rel_path: rel.into(), new_bytes: text.as_bytes().to_vec(),
+                });
+            }
+        }
+        if path.ends_with(".cs") {
+            changes.push(DirtyFileChange::Added {
+                rel_path: "provider/Provided.cs".into(), new_bytes: b"class Provided {}".to_vec(),
+            });
+        }
+        let changes = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
+        let manifests = if path.ends_with(".cs") {
+            BTreeMap::from([
+                ("src/Fixture.csproj".to_owned(), br#"<Project Sdk="Microsoft.NET.Sdk">
+                    <PropertyGroup><AssemblyName>Fix<!-- split -->ture</AssemblyName></PropertyGroup>
+                    <ItemGroup>
+                        < Compile Remove="Suppressed.cs" />
+                        <Compile Remove="./Suppressed.cs" />
+                        < ProjectReference Include="../provider/Provider.csproj" />
+                        <ProjectReference Include="../provider/./Provider.csproj" />
+                    </ItemGroup>
+                </Project>"#.to_vec()),
+                ("provider/Provider.csproj".to_owned(), br#"<Project Sdk="Microsoft.NET.Sdk">
+                    <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+                    <ItemGroup><Compile Include="Provided.cs" /></ItemGroup>
+                </Project>"#.to_vec()),
+            ])
+        } else if path.ends_with(".go") {
+            BTreeMap::from([("go.mod".to_owned(), b"module example.test/demo\ngo 1.22\n".to_vec())])
+        } else if path.ends_with(".rs") {
+            BTreeMap::from([("Cargo.toml".to_owned(), br#"[package]
+name = "fixture"
+[lib]
+path = "lib.rs"
+[[bin]]
+path = "bin.rs"
+[workspace]
+members = [
+    ".",
+]
+[dependencies]
+provider = { path = "provider" }
+[dev-dependencies]
+provider = { path = "provider" }
+[build-dependencies]
+provider = { path = "provider" }
+[workspace.dependencies]
+shared = { path = "provider", package = "provider" }
+[target.'cfg(unix)'.dependencies]
+platform = "1.0"
+"#.to_vec()), ("provider/Cargo.toml".to_owned(), b"[package]\nname = \"provider\"\n".to_vec()),
+                ("malformed/Cargo.toml".to_owned(), b"unsupported syntax\n".to_vec())])
+        } else if path.ends_with(".ts") {
+            BTreeMap::from([("tsconfig.json".to_owned(), br#"{
+                // Paths and array rows are parsed before retaining the configuration.
+                "compilerOptions": { "baseUrl": "./fixture", "paths": { "@fixture/*": ["./*"], }, },
+            }"#.to_vec())])
+        } else {
+            BTreeMap::new()
+        };
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let mut resources = vec!["declaration-node-order", "resolver-edges", "resolver-unresolved"];
+        if [".rs", ".ts", ".sh", ".cs", ".kt", ".c", ".cpp", ".java"].iter().any(|suffix| path.ends_with(suffix)) {
+            resources.extend(["resolver-dependency-waiters", "resolver-dependency-text"]);
+        }
+        if [".sh", ".c", ".cpp", ".go", ".java"].iter().any(|suffix| path.ends_with(suffix)) {
+            resources.push("resolver-dependency-files");
+        }
+        if path.ends_with(".swift") {
+            resources.extend([
+                "swift-fingerprint-nodes", "swift-fingerprint-edges",
+                "swift-extraction-symbols", "swift-extraction-hash",
+                "swift-extraction-pending", "swift-extraction-imports",
+                "swift-extraction-raw-inherits", "swift-extraction-raw-calls",
+                "swift-extraction-inheritances", "swift-extraction-calls",
+                "swift-extraction-blocks", "swift-extraction-bindings",
+                "swift-resolver-index-order", "swift-resolver-index-keys", "swift-resolver-index-values",
+                "swift-resolver-applicable", "swift-resolver-uncertain",
+                "swift-resolver-candidate-rows", "swift-resolver-candidate-text",
+                "swift-resolver-superclass-rows",
+            ]);
+        }
+        if path.ends_with(".rs") {
+            resources.extend([
+                "rust-extraction-pending", "rust-extraction-hash",
+                "rust-extraction-signatures", "rust-extraction-symbols",
+                "cargo-bin-path-rows", "cargo-test-path-rows", "cargo-multiline-array",
+                "cargo-array-rows", "cargo-array-text",
+                "rust-cargo-dependency-order", "rust-cargo-dependency-rows",
+                "rust-cargo-dependency-alias-text", "rust-cargo-dependency-target-text",
+                "rust-cargo-test-dependency-order", "rust-cargo-test-dependency-rows",
+                "rust-cargo-package-rows", "rust-cargo-package-text",
+                "rust-cargo-package-root-rows", "rust-cargo-package-root-text",
+                "rust-cargo-root-probe", "rust-cargo-cfg-rows",
+                "rust-cargo-parsed-catalog", "rust-cargo-parser-diagnostic",
+                "rust-cargo-parsed-workspace-dependencies", "rust-cargo-parsed-normal-dependencies",
+                "rust-cargo-parsed-dev-dependencies", "rust-cargo-parsed-build-dependencies",
+                "rust-cargo-parsed-conditional-dependencies",
+                "rust-module-frontier", "rust-module-visited-pairs",
+                "rust-module-ambiguous-root-pairs", "rust-module-ambiguous-parent-pairs",
+                "rust-module-ambiguity-groups", "rust-module-ambiguity-candidates", "rust-module-ambiguity-text",
+                "rust-resolver-topology-candidate-rows", "rust-resolver-topology-candidate-text",
+                "rust-module-child-order", "rust-module-child-rows", "rust-module-child-text",
+                "rust-file-topology-order", "rust-file-topology-rows", "rust-file-topology-text",
+                "rust-imported-symbols", "rust-imported-modules", "rust-imported-binding-text",
+                "rust-imported-glob-rows", "rust-method-search-files",
+                "rust-call-path-segments", "rust-call-inline-segments", "rust-call-matching-symbols",
+                "rust-module-path-text", "rust-module-path-segments", "rust-module-ambiguous-paths",
+                "rust-resolver-candidate-rows", "rust-resolver-candidate-text",
+                "rust-use-inline-segments", "rust-use-inline-text",
+            ]);
+        }
+        if path.ends_with(".ts") {
+            resources.extend([
+                "ts_js-extraction-pending", "ts_js-extraction-unrepresentable",
+                "ts_js-extraction-signatures", "ts_js-extraction-symbols",
+                "ts-js-json-comments", "ts-js-json-object-rows", "ts-js-json-array-rows", "ts-js-json-text",
+                "ts-js-config-pattern-rows", "ts-js-config-target-rows",
+                "ts-js-config-lookup-path", "ts-js-config-base-url-segments", "ts-js-config-retained-path",
+                "ts-js-imported-symbols", "ts-js-imported-namespaces", "ts-js-import-edge-target",
+                "ts-js-local-candidate-rows", "ts-js-local-candidate-text", "ts-js-heritage-target",
+                "ts-js-specifier-lookup-text", "ts-js-specifier-path-segments", "ts-js-specifier-alias-hits",
+                "ts-js-specifier-candidate-text", "ts-js-specifier-candidate-rows", "ts-js-specifier-diagnostic",
+                "ts-js-export-candidate-text", "ts-js-export-candidate-rows", "ts-js-export-candidate-output",
+                "ts-js-config-rows", "ts-js-config-path",
+            ]);
+        }
+        if path.ends_with(".java") {
+            resources.extend([
+                "java-extraction-imports", "java-extraction-hash", "java-extraction-symbols",
+                "java-extraction-signatures", "java-extraction-type-parameters",
+                "java-extraction-raw-bodies", "java-extraction-bodies",
+                "java-extraction-callable-order", "java-extraction-erased-signatures",
+                "java-extraction-erased-collisions", "java-extraction-body-event-rows",
+                "java-extraction-argument-rows", "java-extraction-body-text",
+                "java-resolver-local-bindings", "java-resolver-local-scope-boundaries",
+                "java-declaration-index-keys", "java-declaration-index-values",
+                "java-retained-parameter-rows",
+            ]);
+        }
+        if path.ends_with(".go") {
+            resources.extend([
+                "go-extraction-imports", "go-extraction-symbols", "go-extraction-signatures",
+                "go-extraction-bodies", "go-extraction-body-symbols", "go-extraction-hash",
+            ]);
+        }
+        if path.ends_with(".kt") {
+            resources.extend([
+                "kotlin-extraction-imports", "kotlin-extraction-symbols", "kotlin-extraction-hash",
+                "kotlin-extraction-supertypes", "kotlin-extraction-constructors", "kotlin-extraction-calls",
+                "kotlin-extraction-argument-rows", "kotlin-extraction-argument-text", "kotlin-extraction-integer-text",
+                "kotlin-index-symbols", "kotlin-index-members",
+                "kotlin-index-top-level-package", "kotlin-index-top-level-qualified",
+                "kotlin-index-type-package", "kotlin-index-type-qualified",
+                "kotlin-index-heritage",
+                "kotlin-lexical-variable-rows", "kotlin-lexical-function-rows", "kotlin-lexical-binding-text",
+                "kotlin-extraction-ordinal-order", "kotlin-extraction-ordinal-groups", "kotlin-extraction-ordinal-text",
+            ]);
+        }
+        if path.ends_with(".sh") {
+            resources.extend([
+                "bash-extraction-symbols", "bash-extraction-unrepresentable",
+                "bash-extraction-sources", "bash-extraction-calls",
+                "bash-extraction-taint-spans", "bash-extraction-hash",
+                "bash-resolver-source-providers", "bash-resolver-candidate-index",
+                "bash-resolver-candidate-keys", "bash-resolver-candidate-text",
+                "bash-cycle-paths", "bash-cycle-adjacency", "bash-cycle-membership",
+                "bash-cycle-neighbors", "bash-cycle-visited", "bash-cycle-frontier",
+            ]);
+        }
+        if path.ends_with(".cs") {
+            resources.extend([
+                "csharp-extraction-symbols", "csharp-extraction-usings", "csharp-extraction-signatures",
+                "csharp-extraction-scope-contexts", "csharp-extraction-hash",
+                "csproj-xml-attribute-rows", "csproj-xml-stack",
+                "csproj-xml-path-components", "csproj-xml-path-text", "csproj-xml-property-text",
+                "csproj-xml-include-rows", "csproj-xml-remove-rows", "csproj-xml-reference-rows",
+                "csproj-xml-include-index", "csproj-xml-remove-index", "csproj-xml-reference-index",
+                "csproj-topology-owner-rows", "csproj-topology-block-rows", "csproj-topology-assignment-text",
+                "csproj-topology-manifest-rows", "csproj-topology-directory-rows", "csproj-topology-project-rows",
+                "csproj-topology-manifest-text", "csproj-topology-source-rows", "csproj-topology-source-text",
+                "csproj-topology-project-text",
+                "csharp-member-callable-order", "csharp-member-collision-pairs",
+                "csharp-member-collision-groups", "csharp-member-collision-peers",
+                "csharp-member-collision-text",
+                "csharp-logical-type-order", "csharp-logical-type-rows", "csharp-logical-type-parts",
+                "csharp-logical-part-file",
+            ]);
+        }
+        if path.ends_with(".c") {
+            resources.extend([
+                "c-extraction-top-nodes", "c-extraction-guard-spans",
+                "c-extraction-signatures", "c-extraction-symbols", "c-extraction-hash",
+                "c-call-name-rows", "c-call-name-text",
+                "c-tu-seen-rows", "c-tu-seen-text",
+                "c-tu-captured-name-rows", "c-tu-captured-declaration-rows", "c-tu-captured-text",
+                "c-tu-captured-parameters", "c-tu-captured-type-qualifiers",
+                "c-extraction-bodies", "c-extraction-calls",
+            ]);
+        }
+        if path.ends_with(".cpp") {
+            resources.extend([
+                "cpp-extraction-includes", "cpp-extraction-signatures",
+                "cpp-extraction-symbols", "cpp-extraction-hash",
+                "cpp-ordinal-keys", "cpp-ordinal-text",
+                "cpp-extraction-calls", "cpp-extraction-call-owners",
+                "cpp-provider-free-rows", "cpp-provider-member-rows",
+                "cpp-provider-query-order", "cpp-provider-query-cohorts",
+                "cpp-tu-reachability-seen", "cpp-tu-reachability-frontier",
+                "cpp-include-candidate-rows", "cpp-include-candidate-text",
+            ]);
+        }
+        if [".rs", ".ts", ".go", ".cs", ".kt", ".c", ".cpp", ".java"].iter().any(|suffix| path.ends_with(suffix)) {
+            resources.push("export-summary-path");
+        }
+        if [".rs", ".ts", ".go", ".sh", ".cs", ".kt", ".c", ".cpp", ".java"].iter().any(|suffix| path.ends_with(suffix)) {
+            resources.push("export-summaries");
+        }
+        for resource in resources {
+            let failure = crate::resource::with_test_exact_allocation_failure("compact-builder", resource, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &manifests, &budgets, &mut governor, None,
+                    |_| panic!("observed a frame for {path} after allocator denial at {resource}"),
+                )
+            });
+            assert!(matches!(failure, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: denied, .. },
+            )) if denied == resource), "expected exact failure at {resource} for {path}");
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0, "{path} at {resource}");
+        }
+        if path.ends_with(".cs") {
+            let manifests = BTreeMap::from([(
+                "src/Fixture.csproj".to_owned(),
+                br#"<Project Sdk="Microsoft.NET.Sdk" Sdk="Duplicate" />"#.to_vec(),
+            )]);
+            let resource = "csproj-xml-diagnostic-text";
+            let failure = crate::resource::with_test_exact_allocation_failure("compact-builder", resource, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &manifests, &budgets, &mut governor, None,
+                    |_| panic!("observed a frame after denial of the XML diagnostic"),
+                )
+            });
+            assert!(matches!(failure, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: denied, .. },
+            )) if denied == resource));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
     }
 }
 
@@ -4214,7 +4489,51 @@ mod governed_python_named_tests {
     }
 
     #[test]
-    fn named_candidates_survive_partition_and_workspace_merge() {
+    fn inferred_call_retains_visited_owners_in_overlay() {
+        let sources = BTreeMap::from([(
+            "dispatch.py".into(),
+            b"class Service:\n    def ping(self):\n        pass\n\ndef build():\n    return Service()\n\ndef run():\n    obj = build()\n    return obj.ping()\n".to_vec(),
+        )]);
+        let manifests = BTreeMap::new();
+        let legacy = crate::WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests)
+            .unwrap().into_graph();
+        assert!(legacy.edges.iter().any(|edge| {
+            edge.provenance.site_file == "dispatch.py" && edge.provenance.site_line == 10
+        }));
+        let snapshot = crate::csr::compile_graph_ir_to_csr(&legacy, crate::csr::CsrHeaderMetadata {
+            generation_id: 0, git_oid_len: 0, git_head_oid: [0; 32],
+            dirty_sig: [0; 16], built_at_unix: 0,
+        }).unwrap();
+        let frame = crate::csr::serialize_framed_snapshot(&snapshot).unwrap().0;
+        let budgets = OverlayBudgets::default();
+        let dirty = DirtyChangeSet::from_changes(
+            sources.into_iter().map(|(rel_path, new_bytes)| DirtyFileChange::Added { rel_path, new_bytes }).collect(),
+            &budgets,
+        ).unwrap();
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let view = compile_dirty_overlay_with_frame_observer(
+            &dirty, &manifests, &budgets, &mut governor, None, |actual| assert_eq!(actual, frame),
+        ).unwrap();
+        drop(view);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        for resource in ["python-inference-visited-rows", "python-inference-visited-text"] {
+            let result = crate::resource::with_test_exact_allocation_failure("python-named-export", resource, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &dirty, &manifests, &budgets, &mut governor, None,
+                    |_| panic!("the observer ran after an inference allocation failure"),
+                )
+            });
+            assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed {
+                    phase: "python-named-export", resource: failed_resource, ..
+                },
+            )) if failed_resource == resource));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn named_candidates_survive_compact_overlay_lowering() {
         let sources = BTreeMap::from([
             ("a.py".into(), b"def selected():\n    pass\n".to_vec()),
             ("b.py".into(), b"def selected():\n    pass\n".to_vec()),
@@ -4231,21 +4550,37 @@ mod governed_python_named_tests {
         }).count();
         assert!(ambiguous >= 2, "expected named import and qualified-call candidates");
 
-        let governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
-        let workspace = crate::WorkspaceGraphBuilder::build_dirty_workspace(&sources, &manifests, &governor).unwrap();
-        assert_eq!(workspace.ir.unresolved_references, legacy.unresolved_references);
-        assert_eq!(workspace.ir.edges, legacy.edges);
-        assert!(governor.ledger_snapshot().transient_working_bytes > 0);
-        drop(workspace);
+        let buds = OverlayBudgets::default();
+        let changes = DirtyChangeSet::from_changes(
+            sources.into_iter().map(|(rel_path, new_bytes)| DirtyFileChange::Added { rel_path, new_bytes }).collect(),
+            &buds,
+        ).unwrap();
+        let reference = crate::csr::compile_graph_ir_to_csr(&legacy, crate::csr::CsrHeaderMetadata {
+            generation_id: 0, git_oid_len: 0, git_head_oid: [0; 32],
+            dirty_sig: [0; 16], built_at_unix: 0,
+        }).unwrap();
+        let bytes = crate::csr::serialize_framed_snapshot(&reference).unwrap().0;
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let view = compile_dirty_overlay_with_frame_observer(
+            &changes, &manifests, &buds, &mut governor, None,
+            |frame| assert_eq!(frame, bytes),
+        ).unwrap();
+        assert!(governor.ledger_snapshot().persistent_graph_bytes > 0);
+        drop(view);
         assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 
-        let result = crate::resource::with_test_exact_allocation_failure("python-overlay-output", "candidate-copy", || {
-            crate::WorkspaceGraphBuilder::build_dirty_workspace(&sources, &manifests, &governor)
-        });
-        assert!(matches!(result, Err(crate::workspace_ir::DirtyWorkspaceError::Resource(
-            crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: "candidate-copy", .. },
-        ))));
-        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        for site in ["candidate-copy", "provenance-copy", "resolved-row-text-copy", "resolved-edge-rows", "unresolved-rows", "module-index-rows"] {
+            let result = crate::resource::with_test_exact_allocation_failure("python-overlay-output", site, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &manifests, &buds, &mut governor, None,
+                    |_| panic!("the frame observer ran after an allocation failure at {site}"),
+                )
+            });
+            assert!(matches!(result, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource, .. },
+            )) if resource == site), "expected exact allocation failure at {site}");
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
     }
 
     #[test]
@@ -4263,14 +4598,15 @@ mod governed_python_named_tests {
         let manifests = BTreeMap::from([(".\\Cargo.toml".into(), b"[package]\nname = 'overlay'\n".to_vec())]);
         let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
         for site in [
-            "dirty-source-path", "dirty-source-content", "manifest-path", "manifest-content",
-            "routed-source-path", "routed-source-content",
+            "captured-source-path", "captured-source-entries",
+            "captured-source-order", "captured-source-references",
+            "captured-manifest-path", "captured-manifest-order",
+            "captured-manifest-entries", "captured-manifest-references",
+            "python-export-summaries",
             #[cfg(feature = "lang-rust")]
-            "manifest-projection-path",
-            #[cfg(feature = "lang-rust")]
-            "manifest-projection-content",
+            "partition-manifests",
         ] {
-            let result = crate::resource::with_test_exact_allocation_failure("dirty-overlay", site, || {
+            let result = crate::resource::with_test_exact_allocation_failure("compact-builder", site, || {
                 compile_dirty_overlay_with_frame_observer(
                     &dirty, &manifests, &budgets, &mut governor, None,
                     |_| panic!("the frame observer ran after an input allocation failure"),
@@ -4281,5 +4617,148 @@ mod governed_python_named_tests {
             )) if resource == site));
             assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
         }
+    }
+
+    #[test]
+    fn python_public_export_and_binding_denials_release_all_owners() {
+        let budgets = OverlayBudgets::default();
+        let changes = DirtyChangeSet::from_changes([
+            ("caller.py", "from pkg import *\nfrom pkg import chosen as named\nchosen()\nnamed()\n"),
+            ("pkg/__init__.py", "from .provider import *\n"),
+            ("pkg/provider.py", "def chosen():\n    return 1\n"),
+        ].into_iter().map(|(path, source)| DirtyFileChange::Added {
+            rel_path: path.into(), new_bytes: source.as_bytes().to_vec(),
+        }).collect(), &budgets).unwrap();
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let view = compile_dirty_overlay_with_frame_observer(
+            &changes, &BTreeMap::new(), &budgets, &mut governor, None, |_| {},
+        ).unwrap();
+        drop(view);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        for (phase, site) in [
+            ("python-named-export", "public-export-names"),
+            ("python-named-export", "public-export-dependencies"),
+            ("python-named-export", "wildcard-names"),
+            ("python-named-export", "wildcard-bindings"),
+            ("python-named-export", "import-bindings"),
+            ("python-named-export", "dependency-files"),
+            ("python-overlay-output", "dependency-key-text"),
+        ] {
+            let failure = crate::resource::with_test_exact_allocation_failure(phase, site, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &BTreeMap::new(), &budgets, &mut governor, None,
+                    |_| panic!("frame observed after denial at {site}"),
+                )
+            });
+            assert!(matches!(failure, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource, .. },
+            )) if resource == site), "expected exact allocation failure at {site}");
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn governed_python_c3_releases_linearization_owners() {
+        let budgets = OverlayBudgets::default();
+        let changes = DirtyChangeSet::from_changes([
+            ("bases.py", "class Parent:\n    def method(self):\n        return 1\n"),
+            ("child.py", "from bases import Parent\nAlias = Parent\n__all__ = ['Child', 'Alias', 'Child']\nclass GenericBase(list[Parent]):\n    pass\nclass Child(Parent):\n    def __init__(self):\n        self.cache = Parent()\n    def call(self) -> Parent:\n        self.method()\n        return super().method()\n"),
+        ].into_iter().map(|(path, source)| DirtyFileChange::Added {
+            rel_path: path.into(), new_bytes: source.as_bytes().to_vec(),
+        }).collect(), &budgets).unwrap();
+        let manifests = BTreeMap::new();
+        let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+            &changes.upserted_sources(), &manifests,
+        ).unwrap();
+        assert!(legacy.graph().edges.iter().any(|edge| {
+            edge.provenance.kind == crate::ir::EdgeProvenanceKind::SuperMethodDispatch
+        }));
+        let snapshot = crate::csr::compile_graph_ir_to_csr(legacy.graph(), crate::csr::CsrHeaderMetadata {
+            generation_id: 0, git_oid_len: 0, git_head_oid: [0; 32],
+            dirty_sig: [0; 16], built_at_unix: 0,
+        }).unwrap();
+        let frame = crate::csr::serialize_framed_snapshot(&snapshot).unwrap().0;
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let view = compile_dirty_overlay_with_frame_observer(
+            &changes, &manifests, &budgets, &mut governor, None, |bytes| assert_eq!(bytes, frame),
+        ).unwrap();
+        drop(view);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+        for (phase, resource) in [
+            ("python-named-export", "mro-stack"),
+            ("python-named-export", "mro-direct-bases"),
+            ("python-named-export", "mro-dependency-paths"),
+            ("python-named-export", "mro-path-text"),
+            ("python-named-export", "mro-base-keys"),
+            ("python-named-export", "mro-sequences"),
+            ("python-named-export", "mro-class-text"),
+            ("python-named-export", "mro-result"),
+            ("compact-builder", "declaration-node-order"),
+            ("compact-builder", "declaration-node-text"),
+            ("compact-builder", "python-extraction-symbols"),
+            ("compact-builder", "python-extraction-signatures"),
+            ("compact-builder", "python-extraction-imports"),
+            ("compact-builder", "python-extraction-scopes"),
+            ("compact-builder", "python-extraction-containers"),
+            ("compact-builder", "python-extraction-scope-stack"),
+            ("compact-builder", "python-site-symbol-order"),
+            ("compact-builder", "python-site-calls"),
+            ("compact-builder", "python-site-imports"),
+            ("compact-builder", "python-site-import-names"),
+            ("compact-builder", "python-site-import-text"),
+            ("compact-builder", "python-site-references"),
+            ("compact-builder", "python-site-bases"),
+            ("compact-builder", "python-site-scope-stack"),
+            ("compact-builder", "python-site-symbol-stack"),
+            ("compact-builder", "python-site-class-stack"),
+            ("compact-builder", "python-site-expression-text"),
+            ("compact-builder", "python-site-attribute-segments"),
+            ("compact-builder", "python-site-return-rows"),
+            ("compact-builder", "python-site-self-binding-rows"),
+            ("compact-builder", "python-site-alias-rows"),
+            ("compact-builder", "python-site-static-exports"),
+            ("compact-builder", "python-site-semantic-groups"),
+            ("compact-builder", "python-site-semantic-group-rows"),
+            ("compact-builder", "python-site-base-arguments"),
+            ("compact-builder", "python-extraction-branch-stack"),
+            ("compact-builder", "python-extraction-binding-links"),
+        ] {
+            let failure = crate::resource::with_test_exact_allocation_failure(phase, resource, || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &manifests, &budgets, &mut governor, None,
+                    |_| panic!("frame observed after allocation failure at {resource}"),
+                )
+            });
+            assert!(matches!(failure, Err(DirtyOverlayFailure::Resource(
+                crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: denied, .. },
+            )) if denied == resource));
+            assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0, "{resource}");
+        }
+    }
+
+    #[test]
+    fn relative_named_export_key_denial_releases_all_owners() {
+        let budgets = OverlayBudgets::default();
+        let changes = DirtyChangeSet::from_changes([
+            ("caller.py", "from pkg import chosen\nchosen()\n"),
+            ("pkg/__init__.py", "from .exports import chosen\n"),
+            ("pkg/exports.py", "from .provider import chosen\n"),
+            ("pkg/provider.py", "def chosen():\n    return 1\n"),
+        ].into_iter().map(|(path, source)| DirtyFileChange::Added {
+            rel_path: path.into(), new_bytes: source.as_bytes().to_vec(),
+        }).collect(), &budgets).unwrap();
+        let mut governor = crate::resource::ResourceGovernor::new(overlay_unbounded_production_resource_config());
+        let failure = crate::resource::with_test_exact_allocation_failure(
+            "python-named-export", "import-module-key", || {
+                compile_dirty_overlay_with_frame_observer(
+                    &changes, &BTreeMap::new(), &budgets, &mut governor, None,
+                    |_| panic!("frame observed after denied import key allocation"),
+                )
+            },
+        );
+        assert!(matches!(failure, Err(DirtyOverlayFailure::Resource(
+            crate::resource::ResourceBudgetError::AllocatorReserveFailed { resource: "import-module-key", .. },
+        ))));
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
 }

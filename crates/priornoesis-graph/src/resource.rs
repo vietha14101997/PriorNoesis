@@ -569,7 +569,12 @@ impl AdmissionGuard {
     }
 
     pub(crate) fn disarm(&mut self) { self.armed = false; }
-    #[cfg(feature = "compact-test-support")]
+    #[cfg(any(
+        feature = "compact-test-support", feature = "lang-python", feature = "lang-typescript",
+        feature = "lang-javascript", feature = "lang-rust", feature = "lang-java",
+        feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go",
+        feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"
+    ))]
     pub(crate) fn bytes(&self) -> u64 { self.bytes }
     pub(crate) fn absorb(&mut self, mut other: AdmissionGuard) {
         assert!(self.armed && other.armed);
@@ -890,6 +895,11 @@ impl<T> BudgetedVec<T> {
         }
         self.vec.resize(new_len, value);
         Ok(())
+    }
+
+    #[cfg(any(feature = "lang-java", feature = "lang-bash", feature = "lang-kotlin", feature = "lang-csharp", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-c", feature = "lang-cpp", feature = "lang-go"))]
+    pub(crate) fn retain(&mut self, keep: impl FnMut(&T) -> bool) {
+        self.vec.retain(keep);
     }
 
     pub fn truncate(&mut self, len: usize) {

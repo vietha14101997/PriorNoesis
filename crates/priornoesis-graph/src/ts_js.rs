@@ -1,5 +1,7 @@
+use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use crate::ast_v2::{
-    assign_sig_hashes, compute_ts_js_ast_v2, hash_canonical_ts_js_tokens,
+    assign_sig_hashes_admitted, compute_ts_js_ast_v2, hash_canonical_ts_js_tokens,
     is_allowlisted_ts_js_pragma, AstV2Error, SigCandidate, TsJsAstContext,
     JAVASCRIPT_GRAMMAR_EPOCH, TYPESCRIPT_GRAMMAR_EPOCH,
 };
@@ -566,7 +568,8 @@ fn collect_statement_list<'a>(
     parent_directives: &[String],
     out: &mut Vec<PendingDecl>,
     unrep: &mut Vec<UnrepresentableTsJsSymbol>,
-) {
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<(), ResourceBudgetError> {
     let mut directives = parent_directives.to_vec();
     directives.extend(collect_directives(container_node, source));
 
@@ -892,6 +895,9 @@ fn collect_statement_list<'a>(
                         decorators: &decs,
                         pragmas: &pragmas,
                     };
+                    if let (Some(scratch), Some(doc)) = (scratch.as_deref_mut(), docstring.as_ref()) {
+                        scratch.admit_extraction_payload("ts_js-extraction-shared-doc-comment", &[(1, doc.len())])?;
+                    }
                     push_symbol_with_context(
                         out,
                         unrep,
@@ -968,7 +974,8 @@ fn collect_statement_list<'a>(
                             &directives,
                             out,
                             unrep,
-                        );
+                            scratch.as_deref_mut(),
+                        )?;
                     }
                 }
             }
@@ -977,6 +984,7 @@ fn collect_statement_list<'a>(
         pending_comments.clear();
         pending_decorators.clear();
     }
+    Ok(())
 }
 
 fn failed_ts_js_extraction(
@@ -1010,22 +1018,42 @@ pub fn extract_ts_js_file_from_tree(
     dialect: TsJsDialect,
     tree: Option<&Tree>,
 ) -> TsJsFileExtraction {
+    extract_ts_js_file_in_batch(rel_path, source_bytes, dialect, tree, None)
+        .expect("unmetered ts_js extraction")
+}
+
+fn extract_ts_js_file_in_batch(
+    rel_path: &str,
+    source_bytes: &[u8],
+    dialect: TsJsDialect,
+    tree: Option<&Tree>,
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<TsJsFileExtraction, ResourceBudgetError> {
     let norm_path = normalize_ts_js_rel_path(rel_path);
     let module_name = module_name_from_ts_js_path(&norm_path);
     let Some(tree) = tree else {
-        return failed_ts_js_extraction(
+        return Ok(failed_ts_js_extraction(
             norm_path,
             module_name,
             dialect.language_name(),
             TsJsParseStatus::Failed,
-        );
+        ));
     };
 
     let root = tree.root_node();
     let parse_error_count = count_tree_errors(root);
-    let mut pending = Vec::new();
-    let mut unrep = Vec::new();
-    collect_statement_list(root, dialect, source_bytes, None, &[], &mut pending, &mut unrep);
+    // Each discovered declaration contributes at most one pending row.
+    let declarations = scratch.as_ref().filter(|scratch| scratch.uses_exact_extraction_layouts())
+        .map(|_| count_extraction_sites(root, |kind| matches!(kind,
+            "class_declaration" | "abstract_class_declaration" | "class" | "interface_declaration"
+                | "type_alias_declaration" | "enum_declaration" | "function_declaration"
+                | "generator_function_declaration" | "function_expression" | "function_signature"
+                | "variable_declarator" | "internal_module" | "module" | "method_definition"
+                | "method_signature" | "abstract_method_signature"
+        ), "ts_js-extraction-census")).transpose()?.unwrap_or(0);
+    let mut pending = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "ts_js-extraction-pending")?;
+    let mut unrep = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "ts_js-extraction-unrepresentable")?;
+    collect_statement_list(root, dialect, source_bytes, None, &[], &mut pending, &mut unrep, scratch.as_deref_mut())?;
 
     let parse_status = if parse_error_count == 0 {
         TsJsParseStatus::Ok
@@ -1035,17 +1063,17 @@ pub fn extract_ts_js_file_from_tree(
         TsJsParseStatus::Failed
     };
 
-    let sig_inputs: Vec<SigCandidate> = pending
+    let mut sig_inputs = reserve_extraction_rows(scratch.as_deref_mut(), pending.len(), "ts_js-extraction-signatures")?;
+    sig_inputs.extend(pending
         .iter()
         .map(|p| SigCandidate {
             group_key: (p.container.clone(), p.name.clone(), p.kind.clone()),
             always_hash: p.kind == "overload_decl",
             full_sig: p.full_sig.clone(),
-        })
-        .collect();
-    let assigned = assign_sig_hashes(&sig_inputs);
+        }));
+    let assigned = assign_sig_hashes_admitted(&sig_inputs, scratch.as_deref_mut())?;
 
-    let mut symbols = Vec::with_capacity(pending.len());
+    let mut symbols = reserve_extraction_rows(scratch, pending.len(), "ts_js-extraction-symbols")?;
     for (p, (sig_hash, is_ord)) in pending.into_iter().zip(assigned) {
         let key = SymbolKey {
             rel_path: norm_path.clone(),
@@ -1081,7 +1109,7 @@ pub fn extract_ts_js_file_from_tree(
         });
     }
 
-    TsJsFileExtraction {
+    Ok(TsJsFileExtraction {
         rel_path: norm_path,
         module_name,
         language: dialect.language_name(),
@@ -1105,7 +1133,7 @@ pub fn extract_ts_js_file_from_tree(
             },
             unresolved_references: 0,
         },
-    }
+    })
 }
 
 pub fn extract_ts_js_file_with_cache(
@@ -1113,10 +1141,21 @@ pub fn extract_ts_js_file_with_cache(
     source_bytes: &[u8],
     cache: &mut TsJsParserCache,
 ) -> (TsJsFileExtraction, Option<Tree>) {
+    extract_ts_js_file_with_syntax(rel_path, source_bytes, cache, None, |_, _| Ok(()))
+        .expect("unmetered ts_js extraction")
+}
+
+pub(crate) fn extract_ts_js_file_with_syntax(
+    rel_path: &str,
+    source_bytes: &[u8],
+    cache: &mut TsJsParserCache,
+    mut scratch: Option<&mut RustBatchScratch>,
+    admit_syntax: impl FnOnce(&Tree, &mut RustBatchScratch) -> Result<(), ResourceBudgetError>,
+) -> Result<(TsJsFileExtraction, Option<Tree>), ResourceBudgetError> {
     let norm_path = normalize_ts_js_rel_path(rel_path);
     let module_name = module_name_from_ts_js_path(&norm_path);
     let Some(dialect) = TsJsDialect::from_rel_path(&norm_path) else {
-        return (
+        return Ok((
             failed_ts_js_extraction(
                 norm_path,
                 module_name,
@@ -1124,23 +1163,27 @@ pub fn extract_ts_js_file_with_cache(
                 TsJsParseStatus::UnsupportedLanguage,
             ),
             None,
-        );
+        ));
     };
 
     let parser = match cache.parser_for(dialect) {
         Ok(p) => p,
         Err(status) => {
-            return (
+            return Ok((
                 failed_ts_js_extraction(norm_path, module_name, dialect.language_name(), status),
                 None,
-            );
+            ));
         }
     };
 
     TS_JS_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
     let tree = parser.parse(source_bytes, None);
-    let extraction = extract_ts_js_file_from_tree(&norm_path, source_bytes, dialect, tree.as_ref());
-    (extraction, tree)
+    if let (Some(tree), Some(scratch)) = (&tree, scratch.as_deref_mut()) {
+        admit_syntax(tree, scratch)?;
+    }
+    parser.reset();
+    let extraction = extract_ts_js_file_in_batch(&norm_path, source_bytes, dialect, tree.as_ref(), scratch)?;
+    Ok((extraction, tree))
 }
 
 pub fn extract_ts_js_file_with_tree(

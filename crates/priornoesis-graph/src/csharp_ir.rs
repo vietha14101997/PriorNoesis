@@ -6,20 +6,25 @@
 //! Ancestor `Directory.Build.props` / `Directory.Build.targets` outside the
 //! analyzed workspace root lie outside the trust boundary.
 
+use crate::compact_ir::PartitionEdge;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::resource::ResourceBudgetError;
+use crate::export_index::SummaryLookup;
+use crate::partition_driver::{DependencyKeyRows, DependencyKeySet, ResolverVec};
+use crate::resource::{allocate_admitted_vec, AdmissionGuard, ResourceBudgetError, ResourceGovernor};
 use crate::csharp_lang::{
     CSharpFileExtraction, CsPassMode, CsSymbol, CsTypeDeclConflict, CsTypeKind, CsVisibility,
     extract_csharp_file_from_tree, new_csharp_parser, normalize_csharp_rel_path, parse_csharp_tree,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
-    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, GraphIr, IncrementalUpdateReport,
-    InvalidationReason, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
+    EdgeProvenanceKind, FileInvalidationRecord, FileIrSummary, IncrementalUpdateReport,
+    InvalidationReason, IrIdentityStability, IrInvariantError,
     IrResolutionCompleteness, NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind,
     UnresolvedRefReason, UnresolvedReference, framed_blake3_128_pair,
     verify_p1_ir_01_postcondition,
@@ -1233,11 +1238,48 @@ struct CsProjectInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CsProjectTopology {
-    projects: BTreeMap<String, CsProjectInfo>,
-    file_to_project: BTreeMap<String, String>,
-    file_block_reason: BTreeMap<String, String>,
+    projects: CsProjects,
+    file_to_project: CsProjectFileRows,
+    file_block_reason: CsProjectFileRows,
     workspace_has_unbounded: bool,
     topology_fp: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CsProjects(Vec<CsProjectInfo>);
+
+impl CsProjects {
+    fn get(&self, path: &str) -> Option<&CsProjectInfo> {
+        self.0.binary_search_by(|project| project.csproj_path.as_str().cmp(path))
+            .ok().map(|index| &self.0[index])
+    }
+
+    fn values(&self) -> impl Iterator<Item = &CsProjectInfo> {
+        self.0.iter()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&String, &CsProjectInfo)> {
+        self.values().map(|project| (&project.csproj_path, project))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct CsProjectFileRows(Vec<(String, String)>);
+
+impl CsProjectFileRows {
+    fn get(&self, file: &str) -> Option<&String> {
+        self.0.binary_search_by(|(path, _)| path.as_str().cmp(file))
+            .ok().map(|index| &self.0[index].1)
+    }
+}
+
+impl<'a> IntoIterator for &'a CsProjectFileRows {
+    type Item = &'a (String, String);
+    type IntoIter = std::slice::Iter<'a, (String, String)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
 }
 
 #[inline]
@@ -1257,41 +1299,90 @@ pub(crate) fn is_csharp_manifest_rel_path(rel_path: &str) -> bool {
         || has_csproj_filename(file_name)
 }
 
+pub(crate) trait CSharpManifestInputs {
+    fn entries(&self) -> impl Iterator<Item = (&str, &[u8])>;
+    fn bytes(&self, path: &str) -> Option<&[u8]>;
+
+    fn paths(&self) -> impl Iterator<Item = &str> {
+        self.entries().map(|(path, _)| path)
+    }
+}
+
+impl CSharpManifestInputs for BTreeMap<String, Vec<u8>> {
+    fn entries(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+    }
+
+    fn bytes(&self, path: &str) -> Option<&[u8]> {
+        self.get(path).map(Vec::as_slice)
+    }
+}
+
+trait CSharpSourcePaths {
+    fn paths(&self) -> impl ExactSizeIterator<Item = &String>;
+
+    fn contains(&self, path: &str) -> bool;
+}
+
+impl CSharpSourcePaths for BTreeSet<String> {
+    fn paths(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.iter()
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        BTreeSet::contains(self, path)
+    }
+}
+
+impl CSharpSourcePaths for XmlRows<XmlText> {
+    fn paths(&self) -> impl ExactSizeIterator<Item = &String> {
+        self.iter().map(|path| &path.text)
+    }
+
+    fn contains(&self, path: &str) -> bool {
+        self.binary_search_by(|candidate| candidate.text.as_str().cmp(path)).is_ok()
+    }
+}
+
+impl CSharpManifestInputs for crate::partition_driver::PartitionManifests<'_> {
+    fn entries(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.iter()
+    }
+
+    fn bytes(&self, path: &str) -> Option<&[u8]> {
+        self.get(path)
+    }
+}
+
 pub(crate) fn is_csharp_bin_or_obj_rel_path(
     rel_path: &str,
-    all_manifests: &BTreeMap<String, Vec<u8>>,
+    all_manifests: &impl CSharpManifestInputs,
 ) -> bool {
-    let norm = normalize_csharp_rel_path(rel_path);
-    let parts: Vec<&str> = norm.split('/').collect();
-    if parts.len() < 2 {
-        return false;
+    fn normalized(path: &str) -> std::borrow::Cow<'_, str> {
+        let path = path.trim();
+        if path.contains('\\') {
+            std::borrow::Cow::Owned(normalize_csharp_rel_path(path))
+        } else {
+            std::borrow::Cow::Borrowed(path.strip_prefix("./").unwrap_or(path))
+        }
     }
-    for (idx, seg) in parts.iter().enumerate().take(parts.len() - 1) {
-        if *seg == "bin" || *seg == "obj" {
-            let parent_dir = if idx == 0 {
-                String::new()
-            } else {
-                parts[..idx].join("/")
-            };
-            let has_csproj = all_manifests.keys().any(|m| {
-                let mn = normalize_csharp_rel_path(m);
-                let m_fname = Path::new(&mn)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if !has_csproj_filename(m_fname) {
-                    return false;
-                }
-                let mdir = Path::new(&mn)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .unwrap_or("");
-                mdir == parent_dir
-            });
-            if has_csproj {
+
+    let norm = normalized(rel_path);
+    let mut offset = 0usize;
+    for part in norm.split_inclusive('/') {
+        let Some(segment) = part.strip_suffix('/') else { break };
+        if matches!(segment, "bin" | "obj") {
+            let parent_dir = &norm[..offset.saturating_sub(1)];
+            if all_manifests.paths().any(|manifest| {
+                let manifest = normalized(manifest);
+                let manifest = Path::new(manifest.as_ref());
+                manifest.file_name().and_then(|name| name.to_str()).is_some_and(has_csproj_filename)
+                    && manifest.parent().and_then(|path| path.to_str()).unwrap_or("") == parent_dir
+            }) {
                 return true;
             }
         }
+        offset += part.len();
     }
     false
 }
@@ -1315,9 +1406,80 @@ fn is_valid_xml_name(name: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
-fn parse_xml_attributes(mut s: &str) -> Result<Vec<(String, String)>, String> {
-    let mut attrs = Vec::new();
-    let mut seen_lower = BTreeSet::new();
+enum XmlReadError {
+    Syntax(XmlText),
+    Resource(ResourceBudgetError),
+}
+
+fn xml_syntax_error(governor: Option<&ResourceGovernor>, message: std::fmt::Arguments<'_>) -> XmlReadError {
+    match XmlText::diagnostic(governor, message) {
+        Ok(text) => XmlReadError::Syntax(text),
+        Err(error) => XmlReadError::Resource(error),
+    }
+}
+
+impl From<ResourceBudgetError> for XmlReadError {
+    fn from(error: ResourceBudgetError) -> Self {
+        Self::Resource(error)
+    }
+}
+
+struct XmlRows<T> {
+    rows: Vec<T>,
+    _admission: Option<AdmissionGuard>,
+}
+
+impl<T> XmlRows<T> {
+    fn new(
+        governor: Option<&ResourceGovernor>, count: usize, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        if let Some(governor) = governor {
+            let admission = crate::partition_driver::admit_working_set(
+                &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+            )?;
+            let rows = allocate_admitted_vec(count, "compact-builder", resource)?;
+            return Ok(Self { rows, _admission: Some(admission) });
+        }
+        Ok(Self { rows: Vec::new(), _admission: None })
+    }
+
+    fn into_retained_rows(self, retained: &mut Option<AdmissionGuard>) -> Vec<T> {
+        retain_xml_allocation(retained, self._admission);
+        self.rows
+    }
+}
+
+fn retain_xml_allocation(retained: &mut Option<AdmissionGuard>, allocation: Option<AdmissionGuard>) {
+    if let Some(allocation) = allocation {
+        match retained {
+            Some(owner) => owner.absorb(allocation),
+            None => *retained = Some(allocation),
+        }
+    }
+}
+
+impl<T> std::ops::Deref for XmlRows<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.rows
+    }
+}
+
+impl<T> std::ops::DerefMut for XmlRows<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.rows
+    }
+}
+
+fn parse_xml_attributes<'a>(
+    mut s: &'a str, governor: Option<&ResourceGovernor>,
+) -> Result<XmlRows<(&'a str, &'a str)>, XmlReadError> {
+    // Each valid attribute consumes one equals sign. Equals signs inside
+    // quoted values only increase this upper bound.
+    let count = if governor.is_some() { s.bytes().filter(|&byte| byte == b'=').count() } else { 0 };
+    let mut attrs: XmlRows<(&str, &str)> = XmlRows::new(governor, count, "csproj-xml-attribute-rows")?;
+
     loop {
         s = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
         if s.is_empty() {
@@ -1325,48 +1487,49 @@ fn parse_xml_attributes(mut s: &str) -> Result<Vec<(String, String)>, String> {
         }
         let name_end = s
             .find(|c: char| c.is_ascii_whitespace() || c == '=')
-            .ok_or_else(|| "malformed XML attribute without '='".to_string())?;
+            .ok_or_else(|| xml_syntax_error(governor, format_args!("malformed XML attribute without '='")))?;
         let attr_name = &s[..name_end];
         if !is_valid_xml_name(attr_name) {
-            return Err(format!("invalid XML attribute name `{attr_name}`"));
+            return Err(xml_syntax_error(governor, format_args!("invalid XML attribute name `{attr_name}`")));
         }
-        let lower_name = attr_name.to_ascii_lowercase();
-        if !seen_lower.insert(lower_name) {
-            return Err(format!("duplicate XML attribute `{attr_name}`"));
+        if attrs.iter().any(|(name, _)| name.eq_ignore_ascii_case(attr_name)) {
+            return Err(xml_syntax_error(governor, format_args!("duplicate XML attribute `{attr_name}`")));
         }
         s = s[name_end..].trim_start_matches(|c: char| c.is_ascii_whitespace());
         if !s.starts_with('=') {
-            return Err(format!("expected '=' after XML attribute `{attr_name}`"));
+            return Err(xml_syntax_error(governor, format_args!("expected '=' after XML attribute `{attr_name}`")));
         }
         s = s[1..].trim_start_matches(|c: char| c.is_ascii_whitespace());
         let quote = s
             .chars()
             .next()
             .filter(|c| *c == '"' || *c == '\'')
-            .ok_or_else(|| format!("expected quoted value for XML attribute `{attr_name}`"))?;
+            .ok_or_else(|| xml_syntax_error(governor, format_args!("expected quoted value for XML attribute `{attr_name}`")))?;
         s = &s[1..];
         let end_q = s
             .find(quote)
-            .ok_or_else(|| format!("unterminated XML attribute `{attr_name}`"))?;
+            .ok_or_else(|| xml_syntax_error(governor, format_args!("unterminated XML attribute `{attr_name}`")))?;
         let val = &s[..end_q];
         if val.contains('<') || val.contains('&') {
-            return Err(format!("unsupported '<' or '&' in XML attribute `{attr_name}`"));
+            return Err(xml_syntax_error(governor, format_args!("unsupported '<' or '&' in XML attribute `{attr_name}`")));
         }
-        attrs.push((attr_name.to_string(), val.to_string()));
+        attrs.push((attr_name, val));
         s = &s[end_q + 1..];
         if !s.is_empty() && !s.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
-            return Err(format!("missing whitespace after XML attribute `{attr_name}`"));
+            return Err(xml_syntax_error(governor, format_args!("missing whitespace after XML attribute `{attr_name}`")));
         }
     }
     Ok(attrs)
 }
 
-type ParsedXmlStartTag = (String, Vec<(String, String)>, bool);
+type ParsedXmlStartTag<'a> = (&'a str, XmlRows<(&'a str, &'a str)>, bool);
 
-fn parse_xml_start_tag_body(body: &str) -> Result<ParsedXmlStartTag, String> {
+fn parse_xml_start_tag_body<'a>(
+    body: &'a str, governor: Option<&ResourceGovernor>,
+) -> Result<ParsedXmlStartTag<'a>, XmlReadError> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
-        return Err("empty XML tag".to_string());
+        return Err(xml_syntax_error(governor, format_args!("empty XML tag")));
     }
     let (self_closing, core) = if let Some(c) = trimmed.strip_suffix('/') {
         (true, c.trim_end())
@@ -1378,13 +1541,13 @@ fn parse_xml_start_tag_body(body: &str) -> Result<ParsedXmlStartTag, String> {
         None => (core, ""),
     };
     if !is_valid_xml_name(name) {
-        return Err(format!("invalid XML tag name `{name}`"));
+        return Err(xml_syntax_error(governor, format_args!("invalid XML tag name `{name}`")));
     }
-    let attrs = parse_xml_attributes(attrs_str)?;
-    Ok((name.to_string(), attrs, self_closing))
+    let attrs = parse_xml_attributes(attrs_str, governor)?;
+    Ok((name, attrs, self_closing))
 }
 
-fn find_tag_close_outside_quotes(rest: &str) -> Result<usize, String> {
+fn find_tag_close_outside_quotes(rest: &str) -> Result<usize, &'static str> {
     let bytes = rest.as_bytes();
     let mut quote: Option<u8> = None;
     for (i, &b) in bytes.iter().enumerate() {
@@ -1393,16 +1556,129 @@ fn find_tag_close_outside_quotes(rest: &str) -> Result<usize, String> {
             Some(_) => {}
             None if b == b'"' || b == b'\'' => quote = Some(b),
             None if b == b'<' => {
-                return Err("unexpected '<' inside XML tag".to_string());
+                return Err("unexpected '<' inside XML tag");
             }
             None if b == b'>' => return Ok(i),
             None => {}
         }
     }
-    Err("unclosed XML tag".to_string())
+    Err("unclosed XML tag")
 }
 
-fn normalize_joined_rel_path(base_dir: &str, rel_ref: &str) -> Option<String> {
+struct XmlText {
+    text: String,
+    admission: Option<AdmissionGuard>,
+}
+
+impl XmlText {
+    fn diagnostic(
+        governor: Option<&ResourceGovernor>, message: std::fmt::Arguments<'_>,
+    ) -> Result<Self, ResourceBudgetError> {
+        let Some(governor) = governor else {
+            return Ok(Self { text: std::fmt::format(message), admission: None });
+        };
+        struct MessageLength(usize);
+        impl std::fmt::Write for MessageLength {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+                Ok(())
+            }
+        }
+        const RESOURCE: &str = "csproj-xml-diagnostic-text";
+        let mut length = MessageLength(0);
+        std::fmt::write(&mut length, message).map_err(|_| {
+            ResourceBudgetError::CapacityArithmeticOverflow { phase: "compact-builder", resource: RESOURCE }
+        })?;
+        let XmlRows { mut rows, _admission } = XmlRows::new(Some(governor), length.0, RESOURCE)?;
+        std::io::Write::write_fmt(&mut rows, message).expect("write admitted XML diagnostic");
+        Ok(Self {
+            text: String::from_utf8(rows).expect("formatted UTF-8 XML diagnostic"),
+            admission: _admission,
+        })
+    }
+
+    fn copy(
+        parts: &[&str], governor: Option<&ResourceGovernor>, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        let Some(governor) = governor else {
+            return Ok(Self { text: parts.concat(), admission: None });
+        };
+        let count = parts.iter().try_fold(0, |len, part| crate::partition_driver::add_work(len, part.len(), resource))?;
+        let XmlRows { mut rows, _admission } = XmlRows::<u8>::new(Some(governor), count, resource)?;
+        for part in parts {
+            rows.extend_from_slice(part.as_bytes());
+        }
+        Ok(Self { text: String::from_utf8(rows).expect("copied UTF-8 project text"), admission: _admission })
+    }
+
+    fn normalize(
+        path: &str, governor: Option<&ResourceGovernor>, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        let path = path.trim();
+        let path = path.strip_prefix("./").or_else(|| path.strip_prefix(".\\")).unwrap_or(path);
+        let XmlRows { mut rows, _admission } = XmlRows::<u8>::new(governor, path.len(), resource)?;
+        rows.extend(path.bytes().map(|byte| if byte == b'\\' { b'/' } else { byte }));
+        Ok(Self { text: String::from_utf8(rows).expect("normalized UTF-8 project path"), admission: _admission })
+    }
+
+    fn into_retained_text(self, retained: &mut Option<AdmissionGuard>) -> String {
+        retain_xml_allocation(retained, self.admission);
+        self.text
+    }
+}
+
+struct XmlRules {
+    ordered: XmlRows<String>,
+    seen: XmlRuleIndex,
+}
+
+enum XmlRuleIndex {
+    Ordinary(BTreeSet<String>),
+    Governed(XmlRows<usize>),
+}
+
+impl XmlRules {
+    fn new(
+        governor: Option<&ResourceGovernor>, count: usize, rows: &'static str, index: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        let seen = if governor.is_some() {
+            XmlRuleIndex::Governed(XmlRows::new(governor, count, index)?)
+        } else {
+            XmlRuleIndex::Ordinary(BTreeSet::new())
+        };
+        Ok(Self { ordered: XmlRows::new(governor, count, rows)?, seen })
+    }
+
+    fn insert(&mut self, path: XmlText, retained: &mut Option<AdmissionGuard>) -> bool {
+        match &mut self.seen {
+            XmlRuleIndex::Ordinary(seen) => {
+                if !seen.insert(path.text.clone()) {
+                    return false;
+                }
+            }
+            XmlRuleIndex::Governed(index) => {
+                let Err(position) = index.binary_search_by(|&row| self.ordered[row].cmp(&path.text)) else {
+                    return false;
+                };
+                index.insert(position, self.ordered.len());
+            }
+        }
+        self.ordered.push(path.into_retained_text(retained));
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.ordered.is_empty()
+    }
+
+    fn into_retained_rows(self, retained: &mut Option<AdmissionGuard>) -> Vec<String> {
+        self.ordered.into_retained_rows(retained)
+    }
+}
+
+fn normalize_joined_rel_path(
+    base_dir: &str, rel_ref: &str, governor: Option<&ResourceGovernor>,
+) -> Result<Option<XmlText>, ResourceBudgetError> {
     let trimmed = rel_ref.trim();
     if trimmed.is_empty()
         || trimmed.contains(';')
@@ -1412,27 +1688,51 @@ fn normalize_joined_rel_path(base_dir: &str, rel_ref: &str) -> Option<String> {
         || trimmed.starts_with('\\')
         || has_msbuild_wildcards_or_vars(trimmed)
     {
-        return None;
+        return Ok(None);
     }
-    let cleaned = trimmed.replace('\\', "/");
-    let mut stack: Vec<&str> = if base_dir.is_empty() {
-        Vec::new()
+    const RESOURCE: &str = "csproj-xml-path-components";
+    let base = base_dir.split('/').filter(|part| !part.is_empty());
+    let relative = trimmed.split(['/', '\\']);
+    let capacity = if governor.is_some() {
+        crate::partition_driver::add_work(base.clone().count(), relative.clone().count(), RESOURCE)?
     } else {
-        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+        0
     };
-    for seg in cleaned.split('/') {
-        match seg {
+    let mut stack = XmlRows::new(governor, capacity, RESOURCE)?;
+    stack.extend(base);
+    for segment in relative {
+        match segment {
             "" | "." => {}
             ".." => {
-                stack.pop()?;
+                if stack.pop().is_none() {
+                    return Ok(None);
+                }
             }
             other => stack.push(other),
         }
     }
     if stack.is_empty() {
-        return None;
+        return Ok(None);
     }
-    Some(stack.join("/"))
+    let Some(governor) = governor else {
+        return Ok(Some(XmlText { text: stack.join("/"), admission: None }));
+    };
+    const TEXT: &str = "csproj-xml-path-text";
+    let width = stack.iter().try_fold(stack.len() - 1, |width, part| {
+        crate::partition_driver::add_work(width, part.len(), TEXT)
+    })?;
+    let storage = XmlRows::<u8>::new(Some(governor), width, TEXT)?;
+    let XmlRows { mut rows, _admission } = storage;
+    for (index, part) in stack.iter().enumerate() {
+        if index != 0 {
+            rows.push(b'/');
+        }
+        rows.extend_from_slice(part.as_bytes());
+    }
+    Ok(Some(XmlText {
+        text: String::from_utf8(rows).expect("joined UTF-8 project path"),
+        admission: _admission,
+    }))
 }
 
 fn fail_proj(
@@ -1454,57 +1754,87 @@ fn fail_proj(
 }
 
 fn is_allowed_csproj_sdk(sdk: &str) -> bool {
-    matches!(
-        sdk.trim().to_ascii_lowercase().as_str(),
-        "microsoft.net.sdk"
-            | "microsoft.net.sdk.web"
-            | "microsoft.net.sdk.worker"
-            | "microsoft.net.sdk.razor"
-            | "microsoft.net.sdk.blazorwebassembly"
-    )
+    const ALLOWED: &[&str] = &[
+        "microsoft.net.sdk",
+        "microsoft.net.sdk.web",
+        "microsoft.net.sdk.worker",
+        "microsoft.net.sdk.razor",
+        "microsoft.net.sdk.blazorwebassembly",
+    ];
+    ALLOWED.iter().any(|allowed| sdk.trim().eq_ignore_ascii_case(allowed))
 }
 
-#[derive(Debug, Clone)]
-enum XmlCtx {
+#[derive(Default)]
+struct XmlPropertyText<'a> {
+    text: std::borrow::Cow<'a, str>,
+    _admission: Option<AdmissionGuard>,
+}
+
+impl<'a> XmlPropertyText<'a> {
+    fn append(&mut self, segment: &'a str, governor: Option<&ResourceGovernor>) -> Result<(), ResourceBudgetError> {
+        if self.text.is_empty() {
+            self.text = std::borrow::Cow::Borrowed(segment);
+            return Ok(());
+        }
+        let Some(governor) = governor else {
+            self.text.to_mut().push_str(segment);
+            return Ok(());
+        };
+        const RESOURCE: &str = "csproj-xml-property-text";
+        let bytes = crate::partition_driver::add_work(self.text.len(), segment.len(), RESOURCE)?;
+        let buffer = XmlRows::<u8>::new(Some(governor), bytes, RESOURCE)?;
+        let XmlRows { mut rows, _admission } = buffer;
+        rows.extend_from_slice(self.text.as_bytes());
+        rows.extend_from_slice(segment.as_bytes());
+        self.text = std::borrow::Cow::Owned(String::from_utf8(rows).expect("copied UTF-8 project property"));
+        self._admission = _admission;
+        Ok(())
+    }
+}
+
+enum XmlCtx<'a> {
     Project,
     PropertyGroup,
-    PropertyLeaf(String, String),
+    PropertyLeaf(&'a str, XmlPropertyText<'a>),
     ItemGroup,
-    ItemLeaf(String),
+    ItemLeaf(&'a str),
 }
 
 fn parse_csproj_manifest(
     csproj_path: &str,
     bytes: &[u8],
-    all_csproj_paths: &BTreeSet<String>,
-    dir_build_dirs: &BTreeSet<String>,
-    all_manifests: &BTreeMap<String, Vec<u8>>,
-    source_paths: &BTreeSet<String>,
-) -> CsProjectInfo {
-    let norm_csproj = normalize_csharp_rel_path(csproj_path);
-    let project_dir = Path::new(&norm_csproj)
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or("")
-        .to_string();
-    let manifest_fp = blake3::hash(bytes).to_hex().to_string();
+    all_csproj_paths: &[XmlText],
+    dir_build_dirs: &[XmlText],
+    all_manifests: &impl CSharpManifestInputs,
+    source_paths: &impl CSharpSourcePaths,
+    governor: Option<&ResourceGovernor>,
+    retained: &mut Option<AdmissionGuard>,
+) -> Result<CsProjectInfo, ResourceBudgetError> {
+    const PROJECT_TEXT: &str = "csproj-topology-project-text";
+    let norm_csproj = XmlText::copy(&[csproj_path], governor, PROJECT_TEXT)?.into_retained_text(retained);
+    let parent = Path::new(&norm_csproj).parent().and_then(|path| path.to_str()).unwrap_or("");
+    let project_dir = XmlText::copy(&[parent], governor, PROJECT_TEXT)?.into_retained_text(retained);
+    let hash = blake3::hash(bytes).to_hex();
+    let manifest_fp = XmlText::copy(&[hash.as_str()], governor, PROJECT_TEXT)?.into_retained_text(retained);
 
-    if let Some(reason) = check_dir_build_ancestry(&project_dir, dir_build_dirs) {
-        return fail_proj(
-            norm_csproj,
-            project_dir,
-            CsProjectStatus::FailClosedDirectoryBuild(reason),
-            manifest_fp,
-        );
+    if let Some(dir) = blocking_build_directory(&project_dir, dir_build_dirs) {
+        let reason = XmlText::diagnostic(governor, format_args!(
+            "Directory.Build.props/targets in ancestry `{dir}` fails closed (D-CS-B3)"
+        ))?.into_retained_text(retained);
+        return Ok(fail_proj(
+            norm_csproj, project_dir, CsProjectStatus::FailClosedDirectoryBuild(reason), manifest_fp,
+        ));
+    }
+
+    macro_rules! unsupported {
+        ($($part:tt)*) => {{
+            let reason = XmlText::diagnostic(governor, format_args!($($part)*))?.into_retained_text(retained);
+            Ok(fail_proj(norm_csproj, project_dir, CsProjectStatus::UnsupportedUnbounded(reason), manifest_fp))
+        }};
     }
 
     let Ok(raw_text) = std::str::from_utf8(bytes) else {
-        return fail_proj(
-            norm_csproj,
-            project_dir,
-            CsProjectStatus::UnsupportedUnbounded("non-UTF8 .csproj".to_string()),
-            manifest_fp,
-        );
+        return unsupported!("non-UTF8 .csproj");
     };
 
     let mut rest = raw_text.strip_prefix('\u{FEFF}').unwrap_or(raw_text);
@@ -1512,37 +1842,33 @@ fn parse_csproj_manifest(
     let mut finished_root = false;
     let mut saw_xml_decl = false;
     let mut enable_default_compile_items: Option<bool> = None;
-    let mut compile_includes: Vec<String> = Vec::new();
-    let mut compile_removes: Vec<String> = Vec::new();
-    let mut seen_includes: BTreeSet<String> = BTreeSet::new();
-    let mut seen_removes: BTreeSet<String> = BTreeSet::new();
-    let mut project_references: Vec<String> = Vec::new();
-    let mut seen_proj_refs: BTreeSet<String> = BTreeSet::new();
-    let mut stack: Vec<XmlCtx> = Vec::new();
-
-    let fail = |msg: String| {
-        fail_proj(
-            norm_csproj.clone(),
-            project_dir.clone(),
-            CsProjectStatus::UnsupportedUnbounded(msg),
-            manifest_fp.clone(),
-        )
+    // Each accepted rule starts with its literal opening tag.
+    // Comment text containing these strings only raises the bound.
+    let (compile_rules, reference_rules) = if governor.is_some() {
+        (rest.split('<').skip(1).filter(|tag| tag.trim_start().starts_with("Compile")).count(),
+            rest.split('<').skip(1).filter(|tag| tag.trim_start().starts_with("ProjectReference")).count())
+    } else {
+        (0, 0)
     };
+    let mut path_admission = None;
+    let mut compile_includes = XmlRules::new(governor, compile_rules, "csproj-xml-include-rows", "csproj-xml-include-index")?;
+    let mut compile_removes = XmlRules::new(governor, compile_rules, "csproj-xml-remove-rows", "csproj-xml-remove-index")?;
+    let mut project_references = XmlRules::new(governor, reference_rules, "csproj-xml-reference-rows", "csproj-xml-reference-index")?;
+    // The accepted grammar has at most the project, a group and a leaf.
+    let mut stack = XmlRows::new(governor, 3, "csproj-xml-stack")?;
 
     while !rest.is_empty() {
         if let Some(lt) = rest.find('<') {
             let text_seg = &rest[..lt];
             if text_seg.contains('&') {
-                return fail("XML entity references unsupported in .csproj".to_string());
+                return unsupported!("XML entity references unsupported in .csproj");
             }
             if !text_seg.trim().is_empty() {
                 match stack.last_mut() {
-                    Some(XmlCtx::PropertyLeaf(_, buf)) => buf.push_str(text_seg),
+                    Some(XmlCtx::PropertyLeaf(_, buf)) => buf.append(text_seg, governor)?,
                     _ => {
-                        return fail(
-                            "unexpected non-whitespace XML text outside allowed property element"
-                                .to_string(),
-                        );
+                        return unsupported!("unexpected non-whitespace XML text outside allowed property element"
+                                );
                     }
                 }
             }
@@ -1550,24 +1876,24 @@ fn parse_csproj_manifest(
             if rest.starts_with("!--") {
                 let comment_body = &rest[3..];
                 let Some(end_c) = comment_body.find("-->") else {
-                    return fail("unclosed XML comment in .csproj".to_string());
+                    return unsupported!("unclosed XML comment in .csproj");
                 };
                 if comment_body[..end_c].contains("--") {
-                    return fail("invalid '--' inside XML comment in .csproj".to_string());
+                    return unsupported!("invalid '--' inside XML comment in .csproj");
                 }
                 rest = &comment_body[end_c + 3..];
                 continue;
             }
             if rest.starts_with("![CDATA[") || rest.starts_with('!') {
-                return fail("unsupported XML CDATA/DOCTYPE/declaration in .csproj".to_string());
+                return unsupported!("unsupported XML CDATA/DOCTYPE/declaration in .csproj");
             }
             if rest.starts_with('?') {
                 let Some(end_pi) = rest[1..].find("?>") else {
-                    return fail("unclosed XML processing instruction in .csproj".to_string());
+                    return unsupported!("unclosed XML processing instruction in .csproj");
                 };
                 let pi_body = rest[1..1 + end_pi].trim();
                 if saw_root || saw_xml_decl || !pi_body.starts_with("xml") {
-                    return fail("unsupported XML processing instruction in .csproj".to_string());
+                    return unsupported!("unsupported XML processing instruction in .csproj");
                 }
                 saw_xml_decl = true;
                 rest = &rest[1 + end_pi + 2..];
@@ -1575,74 +1901,74 @@ fn parse_csproj_manifest(
             }
             if rest.starts_with('/') {
                 let Some(gt) = rest[1..].find('>') else {
-                    return fail("unclosed XML closing tag in .csproj".to_string());
+                    return unsupported!("unclosed XML closing tag in .csproj");
                 };
                 let close_name = rest[1..1 + gt].trim();
                 rest = &rest[1 + gt + 1..];
                 let Some(ctx) = stack.pop() else {
-                    return fail(format!("unexpected closing tag </{close_name}>"));
+                    return unsupported!("unexpected closing tag </{close_name}>");
                 };
                 let expected_name = match &ctx {
                     XmlCtx::Project => "Project",
                     XmlCtx::PropertyGroup => "PropertyGroup",
-                    XmlCtx::PropertyLeaf(n, _) => n.as_str(),
+                    XmlCtx::PropertyLeaf(n, _) => n,
                     XmlCtx::ItemGroup => "ItemGroup",
-                    XmlCtx::ItemLeaf(n) => n.as_str(),
+                    XmlCtx::ItemLeaf(n) => n,
                 };
                 if close_name != expected_name {
-                    return fail(format!(
+                    return unsupported!(
                         "mismatched XML closing tag </{close_name}> (expected </{expected_name}>)"
-                    ));
+                    );
                 }
                 match ctx {
                     XmlCtx::Project => finished_root = true,
                     XmlCtx::PropertyLeaf(prop_name, buf) => {
-                        let val = buf.trim();
+                        let val = buf.text.trim();
                         if val.is_empty() || has_msbuild_wildcards_or_vars(val) {
-                            return fail(format!(
+                            return unsupported!(
                                 "empty or dynamic <{prop_name}> value unsupported"
-                            ));
+                            );
                         }
-                        match prop_name.as_str() {
+                        match prop_name {
                             "EnableDefaultCompileItems" | "EnableDefaultItems" => {
                                 let b = if val.eq_ignore_ascii_case("true") {
                                     true
                                 } else if val.eq_ignore_ascii_case("false") {
                                     false
                                 } else {
-                                    return fail(format!(
+                                    return unsupported!(
                                         "unsupported {prop_name} value: {val}"
-                                    ));
+                                    );
                                 };
                                 if let Some(prev) = enable_default_compile_items {
                                     if prev != b {
-                                        return fail(format!(
+                                        return unsupported!(
                                             "conflicting {prop_name} values in .csproj"
-                                        ));
+                                        );
                                     }
                                 }
                                 enable_default_compile_items = Some(b);
                             }
                             "TargetFramework" => {
                                 if val.contains(';') {
-                                    return fail("multi-TargetFramework unsupported".to_string());
+                                    return unsupported!("multi-TargetFramework unsupported");
                                 }
                             }
                             "ImplicitUsings" => {
                                 if !(val.eq_ignore_ascii_case("disable")
                                     || val.eq_ignore_ascii_case("false"))
                                 {
-                                    return fail(format!(
+                                    return unsupported!(
                                         "ImplicitUsings={val} unsupported (only disable/false allowed)"
-                                    ));
+                                    );
                                 }
                             }
                             "OutputType" | "AssemblyName" | "RootNamespace" | "LangVersion"
                             | "Nullable" => {}
                             _ => {
-                                return fail(format!(
+                                return unsupported!(
                                     "unsupported MSBuild property <{prop_name}>"
-                                ));
+                                );
                             }
                         }
                     }
@@ -1654,29 +1980,30 @@ fn parse_csproj_manifest(
             // Opening or self-closing tag
             let gt = match find_tag_close_outside_quotes(rest) {
                 Ok(i) => i,
-                Err(e) => return fail(e),
+                Err(e) => return unsupported!("{e}"),
             };
             let tag_body = &rest[..gt];
             rest = &rest[gt + 1..];
-            let (tag_name, attrs, self_closing) = match parse_xml_start_tag_body(tag_body) {
+            let (tag_name, attrs, self_closing) = match parse_xml_start_tag_body(tag_body, governor) {
                 Ok(v) => v,
-                Err(e) => return fail(e),
+                Err(XmlReadError::Syntax(error)) => return Ok(fail_proj(norm_csproj, project_dir, CsProjectStatus::UnsupportedUnbounded(error.into_retained_text(retained)), manifest_fp)),
+                Err(XmlReadError::Resource(error)) => return Err(error),
             };
 
             if finished_root {
-                return fail(format!("unexpected content after </Project>: <{tag_name}>"));
+                return unsupported!("unexpected content after </Project>: <{tag_name}>");
             }
 
             if stack.is_empty() {
                 if saw_root || tag_name != "Project" {
-                    return fail(format!("expected root <Project> element, got <{tag_name}>"));
+                    return unsupported!("expected root <Project> element, got <{tag_name}>");
                 }
                 saw_root = true;
                 if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("Sdk") {
-                    return fail("Project must have only a single Sdk attribute".to_string());
+                    return unsupported!("Project must have only a single Sdk attribute");
                 }
-                if !is_allowed_csproj_sdk(&attrs[0].1) {
-                    return fail(format!("unsupported Project Sdk=\"{}\"", attrs[0].1));
+                if !is_allowed_csproj_sdk(attrs[0].1) {
+                    return unsupported!("unsupported Project Sdk=\"{}\"", attrs[0].1);
                 }
                 if self_closing {
                     finished_root = true;
@@ -1689,11 +2016,11 @@ fn parse_csproj_manifest(
             match stack.last() {
                 Some(XmlCtx::Project) => {
                     if !attrs.is_empty() {
-                        return fail(format!(
+                        return unsupported!(
                             "attributes on <{tag_name}> unsupported (e.g. Condition)"
-                        ));
+                        );
                     }
-                    match tag_name.as_str() {
+                    match tag_name {
                         "PropertyGroup" => {
                             if !self_closing {
                                 stack.push(XmlCtx::PropertyGroup);
@@ -1705,21 +2032,21 @@ fn parse_csproj_manifest(
                             }
                         }
                         other => {
-                            return fail(format!("unsupported MSBuild element <{other}>"));
+                            return unsupported!("unsupported MSBuild element <{other}>");
                         }
                     }
                 }
                 Some(XmlCtx::PropertyGroup) => {
                     if !attrs.is_empty() {
-                        return fail(format!(
+                        return unsupported!(
                             "attributes on property <{tag_name}> unsupported"
-                        ));
+                        );
                     }
                     if self_closing {
-                        return fail(format!("empty <{tag_name}/> unsupported"));
+                        return unsupported!("empty <{tag_name}/> unsupported");
                     }
                     if !matches!(
-                        tag_name.as_str(),
+                        tag_name,
                         "EnableDefaultCompileItems"
                             | "EnableDefaultItems"
                             | "TargetFramework"
@@ -1730,47 +2057,44 @@ fn parse_csproj_manifest(
                             | "LangVersion"
                             | "Nullable"
                     ) {
-                        return fail(format!("unsupported MSBuild property <{tag_name}>"));
+                        return unsupported!("unsupported MSBuild property <{tag_name}>");
                     }
-                    stack.push(XmlCtx::PropertyLeaf(tag_name, String::new()));
+                    stack.push(XmlCtx::PropertyLeaf(tag_name, XmlPropertyText::default()));
                 }
-                Some(XmlCtx::ItemGroup) => match tag_name.as_str() {
+                Some(XmlCtx::ItemGroup) => match tag_name {
                     "Compile" => {
                         if attrs.len() != 1 {
-                            return fail("<Compile> must have exactly one Include or Remove attribute".to_string());
+                            return unsupported!("<Compile> must have exactly one Include or Remove attribute");
                         }
                         let (aname, aval) = &attrs[0];
                         if aname.eq_ignore_ascii_case("Include") {
-                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval) else {
-                                return fail(format!("unsupported <Compile Include=\"{aval}\">"));
+                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval, governor)? else {
+                                return unsupported!("unsupported <Compile Include=\"{aval}\">");
                             };
-                            if !dir_is_ancestor(&project_dir, &resolved)
-                                || !resolved.ends_with(".cs")
-                                || is_csharp_bin_or_obj_rel_path(&resolved, all_manifests)
-                                || !source_paths.contains(&resolved)
+                            if !dir_is_ancestor(&project_dir, &resolved.text)
+                                || !resolved.text.ends_with(".cs")
+                                || is_csharp_bin_or_obj_rel_path(&resolved.text, all_manifests)
+                                || !source_paths.contains(&resolved.text)
                             {
-                                return fail(format!(
+                                return unsupported!(
                                     "<Compile Include=\"{aval}\"> outside project, suppressed, or missing"
-                                ));
+                                );
                             }
-                            if !seen_includes.insert(resolved.clone()) {
-                                return fail(format!("duplicate <Compile Include=\"{aval}\">"));
+                            if !compile_includes.insert(resolved, &mut path_admission) {
+                                return unsupported!("duplicate <Compile Include=\"{aval}\">");
                             }
-                            compile_includes.push(resolved);
                         } else if aname.eq_ignore_ascii_case("Remove") {
-                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval) else {
-                                return fail(format!("unsupported <Compile Remove=\"{aval}\">"));
+                            let Some(resolved) = normalize_joined_rel_path(&project_dir, aval, governor)? else {
+                                return unsupported!("unsupported <Compile Remove=\"{aval}\">");
                             };
-                            if !dir_is_ancestor(&project_dir, &resolved) {
-                                return fail(format!(
+                            if !dir_is_ancestor(&project_dir, &resolved.text) {
+                                return unsupported!(
                                     "<Compile Remove=\"{aval}\"> outside project directory"
-                                ));
+                                );
                             }
-                            if seen_removes.insert(resolved.clone()) {
-                                compile_removes.push(resolved);
-                            }
+                            compile_removes.insert(resolved, &mut path_admission);
                         } else {
-                            return fail(format!("unsupported <Compile {aname}=...> attribute"));
+                            return unsupported!("unsupported <Compile {aname}=...> attribute");
                         }
                         if !self_closing {
                             stack.push(XmlCtx::ItemLeaf(tag_name));
@@ -1778,231 +2102,243 @@ fn parse_csproj_manifest(
                     }
                     "ProjectReference" => {
                         if attrs.len() != 1 || !attrs[0].0.eq_ignore_ascii_case("Include") {
-                            return fail(
-                                "<ProjectReference> must have only a single Include attribute"
-                                    .to_string(),
-                            );
+                            return unsupported!("<ProjectReference> must have only a single Include attribute"
+                                    );
                         }
                         let inc = &attrs[0].1;
-                        let Some(target_csproj) = normalize_joined_rel_path(&project_dir, inc) else {
-                            return fail(format!(
+                        let Some(target_csproj) = normalize_joined_rel_path(&project_dir, inc, governor)? else {
+                            return unsupported!(
                                 "unsupported ProjectReference Include=\"{inc}\""
-                            ));
+                            );
                         };
-                        if target_csproj == norm_csproj || !all_csproj_paths.contains(&target_csproj) {
-                            return fail(format!(
-                                "missing or invalid ProjectReference target: {target_csproj}"
-                            ));
+                        if target_csproj.text == norm_csproj || all_csproj_paths.binary_search_by(|path| path.text.cmp(&target_csproj.text)).is_err() {
+                            return unsupported!(
+                                "missing or invalid ProjectReference target: {}", target_csproj.text
+                            );
                         }
-                        if seen_proj_refs.insert(target_csproj.clone()) {
-                            project_references.push(target_csproj);
-                        }
+                        project_references.insert(target_csproj, &mut path_admission);
                         if !self_closing {
                             stack.push(XmlCtx::ItemLeaf(tag_name));
                         }
                     }
                     other => {
-                        return fail(format!("unsupported MSBuild item <{other}>"));
+                        return unsupported!("unsupported MSBuild item <{other}>");
                     }
                 },
                 Some(XmlCtx::PropertyLeaf(parent, _)) | Some(XmlCtx::ItemLeaf(parent)) => {
-                    return fail(format!(
+                    return unsupported!(
                         "unsupported child element <{tag_name}> inside <{parent}>"
-                    ));
+                    );
                 }
                 None => unreachable!(),
             }
         } else {
             if rest.contains('&') {
-                return fail("XML entity references unsupported in .csproj".to_string());
+                return unsupported!("XML entity references unsupported in .csproj");
             }
             if !rest.trim().is_empty() {
-                return fail("unexpected trailing non-whitespace text in .csproj".to_string());
+                return unsupported!("unexpected trailing non-whitespace text in .csproj");
             }
             break;
         }
     }
 
     if !saw_root || !finished_root || !stack.is_empty() {
-        return fail("incomplete or unclosed XML in .csproj".to_string());
+        return unsupported!("incomplete or unclosed XML in .csproj");
     }
 
     let enable_default = enable_default_compile_items.unwrap_or(true);
     if (enable_default && !compile_includes.is_empty())
         || (!enable_default && !compile_removes.is_empty())
     {
-        return fail("mixed Compile Include and Remove/DefaultCompileItems unsupported".to_string());
+        return unsupported!("mixed Compile Include and Remove/DefaultCompileItems unsupported");
     }
 
-    CsProjectInfo {
+    retain_xml_allocation(retained, path_admission);
+    Ok(CsProjectInfo {
         csproj_path: norm_csproj,
         project_dir,
         status: CsProjectStatus::Valid,
         enable_default_compile_items: enable_default,
-        compile_includes,
-        compile_removes,
-        project_references,
+        compile_includes: compile_includes.into_retained_rows(retained),
+        compile_removes: compile_removes.into_retained_rows(retained),
+        project_references: project_references.into_retained_rows(retained),
         manifest_fp,
-    }
+    })
 }
 
 fn dir_is_ancestor(ancestor_dir: &str, child_rel_path: &str) -> bool {
     if ancestor_dir.is_empty() {
         return true;
     }
-    child_rel_path == ancestor_dir || child_rel_path.starts_with(&format!("{ancestor_dir}/"))
+    child_rel_path == ancestor_dir || child_rel_path.strip_prefix(ancestor_dir)
+        .is_some_and(|suffix| suffix.starts_with('/'))
 }
 
-fn check_dir_build_ancestry(dir_or_file: &str, dir_build_dirs: &BTreeSet<String>) -> Option<String> {
-    for db_dir in dir_build_dirs {
-        if dir_is_ancestor(db_dir, dir_or_file) {
-            return Some(format!(
-                "Directory.Build.props/targets in ancestry `{db_dir}` fails closed (D-CS-B3)"
-            ));
+fn blocking_build_directory<'a>(dir_or_file: &str, dir_build_dirs: &'a [XmlText]) -> Option<&'a str> {
+    dir_build_dirs.iter().map(|dir| dir.text.as_str()).find(|dir| dir_is_ancestor(dir, dir_or_file))
+}
+
+fn set_project_file_value(
+    rows: &mut XmlRows<(String, String)>, file: &str, parts: &[&str],
+    governor: Option<&ResourceGovernor>, retained: &mut Option<AdmissionGuard>,
+) -> Result<(), ResourceBudgetError> {
+    const RESOURCE: &str = "csproj-topology-assignment-text";
+    let result = rows.binary_search_by(|(path, _)| path.as_str().cmp(file));
+    let value = XmlText::copy(parts, governor, RESOURCE)?;
+    match result {
+        Ok(index) => rows[index].1 = value.into_retained_text(retained),
+        Err(index) => {
+            let key = XmlText::copy(&[file], governor, RESOURCE)?;
+            rows.insert(index, (key.into_retained_text(retained), value.into_retained_text(retained)));
         }
     }
-    None
+    Ok(())
+}
+
+fn format_claimant_count(mut count: usize, buffer: &mut [u8; 40]) -> &str {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (count % 10) as u8;
+        count /= 10;
+        if count == 0 {
+            return std::str::from_utf8(&buffer[start..]).expect("decimal claimant count");
+        }
+    }
 }
 
 fn build_project_topology(
-    manifests: &BTreeMap<String, Vec<u8>>,
+    manifests: &impl CSharpManifestInputs,
     source_paths: &BTreeSet<String>,
 ) -> CsProjectTopology {
-    let mut topo = CsProjectTopology::default();
-    let mut dir_build_dirs = BTreeSet::new();
-    let mut csproj_paths = BTreeSet::new();
+    build_project_topology_admitted(manifests, source_paths, None)
+        .expect("ordinary C# topology has no resource governor")
+        .0
+}
 
-    for mpath in manifests.keys() {
-        let norm = normalize_csharp_rel_path(mpath);
-        let fname = Path::new(&norm)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if fname.eq_ignore_ascii_case("Directory.Build.props")
-            || fname.eq_ignore_ascii_case("Directory.Build.targets")
-        {
-            let dir = Path::new(&norm)
-                .parent()
-                .and_then(|p| p.to_str())
-                .unwrap_or("")
-                .to_string();
-            dir_build_dirs.insert(dir);
-        } else if has_csproj_filename(fname) {
-            csproj_paths.insert(norm);
+fn build_project_topology_admitted(
+    manifests: &impl CSharpManifestInputs,
+    source_paths: &impl CSharpSourcePaths,
+    governor: Option<&ResourceGovernor>,
+) -> Result<(CsProjectTopology, Option<AdmissionGuard>), ResourceBudgetError> {
+    let governor = governor.filter(|governor| governor.uses_exact_vec_layouts());
+    let mut manifest_rules = None;
+    let mut topo = CsProjectTopology::default();
+    let manifest_count = manifests.paths().count();
+    let mut dir_build_dirs = XmlRows::new(governor, manifest_count, "csproj-topology-directory-rows")?;
+    let mut csproj_paths = XmlRows::new(governor, manifest_count, "csproj-topology-manifest-rows")?;
+
+    for path in manifests.paths() {
+        let normalized = XmlText::normalize(path, governor, "csproj-topology-manifest-text")?;
+        let entry = Path::new(&normalized.text);
+        let name = entry.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if name.eq_ignore_ascii_case("Directory.Build.props") || name.eq_ignore_ascii_case("Directory.Build.targets") {
+            let parent = entry.parent().and_then(|path| path.to_str()).unwrap_or("");
+            dir_build_dirs.push(XmlText::copy(&[parent], governor, "csproj-topology-manifest-text")?);
+        } else if has_csproj_filename(name) {
+            csproj_paths.push(normalized);
         }
     }
+    for paths in [&mut dir_build_dirs, &mut csproj_paths] {
+        paths.sort_unstable_by(|a, b| a.text.cmp(&b.text));
+        paths.dedup_by(|a, b| a.text == b.text);
+    }
 
-    for cpath in &csproj_paths {
-        if let Some(bytes) = manifests.get(cpath) {
+    let mut projects = XmlRows::new(governor, csproj_paths.len(), "csproj-topology-project-rows")?;
+    for path in csproj_paths.iter() {
+        if let Some(bytes) = manifests.bytes(&path.text) {
             let info = parse_csproj_manifest(
-                cpath,
-                bytes,
-                &csproj_paths,
-                &dir_build_dirs,
-                manifests,
-                source_paths,
-            );
+                &path.text, bytes, &csproj_paths, &dir_build_dirs,
+                manifests, source_paths, governor, &mut manifest_rules,
+            )?;
             if !matches!(info.status, CsProjectStatus::Valid) {
                 topo.workspace_has_unbounded = true;
             }
-            topo.projects.insert(cpath.clone(), info);
+            projects.push(info);
         }
     }
+    topo.projects = CsProjects(projects.into_retained_rows(&mut manifest_rules));
     if !dir_build_dirs.is_empty() {
         topo.workspace_has_unbounded = true;
     }
 
-    let mut csproj_by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (cpath, info) in &topo.projects {
-        csproj_by_dir
-            .entry(info.project_dir.clone())
-            .or_default()
-            .push(cpath.clone());
-    }
-
-    for spath in source_paths {
-        let norm = normalize_csharp_rel_path(spath);
-        if is_csharp_bin_or_obj_rel_path(&norm, manifests) {
-            topo.file_block_reason.insert(
-                norm,
-                "excluded under bin/ or obj/ adjacent to .csproj (CS-B-C06)".to_string(),
-            );
+    let mut owners = XmlRows::new(governor, source_paths.paths().len(), "csproj-topology-owner-rows")?;
+    let mut blocked = XmlRows::new(governor, source_paths.paths().len(), "csproj-topology-block-rows")?;
+    for spath in source_paths.paths() {
+        // The governed caller already supplies normalized source paths.
+        let norm = if governor.is_some() {
+            std::borrow::Cow::Borrowed(spath.as_str())
+        } else {
+            std::borrow::Cow::Owned(normalize_csharp_rel_path(spath))
+        };
+        let file = norm.as_ref();
+        let mut set_blocked = |parts: &[&str]| {
+            set_project_file_value(&mut blocked, file, parts, governor, &mut manifest_rules)
+        };
+        if is_csharp_bin_or_obj_rel_path(file, manifests) {
+            set_blocked(&["excluded under bin/ or obj/ adjacent to .csproj (CS-B-C06)"])?;
             continue;
         }
-        let file_dir = Path::new(&norm)
-            .parent()
-            .and_then(|p| p.to_str())
-            .unwrap_or("");
-        if let Some(reason) = check_dir_build_ancestry(file_dir, &dir_build_dirs) {
-            topo.file_block_reason.insert(norm, reason);
+        let file_dir = Path::new(file).parent().and_then(|path| path.to_str()).unwrap_or("");
+        if let Some(dir) = blocking_build_directory(file_dir, &dir_build_dirs) {
+            set_blocked(&["Directory.Build.props/targets in ancestry `", dir, "` fails closed (D-CS-B3)"])?;
             continue;
         }
 
-        let mut claimants: Vec<&CsProjectInfo> = Vec::new();
-        for info in topo.projects.values() {
-            let explicit_inc = info.compile_includes.iter().any(|p| p == &norm);
-            let explicit_rem = info.compile_removes.iter().any(|p| p == &norm);
+        let mut claimants = topo.projects.values().filter(|info| {
+            let explicit_inc = info.compile_includes.iter().any(|path| path == file);
+            let explicit_rem = info.compile_removes.iter().any(|path| path == file);
             let default_claim = info.enable_default_compile_items
-                && dir_is_ancestor(&info.project_dir, &norm)
+                && dir_is_ancestor(&info.project_dir, file)
                 && !explicit_rem;
-            if explicit_inc || default_claim {
-                claimants.push(info);
-            }
+            explicit_inc || default_claim
+        });
+        let first_claimant = claimants.next();
+        let other_claimants = claimants.count();
+        if other_claimants != 0 {
+            let mut buffer = [0; 40];
+            let count = format_claimant_count(1 + other_claimants, &mut buffer);
+            set_blocked(&["ambiguous multi-.csproj ownership (", count, " claimants)"])?;
+            continue;
         }
-
-        if claimants.len() > 1 {
-            topo.file_block_reason.insert(
-                norm,
-                format!(
-                    "ambiguous multi-.csproj ownership ({} claimants)",
-                    claimants.len()
-                ),
-            );
-        } else if let Some(proj) = claimants.first() {
+        if let Some(proj) = first_claimant {
             match &proj.status {
                 CsProjectStatus::Valid => {
-                    if csproj_by_dir
-                        .get(&proj.project_dir)
-                        .is_some_and(|v| v.len() > 1)
-                    {
-                        topo.file_block_reason.insert(
-                            norm,
-                            "multiple .csproj files in same directory".to_string(),
-                        );
-                    } else {
-                        topo.file_to_project.insert(norm, proj.csproj_path.clone());
+                    if topo.projects.values().any(|other| {
+                        other.project_dir == proj.project_dir && other.csproj_path != proj.csproj_path
+                    }) {
+                        set_blocked(&["multiple .csproj files in same directory"])?;
+                        continue;
+                    }
+                    if !topo.workspace_has_unbounded {
+                        set_project_file_value(&mut owners, file, &[&proj.csproj_path], governor, &mut manifest_rules)?;
+                        continue;
                     }
                 }
-                CsProjectStatus::UnsupportedUnbounded(r)
-                | CsProjectStatus::FailClosedDirectoryBuild(r) => {
-                    topo.file_block_reason.insert(norm, r.clone());
+                CsProjectStatus::UnsupportedUnbounded(reason)
+                | CsProjectStatus::FailClosedDirectoryBuild(reason) => {
+                    set_blocked(&[reason])?;
+                    continue;
                 }
             }
         }
-    }
-
-    // Fix 1 (CS-B-C01): Conservative broader admission fallback when ANY project in the
-    // workspace is unbounded or Directory.Build.* exists — never assert unaffected sibling
-    // project isolation without proof.
-    if topo.workspace_has_unbounded {
-        topo.file_to_project.clear();
-        for spath in source_paths {
-            let norm = normalize_csharp_rel_path(spath);
-            topo.file_block_reason.entry(norm).or_insert_with(|| {
-                "conservative broader admission fallback due to unbounded unsupported project / Directory.Build.*".to_string()
-            });
+        if topo.workspace_has_unbounded {
+            set_blocked(&["conservative broader admission fallback due to unbounded unsupported project / Directory.Build.*"])?;
         }
     }
+    topo.file_to_project = CsProjectFileRows(owners.into_retained_rows(&mut manifest_rules));
+    topo.file_block_reason = CsProjectFileRows(blocked.into_retained_rows(&mut manifest_rules));
 
     let mut th = blake3::Hasher::new();
     th.update(b"csb-topo-v1\0");
     th.update(&[topo.workspace_has_unbounded as u8]);
-    for (k, v) in manifests {
+    for (k, v) in manifests.entries() {
         th.update(k.as_bytes());
         th.update(blake3::hash(v).as_bytes());
     }
     topo.topology_fp = th.finalize().to_hex().to_string();
-    topo
+    Ok((topo, manifest_rules))
 }
 
 // ============================================================================
@@ -2032,7 +2368,28 @@ struct CsDeclIndexEntry {
     symbol_idx: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+struct CsMemberCollisions {
+    rows: Vec<(String, Vec<String>)>,
+    _admission: Option<AdmissionGuard>,
+}
+
+impl CsMemberCollisions {
+    fn get(&self, key: &str) -> Option<&Vec<String>> {
+        self.rows.binary_search_by(|(candidate, _)| candidate.as_str().cmp(key))
+            .ok().map(|index| &self.rows[index].1)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.rows.iter().map(|(_, peers)| peers)
+    }
+}
+
+fn compare_cs_keys(left: &CsSymbol, right: &CsSymbol) -> std::cmp::Ordering {
+    left.key.canonical_parts().into_iter().flat_map(str::bytes)
+        .cmp(right.key.canonical_parts().into_iter().flat_map(str::bytes))
+}
+
 struct CsLogicalType {
     scope: CsTypeScope,
     part_entries: Vec<CsDeclIndexEntry>,
@@ -2042,7 +2399,23 @@ struct CsLogicalType {
     has_incomplete_members: bool,
     resolved_base_class_keys: Vec<String>,
     resolved_base_interface_keys: Vec<String>,
-    colliding_member_keys: BTreeMap<String, Vec<String>>,
+    colliding_member_keys: CsMemberCollisions,
+}
+
+struct CsLogicalTypes {
+    rows: XmlRows<(String, CsLogicalType)>,
+    _entries: Option<AdmissionGuard>,
+}
+
+impl CsLogicalTypes {
+    fn get(&self, key: &str) -> Option<&CsLogicalType> {
+        self.rows.binary_search_by(|(candidate, _)| candidate.as_str().cmp(key)).ok()
+            .map(|index| &self.rows[index].1)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &CsLogicalType> {
+        self.rows.iter().map(|(_, typ)| typ)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -2184,25 +2557,19 @@ fn is_member_accessible(
     }
 }
 
-fn visible_projects_for_file(topo: &CsProjectTopology, file: &str) -> Vec<(String, bool)> {
-    let Some(proj) = topo.file_to_project.get(file) else {
-        return Vec::new();
-    };
-    let mut out = vec![(proj.clone(), true)];
-    if let Some(info) = topo.projects.get(proj) {
-        // D-CS-4: Direct unconditional ProjectReference visibility ONLY (non-transitive).
-        for ref_proj in &info.project_references {
-            if topo
-                .projects
-                .get(ref_proj)
-                .is_some_and(|rp| rp.status == CsProjectStatus::Valid)
-                && ref_proj != proj
-            {
-                out.push((ref_proj.clone(), false));
-            }
-        }
-    }
-    out
+fn visible_projects_for_file<'a>(
+    topo: &'a CsProjectTopology, file: &str,
+) -> impl Iterator<Item = (&'a str, bool)> + Clone {
+    let owner = topo.file_to_project.get(file);
+    // D-CS-4: visibility includes only direct unconditional references.
+    let referenced = owner.and_then(|path| topo.projects.get(path))
+        .into_iter().flat_map(|info| &info.project_references)
+        .filter(move |target| {
+            Some(*target) != owner
+                && topo.projects.get(target).is_some_and(|project| project.status == CsProjectStatus::Valid)
+        })
+        .map(|target| (target.as_str(), false));
+    owner.into_iter().map(|path| (path.as_str(), true)).chain(referenced)
 }
 
 fn is_shadowed_by_barrier(aux: &CsIrAuxExtraction, name: &str, byte_pos: usize) -> bool {
@@ -2230,15 +2597,16 @@ enum TierLookup {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn probe_fqn_tier(
+fn probe_fqn_tier<'a>(
     fqns: &BTreeSet<String>,
     file: &str,
-    visible_projs: &[(String, bool)],
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    visible_projs: &(impl Iterator<Item = (&'a str, bool)> + Clone),
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> TierLookup {
     let mut matched_keys: BTreeSet<String> = BTreeSet::new();
     let mut saw_blocker = false;
+    let has_project = (*visible_projs).clone().next().is_some();
 
     for fqn_arity in fqns {
         let fl_key = format!("{}::{fqn_arity}", CsTypeScope::FileLocal(file.to_string()).key_prefix());
@@ -2249,7 +2617,7 @@ fn probe_fqn_tier(
                 matched_keys.insert(fl_key);
             }
         }
-        if visible_projs.is_empty() {
+        if !has_project {
             let orph_key = format!(
                 "{}::{fqn_arity}",
                 CsTypeScope::OrphanFile(file.to_string()).key_prefix()
@@ -2262,12 +2630,12 @@ fn probe_fqn_tier(
                 }
             }
         } else {
-            for (proj, same_proj) in visible_projs {
-                let pkey = format!("{}::{fqn_arity}", CsTypeScope::Project(proj.clone()).key_prefix());
+            for (proj, same_proj) in (*visible_projs).clone() {
+                let pkey = format!("proj:{proj}::{fqn_arity}");
                 if let Some(lt) = logical_types.get(&pkey) {
                     let any_acc = lt.part_entries.iter().any(|e| {
-                        let sym = &extractions[&e.file].0.symbols[e.symbol_idx];
-                        is_accessible_across_projects(sym.modifiers.visibility, *same_proj)
+                        let sym = &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx];
+                        is_accessible_across_projects(sym.modifiers.visibility, same_proj)
                     });
                     if any_acc {
                         if !lt.compatible {
@@ -2275,7 +2643,7 @@ fn probe_fqn_tier(
                         } else {
                             matched_keys.insert(pkey);
                         }
-                    } else if *same_proj {
+                    } else if same_proj {
                         // Inaccessible private/protected nested type in same project could still shadow/block
                         saw_blocker = true;
                     }
@@ -2293,7 +2661,7 @@ fn probe_fqn_tier(
         for lkey in matched_keys {
             if let Some(lt) = logical_types.get(&lkey) {
                 for e in &lt.part_entries {
-                    cands.insert(sym_canonical_key(&extractions[&e.file].0.symbols[e.symbol_idx]));
+                    cands.insert(sym_canonical_key(&extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx]));
                 }
             }
         }
@@ -2357,8 +2725,8 @@ fn resolve_type_name(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> TypeLookupResult {
     let caller_proj = topo.file_to_project.get(file);
     if !is_global
@@ -2368,12 +2736,12 @@ fn resolve_type_name(
         return TypeLookupResult::BlockedIncomplete;
     }
     let visible_projs = visible_projects_for_file(topo, file);
-    if visible_projs.is_empty() {
+    if caller_proj.is_none() {
         if aux.has_conditional_or_malformed_types {
             return TypeLookupResult::BlockedIncomplete;
         }
     } else if visible_projs
-        .iter()
+        .clone()
         .any(|(p, _)| incomplete_type_projects.contains(p))
     {
         return TypeLookupResult::BlockedIncomplete;
@@ -2685,6 +3053,20 @@ fn resolve_type_name(
     TypeLookupResult::NotFound
 }
 
+fn logical_type_key_parts<'a>(
+    file: &'a str, sym: &'a CsSymbol, topo: &'a CsProjectTopology,
+) -> [&'a str; 4] {
+    let meta = sym.type_meta.as_ref().expect("type_meta");
+    let (prefix, owner) = if meta.is_file_local {
+        ("filelocal:", file)
+    } else if let Some(project) = topo.file_to_project.get(file) {
+        ("proj:", project.as_str())
+    } else {
+        ("orphan:", file)
+    };
+    [prefix, owner, "::", meta.logical_fqn_with_arity.as_str()]
+}
+
 fn logical_type_key_for_sym(
     file: &str,
     sym: &CsSymbol,
@@ -2713,8 +3095,8 @@ fn resolve_simple_type_ref_in_scope(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> CsResolvedValueType {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -2791,8 +3173,8 @@ fn resolve_param_type(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> CsResolvedValueType {
     if p.ty.contains_dynamic || p.ty.contains_nullable_annotation {
         return CsResolvedValueType::Unknown;
@@ -2860,8 +3242,8 @@ fn callables_may_collide(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> bool {
     let (Some(acm), Some(bcm)) = (&a_sym.callable, &b_sym.callable) else {
         return false;
@@ -2876,8 +3258,8 @@ fn callables_may_collide(
     {
         return false;
     }
-    let a_aux = &extractions[a_file].1;
-    let b_aux = &extractions[b_file].1;
+    let a_aux = &extractions.get(a_file).expect("referenced C# file is present").1;
+    let b_aux = &extractions.get(b_file).expect("referenced C# file is present").1;
     for (pa, pb) in acm.params.iter().zip(bcm.params.iter()) {
         let a_byref = !matches!(pa.pass_mode, CsPassMode::Value);
         let b_byref = !matches!(pb.pass_mode, CsPassMode::Value);
@@ -2945,34 +3327,53 @@ fn callables_may_collide(
 }
 
 fn build_logical_types(
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
+    extractions: &impl SummaryLookup<CsExtraction>,
     topo: &CsProjectTopology,
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
     mut admission: Option<&mut compact_driver::ModelAdmission>,
-) -> Result<BTreeMap<String, CsLogicalType>, ResourceBudgetError> {
-    let mut grouped: BTreeMap<String, (CsTypeScope, String, Vec<CsDeclIndexEntry>)> = BTreeMap::new();
-
-    for (file, (ext, _)) in extractions {
+) -> Result<CsLogicalTypes, ResourceBudgetError> {
+    let governor = admission.as_deref().and_then(compact_driver::ModelAdmission::exact_governor).cloned();
+    let governor = governor.as_ref();
+    let count = if governor.is_some() {
+        extractions.iter_items().try_fold(0, |count, (_, (ext, _))| {
+            crate::partition_driver::add_work(count, ext.symbols.iter().filter(|sym| sym.type_meta.is_some()).count(),
+                "csharp-logical-type-order")
+        })?
+    } else {
+        0
+    };
+    let mut retained_entries = None;
+    let mut order = XmlRows::new(governor, count, "csharp-logical-type-order")?;
+    for (file, (ext, _)) in extractions.iter_items() {
         for (idx, sym) in ext.symbols.iter().enumerate() {
             if sym.type_meta.is_some() {
-                let (scope, fqn_arity, full_key) = logical_type_key_for_sym(file, sym, topo);
-                grouped
-                    .entry(full_key)
-                    .or_insert_with(|| (scope, fqn_arity, Vec::new()))
-                    .2
-                    .push(CsDeclIndexEntry {
-                        file: file.clone(),
-                        symbol_idx: idx,
-                    });
+                let (scope, _, full_key) = logical_type_key_for_sym(file, sym, topo);
+                let file = XmlText::copy(&[file.as_str()], governor, "csharp-logical-part-file")?
+                    .into_retained_text(&mut retained_entries);
+                let sequence = order.len();
+                order.push((sequence, full_key, scope, CsDeclIndexEntry { file, symbol_idx: idx }));
             }
         }
     }
-
-    let mut logical_types = BTreeMap::new();
-    for (full_key, (scope, _fqn_arity, entries)) in &grouped {
-        let first_sym = &extractions[&entries[0].file].0.symbols[entries[0].symbol_idx];
+    order.sort_unstable_by(|(left_index, left, _, _), (right_index, right, _, _)| {
+        left.cmp(right).then_with(|| left_index.cmp(right_index))
+    });
+    let groups = order.chunk_by(|(_, left, _, _), (_, right, _, _)| left == right).count();
+    let mut logical_types = CsLogicalTypes {
+        rows: XmlRows::new(governor, groups, "csharp-logical-type-rows")?,
+        _entries: None,
+    };
+    let XmlRows { rows: staged, _admission: order_owner } = order;
+    let mut order = staged.into_iter();
+    while let Some((_, full_key, scope, first)) = order.next() {
+        let remaining = order.as_slice().iter().take_while(|(_, key, _, _)| key == &full_key).count();
+        let count = crate::partition_driver::add_work(remaining, 1, "csharp-logical-type-parts")?;
+        let mut entries = XmlRows::new(governor, count, "csharp-logical-type-parts")?;
+        entries.push(first);
+        entries.extend(order.by_ref().take(remaining).map(|(_, _, _, declaration)| declaration));
+        let first_sym = &extractions.get(&entries[0].file).expect("referenced C# file is present").0.symbols[entries[0].symbol_idx];
         let first_tm = first_sym.type_meta.as_ref().unwrap();
         let kind = first_tm.type_kind;
 
@@ -2987,7 +3388,7 @@ fn build_logical_types(
         } else if matches!(scope, CsTypeScope::FileLocal(_) | CsTypeScope::OrphanFile(_)) {
             entries.iter().all(|e| e.file == entries[0].file)
                 && entries.iter().all(|e| {
-                    let s = &extractions[&e.file].0.symbols[e.symbol_idx];
+                    let s = &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx];
                     let tm = s.type_meta.as_ref().unwrap();
                     !s.has_parse_error
                         && !s.semantic_collision_detected
@@ -3012,8 +3413,8 @@ fn build_logical_types(
             };
             let mut seen_exp_vis = first_exp_vis;
             let mut ok = true;
-            for e in entries {
-                let s = &extractions[&e.file].0.symbols[e.symbol_idx];
+            for e in entries.iter() {
+                let s = &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx];
                 let Some(tm) = &s.type_meta else {
                     ok = false;
                     break;
@@ -3066,8 +3467,8 @@ fn build_logical_types(
         };
 
         let mut has_incomplete_members = false;
-        for e in entries {
-            let ext = &extractions[&e.file].0;
+        for e in entries.iter() {
+            let ext = &extractions.get(&e.file).expect("referenced C# file is present").0;
             let tsym = &ext.symbols[e.symbol_idx];
             if let Some(tm) = &tsym.type_meta {
                 if tm.has_conditional_members || tm.has_unsupported_members {
@@ -3076,35 +3477,35 @@ fn build_logical_types(
             }
         }
 
-        logical_types.insert(
-            full_key.clone(),
-            CsLogicalType {
-                scope: scope.clone(),
-                part_entries: entries.clone(),
-                compatible,
-                is_multipart: entries.len() > 1,
-                has_unresolved_base: false,
-                has_incomplete_members,
-                resolved_base_class_keys: Vec::new(),
-                resolved_base_interface_keys: Vec::new(),
-                colliding_member_keys: BTreeMap::new(),
-            },
-        );
+        let is_multipart = entries.len() > 1;
+        let part_entries = entries.into_retained_rows(&mut retained_entries);
+        logical_types.rows.push((full_key, CsLogicalType {
+            scope,
+            part_entries,
+            compatible,
+            is_multipart,
+            has_unresolved_base: false,
+            has_incomplete_members,
+            resolved_base_class_keys: Vec::new(),
+            resolved_base_interface_keys: Vec::new(),
+            colliding_member_keys: CsMemberCollisions::default(),
+        }));
     }
+    drop(order);
+    drop(order_owner);
+    logical_types._entries = retained_entries;
 
-    drop(grouped);
-    // Second pass: resolve each logical type's base types & constructed type args in each part's own lexical context
-    let keys: Vec<String> = logical_types.keys().cloned().collect();
-    for lkey in &keys {
-        let entries = logical_types[lkey].part_entries.clone();
+    // Resolve each logical type's base types and constructed type arguments in each part's scope.
+    for ordinal in 0..logical_types.rows.len() {
+        let entries = &logical_types.rows[ordinal].1.part_entries;
         let mut resolved_base_classes: BTreeSet<String> = BTreeSet::new();
         let mut resolved_base_interfaces: BTreeSet<String> = BTreeSet::new();
         let mut base_classes_seen: BTreeSet<(String, Option<Vec<CsResolvedValueType>>)> =
             BTreeSet::new();
         let mut has_unresolved_base = false;
 
-        for e in &entries {
-            let (ext, aux) = &extractions[&e.file];
+        for e in entries {
+            let (ext, aux) = &extractions.get(&e.file).expect("referenced C# file is present");
             let tsym = &ext.symbols[e.symbol_idx];
             for h in &ext.heritage {
                 if h.owner_symbol_idx == e.symbol_idx {
@@ -3163,7 +3564,7 @@ fn build_logical_types(
                     ) {
                         TypeLookupResult::Unique(bkey) => {
                             if let Some(blt) = logical_types.get(&bkey) {
-                                let bkind = extractions[&blt.part_entries[0].file].0.symbols
+                                let bkind = extractions.get(&blt.part_entries[0].file).expect("referenced C# file is present").0.symbols
                                     [blt.part_entries[0].symbol_idx]
                                     .type_meta
                                     .as_ref()
@@ -3187,68 +3588,80 @@ fn build_logical_types(
         }
         let base_conflict =
             base_classes_seen.len() > 1 || (entries.len() > 1 && has_unresolved_base);
-        if let Some(lt) = logical_types.get_mut(lkey) {
-            if base_conflict {
-                lt.compatible = false;
-            }
-            lt.has_unresolved_base = has_unresolved_base;
-            lt.resolved_base_class_keys = resolved_base_classes.into_iter().collect();
-            lt.resolved_base_interface_keys = resolved_base_interfaces.into_iter().collect();
-        }
+        let typ = &mut logical_types.rows[ordinal].1;
+        typ.compatible &= !base_conflict;
+        typ.has_unresolved_base = has_unresolved_base;
+        typ.resolved_base_class_keys = resolved_base_classes.into_iter().collect();
+        typ.resolved_base_interface_keys = resolved_base_interfaces.into_iter().collect();
     }
 
-    // Third pass: semantic member collision re-adjudication using finalized physical ownership
-    for lkey in &keys {
-        let entries = logical_types[lkey].part_entries.clone();
-        let mut owned_callables: Vec<(&str, &CsSymbol)> = Vec::new();
-        for e in &entries {
-            let ext = &extractions[&e.file].0;
-            for sym in &ext.symbols {
-                if sym.owner_type_symbol_idx == Some(e.symbol_idx) && sym.callable.is_some() {
-                    owned_callables.push((e.file.as_str(), sym));
-                }
-            }
-        }
-        let mut colliding_member_keys: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for i in 0..owned_callables.len() {
-            for j in (i + 1)..owned_callables.len() {
-                let (fa, sa) = owned_callables[i];
-                let (fb, sb) = owned_callables[j];
+    // Third pass: semantic member collision re-adjudication using finalized physical ownership.
+    for ordinal in 0..logical_types.rows.len() {
+        let entries = &logical_types.rows[ordinal].1.part_entries;
+        let callables = entries.iter().flat_map(|entry| {
+            let ext = &extractions.get(&entry.file).expect("referenced C# file is present").0;
+            ext.symbols.iter().filter(move |sym| {
+                sym.owner_type_symbol_idx == Some(entry.symbol_idx) && sym.callable.is_some()
+            }).map(move |sym| (entry.file.as_str(), sym))
+        });
+        let count = if governor.is_some() { callables.clone().count() } else { 0 };
+        let mut owned_callables = XmlRows::new(governor, count, "csharp-member-callable-order")?;
+        owned_callables.extend(callables);
+
+        let mut ordinary = Vec::new();
+        let mut exact = governor.map(|owner| owner.budgeted_vec(
+            crate::resource::CapacityClass::TransientWorking, "compact-builder", "csharp-member-collision-pairs",
+        )).transpose()?;
+        let compare = |(left_owner, left_peer), (right_owner, right_peer)| {
+            compare_cs_keys(left_owner, right_owner).then_with(|| compare_cs_keys(left_peer, right_peer))
+        };
+        for (index, &(fa, sa)) in owned_callables.iter().enumerate() {
+            for &(fb, sb) in &owned_callables[index + 1..] {
                 if callables_may_collide(
-                    sa,
-                    fa,
-                    sb,
-                    fb,
-                    topo,
-                    project_global_usings,
-                    incomplete_type_projects,
-                    incomplete_global_using_projects,
-                    extractions,
-                    &logical_types,
+                    sa, fa, sb, fb, topo, project_global_usings, incomplete_type_projects,
+                    incomplete_global_using_projects, extractions, &logical_types,
                 ) {
-                    let cka = sym_canonical_key(sa);
-                    let ckb = sym_canonical_key(sb);
-                    for (owner, peer) in [(&cka, &ckb), (&ckb, &cka)] {
-                        if let Some(admission) = admission.as_mut() {
-                            admission.admit_collision(&colliding_member_keys, owner, peer)?;
-                        }
-                        let group = colliding_member_keys.entry(owner.clone()).or_default();
-                        if !group.contains(owner) {
-                            group.insert(owner.clone());
-                        }
-                        if !group.contains(peer) {
-                            group.insert(peer.clone());
+                    for pair in [(sa, sa), (sa, sb), (sb, sb), (sb, sa)] {
+                        let position = exact.as_ref().map_or(ordinary.as_slice(), |rows| rows.as_slice())
+                            .binary_search_by(|&existing| compare(existing, pair));
+                        if let Err(position) = position {
+                            if let Some(rows) = &mut exact {
+                                rows.try_insert(position, pair)?;
+                            } else {
+                                if let Some(owner) = admission.as_deref_mut() {
+                                    let same_owner = |entry: &(&CsSymbol, &CsSymbol)| {
+                                        compare_cs_keys(entry.0, pair.0).is_eq()
+                                    };
+                                    let known = ordinary.get(position).is_some_and(same_owner)
+                                        || position.checked_sub(1).and_then(|previous| ordinary.get(previous))
+                                            .is_some_and(same_owner);
+                                    owner.admit_collision_pair(pair.0, pair.1, !known)?;
+                                }
+                                ordinary.insert(position, pair);
+                            }
                         }
                     }
                 }
             }
         }
-        if let Some(lt) = logical_types.get_mut(lkey) {
-            lt.colliding_member_keys = colliding_member_keys
-                .into_iter()
-                .map(|(k, v)| (k, v.into_iter().collect()))
-                .collect();
+
+        let pairs = exact.as_ref().map_or(ordinary.as_slice(), |rows| rows.as_slice());
+        let groups = pairs.chunk_by(|&(left, _), &(right, _)| compare_cs_keys(left, right).is_eq());
+        let mut retained = None;
+        let mut collisions = XmlRows::new(governor, groups.clone().count(), "csharp-member-collision-groups")?;
+        for group in groups {
+            const TEXT: &str = "csharp-member-collision-text";
+            let owner = XmlText::copy(&group[0].0.key.canonical_parts(), governor, TEXT)?
+                .into_retained_text(&mut retained);
+            let mut peers = XmlRows::new(governor, group.len(), "csharp-member-collision-peers")?;
+            for &(_, peer) in group {
+                peers.push(XmlText::copy(&peer.key.canonical_parts(), governor, TEXT)?
+                    .into_retained_text(&mut retained));
+            }
+            collisions.push((owner, peers.into_retained_rows(&mut retained)));
         }
+        let rows = collisions.into_retained_rows(&mut retained);
+        logical_types.rows[ordinal].1.colliding_member_keys = CsMemberCollisions { rows, _admission: retained };
     }
 
     Ok(logical_types)
@@ -3567,8 +3980,8 @@ fn eval_callable_applicability(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> CandidateApplicability {
     let Some(cm) = &sym.callable else {
         return CandidateApplicability::NotApplicable;
@@ -3586,7 +3999,7 @@ fn eval_callable_applicability(
     if cm.method_generic_arity as usize != type_arg_count || cm.params.len() != arg_modes.len() {
         return CandidateApplicability::NotApplicable;
     }
-    let callee_aux = &extractions[callee_file].1;
+    let callee_aux = &extractions.get(callee_file).expect("referenced C# file is present").1;
     let mut all_exact = true;
     let mut saw_potential = false;
     for (idx, p) in cm.params.iter().enumerate() {
@@ -3630,7 +4043,7 @@ fn eval_callable_applicability(
 fn logical_type_derives_from(
     sub_lkey: &str,
     target_lkey: &str,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    logical_types: &CsLogicalTypes,
 ) -> bool {
     if sub_lkey == target_lkey {
         return true;
@@ -3662,7 +4075,7 @@ fn is_protected_accessible(
     initial_receiver_lkey: &str,
     caller_logical_keys: &BTreeSet<String>,
     is_direct_self_or_base_or_static: bool,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    logical_types: &CsLogicalTypes,
 ) -> bool {
     if caller_logical_keys.contains(declaring_lkey) {
         return true;
@@ -3707,8 +4120,8 @@ fn resolve_method_on_logical_type(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
     depth: usize,
 ) -> MethodResolutionOutcome {
     if depth > 8 {
@@ -3721,7 +4134,7 @@ fn resolve_method_on_logical_type(
         let cands = lt
             .part_entries
             .iter()
-            .map(|e| sym_canonical_key(&extractions[&e.file].0.symbols[e.symbol_idx]))
+            .map(|e| sym_canonical_key(&extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx]))
             .collect();
         return MethodResolutionOutcome::Ambiguous(cands);
     }
@@ -3729,7 +4142,7 @@ fn resolve_method_on_logical_type(
         return MethodResolutionOutcome::BlockedPotentiallyApplicable;
     }
 
-    let first_kind = extractions[&lt.part_entries[0].file].0.symbols[lt.part_entries[0].symbol_idx]
+    let first_kind = extractions.get(&lt.part_entries[0].file).expect("referenced C# file is present").0.symbols[lt.part_entries[0].symbol_idx]
         .type_meta
         .as_ref()
         .map(|m| m.type_kind);
@@ -3754,7 +4167,7 @@ fn resolve_method_on_logical_type(
     let mut has_non_method_name_collision = false;
 
     for entry in &lt.part_entries {
-        let ext = &extractions[&entry.file].0;
+        let ext = &extractions.get(&entry.file).expect("referenced C# file is present").0;
         for sym in &ext.symbols {
             if sym.owner_type_symbol_idx != Some(entry.symbol_idx) {
                 continue;
@@ -3975,8 +4388,8 @@ fn resolve_arg_ident_type(
     project_global_usings: &BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: &BTreeSet<String>,
     incomplete_global_using_projects: &BTreeSet<String>,
-    extractions: &BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>,
-    logical_types: &BTreeMap<String, CsLogicalType>,
+    extractions: &impl SummaryLookup<CsExtraction>,
+    logical_types: &CsLogicalTypes,
 ) -> CsResolvedValueType {
     let mut best_local: Option<&CsIrVarBinding> = None;
     for vb in &aux.var_bindings {
@@ -4053,33 +4466,34 @@ fn fp_to_opt_string(fp: Option<&priornoesis_symbol::Fingerprint>) -> Option<Stri
 // ============================================================================
 
 #[derive(Debug, Clone)]
-struct CSharpResolvedFile {
+struct CSharpResolvedFile<E = Vec<PartitionEdge>, U = Vec<UnresolvedReference>, D = BTreeSet<String>> {
     rel_path: String,
     source_bytes: Vec<u8>,
     content_blake3: String,
     extract: CSharpFileExtraction,
     aux: CsIrAuxExtraction,
     summary: FileIrSummary,
-    nodes: BTreeMap<String, IrNode>,
-    edges: Vec<IrEdge>,
-    unresolved: Vec<UnresolvedReference>,
-    forward_file_deps: BTreeSet<String>,
-    unresolved_waiters: BTreeSet<String>,
+    nodes: BTreeMap<String, CsNodeDto>,
+    edges: E,
+    unresolved: U,
+    forward_file_deps: D,
+    unresolved_waiters: D,
 }
 
-type CsExtractionMap = BTreeMap<String, (CSharpFileExtraction, CsIrAuxExtraction)>;
+type CsExtraction = (CSharpFileExtraction, CsIrAuxExtraction);
 
 struct CsResolutionContext {
     project_global_usings: BTreeMap<String, Vec<CsIrUsingEntry>>,
     incomplete_type_projects: BTreeSet<String>,
     incomplete_global_using_projects: BTreeSet<String>,
     workspace_incomplete_types: bool,
-    logical_types: BTreeMap<String, CsLogicalType>,
+    logical_types: CsLogicalTypes,
+    _admission: Option<compact_driver::ModelAdmission>,
 }
 
 impl CsResolutionContext {
     fn build(
-        extractions: &CsExtractionMap, topology: &CsProjectTopology,
+        extractions: &impl SummaryLookup<CsExtraction>, topology: &CsProjectTopology,
         admission: Option<&mut compact_driver::ModelAdmission>,
     ) -> Result<Self, ResourceBudgetError> {
         // Collect project-scoped global usings ONLY for their own admitted project (CS-B-C02).
@@ -4087,7 +4501,7 @@ impl CsResolutionContext {
         let mut incomplete_type_projects: BTreeSet<String> = BTreeSet::new();
         let mut incomplete_global_using_projects: BTreeSet<String> = BTreeSet::new();
         let mut workspace_incomplete_types = false;
-        for (f, (_, aux)) in extractions {
+        for (f, (_, aux)) in extractions.iter_items() {
             if aux.has_conditional_or_malformed_types {
                 workspace_incomplete_types = true;
                 if let Some(proj) = topology.file_to_project.get(f) {
@@ -4123,101 +4537,138 @@ impl CsResolutionContext {
         Ok(Self {
             project_global_usings, incomplete_type_projects,
             incomplete_global_using_projects, workspace_incomplete_types, logical_types,
+            _admission: None,
         })
     }
 }
 
-struct CsFileResolution {
+struct CsFileResolution<E = Vec<PartitionEdge>, U = Vec<UnresolvedReference>, D = BTreeSet<String>> {
     summary: FileIrSummary,
-    nodes: BTreeMap<String, IrNode>,
-    edges: Vec<IrEdge>,
-    unresolved: Vec<UnresolvedReference>,
-    forward_file_deps: BTreeSet<String>,
-    unresolved_waiters: BTreeSet<String>,
+    nodes: BTreeMap<String, CsNodeDto>,
+    edges: E,
+    unresolved: U,
+    forward_file_deps: D,
+    unresolved_waiters: D,
 }
 
 fn csharp_declaration_nodes(
     file: &String, ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction,
     topology: &CsProjectTopology,
-) -> BTreeMap<String, IrNode> {
-    let caller_proj = topology.file_to_project.get(file).map(String::as_str);
-    let mut nodes = BTreeMap::new();
-    let file_mod_key = format!("{file}::<module>#module");
-    let mod_node = IrNode {
-        canonical_key: file_mod_key.clone(),
-        file_path: file.clone(),
-        module_name: caller_proj.unwrap_or("").to_string(),
-        container: None,
-        name: "<module>".to_string(),
-        qualified_name: file.clone(),
-        kind: "module".to_string(),
-        start_line: 1,
-        end_line: 1,
-        identity_kind: NodeIdentityKind::Module,
-        identity_stability: IrIdentityStability::DurableCanonical,
-        has_parse_error: ext.parse_error_count > 0,
-        ast_v2_fp: None, // csr.rs:1500 requires module node ast_fp = [0; 8]
-        resolution_fp: framed_blake3_128_pair(
-            &aux.csb_file_resolution_fp,
-            &topology.topology_fp,
-        ),
-        docstring: None,
-    };
-    nodes.insert(file_mod_key.clone(), mod_node);
-
-    for sym in &ext.symbols {
-        let ck = sym_canonical_key(sym);
-        let kind = csharp_ir_node_kind(sym);
-        let node = IrNode {
-            canonical_key: ck.clone(),
-            file_path: file.clone(),
-            module_name: sym.namespace_name.clone().unwrap_or_default(),
-            container: sym.container.clone(),
-            name: sym.name.clone(),
-            qualified_name: sym.qualified_name.clone(),
-            kind: kind.to_string(),
-            start_line: sym.start_line,
-            end_line: sym.end_line,
-            identity_kind: NodeIdentityKind::Symbol,
-            identity_stability: sym.identity_stability,
-            has_parse_error: sym.has_parse_error,
-            ast_v2_fp: fp_to_opt_string(sym.fingerprint.as_ref()),
-            resolution_fp: aux.csb_file_resolution_fp.clone(),
-            docstring: sym.docstring.clone(),
-        };
-        nodes.insert(ck, node);
-    }
-
-    nodes
+) -> BTreeMap<String, CsNodeDto> {
+    csharp_declaration_rows(file, ext, aux, topology).map(|node| (node.canonical_key.clone(), node)).collect()
 }
+
+fn csharp_node_fields<'a>(
+    file: &'a str,
+    ext: &'a CSharpFileExtraction,
+    aux: &'a CsIrAuxExtraction,
+    project: &'a str,
+    module_fp: &'a str,
+    key: &'a str,
+    symbol: Option<&'a crate::csharp_lang::CsSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: symbol.namespace_name.as_deref().unwrap_or(""),
+            container: symbol.container.as_deref(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: csharp_ir_node_kind(symbol),
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            resolution_fp: &aux.csb_file_resolution_fp,
+            docstring: symbol.docstring.as_deref(),
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: project,
+            container: None,
+            name: "<module>",
+            qualified_name: file,
+            kind: "module",
+            start_line: 1,
+            end_line: 1,
+            identity_kind: NodeIdentityKind::Module,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: ext.parse_error_count > 0,
+            ast_v2_fp: None,
+            resolution_fp: module_fp,
+            docstring: None,
+        }
+    }
+}
+
+fn csharp_declaration_rows<'a>(
+    file: &'a String, ext: &'a CSharpFileExtraction, aux: &'a CsIrAuxExtraction,
+    topology: &'a CsProjectTopology,
+) -> impl Iterator<Item = CsNodeDto> + 'a {
+    let project = topology.file_to_project.get(file).map_or("", String::as_str);
+    let module_fp = framed_blake3_128_pair(&aux.csb_file_resolution_fp, &topology.topology_fp);
+    std::iter::once(None)
+        .chain(ext.symbols.iter().map(Some))
+        .map(move |symbol| {
+            let key = symbol.map(sym_canonical_key).unwrap_or_else(|| format!("{file}::<module>#module"));
+            let fingerprint = fp_to_opt_string(symbol.and_then(|symbol| symbol.fingerprint.as_ref()));
+            let node = csharp_node_fields(
+                file, ext, aux, project, &module_fp, &key, symbol, fingerprint.as_deref(),
+            );
+            CsNodeDto {
+                file_path: file.clone(),
+                module_name: node.module_name.to_owned(),
+                container: node.container.map(str::to_owned),
+                name: node.name.to_owned(),
+                qualified_name: node.qualified_name.to_owned(),
+                kind: node.kind.to_owned(),
+                start_line: node.start_line,
+                end_line: node.end_line,
+                is_mod: node.identity_kind == NodeIdentityKind::Module,
+                is_ord: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+                has_parse_error: node.has_parse_error,
+                resolution_fp: node.resolution_fp.to_owned(),
+                docstring: node.docstring.map(str::to_owned),
+                ast_v2_fp: fingerprint,
+                canonical_key: key,
+            }
+        })
+}
+
+type CompactCsResolution = CsFileResolution<ResolverVec<PartitionEdge>, ResolverVec<UnresolvedReference>, DependencyKeySet>;
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_csharp_file(
     file: &String, ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction,
-    content_blake3: &str, topology: &CsProjectTopology, extractions: &CsExtractionMap,
+    content_blake3: &str, topology: &CsProjectTopology, extractions: &impl SummaryLookup<CsExtraction>,
     context: &CsResolutionContext,
-    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
-) -> Result<CsFileResolution, crate::resource::ResourceBudgetError> {
-    use crate::partition_driver::ResolverOutputAdmission;
+    mut governor: Option<&mut ResourceGovernor>,
+) -> Result<CompactCsResolution, ResourceBudgetError> {
     let CsResolutionContext {
         project_global_usings, incomplete_type_projects,
         incomplete_global_using_projects, workspace_incomplete_types, logical_types,
+        ..
     } = context;
     let caller_proj = topology.file_to_project.get(file).map(|s| s.as_str());
     let block_reason = topology.file_block_reason.get(file).cloned();
 
-    let nodes = if admission.is_none() {
+    let nodes = if governor.is_none() {
         csharp_declaration_nodes(file, ext, aux, topology)
     } else {
         BTreeMap::new()
     };
-    let mut edges = Vec::new();
-    let mut unresolved = Vec::new();
-    let mut forward_file_deps = BTreeSet::new();
-    let mut unresolved_waiters = BTreeSet::new();
+    let mut edges = ResolverVec::new(governor.as_deref_mut(), "resolver-edges")?;
+    let mut unresolved = ResolverVec::new(governor.as_deref_mut(), "resolver-unresolved")?;
+    let mut forward_file_deps = DependencyKeySet::new(governor.as_deref_mut(), "resolver-dependency-files")?;
+    let mut unresolved_waiters = DependencyKeySet::new(governor, "resolver-dependency-waiters")?;
 
     if let Some(reason) = &block_reason {
-        unresolved.push(UnresolvedReference {
+        unresolved.try_push(UnresolvedReference {
             file: file.clone(),
             enclosing_symbol: None,
             line: 1,
@@ -4226,7 +4677,7 @@ fn resolve_csharp_file(
             reason: UnresolvedRefReason::UnsupportedBuildConfig {
                 detail: reason.clone(),
             },
-        });
+        })?;
     }
 
     let file_mod_key = format!("{file}::<module>#module");
@@ -4237,7 +4688,7 @@ fn resolve_csharp_file(
 
     // Heritage edges (D-CS-B4 Option 2A: multipart logical types NEVER receive physical edges)
     for h in &ext.heritage {
-        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+
         if let Some(owner_sym) = ext
             .symbols
             .get(h.owner_symbol_idx)
@@ -4273,11 +4724,11 @@ fn resolve_csharp_file(
                                 .iter()
                                 .map(|e| {
                                     sym_canonical_key(
-                                        &extractions[&e.file].0.symbols[e.symbol_idx],
+                                        &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx],
                                     )
                                 })
                                 .collect();
-                            unresolved.push(UnresolvedReference {
+                            unresolved.try_push(UnresolvedReference {
                                 file: file.clone(),
                                 enclosing_symbol: Some(h.owner_canonical_key.clone()),
                                 line: owner_sym.start_line,
@@ -4286,12 +4737,12 @@ fn resolve_csharp_file(
                                 reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                     candidates: cands,
                                 },
-                            });
+                            })?;
                         } else if let Some(entry) = lt.part_entries.first() {
                             let target_sym =
-                                &extractions[&entry.file].0.symbols[entry.symbol_idx];
+                                &extractions.get(&entry.file).expect("referenced C# file is present").0.symbols[entry.symbol_idx];
                             if entry.file != *file {
-                                forward_file_deps.insert(entry.file.clone());
+                                forward_file_deps.record(&[&entry.file])?;
                             }
                             let prov = if owner_sym.kind == "interface" {
                                 EdgeProvenanceKind::InterfaceExtends
@@ -4300,7 +4751,7 @@ fn resolve_csharp_file(
                             } else {
                                 EdgeProvenanceKind::ExplicitClassBase
                             };
-                            edges.push(IrEdge::new(
+                            edges.try_push(PartitionEdge::new(
                                 h.owner_canonical_key.clone(),
                                 sym_canonical_key(target_sym),
                                 RelationKind::Inherits,
@@ -4308,35 +4759,35 @@ fn resolve_csharp_file(
                                 file.clone(),
                                 owner_sym.start_line,
                                 vec![h.target_type.clone()],
-                            ));
+                            ))?;
                         }
                     }
                 }
                 TypeLookupResult::Ambiguous(cands) => {
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: Some(h.owner_canonical_key.clone()),
                         line: owner_sym.start_line,
                         kind: UnresolvedRefKind::Inheritance,
                         raw_target: h.target_type.clone(),
                         reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                    });
+                    })?;
                 }
                 TypeLookupResult::BlockedIncomplete => {
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: Some(h.owner_canonical_key.clone()),
                         line: owner_sym.start_line,
                         kind: UnresolvedRefKind::Inheritance,
                         raw_target: h.target_type.clone(),
                         reason: UnresolvedRefReason::UnboundName,
-                    });
+                    })?;
                 }
                 TypeLookupResult::NotFound => {
                     if let Some(proj) = caller_proj {
-                        unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
+                        unresolved_waiters.record(&["cs:proj:", proj, ":name:", &name])?;
                     }
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: Some(h.owner_canonical_key.clone()),
                         line: owner_sym.start_line,
@@ -4347,7 +4798,7 @@ fn resolve_csharp_file(
                         } else {
                             UnresolvedRefReason::SymbolNotFoundInModule
                         },
-                    });
+                    })?;
                 }
             }
         }
@@ -4355,7 +4806,7 @@ fn resolve_csharp_file(
 
     // Type ref events
     for tr in &aux.type_refs {
-        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+
         if tr.isolated {
             continue;
         }
@@ -4386,11 +4837,11 @@ fn resolve_csharp_file(
                             .iter()
                             .map(|e| {
                                 sym_canonical_key(
-                                    &extractions[&e.file].0.symbols[e.symbol_idx],
+                                    &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx],
                                 )
                             })
                             .collect();
-                        unresolved.push(UnresolvedReference {
+                        unresolved.try_push(UnresolvedReference {
                             file: file.clone(),
                             enclosing_symbol: tr.enclosing_symbol.clone(),
                             line: tr.line,
@@ -4399,14 +4850,14 @@ fn resolve_csharp_file(
                             reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                 candidates: cands,
                             },
-                        });
+                        })?;
                     } else if let Some(entry) = lt.part_entries.first() {
                         let target_sym =
-                            &extractions[&entry.file].0.symbols[entry.symbol_idx];
+                            &extractions.get(&entry.file).expect("referenced C# file is present").0.symbols[entry.symbol_idx];
                         if entry.file != *file {
-                            forward_file_deps.insert(entry.file.clone());
+                            forward_file_deps.record(&[&entry.file])?;
                         }
-                        edges.push(IrEdge::new(
+                        edges.try_push(PartitionEdge::new(
                             src_key,
                             sym_canonical_key(target_sym),
                             RelationKind::References,
@@ -4414,34 +4865,33 @@ fn resolve_csharp_file(
                             file.clone(),
                             tr.line,
                             vec![tr.raw_type.clone()],
-                        ));
+                        ))?;
                     }
                 }
             }
             TypeLookupResult::Ambiguous(cands) => {
-                unresolved.push(UnresolvedReference {
+                unresolved.try_push(UnresolvedReference {
                     file: file.clone(),
                     enclosing_symbol: tr.enclosing_symbol.clone(),
                     line: tr.line,
                     kind: UnresolvedRefKind::Reference,
                     raw_target: tr.raw_type.clone(),
                     reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                });
+                })?;
             }
             TypeLookupResult::BlockedIncomplete => {
-                unresolved.push(UnresolvedReference {
+                unresolved.try_push(UnresolvedReference {
                     file: file.clone(),
                     enclosing_symbol: tr.enclosing_symbol.clone(),
                     line: tr.line,
                     kind: UnresolvedRefKind::Reference,
                     raw_target: tr.raw_type.clone(),
                     reason: UnresolvedRefReason::UnboundName,
-                });
+                })?;
             }
             TypeLookupResult::NotFound => {
                 if let Some(proj) = caller_proj {
-                    unresolved_waiters
-                        .insert(format!("cs:proj:{proj}:name:{}", tr.base_name));
+                    unresolved_waiters.record(&["cs:proj:", proj, ":name:", &tr.base_name])?;
                 }
             }
         }
@@ -4449,7 +4899,7 @@ fn resolve_csharp_file(
 
     // Call events (CS-B-C03 + R03-A..D)
     for call in &aux.calls {
-        ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
+
         if call.isolated {
             continue;
         }
@@ -4550,7 +5000,7 @@ fn resolve_csharp_file(
                                     .iter()
                                     .map(|e| {
                                         sym_canonical_key(
-                                            &extractions[&e.file].0.symbols[e.symbol_idx],
+                                            &extractions.get(&e.file).expect("referenced C# file is present").0.symbols[e.symbol_idx],
                                         )
                                     })
                                     .collect();
@@ -4560,7 +5010,7 @@ fn resolve_csharp_file(
                                     MethodResolutionOutcome::BlockedPotentiallyApplicable;
                             } else {
                                 let entry = &lt.part_entries[0];
-                                let targ_ext = &extractions[&entry.file].0;
+                                let targ_ext = &extractions.get(&entry.file).expect("referenced C# file is present").0;
                                 let tsym = &targ_ext.symbols[entry.symbol_idx];
                                 let tkind = tsym.type_meta.as_ref().map(|m| m.type_kind);
                                 let instantiable = !matches!(
@@ -4710,12 +5160,12 @@ fn resolve_csharp_file(
             match ctor_outcome {
                 MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
                     let prov = if dst_file != *file {
-                        forward_file_deps.insert(dst_file);
+                        forward_file_deps.record(&[&dst_file])?;
                         EdgeProvenanceKind::ImportedDirectCall
                     } else {
                         EdgeProvenanceKind::LexicalDirectCall
                     };
-                    edges.push(IrEdge::new(
+                    edges.try_push(PartitionEdge::new(
                         src_key,
                         dst_key,
                         RelationKind::Calls,
@@ -4723,33 +5173,33 @@ fn resolve_csharp_file(
                         file.clone(),
                         call.line,
                         vec![call.raw_target.clone()],
-                    ));
+                    ))?;
                 }
                 MethodResolutionOutcome::Ambiguous(cands) => {
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: call.enclosing_symbol.clone(),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                    });
+                    })?;
                 }
                 MethodResolutionOutcome::BlockedPotentiallyApplicable => {
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: call.enclosing_symbol.clone(),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: call.raw_target.clone(),
                         reason: UnresolvedRefReason::UnboundName,
-                    });
+                    })?;
                 }
                 MethodResolutionOutcome::NotFound => {
                     if let Some(proj) = caller_proj {
-                        unresolved_waiters.insert(format!("cs:proj:{proj}:name:{name}"));
+                        unresolved_waiters.record(&["cs:proj:", proj, ":name:", &name])?;
                     }
-                    unresolved.push(UnresolvedReference {
+                    unresolved.try_push(UnresolvedReference {
                         file: file.clone(),
                         enclosing_symbol: call.enclosing_symbol.clone(),
                         line: call.line,
@@ -4760,7 +5210,7 @@ fn resolve_csharp_file(
                         } else {
                             UnresolvedRefReason::SymbolNotFoundInModule
                         },
-                    });
+                    })?;
                 }
             }
             continue;
@@ -5132,12 +5582,12 @@ fn resolve_csharp_file(
         match outcome {
             MethodResolutionOutcome::Resolved(dst_key, dst_file) => {
                 let prov_kind = if dst_file != *file {
-                    forward_file_deps.insert(dst_file);
+                    forward_file_deps.record(&[&dst_file])?;
                     EdgeProvenanceKind::ImportedDirectCall
                 } else {
                     EdgeProvenanceKind::LexicalDirectCall
                 };
-                edges.push(IrEdge::new(
+                edges.try_push(PartitionEdge::new(
                     src_key,
                     dst_key,
                     RelationKind::Calls,
@@ -5145,34 +5595,33 @@ fn resolve_csharp_file(
                     file.clone(),
                     call.line,
                     vec![call.raw_target.clone()],
-                ));
+                ))?;
             }
             MethodResolutionOutcome::Ambiguous(cands) => {
-                unresolved.push(UnresolvedReference {
+                unresolved.try_push(UnresolvedReference {
                     file: file.clone(),
                     enclosing_symbol: call.enclosing_symbol.clone(),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.raw_target.clone(),
                     reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                });
+                })?;
             }
             MethodResolutionOutcome::BlockedPotentiallyApplicable => {
-                unresolved.push(UnresolvedReference {
+                unresolved.try_push(UnresolvedReference {
                     file: file.clone(),
                     enclosing_symbol: call.enclosing_symbol.clone(),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: call.raw_target.clone(),
                     reason: UnresolvedRefReason::UnboundName,
-                });
+                })?;
             }
             MethodResolutionOutcome::NotFound => {
                 if let Some(proj) = caller_proj {
-                    unresolved_waiters
-                        .insert(format!("cs:proj:{proj}:member:{}", call.method_name));
+                    unresolved_waiters.record(&["cs:proj:", proj, ":member:", &call.method_name])?;
                 }
-                unresolved.push(UnresolvedReference {
+                unresolved.try_push(UnresolvedReference {
                     file: file.clone(),
                     enclosing_symbol: call.enclosing_symbol.clone(),
                     line: call.line,
@@ -5183,14 +5632,12 @@ fn resolve_csharp_file(
                     } else {
                         UnresolvedRefReason::SymbolNotFoundInModule
                     },
-                });
+                })?;
             }
         }
     }
 
-    ResolverOutputAdmission::record_step(&mut admission, &edges, &unresolved)?;
-    unresolved.sort();
-    unresolved.dedup();
+    unresolved.sort_and_dedup();
     let is_complete = ext.parse_error_count == 0
         && block_reason.is_none()
         && !topology.workspace_has_unbounded
@@ -5234,6 +5681,7 @@ fn resolve_csharp_file(
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct CSharpGraphBuilder {
     graph: GraphIr,
     rev_deps: ReverseDependencyIndex,
@@ -5244,6 +5692,7 @@ pub struct CSharpGraphBuilder {
     topology: CsProjectTopology,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl CSharpGraphBuilder {
     pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
         Self::build_from_sources_and_manifests(sources, &BTreeMap::new())
@@ -5305,7 +5754,10 @@ impl CSharpGraphBuilder {
                 .expect("unmetered C# resolution");
             self.resolved_files.insert(file.clone(), CSharpResolvedFile {
                 rel_path: file.clone(), source_bytes, content_blake3, extract: ext.clone(),
-                aux: aux.clone(), summary, nodes, edges, unresolved, forward_file_deps, unresolved_waiters,
+                aux: aux.clone(), summary, nodes,
+                edges: edges.into_unmetered_rows(), unresolved: unresolved.into_unmetered_rows(),
+                forward_file_deps: forward_file_deps.into_unmetered_keys(),
+                unresolved_waiters: unresolved_waiters.into_unmetered_keys(),
             });
         }
     }
@@ -5317,10 +5769,10 @@ impl CSharpGraphBuilder {
         for (file, rf) in &self.resolved_files {
             graph.files.insert(file.clone(), rf.summary.clone());
             for (k, n) in &rf.nodes {
-                graph.nodes.insert(k.clone(), std::sync::Arc::new(n.clone()));
+                graph.nodes.insert(k.clone(), std::sync::Arc::new(n.compact_fields().to_legacy_node(&n.file_path)));
             }
             for e in &rf.edges {
-                graph.edges.insert(std::sync::Arc::new(e.clone()));
+                graph.edges.insert(std::sync::Arc::new(e.to_legacy_edge()));
             }
             for u in &rf.unresolved {
                 graph.unresolved_references.insert(std::sync::Arc::new(u.clone()));
@@ -5532,7 +5984,7 @@ impl CSharpGraphBuilder {
                 let mut changed_closure = affected_projects.clone();
                 loop {
                     let prev_len = changed_closure.len();
-                    for (proj, info) in &staged.topology.projects {
+                    for (proj, info) in staged.topology.projects.iter() {
                         if info
                             .project_references
                             .iter()
@@ -5606,40 +6058,7 @@ impl CSharpGraphBuilder {
     // ========================================================================
 
     pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-        let mut out = Vec::with_capacity(self.resolved_files.len());
-        for (file, rf) in &self.resolved_files {
-            let parsed_dto = CsParsedFileDto {
-                compat_ver: CSHARP_SEMANTICS_COMPAT_VER,
-                grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
-                rel_path: file.clone(),
-                source_bytes: rf.source_bytes.clone(),
-                extract: CsFileExtractDto::from_extraction(&rf.extract),
-            };
-            let resolved_dto = CsResolvedFileDto::from_resolved(rf)?;
-            let parsed_payload = frame_csirv_payload(encode_rkyv(&parsed_dto)?);
-            let resolved_payload = frame_csirv_payload(encode_rkyv(&resolved_dto)?);
-            let comp_str = match rf.summary.resolution_completeness {
-                IrResolutionCompleteness::Complete => "complete",
-                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
-            };
-            out.push(ExportedPartitionFile {
-                rel_path: file.clone(),
-                partition: "csharp",
-                content_blake3: rf.content_blake3.clone(),
-                body_fp: rf.summary.body_fp.clone(),
-                file_resolution_fp: rf.aux.csb_file_resolution_fp.clone(),
-                resolution_fp: rf.summary.resolution_fp.clone(),
-                resolution_completeness: comp_str,
-                parse_status: rf.summary.capability.parse_status.clone(),
-                parse_error_count: rf.summary.parse_error_count,
-                has_wildcard_import: false,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps: rf.forward_file_deps.clone(),
-                unresolved_waiter_keys: rf.unresolved_waiters.clone(),
-            });
-        }
-        Ok(out)
+        self.resolved_files.values().map(|file| encode_cache_row(file, file.source_bytes.clone())).collect()
     }
 
     pub(crate) fn from_hydrated_entries(
@@ -6730,6 +7149,32 @@ struct CsNodeDto {
     docstring: Option<String>,
 }
 
+impl CsNodeDto {
+    fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: self.container.as_deref(),
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: if self.is_mod { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol },
+            identity_stability: if self.is_ord {
+                IrIdentityStability::SnapshotOrdinalOnly
+            } else {
+                IrIdentityStability::DurableCanonical
+            },
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: self.docstring.as_deref(),
+        }
+    }
+}
+
+
 type CsEdgeDtoTuple = (String, String, u8, u8, String, u32, Vec<String>);
 type CsUnresolvedDtoTuple = (String, Option<String>, u32, u8, String, u8, String, Vec<String>);
 
@@ -6782,18 +7227,74 @@ fn decode_cs_prov(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
     }
 }
 
+fn encode_cache_row(
+    rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>, source_bytes: Vec<u8>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let parsed_payload = encode_csharp_cache_parse(&rf.rel_path, &rf.extract, source_bytes)?;
+    encode_csharp_cache_resolution(rf, parsed_payload)
+}
+
+fn encode_csharp_cache_parse(
+    path: &str, extraction: &CSharpFileExtraction, source_bytes: Vec<u8>,
+) -> Result<Vec<u8>, IrCacheError> {
+    let parsed = CsParsedFileDto {
+        compat_ver: CSHARP_SEMANTICS_COMPAT_VER,
+        grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
+        rel_path: path.to_owned(),
+        source_bytes,
+        extract: CsFileExtractDto::from_extraction(extraction),
+    };
+    Ok(frame_csirv_payload(encode_rkyv(&parsed)?))
+}
+
+fn encode_csharp_cache_resolution(
+    rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>, parsed_payload: Vec<u8>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let resolved_dto = CsResolvedFileDto::from_resolved(rf)?;
+    let resolved_payload = frame_csirv_payload(encode_rkyv(&resolved_dto)?);
+    let comp_str = match rf.summary.resolution_completeness {
+        IrResolutionCompleteness::Complete => "complete",
+        IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+    };
+    Ok(ExportedPartitionFile {
+        rel_path: rf.rel_path.clone(),
+        partition: "csharp",
+        content_blake3: rf.content_blake3.clone(),
+        body_fp: rf.summary.body_fp.clone(),
+        file_resolution_fp: rf.aux.csb_file_resolution_fp.clone(),
+        resolution_fp: rf.summary.resolution_fp.clone(),
+        resolution_completeness: comp_str,
+        parse_status: rf.summary.capability.parse_status.clone(),
+        parse_error_count: rf.summary.parse_error_count,
+        has_wildcard_import: false,
+        parsed_payload,
+        resolved_payload,
+        forward_file_deps: rf.forward_file_deps.keys().cloned().collect(),
+        unresolved_waiter_keys: rf.unresolved_waiters.keys().cloned().collect(),
+    })
+}
+
+struct CsCachedGraphRows {
+    summary: FileIrSummary,
+    nodes: BTreeMap<String, CsNodeDto>,
+    edges: Vec<PartitionEdge>,
+    unresolved: Vec<UnresolvedReference>,
+    forward_file_deps: BTreeSet<String>,
+    unresolved_waiters: BTreeSet<String>,
+}
+
 impl CsResolvedFileDto {
-    fn from_resolved(rf: &CSharpResolvedFile) -> Result<Self, IrCacheError> {
-        let mut edges = Vec::with_capacity(rf.edges.len());
-        for e in &rf.edges {
+    fn from_resolved(rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>) -> Result<Self, IrCacheError> {
+        let mut edges = Vec::with_capacity(rf.edges.as_ref().len());
+        for e in rf.edges.as_ref() {
             edges.push((
                 e.src.clone(),
                 e.dst.clone(),
-                e.relation as u8,
-                encode_cs_prov(e.provenance.kind)?,
-                e.provenance.site_file.clone(),
-                e.provenance.site_line,
-                e.provenance.evidence.clone(),
+                e.fields().relation as u8,
+                encode_cs_prov(e.fields().kind)?,
+                e.site_file.clone(),
+                e.site_line,
+                e.evidence.clone(),
             ));
         }
         Ok(Self {
@@ -6814,30 +7315,11 @@ impl CsResolvedFileDto {
             cap_parse_status: rf.summary.capability.parse_status.clone(),
             cap_unresolved: rf.summary.capability.unresolved_references,
             aux: rf.aux.clone(),
-            nodes: rf
-                .nodes
-                .values()
-                .map(|n| CsNodeDto {
-                    canonical_key: n.canonical_key.clone(),
-                    file_path: n.file_path.clone(),
-                    module_name: n.module_name.clone(),
-                    container: n.container.clone(),
-                    name: n.name.clone(),
-                    qualified_name: n.qualified_name.clone(),
-                    kind: n.kind.clone(),
-                    start_line: n.start_line,
-                    end_line: n.end_line,
-                    is_mod: n.identity_kind == NodeIdentityKind::Module,
-                    is_ord: n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
-                    has_parse_error: n.has_parse_error,
-                    ast_v2_fp: n.ast_v2_fp.clone(),
-                    resolution_fp: n.resolution_fp.clone(),
-                    docstring: n.docstring.clone(),
-                })
-                .collect(),
+            nodes: rf.nodes.values().cloned().collect(),
             edges,
             unresolved: rf
                 .unresolved
+                .as_ref()
                 .iter()
                 .map(|u| {
                     let k = match u.kind {
@@ -6880,8 +7362,8 @@ impl CsResolvedFileDto {
                     )
                 })
                 .collect(),
-            forward_file_deps: rf.forward_file_deps.iter().cloned().collect(),
-            unresolved_waiters: rf.unresolved_waiters.iter().cloned().collect(),
+            forward_file_deps: rf.forward_file_deps.keys().cloned().collect(),
+            unresolved_waiters: rf.unresolved_waiters.keys().cloned().collect(),
         })
     }
 
@@ -6890,37 +7372,27 @@ impl CsResolvedFileDto {
         source_bytes: Vec<u8>,
         extract: CSharpFileExtraction,
     ) -> Result<(CSharpFileExtraction, CsIrAuxExtraction, CSharpResolvedFile), IrCacheError> {
-        let mut nodes = BTreeMap::new();
-        for n in self.nodes {
-            nodes.insert(
-                n.canonical_key.clone(),
-                IrNode {
-                    canonical_key: n.canonical_key,
-                    file_path: n.file_path,
-                    module_name: n.module_name,
-                    container: n.container,
-                    name: n.name,
-                    qualified_name: n.qualified_name,
-                    kind: n.kind,
-                    start_line: n.start_line,
-                    end_line: n.end_line,
-                    identity_kind: if n.is_mod {
-                        NodeIdentityKind::Module
-                    } else {
-                        NodeIdentityKind::Symbol
-                    },
-                    identity_stability: if n.is_ord {
-                        IrIdentityStability::SnapshotOrdinalOnly
-                    } else {
-                        IrIdentityStability::DurableCanonical
-                    },
-                    has_parse_error: n.has_parse_error,
-                    ast_v2_fp: n.ast_v2_fp,
-                    resolution_fp: n.resolution_fp,
-                    docstring: n.docstring,
-                },
-            );
-        }
+        let (rows, aux) = self.into_graph_rows()?;
+        let resolved = CSharpResolvedFile {
+            rel_path: rows.summary.rel_path.clone(),
+            source_bytes,
+            content_blake3: rows.summary.content_blake3.clone(),
+            extract: extract.clone(),
+            aux: aux.clone(),
+            summary: rows.summary,
+            nodes: rows.nodes,
+            edges: rows.edges,
+            unresolved: rows.unresolved,
+            forward_file_deps: rows.forward_file_deps,
+            unresolved_waiters: rows.unresolved_waiters,
+        };
+        Ok((extract, aux, resolved))
+    }
+
+    fn into_graph_rows(self) -> Result<(CsCachedGraphRows, CsIrAuxExtraction), IrCacheError> {
+        let nodes = self.nodes.into_iter().map(|node| {
+            (node.canonical_key.clone(), node)
+        }).collect();
         let mut edges = Vec::with_capacity(self.edges.len());
         for (src, dst, rel, pk, sfile, sline, ev) in self.edges {
             let relation = match rel {
@@ -6931,7 +7403,7 @@ impl CsResolvedFileDto {
                 4 => RelationKind::IndirectCall,
                 _ => RelationKind::RationaleFor,
             };
-            edges.push(IrEdge::new(
+            edges.push(PartitionEdge::new(
                 src,
                 dst,
                 relation,
@@ -6970,12 +7442,7 @@ impl CsResolvedFileDto {
         unresolved.dedup();
         let cap_unresolved_count = unresolved.len() as u32;
 
-        let rf = CSharpResolvedFile {
-            rel_path: self.rel_path.clone(),
-            source_bytes,
-            content_blake3: self.content_blake3.clone(),
-            extract: extract.clone(),
-            aux: self.aux.clone(),
+        let rows = CsCachedGraphRows {
             summary: FileIrSummary {
                 rel_path: self.rel_path,
                 module_name: self.module_name,
@@ -7018,8 +7485,126 @@ impl CsResolvedFileDto {
             forward_file_deps: self.forward_file_deps.into_iter().collect(),
             unresolved_waiters: self.unresolved_waiters.into_iter().collect(),
         };
-        Ok((extract, self.aux, rf))
+        Ok((rows, self.aux))
     }
+}
+
+fn decode_csharp_cached_extraction(
+    parsed_payload: &[u8], limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize,
+    path: &str, gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(u32, CSharpFileExtraction), crate::ir_cache::CompactCacheLoadError> {
+    use crate::ir_cache::with_checked_cache_archive;
+    let (version, body) = parse_csirv_frame(parsed_payload,
+        limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded, path)?;
+    *decoded = decoded.checked_add(body.len()).filter(|&total| total <= limits.max_total_hydrated_bytes)
+        .ok_or_else(|| IrCacheError::CapExceeded("C# parsed cache exceeds hydrated byte cap".into()))?;
+    let extraction = with_checked_cache_archive::<CsParsedFileDto, _>(
+        body, gov, "csharp-cached-extraction", |parsed| {
+            if parsed.compat_ver.to_native() != CSHARP_SEMANTICS_COMPAT_VER
+                || parsed.grammar_epoch.to_native() != crate::ast_v2::CSHARP_GRAMMAR_EPOCH
+            {
+                return Err(IrCacheError::IncompatiblePartition(format!(
+                    "C# cache compat_ver or grammar_epoch mismatch for '{path}'",
+                )));
+            }
+            // The V2 parse includes raw source. Declaration/interface checks
+            // can borrow that record without constructing a source owner.
+            rkyv::deserialize::<CsFileExtractDto, rkyv::rancor::Error>(&parsed.extract)
+                .map_err(|error| IrCacheError::Codec(error.to_string()))?
+                .into_extraction()
+        },
+    )?;
+    Ok((version, extraction))
+}
+
+fn decode_csharp_cached_resolution(
+    resolved_bytes: &[u8], limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize, path: &str,
+) -> Result<(CsCachedGraphRows, CsIrAuxExtraction), IrCacheError> {
+    let dto: CsResolvedFileDto = decode_rkyv(resolved_bytes, limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes, decoded)?;
+    if dto.compat_ver != CSHARP_SEMANTICS_COMPAT_VER
+        || dto.grammar_epoch != crate::ast_v2::CSHARP_GRAMMAR_EPOCH
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "C# cache compat_ver or grammar_epoch mismatch for '{path}'",
+        )));
+    }
+    dto.into_graph_rows()
+}
+
+fn decode_verified_csharp_cache_file(
+    row: &HydratedPartitionFile, limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::ir_cache::CompactCacheLoadError> {
+    let (parsed_version, _) = parse_csirv_frame(&row.parsed_payload,
+        limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path)?;
+    let (version, bytes) = parse_csirv_frame(&row.resolved_payload,
+        limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded, &row.rel_path)?;
+    if parsed_version != version {
+        return Err(IrCacheError::Integrity(format!(
+            "C# cache payload version mismatch ({parsed_version} vs {version}) for '{}'", row.rel_path,
+        )).into());
+    }
+    if version != CSHARP_IR_CACHE_FORMAT_VER {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "C# cache payload version {version} != expected {CSHARP_IR_CACHE_FORMAT_VER} for '{}'", row.rel_path,
+        )).into());
+    }
+    let (_, ext) = decode_csharp_cached_extraction(&row.parsed_payload, limits, decoded, &row.rel_path, gov)?;
+    let (resolved, aux) = decode_csharp_cached_resolution(bytes, limits, decoded, &row.rel_path)?;
+    if resolved.summary.rel_path != row.rel_path
+        || resolved.summary.content_blake3 != row.content_blake3
+        || resolved.summary.body_fp != row.body_fp
+        || aux.csb_file_resolution_fp != row.file_resolution_fp
+        || resolved.summary.resolution_fp != row.resolution_fp
+        || resolved.forward_file_deps != row.expected_file_deps
+        || resolved.unresolved_waiters != row.expected_waiter_keys
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated C# cache metadata mismatch for '{}'", row.rel_path,
+        )).into());
+    }
+    Ok((ext, resolved, aux))
+}
+
+pub(crate) fn emit_cached_csharp(
+    rows: &[HydratedPartitionFile],
+    limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink,
+    mut relationships: Option<&mut crate::partition_driver::DependencySink>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::workspace_ir::PartitionKind;
+
+    let mut decoded = 0;
+    for row in rows {
+        let _scratch = admit_working_set(gov, "csharp-cached-file", &[
+            (4, row.resolved_payload.len()),
+            (if relationships.is_some() { 0 } else { 3 }, row.parsed_payload.len()),
+        ])?;
+        if let Some(deps) = relationships.as_deref_mut() {
+            let (_, bytes) = parse_csirv_frame(&row.resolved_payload,
+                limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path)?;
+            let (resolved, _) = decode_csharp_cached_resolution(bytes, limits, &mut decoded, &row.rel_path)?;
+            for edge in &resolved.edges {
+                sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+            }
+            for reference in &resolved.unresolved {
+                sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+            }
+            deps.emit(sink, PartitionKind::CSharp, &row.rel_path,
+                resolved.forward_file_deps.iter().map(String::as_str),
+                resolved.unresolved_waiters.iter().map(String::as_str), false, gov)?;
+        } else {
+            let (_, resolved, _) = decode_verified_csharp_cache_file(row, limits, &mut decoded, gov)?;
+            let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
+            for (key, node) in &resolved.nodes {
+                sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -7106,32 +7691,34 @@ mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
     use crate::csharp_lang::{CsTypeSpec, CsTypeCollisionShape, CsParamSpec};
-    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::export_index::{FileExportSummaries, SummaryCapacity};
+    use crate::ir_cache::CacheRowVisitor;
     use crate::partition_driver::{
         add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
-        DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
+        DependencySink, LanguagePartitionDriver, RustBatchScratch,
         SourceBatch, SourceBatches,
     };
     use crate::publish::PublishError;
-    use crate::resource::{allocate_admitted_vec, AdmissionGuard, ResourceGovernor};
+    use crate::resource::{AdmissionGuard, ResourceGovernor};
     use crate::workspace_ir::PartitionKind;
     use std::mem::size_of;
 
     struct ProjectInputs {
         topology: CsProjectTopology,
-        files: BTreeSet<String>,
+        files: XmlRows<XmlText>,
         _admission: AdmissionGuard,
+        _manifest_rules: Option<AdmissionGuard>,
     }
 
     pub(crate) struct CSharpPartitionDriver {
         parser: Option<Parser>,
-        exports: ExportSummaryIndex<(CSharpFileExtraction, CsIrAuxExtraction)>,
+        exports: FileExportSummaries<(CSharpFileExtraction, CsIrAuxExtraction)>,
         project: Option<ProjectInputs>,
     }
 
     impl Default for CSharpPartitionDriver {
         fn default() -> Self {
-            Self { parser: new_csharp_parser(), exports: ExportSummaryIndex::default(),
+            Self { parser: new_csharp_parser(), exports: FileExportSummaries::default(),
                 project: None }
         }
     }
@@ -7235,29 +7822,32 @@ mod compact_driver {
 
     pub(super) struct ModelAdmission {
         governor: ResourceGovernor,
-        retained: AdmissionGuard,
+        _retained: AdmissionGuard,
     }
 
     impl ModelAdmission {
-        pub(super) fn admit_collision(
-            &mut self, existing: &BTreeMap<String, BTreeSet<String>>, owner: &String, peer: &String,
+        pub(super) fn exact_governor(&self) -> Option<&ResourceGovernor> {
+            self.governor.uses_exact_vec_layouts().then_some(&self.governor)
+        }
+
+        pub(super) fn admit_collision_pair(
+            &mut self, owner: &CsSymbol, peer: &CsSymbol, new_owner: bool,
         ) -> Result<(), ResourceBudgetError> {
             let mut bytes = SummaryCapacity::default();
-            let prior = existing.get(owner);
-            if prior.is_none() {
+            if new_owner {
                 bytes.add(tree_row::<String, BTreeSet<String>>())?;
-                bytes.text(owner)?;
-            }
-            for key in [owner, peer].into_iter().take(if owner == peer { 1 } else { 2 }) {
-                if !prior.is_some_and(|prior| prior.contains(key)) {
-                    // A live set row and its resulting vector slot can coexist.
-                    bytes.add(key_row() + 2 * size_of::<String>())?;
-                    bytes.text(key)?;
+                for part in owner.key.canonical_parts() {
+                    bytes.add(part.len())?;
                 }
             }
-            if bytes.bytes() > 0 {
-                self.retained.absorb(admit_partition_index(&mut self.governor, "csharp-member-collisions", &[(1, bytes.bytes())])?);
+            // Keep the ordinary publication envelope for the group and each peer.
+            bytes.add(key_row() + 2 * size_of::<String>())?;
+            for part in peer.key.canonical_parts() {
+                bytes.add(part.len())?;
             }
+            self._retained.absorb(admit_partition_index(
+                &mut self.governor, "csharp-member-collisions", &[(1, bytes.bytes())],
+            )?);
             Ok(())
         }
     }
@@ -7272,44 +7862,29 @@ mod compact_driver {
     }
 
     fn admit_model_census(
-        extractions: &CsExtractionMap, topology: &CsProjectTopology, gov: &mut ResourceGovernor,
+        extractions: &impl SummaryLookup<CsExtraction>, topology: &CsProjectTopology, gov: &mut ResourceGovernor,
     ) -> Result<AdmissionGuard, ResourceBudgetError> {
         const RESOURCE: &str = "csharp-model-census";
         let mut rows = SummaryCapacity::default();
         let mut largest_key = 0;
-        let mut visible_projects = 0;
-        for (file, (ext, aux)) in extractions {
-            let scope = topology.file_to_project.get(file);
-            if let Some(project) = scope {
-                if aux.usings.iter().any(|entry| entry.is_global) {
-                    rows.add(tree_row::<&str, usize>())?;
-                }
-                let mut references = SummaryCapacity::default();
-                references.add(4 * size_of::<(String, bool)>())?;
-                references.text(project)?;
-                if let Some(info) = topology.projects.get(project) {
-                    for reference in &info.project_references {
-                        references.add(2 * size_of::<(String, bool)>())?;
-                        references.text(reference)?;
-                    }
-                }
-                visible_projects = visible_projects.max(references.bytes());
+        for (file, (ext, aux)) in extractions.iter_items() {
+            if topology.file_to_project.get(file).is_some() && aux.usings.iter().any(|entry| entry.is_global) {
+                rows.add(tree_row::<&str, usize>())?;
             }
-            for meta in ext.symbols.iter().filter_map(|symbol| symbol.type_meta.as_ref()) {
-                let scope_bytes = scope.map_or(file.len(), |project| file.len().max(project.len()));
-                let key_bytes = add_work(scope_bytes, meta.logical_fqn_with_arity.len(), RESOURCE)?;
+            for symbol in ext.symbols.iter().filter(|symbol| symbol.type_meta.is_some()) {
+                let key_bytes = logical_type_key_parts(file, symbol, topology).iter()
+                    .try_fold(0, |len, part| add_work(len, part.len(), RESOURCE))?;
                 largest_key = largest_key.max(key_bytes);
-                // The overload census has at most one owned logical key per type declaration.
+                // One retained overload census key per logical type, plus one
+                // transient key for an entry lookup that finds an existing row.
                 rows.add(tree_row::<String, usize>())?;
-                rows.add(add_work(key_bytes, 32, RESOURCE)?)?;
+                rows.add(key_bytes)?;
             }
         }
-        admit_working_set(gov, RESOURCE, &[
-            (1, rows.bytes()), (1, visible_projects), (4, largest_key),
-        ])
+        admit_working_set(gov, RESOURCE, &[(1, rows.bytes()), (1, largest_key)])
     }
 
-    fn model_bounds(extractions: &CsExtractionMap, topology: &CsProjectTopology) -> Result<ModelBounds, ResourceBudgetError> {
+    fn model_bounds(extractions: &impl SummaryLookup<CsExtraction>, topology: &CsProjectTopology) -> Result<ModelBounds, ResourceBudgetError> {
         const RESOURCE: &str = "csharp-summary-model";
         let mut bounds = ModelBounds::default();
         let mut longest_logical_key = 0;
@@ -7317,7 +7892,7 @@ mod compact_driver {
         let mut largest_global_usings = 0;
         let mut global_usings = BTreeMap::<&str, usize>::new();
         let mut overload_bytes = BTreeMap::<String, usize>::new();
-        for (file, (ext, aux)) in extractions {
+        for (file, (ext, aux)) in extractions.iter_items() {
             let project = topology.file_to_project.get(file);
             if let Some(project) = project {
                 for _ in [aux.has_conditional_or_malformed_types, aux.has_incomplete_global_using]
@@ -7330,7 +7905,7 @@ mod compact_driver {
             let mut local = SummaryCapacity::default();
             for (project, _) in visible_projects_for_file(topology, file) {
                 local.add(2 * size_of::<(String, bool)>())?;
-                local.text(&project)?;
+                local.add(project.len())?;
             }
             for block in &aux.namespace_blocks {
                 local.add(2 * size_of::<(usize, &CsIrNamespaceBlock, usize)>())?;
@@ -7353,30 +7928,38 @@ mod compact_driver {
             }
             for sym in &ext.symbols {
                 if let Some(meta) = &sym.type_meta {
-                    let (scope, _, logical) = logical_type_key_for_sym(file, sym, topology);
-                    let scope_name = match &scope {
-                        CsTypeScope::Project(name) | CsTypeScope::OrphanFile(name) | CsTypeScope::FileLocal(name) => name,
-                    };
-                    longest_logical_key = longest_logical_key.max(logical.len());
+                    let parts = logical_type_key_parts(file, sym, topology);
+                    let logical = parts.iter().try_fold(0, |len, part| add_work(len, part.len(), RESOURCE))?;
+                    let scope = parts[1].len();
+                    longest_logical_key = longest_logical_key.max(logical);
                     bounds.retained.add(tree_row::<String, CsLogicalType>() + 4 * size_of::<CsDeclIndexEntry>())?;
-                    bounds.retained.texts([&logical, scope_name, file])?;
+                    for width in [logical, scope, file.len()] {
+                        bounds.retained.add(width)?;
+                    }
                     bounds.grouping.add(tree_row::<String, (CsTypeScope, String, Vec<CsDeclIndexEntry>)>()
                         + 4 * size_of::<CsDeclIndexEntry>() + 2 * size_of::<String>())?;
-                    bounds.grouping.texts([&logical, scope_name, &meta.logical_fqn_with_arity, file])?;
-                    bounds.grouping.text(&logical)?;
+                    for width in [logical, scope, meta.logical_fqn_with_arity.len(), file.len(), logical] {
+                        bounds.grouping.add(width)?;
+                    }
                     // Matched logical keys and canonical diagnostic keys can coexist.
                     bounds.type_query.add(2 * key_row() + 2 * size_of::<String>())?;
-                    bounds.type_query.texts([&logical, &sym_canonical_key(sym)])?;
+                    bounds.type_query.add(logical)?;
+                    for part in sym.key.canonical_parts() {
+                        bounds.type_query.add(part.len())?;
+                    }
                     local.add(2 * size_of::<(&CsSymbol, usize)>())?;
                 }
                 if sym.callable.is_some() {
                     if let Some(owner) = sym.owner_type_symbol_idx.and_then(|idx| ext.symbols.get(idx))
                         .filter(|owner| owner.type_meta.is_some())
                     {
-                        let (_, _, key) = logical_type_key_for_sym(file, owner, topology);
+                        let key = logical_type_key_parts(file, owner, topology).concat();
                         let mut row = SummaryCapacity::default();
                         row.add(4 * size_of::<(String, String)>() + 2 * size_of::<(&str, &CsSymbol)>())?;
-                        row.texts([file, &sym_canonical_key(sym)])?;
+                        row.text(file)?;
+                        for part in sym.key.canonical_parts() {
+                            row.add(part.len())?;
+                        }
                         let total = overload_bytes.entry(key).or_default();
                         *total = add_work(*total, row.bytes(), RESOURCE)?;
                         bounds.overload_query = bounds.overload_query.max(*total);
@@ -7406,7 +7989,7 @@ mod compact_driver {
                     "class_declaration" | "struct_declaration" | "record_declaration" | "interface_declaration"
                     | "enum_declaration" | "delegate_declaration" | "method_declaration"
                     | "constructor_declaration" | "property_declaration" | "variable_declarator"
-                    | "event_declaration" => size_of::<CsSymbol>() + size_of::<IrNode>() + size_of::<CsIrVarBinding>(),
+                    | "event_declaration" => size_of::<CsSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>() + size_of::<CsIrVarBinding>(),
                     "namespace_declaration" | "file_scoped_namespace_declaration" => size_of::<CsIrNamespaceBlock>(),
                     "using_directive" => size_of::<CsIrUsingEntry>(),
                     "parameter" | "variable_declaration" => size_of::<CsParamSpec>() + size_of::<CsIrLocalBarrier>()
@@ -7421,12 +8004,332 @@ mod compact_driver {
                 }, |kind| kind.ends_with("_type") || matches!(kind, "qualified_name" | "generic_name"
                     | "member_access_expression" | "argument" | "attribute" | "type_argument_list"))?;
             }
-            let ext = extract_csharp_file_from_tree(&batch.entry.rel_path, batch.bytes(), tree.as_ref());
+            let ext = crate::csharp_lang::extract_csharp_file_from_tree_admitted(
+                &batch.entry.rel_path, batch.bytes(), tree.as_ref(), Some(scratch),
+            )?;
             let aux = extract_csb_aux(&ext, batch.bytes(), tree.as_ref());
             drop(tree);
             if let Some(parser) = &mut self.parser { parser.reset(); }
             Ok((ext, aux))
         }
+    }
+
+    fn csharp_project_inputs(
+        batches: &SourceBatches<'_>, gov: &mut ResourceGovernor,
+    ) -> Result<ProjectInputs, PublishError> {
+        const RESOURCE: &str = "csharp-project-topology";
+        let kind = PartitionKind::CSharp;
+        let mut inputs = SummaryCapacity::default();
+        for entry in batches.entries(kind) {
+            inputs.add(entry.rel_path.len() + 128)?;
+        }
+        let manifests = crate::partition_driver::PartitionManifests::load(
+            batches, gov, is_csharp_manifest_rel_path, |path| {
+                let path = path.trim();
+                path.strip_prefix("./").unwrap_or(path)
+            },
+        )?;
+        // File assignment, project input glob/alias tables and closure sets
+        // retain normalized paths and parsed manifest values.
+        let longest_manifest_path = manifests.paths().map(str::len).max().unwrap_or(0);
+        let long_path_rows = add_work(2 * longest_manifest_path, key_row(), RESOURCE)?;
+        let manifest_row = tree_row::<String, CsProjectInfo>() + 2 * size_of::<String>();
+        let mut manifest_tokens = 0;
+        for (_, bytes) in manifests.iter() {
+            inputs.add(bytes.len())?;
+            manifest_tokens = add_work(manifest_tokens, bytes.iter().filter(|&&b| b == b'<').count(), RESOURCE)?;
+        }
+        // Each opening token can contribute one parsed rule or a path resolved
+        // relative to its project directory, and each file has one final assignment.
+        let admission = admit_partition_index(gov, RESOURCE, &[
+            (manifests.iter().len(), manifest_row), (manifest_tokens, long_path_rows),
+            (batches.entries(kind).count(), long_path_rows), (3, inputs.bytes()),
+        ])?;
+        let _setup = admit_working_set(gov, RESOURCE, &[
+            (manifest_tokens, size_of::<String>() + longest_manifest_path), (2, inputs.bytes()),
+        ])?;
+        let exact = gov.uses_exact_vec_layouts().then_some(&*gov);
+        let mut files = XmlRows::new(exact, batches.entries(kind).count(), "csproj-topology-source-rows")?;
+        for entry in batches.entries(kind) {
+            if !is_csharp_bin_or_obj_rel_path(&entry.rel_path, &manifests) {
+                files.push(XmlText::normalize(&entry.rel_path, exact, "csproj-topology-source-text")?);
+            }
+        }
+        files.sort_unstable_by(|a, b| a.text.cmp(&b.text));
+        files.dedup_by(|a, b| a.text == b.text);
+        let (topology, manifest_rules) = build_project_topology_admitted(&manifests, &files, Some(gov))?;
+        let inputs = ProjectInputs { topology, files, _admission: admission, _manifest_rules: manifest_rules };
+        drop(manifests);
+        drop(_setup);
+        Ok(inputs)
+    }
+
+    fn insert_csharp_summary(
+        exports: &mut FileExportSummaries<(CSharpFileExtraction, CsIrAuxExtraction)>,
+        mut ext: CSharpFileExtraction, mut aux: CsIrAuxExtraction,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), ResourceBudgetError> {
+        ext.usings = Vec::new();
+        ext.scope_barriers = Vec::new();
+        ext.conditional_region_lines = Vec::new();
+        for symbol in &mut ext.symbols { symbol.docstring = None; }
+        aux.barriers = Vec::new();
+        aux.var_bindings = Vec::new();
+        aux.type_refs = Vec::new();
+        aux.calls = Vec::new();
+        aux.isolated_ranges = Vec::new();
+        let capacity = capacity(&ext, &aux)?;
+        exports.insert((ext, aux), |(ext, _)| std::borrow::Cow::Borrowed(ext.rel_path.as_str()), capacity, gov)
+    }
+
+    fn csharp_resolution_model(
+        exports: &impl SummaryLookup<CsExtraction>, topology: &CsProjectTopology, gov: &mut ResourceGovernor,
+    ) -> Result<(CsResolutionContext, ModelBounds, usize), ResourceBudgetError> {
+        let bounds = {
+            let _census = admit_model_census(exports, topology, gov)?;
+            model_bounds(exports, topology)?
+        };
+        let mut admission = ModelAdmission {
+            _retained: admit_partition_index(gov, "csharp-summary-model", &[(1, bounds.retained.bytes())])?,
+            governor: gov.clone(),
+        };
+        let mut model = {
+            let _working = admit_working_set(gov, "csharp-model-build", &[
+                (1, bounds.grouping.bytes()), (1, bounds.type_query.bytes()), (1, bounds.file_query),
+            ])?;
+            CsResolutionContext::build(exports, topology, Some(&mut admission))?
+        };
+        let collision_query = model.logical_types.values().flat_map(|typ| typ.colliding_member_keys.values())
+            .try_fold(0, |largest, row| {
+                let mut bytes = SummaryCapacity::default();
+                bytes.strings(row)?;
+                Ok::<_, ResourceBudgetError>(largest.max(bytes.bytes()))
+            })?;
+        model._admission = Some(admission);
+        Ok((model, bounds, collision_query))
+    }
+
+    struct CSharpEditedParse {
+        parsed: Vec<u8>,
+        aux: Vec<u8>,
+        _payloads: AdmissionGuard,
+    }
+
+    fn affects_global_csharp_surface(aux: &CsIrAuxExtraction) -> bool {
+        aux.usings.iter().any(|entry| entry.is_global)
+            || aux.has_conditional_or_malformed_types || aux.has_incomplete_global_using
+    }
+
+    pub(crate) fn resolve_cached_csharp_edits(
+        rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>, manifest_changed: bool,
+        old_manifests: &BTreeMap<String, Vec<u8>>,
+        limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
+        use crate::dep_store::{CompactFileId, DependencyStore, FileBitSet, GenerationFileReconciliation};
+        use crate::ir_cache::{cache_reconcile_error, cached_explicit_dependencies};
+        use crate::resource::allocate_admitted_vec;
+
+        let previous = std::mem::take(rows);
+        let project = csharp_project_inputs(batches, gov)?;
+        let current_count = project.files.len();
+        let mut path_bytes = SummaryCapacity::default();
+        for row in &previous {
+            path_bytes.add(row.rel_path.len())?;
+        }
+        for path in project.files.paths() {
+            path_bytes.add(path.len())?;
+        }
+        let _plan = admit_working_set(gov, "csharp-cache-edit-plan", &[
+            (previous.len(), size_of::<&str>() + 3 * size_of::<String>() + 256),
+            (current_count, size_of::<HydratedPartitionFile>() + size_of::<CSharpEditedParse>() + 512),
+            (5, path_bytes.bytes()),
+        ])?;
+        let prior_paths: Vec<_> = previous.iter().map(|row| row.rel_path.as_str()).collect();
+        let paths: Vec<_> = project.files.paths().map(String::as_str).collect();
+        let entries: Vec<_> = batches.entries(PartitionKind::CSharp)
+            .filter(|entry| CSharpSourcePaths::contains(&project.files, &entry.rel_path)).collect();
+        let mut parser = CSharpPartitionDriver::default();
+        let mut old_providers = BTreeMap::new();
+        let mut changed = BTreeSet::new();
+        let mut full = manifest_changed;
+        let mut dirty = BTreeSet::new();
+        let mut staged = BTreeMap::new();
+        let mut decoded = 0;
+        for row in &previous {
+            let _scratch = admit_working_set(gov, "csharp-cached-file", &[
+                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
+            ])?;
+            let (ext, _, aux) = decode_verified_csharp_cache_file(row, limits, &mut decoded, gov)?;
+            if let Ok(idx) = paths.binary_search(&row.rel_path.as_str()) {
+                let mut digest = [0; 32];
+                if hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entries[idx].content_blake3
+                {
+                    insert_csharp_summary(&mut parser.exports, ext, aux, gov)?;
+                } else {
+                    full |= row.resolution_completeness == "conservative_approximate";
+                    let global = affects_global_csharp_surface(&aux);
+                    old_providers.insert(row.rel_path.as_str(), (aux.csb_provider_fp, global));
+                }
+            } else {
+                full |= row.resolution_completeness == "conservative_approximate"
+                    || affects_global_csharp_surface(&aux) || aux.incomplete_using_context;
+                changed.insert(row.rel_path.as_str());
+            }
+        }
+        for (idx, entry) in entries.iter().enumerate() {
+            if parser.exports.get(&entry.rel_path).is_some() {
+                continue;
+            }
+            let batch = batches.read_batch(entry, gov)?;
+            let mut scratch = batch.rust_scratch(gov)?;
+            let (ext, aux) = parser.parse(&batch, &mut scratch)?;
+            let old = old_providers.get(entry.rel_path.as_str());
+            if old.is_none_or(|(fp, _)| fp != &aux.csb_provider_fp) {
+                full |= affects_global_csharp_surface(&aux) || old.is_some_and(|(_, global)| *global);
+                changed.insert(entry.rel_path.as_str());
+            }
+            let _source = admit_working_set(gov, "csharp-cache-source", &[(1, batch.bytes().len())])?;
+            let mut source = allocate_admitted_vec(batch.bytes().len(), "compact-builder", "csharp-cache-source")?;
+            source.extend_from_slice(batch.bytes());
+            let parsed = encode_csharp_cache_parse(&entry.rel_path, &ext, source)?;
+            let encoded_aux = encode_rkyv(&aux)?;
+            let _payloads = admit_working_set(gov, "csharp-cached-edited-payloads", &[
+                (1, parsed.capacity()), (1, encoded_aux.capacity()),
+            ])?;
+            staged.insert(idx, CSharpEditedParse { parsed, aux: encoded_aux, _payloads });
+            dirty.insert(idx);
+            insert_csharp_summary(&mut parser.exports, ext, aux, gov)?;
+        }
+        drop(old_providers);
+
+        if !full && !changed.is_empty() {
+            const RESOURCE: &str = "csharp-cached-old-projects";
+            let mut manifest_size = SummaryCapacity::default();
+            let mut tokens = 0;
+            let mut count = 0;
+            let mut longest = 0;
+            for (path, bytes) in old_manifests.iter().filter(|(path, _)| is_csharp_manifest_rel_path(path)) {
+                manifest_size.add(bytes.len())?;
+                manifest_size.add(path.len())?;
+                longest = longest.max(path.len());
+                tokens = add_work(tokens, bytes.iter().filter(|&&byte| byte == b'<').count(), RESOURCE)?;
+                count += 1;
+            }
+            let path_row = add_work(key_row(), crate::partition_driver::mul_work(2, longest, RESOURCE)?, RESOURCE)?;
+            let _setup = admit_working_set(gov, RESOURCE, &[
+                (2, manifest_size.bytes()), (2, path_bytes.bytes()), (tokens, size_of::<String>() + longest),
+            ])?;
+            let _topology = admit_partition_index(gov, RESOURCE, &[
+                (3, manifest_size.bytes()), (count, tree_row::<String, CsProjectInfo>() + 2 * size_of::<String>()),
+                (tokens, path_row), (previous.len(), path_row),
+            ])?;
+            let old_files = prior_paths.iter().map(|path| (*path).to_owned()).collect();
+            let old_topology = build_project_topology(old_manifests, &old_files);
+            let mut affected = BTreeSet::new();
+            for &path in &changed {
+                let old = old_topology.file_to_project.get(path);
+                let new = project.topology.file_to_project.get(path);
+                full |= old.is_none() && new.is_none();
+                affected.extend(old.into_iter().chain(new).map(String::as_str));
+            }
+            if !full {
+                loop {
+                    let len = affected.len();
+                    for (name, info) in project.topology.projects.iter() {
+                        if info.project_references.iter().any(|reference| affected.contains(reference.as_str())) {
+                            affected.insert(name);
+                        }
+                    }
+                    if len == affected.len() {
+                        break;
+                    }
+                }
+                for (index, &path) in paths.iter().enumerate() {
+                    if project.topology.file_to_project.get(path).is_some_and(|p| affected.contains(p.as_str())) {
+                        dirty.insert(index);
+                    }
+                }
+                let names = GenerationFileReconciliation::from_sorted_canonical_paths(&prior_paths, &paths, gov)
+                    .map_err(cache_reconcile_error)?;
+                let before = cached_explicit_dependencies(&prior_paths,
+                    previous.iter().enumerate().map(|(index, row)| (index, &row.expected_file_deps)), gov)?;
+                let after = DependencyStore::new_for_canonical_paths(paths.iter().copied(), gov)
+                    .map_err(cache_reconcile_error)?;
+                let mut reachable = FileBitSet::new(names.shared_count(), gov)?;
+                for shared in 0..names.shared_count() {
+                    reachable.set(shared);
+                }
+                let seeds: Vec<_> = changed.iter().filter_map(|path| {
+                    prior_paths.binary_search(path).ok().and_then(|idx| names.old_to_shared(CompactFileId(idx as u32)))
+                }).collect();
+                let expanded = DependencyStore::expand_transitive_dependents_union(
+                    &before, &after, &names, &seeds, &reachable, names.shared_count(),
+                ).map_err(cache_reconcile_error)?;
+                dirty.extend(expanded.iter().filter_map(|&shared| names.shared_to_new(shared)).map(|id| id.0 as usize));
+            }
+        }
+        if full {
+            dirty.extend(0..paths.len());
+        }
+        drop(changed);
+        drop(prior_paths);
+
+        let parsed_count = staged.len();
+        let (model, bounds, collision_query) =
+            csharp_resolution_model(&parser.exports, &project.topology, gov)?;
+        let mut previous = previous.into_iter().peekable();
+        for (idx, &path) in paths.iter().enumerate() {
+            while previous.peek().is_some_and(|row| row.rel_path.as_str() < path) {
+                previous.next();
+            }
+            let old = previous.next_if(|row| row.rel_path == path);
+            if !dirty.contains(&idx) {
+                rows.push(old.expect("reused C# file has a prior row"));
+                continue;
+            }
+            let edit = staged.remove(&idx);
+            let capacity = if let Some(edit) = &edit {
+                (edit.parsed.len(), edit.aux.len())
+            } else {
+                let cached = old.as_ref().expect("unchanged C# parse has a prior row");
+                (cached.parsed_payload.len(), cached.resolved_payload.len())
+            };
+            let _decode = admit_working_set(gov, "csharp-cached-edit", &[(4, capacity.0), (4, capacity.1)])?;
+            let (parsed, ext, aux) = if let Some(edit) = &edit {
+                let fresh = priornoesis_storage::IrCacheLimits {
+                    max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits
+                };
+                let (_, ext) = decode_csharp_cached_extraction(&edit.parsed, fresh, &mut 0, path, gov)?;
+                let aux: CsIrAuxExtraction = decode_rkyv(&edit.aux, usize::MAX, usize::MAX, &mut 0)?;
+                (None, ext, aux)
+            } else {
+                let old = old.expect("unchanged C# parse has a prior row");
+                let (ext, _, aux) = decode_verified_csharp_cache_file(&old, limits, &mut 0, gov)?;
+                (Some(old.parsed_payload), ext, aux)
+            };
+            let _query = admit_working_set(gov, "csharp-resolver", &[
+                (1, bounds.type_query.bytes()), (1, bounds.file_query), (2, bounds.overload_query),
+                (2, collision_query), (1, entries[idx].size_bytes as usize),
+            ])?;
+
+            let hash = hex::encode(entries[idx].content_blake3);
+            let file = &entries[idx].rel_path;
+            let result = resolve_csharp_file(file, &ext, &aux, &hash, &project.topology,
+                &parser.exports, &model, Some(gov))?;
+            let nodes = csharp_declaration_nodes(file, &ext, &aux, &project.topology);
+            let record = CSharpResolvedFile {
+                rel_path: path.to_owned(), source_bytes: Vec::new(), content_blake3: hash, extract: ext, aux,
+                summary: result.summary, nodes, edges: result.edges, unresolved: result.unresolved,
+                forward_file_deps: result.forward_file_deps, unresolved_waiters: result.unresolved_waiters,
+            };
+            let bytes = parsed.unwrap_or_else(|| {
+                let mut edit = edit.expect("fresh C# payload is staged");
+                std::mem::take(&mut edit.parsed)
+            });
+            rows.push(encode_csharp_cache_resolution(&record, bytes)?.into_hydrated());
+        }
+        Ok((parsed_count, dirty.len()))
     }
 
     impl LanguagePartitionDriver for CSharpPartitionDriver {
@@ -7436,49 +8339,9 @@ mod compact_driver {
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             gov: &mut ResourceGovernor,
         ) -> Result<(), PublishError> {
-            const RESOURCE: &str = "csharp-project-topology";
             let kind = self.kind();
             if batches.entries(kind).next().is_none() { return Ok(()); }
-            let mut inputs = SummaryCapacity::default();
-            for entry in batches.entries(kind) {
-                inputs.add(entry.rel_path.len() + 128)?;
-            }
-            let mut leases = Vec::new();
-            let mut manifests = BTreeMap::new();
-            for entry in batches.inventory.manifest_entries.iter().filter(|entry| is_csharp_manifest_rel_path(&entry.rel_path)) {
-                let batch = batches.read_batch(entry, gov)?;
-                leases.push(admit_working_set(gov, RESOURCE, &[(1, batch.bytes().len()), (1, entry.rel_path.len() + 128)])?);
-                let mut bytes = allocate_admitted_vec(batch.bytes().len(), "compact-builder", RESOURCE)?;
-                bytes.extend_from_slice(batch.bytes());
-                inputs.add(batch.bytes().len())?;
-                manifests.insert(normalize_csharp_rel_path(&entry.rel_path), bytes);
-            }
-            // File assignment, project input glob/alias tables and closure sets
-            // retain normalized paths and parsed manifest values.
-            let longest_manifest_path = manifests.keys().map(String::len).max().unwrap_or(0);
-            let long_path_rows = add_work(2 * longest_manifest_path, key_row(), RESOURCE)?;
-            let manifest_row = tree_row::<String, CsProjectInfo>() + 2 * size_of::<String>();
-            let mut manifest_tokens = 0;
-            for bytes in manifests.values() {
-                manifest_tokens = add_work(manifest_tokens, bytes.iter().filter(|&&b| b == b'<').count(), RESOURCE)?;
-            }
-            // Each opening token can contribute one parsed rule or a path resolved
-            // relative to its project directory, and each file has one final assignment.
-            let admission = admit_partition_index(gov, RESOURCE, &[
-                (manifests.len(), manifest_row), (manifest_tokens, long_path_rows),
-                (batches.entries(kind).count(), long_path_rows), (3, inputs.bytes()),
-            ])?;
-            let _setup = admit_working_set(gov, RESOURCE, &[
-                (manifests.len(), 2 * size_of::<&CsProjectInfo>()),
-                (manifest_tokens, size_of::<String>() + longest_manifest_path), (2, inputs.bytes()),
-            ])?;
-            let files: BTreeSet<String> = batches.entries(kind).map(|e| normalize_csharp_rel_path(&e.rel_path))
-                .filter(|path| !is_csharp_bin_or_obj_rel_path(path, &manifests)).collect();
-            let topology = build_project_topology(&manifests, &files);
-            self.project = Some(ProjectInputs { topology, files, _admission: admission });
-            drop(manifests);
-            drop(leases);
-            drop(_setup);
+            self.project = Some(csharp_project_inputs(batches, gov)?);
             batches.process(kind, gov, |batch, gov| self.extract_batch(batch, sink, gov))
         }
 
@@ -7489,59 +8352,40 @@ mod compact_driver {
             let path = normalize_csharp_rel_path(&batch.entry.rel_path);
             if !self.project.as_ref().is_some_and(|p| p.files.contains(&path)) { return Ok(()); }
             let mut scratch = batch.rust_scratch(gov)?;
-            let (mut ext, mut aux) = self.parse(batch, &mut scratch)?;
+            let (ext, aux) = self.parse(batch, &mut scratch)?;
             let topology = &self.project.as_ref().expect("C# project inventory").topology;
             let module = topology.file_to_project.get(&path).map_or("", String::as_str);
             let summary = declaration_file(&path, module, &ext.body_fp);
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
-            for (key, node) in csharp_declaration_nodes(&path, &ext, &aux, topology) {
-                sink.emit_node(file, &key, &node, gov).map_err(compact_error)?;
-            }
+            let module_fp = framed_blake3_128_pair(&aux.csb_file_resolution_fp, &topology.topology_fp);
+            crate::partition_driver::visit_keyed_declarations(
+                &path, &ext.symbols, |symbol| &symbol.key, gov,
+                |key, symbol, gov| {
+                    let fingerprint = fp_to_opt_string(symbol.and_then(|symbol| symbol.fingerprint.as_ref()));
+                    let fields = csharp_node_fields(
+                        &path, &ext, &aux, module, &module_fp, key, symbol, fingerprint.as_deref(),
+                    );
+                    sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+                },
+            )?;
 
-            ext.usings = Vec::new();
-            ext.scope_barriers = Vec::new();
-            ext.conditional_region_lines = Vec::new();
-            for symbol in &mut ext.symbols { symbol.docstring = None; }
-            aux.barriers = Vec::new();
-            aux.var_bindings = Vec::new();
-            aux.type_refs = Vec::new();
-            aux.calls = Vec::new();
-            aux.isolated_ranges = Vec::new();
-            let capacity = capacity(&ext, &aux)?;
-            self.exports.insert(path, (ext, aux), capacity, gov)?;
+            insert_csharp_summary(&mut self.exports, ext, aux, gov)?;
             Ok(())
         }
 
         fn resolve_partition(
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
         ) -> Result<(), PublishError> {
             let Some(project) = self.project.take() else { return Ok(()) };
             let exports = std::mem::take(&mut self.exports);
-            let bounds = {
-                let _census = admit_model_census(exports.entries(), &project.topology, gov)?;
-                model_bounds(exports.entries(), &project.topology)?
-            };
-            let mut admission = ModelAdmission {
-                retained: admit_partition_index(gov, "csharp-summary-model", &[(1, bounds.retained.bytes())])?,
-                governor: gov.clone(),
-            };
-            let model = {
-                let _working = admit_working_set(gov, "csharp-model-build", &[
-                    (1, bounds.grouping.bytes()), (1, bounds.type_query.bytes()), (1, bounds.file_query),
-                ])?;
-                CsResolutionContext::build(exports.entries(), &project.topology, Some(&mut admission))?
-            };
-            let collision_query = model.logical_types.values().flat_map(|typ| typ.colliding_member_keys.values())
-                .try_fold(0, |largest, row| {
-                    let mut bytes = SummaryCapacity::default();
-                    bytes.strings(row)?;
-                    Ok::<_, ResourceBudgetError>(largest.max(bytes.bytes()))
-                })?;
+            let (model, bounds, collision_query) =
+                csharp_resolution_model(&exports, &project.topology, gov)?;
             let kind = self.kind();
             batches.process(kind, gov, |batch, gov| {
                 let path = normalize_csharp_rel_path(&batch.entry.rel_path);
-                if !project.files.contains(&path) { return Ok(()); }
+                if !CSharpSourcePaths::contains(&project.files, &path) { return Ok(()); }
                 let mut scratch = batch.rust_scratch(gov)?;
                 let (ext, aux) = self.parse(batch, &mut scratch)?;
                 // Candidate vectors and lexical tiers are reused between queries.
@@ -7551,25 +8395,51 @@ mod compact_driver {
                     (2, bounds.overload_query), (2, collision_query),
                     (1, batch.bytes().len()),
                 ])?;
-                let mut output = ResolverOutputAdmission::new(gov)?;
+
                 let hash = hex::encode(batch.entry.content_blake3);
                 let resolved = resolve_csharp_file(&path, &ext, &aux, &hash, &project.topology,
-                    exports.entries(), &model, Some(&mut output))?;
+                    &exports, &model, Some(gov))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
-                for edge in &resolved.edges { sink.emit_edge(edge, gov).map_err(compact_error)?; }
-                for reference in &resolved.unresolved { sink.emit_unresolved(reference, gov).map_err(compact_error)?; }
-                deps.emit(sink, kind, &path, resolved.forward_file_deps.iter().map(String::as_str),
-                    resolved.unresolved_waiters.iter().map(String::as_str), false, gov)
+                for edge in resolved.edges.iter() { sink.emit_partition_edge(edge, gov).map_err(compact_error)?; }
+                for reference in resolved.unresolved.iter() { sink.emit_unresolved(reference, gov).map_err(compact_error)?; }
+                deps.emit(sink, kind, &path, resolved.forward_file_deps.keys().map(String::as_str),
+                    resolved.unresolved_waiters.keys().map(String::as_str), false, gov)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    let _source = admit_working_set(gov, "csharp-cache-source", &[(1, batch.bytes().len())])?;
+                    let mut source_bytes = crate::resource::allocate_admitted_vec(
+                        batch.bytes().len(), "compact-builder", "csharp-cache-source",
+                    )?;
+                    source_bytes.extend_from_slice(batch.bytes());
+                    let nodes = csharp_declaration_nodes(&path, &ext, &aux, &project.topology);
+                    let record = CSharpResolvedFile {
+                        rel_path: path,
+                        source_bytes: Vec::new(),
+                        content_blake3: hash,
+                        extract: ext,
+                        aux,
+                        summary: resolved.summary,
+                        nodes,
+                        edges: resolved.edges,
+                        unresolved: resolved.unresolved,
+                        forward_file_deps: resolved.forward_file_deps,
+                        unresolved_waiters: resolved.unresolved_waiters,
+                    };
+                    if !capture(encode_cache_row(&record, source_bytes)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
             })
         }
     }
 }
 
-pub(crate) use compact_driver::CSharpPartitionDriver;
+pub(crate) use compact_driver::{resolve_cached_csharp_edits, CSharpPartitionDriver};
 
 #[cfg(all(test, feature = "compact-test-support"))]
 #[test]
 fn s3c_csharp_streaming_projection() {
+
     let root = tempfile::tempdir().unwrap();
     let sources = BTreeMap::from([
         ("app/Call.cs".to_owned(), b"using Provider; using Signature = System.String; public class Caller { public static int Use(Value value) { return Api.Accept(value); } }".to_vec()),
@@ -7612,4 +8482,15 @@ fn s3c_csharp_streaming_projection() {
         )) if resource == boundary));
         assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
+
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }

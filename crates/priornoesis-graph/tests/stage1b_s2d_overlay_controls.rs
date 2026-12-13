@@ -624,7 +624,26 @@ fn s2d_manifest_inputs_exact_parity() {
         "tsconfig.json".to_string(),
         br#"{"compilerOptions":{"target":"es2020"}}"#.to_vec(),
     );
-    let dirty = DirtyChangeSet::from_changes(mixed_tier1a(), &budgets).unwrap();
+    manifests.insert(
+        "rust-check/Cargo.toml".to_string(),
+        b"[package]\nname = \"rust_check\"\nversion = \"0.1.0\"\n".to_vec(),
+    );
+    manifests.insert(
+        "ts/tsconfig.json".to_string(),
+        br#"{"compilerOptions":{"moduleResolution":"BuNdLeR","baseUrl":"../ts","paths":{"@stage/*":["./*"]}}}"#.to_vec(),
+    );
+    let mut changes = mixed_tier1a();
+    changes.extend([
+        upsert("ts/consumer.ts", "import { tsValue } from '@stage/mod'; export function consume() { return tsValue(); }"),
+        upsert(
+            "rust-check/src/lib.rs",
+            "mod dual;\n#[path = \"nested/../explicit.rs\"] mod explicit;\nuse crate::explicit::Item;",
+        ),
+        upsert("rust-check/src/dual.rs", "pub fn flat() {}"),
+        upsert("rust-check/src/dual/mod.rs", "pub fn nested() {}"),
+        upsert("rust-check/src/explicit.rs", "pub enum Item {} pub fn Item() {}"),
+    ]);
+    let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
     let legacy = compile_legacy_bytes_independent(&dirty, &manifests, &budgets);
     let mut gov = ResourceGovernor::new(unlimited_config());
     let mut exact = false;
@@ -902,7 +921,7 @@ fn assert_ledger_zero(gov: &ResourceGovernor) {
 }
 
 #[test]
-fn s2d_remediation_r1_long_paths_reject_at_clone_boundary_finite_1000() {
+fn s3d_long_paths_reject_at_captured_inventory_boundary_finite_1000() {
     let budgets = OverlayBudgets::default();
     let lengths = [300usize, 600, 1200];
     let mut changes = Vec::new();
@@ -930,35 +949,17 @@ fn s2d_remediation_r1_long_paths_reject_at_clone_boundary_finite_1000() {
     let view = compile_with_trace_and_trace(&dirty, &manifests, &budgets, &mut gov, &mut trace).unwrap();
     assert_eq!(view.file_count(), 3);
     drop(view);
-    assert!(
-        trace.source_clone_admission_bytes >= cloned_key_bytes + cloned_content_bytes,
-        "clone admission {} must cover actual cloned key+content {}",
-        trace.source_clone_admission_bytes,
-        cloned_key_bytes + cloned_content_bytes
-    );
+    assert_eq!(trace.source_clone_admission_bytes, 0);
+    assert!(trace.captured_inventory_bytes >= cloned_key_bytes);
+    assert_ledger_zero(&gov);
 
-    // Finite 1,000-byte governor: must reject at the clone boundary, before
-    // the clone, not later at the legacy-IR envelope.
     let mut finite_gov = ResourceGovernor::new(finite_working_config(1000));
     let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
     let err = expect_compile_err(compile_with_trace_and_trace(
-        &dirty,
-        &manifests,
-        &budgets,
-        &mut finite_gov,
-        &mut finite_trace,
+        &dirty, &manifests, &budgets, &mut finite_gov, &mut finite_trace,
     ));
-    let msg = err.to_string();
-    assert!(
-        msg.contains("dirty-source-clone"),
-        "expected clone-boundary rejection, got: {msg}"
-    );
-    assert!(
-        finite_trace.source_clone_admission_bytes >= cloned_key_bytes + cloned_content_bytes,
-        "finite trace clone admission {} must cover actual cloned bytes {}",
-        finite_trace.source_clone_admission_bytes,
-        cloned_key_bytes + cloned_content_bytes
-    );
+    assert!(err.to_string().contains("captured-inventory"), "{err}");
+    assert_eq!(finite_trace.persistent_after_compact_conversion_bytes, 0);
     assert_ledger_zero(&finite_gov);
 }
 
@@ -978,19 +979,9 @@ fn s2d_remediation_r1_unicode_rename_delete_permuted_and_manifest_key_accounting
     let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
     let view = compile_with_trace_and_trace(&dirty, &BTreeMap::new(), &budgets, &mut gov, &mut trace).unwrap();
     drop(view);
-    let content_bytes: u64 = dirty
-        .upserted_sources()
-        .values()
-        .map(|v| v.len() as u64)
-        .sum();
-    assert!(
-        trace.source_clone_admission_bytes
-            >= unicode_path.len() as u64 + content_bytes,
-        "unicode clone admission {} must cover {} path bytes + {} content",
-        trace.source_clone_admission_bytes,
-        unicode_path.len(),
-        content_bytes
-    );
+    assert_eq!(trace.source_clone_admission_bytes, 0);
+    assert!(trace.captured_inventory_bytes >= unicode_path.len() as u64);
+    assert_ledger_zero(&gov);
 
     // Permuted input order: canonical changeset and identical clone admission.
     let forward = rename_delete();
@@ -1011,58 +1002,37 @@ fn s2d_remediation_r1_unicode_rename_delete_permuted_and_manifest_key_accounting
         compile_with_trace_and_trace(&dirty_reversed, &BTreeMap::new(), &budgets, &mut gov_b, &mut trace_b)
             .unwrap(),
     );
-    assert_eq!(
-        trace_a.source_clone_admission_bytes,
-        trace_b.source_clone_admission_bytes,
-        "permuted order must not change clone admission"
-    );
-    // Rename + deletion path bytes (shadowed copies) are included: admission
-    // covers shadowed bytes plus upserted key+content bytes.
-    let shadowed_bytes: u64 = dirty_forward
-        .shadowed_paths()
-        .iter()
-        .map(|p| p.len() as u64)
-        .sum();
-    let upserted = dirty_forward.upserted_sources();
-    let upsert_bytes: u64 = upserted.keys().map(|k| k.len() as u64).sum::<u64>()
-        + upserted.values().map(|v| v.len() as u64).sum::<u64>();
-    assert!(
-        trace_a.source_clone_admission_bytes >= shadowed_bytes + upsert_bytes,
-        "rename/delete admission {} must cover shadowed {} + upserted {}",
-        trace_a.source_clone_admission_bytes,
-        shadowed_bytes,
-        upsert_bytes
-    );
+    assert_eq!(trace_a.captured_inventory_bytes, trace_b.captured_inventory_bytes);
+    assert_eq!(trace_a.source_clone_admission_bytes, 0);
+    assert_eq!(trace_b.source_clone_admission_bytes, 0);
+    assert_ledger_zero(&gov_a);
+    assert_ledger_zero(&gov_b);
     assert!(dirty_forward.tombstone_paths().contains("pkg/old_name.py"));
     assert!(dirty_forward.tombstone_paths().contains("pkg/removed.py"));
 
-    // Long manifest keys (513 and 1,025 bytes) are accounted in the legacy
-    // envelope: adding them strictly increases the admitted envelope by at
-    // least their key+value bytes.
+    // The two historical unrecognized manifest keys are not retained.
     let small = DirtyChangeSet::from_changes(small_python(), &budgets).unwrap();
     let mut gov_plain = ResourceGovernor::new(unlimited_config());
     let mut trace_plain = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
-    drop(
-        compile_with_trace_and_trace(&small, &BTreeMap::new(), &budgets, &mut gov_plain, &mut trace_plain)
-            .unwrap(),
-    );
+    drop(compile_with_trace_and_trace(&small, &BTreeMap::new(), &budgets, &mut gov_plain, &mut trace_plain).unwrap());
     let mut manifests = BTreeMap::new();
     manifests.insert(format!("{}{}", "m".repeat(508), ".json"), b"{}".to_vec());
     manifests.insert(format!("{}{}", "n".repeat(1020), ".json"), b"{}".to_vec());
     let mut gov_long = ResourceGovernor::new(unlimited_config());
     let mut trace_long = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
-    drop(
-        compile_with_trace_and_trace(&small, &manifests, &budgets, &mut gov_long, &mut trace_long)
-            .unwrap(),
-    );
-    let manifest_key_value_bytes = 513 + 1025 + 2 + 2;
-    assert!(
-        trace_long.legacy_ir_envelope_bytes
-            >= trace_plain.legacy_ir_envelope_bytes + manifest_key_value_bytes,
-        "long manifest keys must increase legacy envelope: plain={} long={}",
-        trace_plain.legacy_ir_envelope_bytes,
-        trace_long.legacy_ir_envelope_bytes
-    );
+    drop(compile_with_trace_and_trace(&small, &manifests, &budgets, &mut gov_long, &mut trace_long).unwrap());
+    assert_eq!(trace_plain.captured_inventory_bytes, trace_long.captured_inventory_bytes);
+    assert_ledger_zero(&gov_plain);
+    assert_ledger_zero(&gov_long);
+
+    let relevant = format!("{}/tsconfig.json", "n".repeat(1020));
+    let path_bytes = relevant.len() as u64;
+    manifests.insert(relevant, b"{}".to_vec());
+    let mut gov_cfg = ResourceGovernor::new(unlimited_config());
+    let mut trace_cfg = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    drop(compile_with_trace_and_trace(&small, &manifests, &budgets, &mut gov_cfg, &mut trace_cfg).unwrap());
+    assert!(trace_cfg.captured_inventory_bytes >= trace_plain.captured_inventory_bytes + path_bytes);
+    assert_ledger_zero(&gov_cfg);
 }
 
 #[test]
@@ -1100,47 +1070,15 @@ fn s2d_remediation_r2_dense3000_node_cap1_envelope_and_postbuild_precedence() {
     );
     assert_ledger_zero(&gov);
 
-    // The pre-construction envelope covers the old same-model cost with
-    // actual cardinalities (fixed + variable on the old input proxy +
-    // actual nodes/edges/files at the old per-record allowances).
-    let s = dirty.aggregate_source_bytes() as u64;
-    let old_input = s + 128;
-    let same_model_actual = 1024 * 1024
-        + 24 * old_input
-        + 3001 * (std::mem::size_of::<priornoesis_graph::IrNode>() as u64 + 160)
-        + 1 * (std::mem::size_of::<priornoesis_graph::FileIrSummary>() as u64 + 256);
-    assert!(
-        trace.legacy_ir_envelope_bytes >= same_model_actual,
-        "legacy envelope {} must cover same-model actual {}",
-        trace.legacy_ir_envelope_bytes,
-        same_model_actual
-    );
-
-    // Finite governor one byte below clone+legacy: rejection must occur at
-    // the legacy envelope admission, before builder construction.
-    let limit = trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes - 1;
-    let mut finite_gov = ResourceGovernor::new(finite_working_config(limit));
-    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    assert_eq!(trace.legacy_ir_envelope_bytes, 0);
+    let limit = gov.ledger_snapshot().peak_transient_working_bytes - 1;
+    let mut finite = ResourceGovernor::new(finite_working_config(limit));
     let err = expect_compile_err(compile_with_trace_and_trace(
-        &dirty,
-        &BTreeMap::new(),
-        &budgets,
-        &mut finite_gov,
-        &mut finite_trace,
+        &dirty, &BTreeMap::new(), &budgets, &mut finite,
+        &mut priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default(),
     ));
-    assert!(
-        err.to_string().contains("legacy-dirty-ir-envelope"),
-        "expected legacy-envelope rejection before builder, got: {err}"
-    );
-    assert_eq!(
-        finite_trace.source_clone_admission_bytes,
-        trace.source_clone_admission_bytes
-    );
-    assert_eq!(
-        finite_trace.legacy_ir_envelope_bytes,
-        trace.legacy_ir_envelope_bytes
-    );
-    assert_ledger_zero(&finite_gov);
+    assert!(matches!(err, DeltaViewError::ResourceBudget(_)), "{err}");
+    assert_ledger_zero(&finite);
 }
 
 #[test]
@@ -1186,119 +1124,15 @@ fn s2d_remediation_r2_cyclic_edges_edge_cap1_envelope_and_postbuild_error() {
     );
     assert_ledger_zero(&gov);
 
-    let s = dirty.aggregate_source_bytes() as u64;
-    let old_input = s + 24 * 128;
-    let same_model_actual = 1024 * 1024
-        + 24 * old_input
-        + 48 * (std::mem::size_of::<priornoesis_graph::IrNode>() as u64 + 160)
-        + 120 * (std::mem::size_of::<priornoesis_graph::IrEdge>() as u64 + 160)
-        + 24 * (std::mem::size_of::<priornoesis_graph::FileIrSummary>() as u64 + 256);
-    assert!(
-        trace.legacy_ir_envelope_bytes >= same_model_actual,
-        "legacy envelope {} must cover same-model actual {}",
-        trace.legacy_ir_envelope_bytes,
-        same_model_actual
-    );
-
-    let limit = trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes - 1;
-    let mut finite_gov = ResourceGovernor::new(finite_working_config(limit));
-    let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
+    assert_eq!(trace.legacy_ir_envelope_bytes, 0);
+    let limit = gov.ledger_snapshot().peak_transient_working_bytes - 1;
+    let mut finite = ResourceGovernor::new(finite_working_config(limit));
     let err = expect_compile_err(compile_with_trace_and_trace(
-        &dirty,
-        &BTreeMap::new(),
-        &budgets,
-        &mut finite_gov,
-        &mut finite_trace,
+        &dirty, &BTreeMap::new(), &budgets, &mut finite,
+        &mut priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default(),
     ));
-    assert!(
-        err.to_string().contains("legacy-dirty-ir-envelope"),
-        "expected legacy-envelope rejection before builder, got: {err}"
-    );
-    assert_ledger_zero(&finite_gov);
-}
-
-fn remediation_owned_string_bytes(ir: &priornoesis_graph::GraphIr) -> u64 {
-    use priornoesis_graph::UnresolvedRefReason;
-    let mut total = 0u64;
-    let mut add = |s: &str| total += s.len() as u64;
-    for (key, f) in &ir.files {
-        add(key);
-        add(&f.rel_path);
-        add(&f.module_name);
-        add(&f.content_blake3);
-        add(&f.body_fp);
-        add(&f.resolution_fp);
-        add(&f.capability.language);
-        add(&f.capability.parse_status);
-        add(&f.capability.symbol_resolution);
-        add(&f.capability.call_graph);
-    }
-    for (key, node) in &ir.nodes {
-        add(key);
-        let n = node.as_ref();
-        add(&n.canonical_key);
-        add(&n.file_path);
-        add(&n.module_name);
-        if let Some(s) = &n.container {
-            add(s);
-        }
-        add(&n.name);
-        add(&n.qualified_name);
-        add(&n.kind);
-        if let Some(s) = &n.ast_v2_fp {
-            add(s);
-        }
-        add(&n.resolution_fp);
-        if let Some(s) = &n.docstring {
-            add(s);
-        }
-    }
-    for edge in &ir.edges {
-        let e = edge.as_ref();
-        add(&e.src);
-        add(&e.dst);
-        add(&e.provenance.site_file);
-        for ev in &e.provenance.evidence {
-            add(ev);
-        }
-    }
-    for u in &ir.unresolved_references {
-        let u = u.as_ref();
-        add(&u.file);
-        if let Some(s) = &u.enclosing_symbol {
-            add(s);
-        }
-        add(&u.raw_target);
-        match &u.reason {
-            UnresolvedRefReason::AmbiguousTarget { candidates }
-            | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
-                for c in candidates {
-                    add(c);
-                }
-            }
-            UnresolvedRefReason::UnsupportedBuildConfig { detail } => add(detail),
-            _ => {}
-        }
-    }
-    for (k, vals) in &ir.dependencies.forward_deps {
-        add(k);
-        for v in vals {
-            add(v);
-        }
-    }
-    for (k, vals) in &ir.dependencies.reverse_deps {
-        add(k);
-        for v in vals {
-            add(v);
-        }
-    }
-    for (k, vals) in &ir.dependencies.unresolved_module_waiters {
-        add(k);
-        for v in vals {
-            add(v);
-        }
-    }
-    total
+    assert!(matches!(err, DeltaViewError::ResourceBudget(_)), "{err}");
+    assert_ledger_zero(&finite);
 }
 
 #[test]
@@ -1307,39 +1141,14 @@ fn s2d_remediation_r2_longpath30_final_ir_floor_covered() {
     budgets.max_delta_nodes = 1;
     budgets.max_delta_edges = 1;
     let mut changes = Vec::new();
-    let mut sources = BTreeMap::new();
     for i in 0..30 {
         let path = py_path_exact_len(6000 + i, &format!("cap{i}"));
-        sources.insert(path.clone(), b"pass\n".to_vec());
         changes.push(DirtyFileChange::Added {
             rel_path: path,
             new_bytes: b"pass\n".to_vec(),
         });
     }
     let dirty = DirtyChangeSet::from_changes(changes, &budgets).unwrap();
-
-    // Independent final-IR storage floor from the real builder output.
-    let builder =
-        priornoesis_graph::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
-            &sources,
-            &BTreeMap::new(),
-        )
-        .unwrap();
-    let ir = builder.into_graph();
-    let strings = remediation_owned_string_bytes(&ir);
-    let floor = (ir.nodes.len() as u64)
-        * (std::mem::size_of::<priornoesis_graph::IrNode>()
-            + std::mem::size_of::<String>()
-            + std::mem::size_of::<usize>()) as u64
-        + (ir.edges.len() as u64)
-            * (std::mem::size_of::<priornoesis_graph::IrEdge>() + std::mem::size_of::<usize>())
-                as u64
-        + (ir.files.len() as u64)
-            * (std::mem::size_of::<priornoesis_graph::FileIrSummary>()
-                + std::mem::size_of::<String>()) as u64
-        + strings;
-    assert_eq!(ir.nodes.len(), 30);
-    assert_eq!(ir.files.len(), 30);
 
     let mut gov = ResourceGovernor::new(unlimited_config());
     let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
@@ -1358,16 +1167,10 @@ fn s2d_remediation_r2_longpath30_final_ir_floor_covered() {
             limit: 1,
         }
     );
-    assert!(
-        trace.legacy_ir_envelope_bytes >= floor,
-        "legacy envelope {} must cover final-IR floor {}",
-        trace.legacy_ir_envelope_bytes,
-        floor
-    );
-    assert!(
-        trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes >= floor,
-        "total pre-builder admission must cover final-IR floor {floor}"
-    );
+    assert_eq!(trace.legacy_ir_envelope_bytes, 0);
+    let paths: u64 = (0..30).map(|i| 6000 + i).sum();
+    assert!(trace.captured_inventory_bytes >= paths);
+    assert_ledger_zero(&gov);
 }
 
 #[test]
@@ -1437,25 +1240,8 @@ fn s2d_remediation_r3_real_701_node_snapshot_succeeds_under_adequate_budget() {
 // Additive only; the remediation-01 controls above are preserved.
 // ---------------------------------------------------------------------------
 
-fn btree_block_formula_in_test(entries: u64, entry_size: u64) -> u64 {
-    // Independent recomputation of the measured std B-tree block bound:
-    // leaf = 16 + 11*entry, internal = leaf + 96, minimum fill 5.
-    if entries == 0 {
-        return 0;
-    }
-    let leaf = 16 + 11 * entry_size;
-    let internal = leaf + 96;
-    let mut leaves = if entries <= 11 { 1 } else { entries.div_ceil(5) };
-    let mut total = leaves * leaf;
-    while leaves > 1 {
-        leaves = leaves.div_ceil(5);
-        total += leaves * internal;
-    }
-    total
-}
-
 #[test]
-fn s2d_remediation02_d_r1_tiny_clone_first_block_and_300byte_governor() {
+fn s3d_tiny_captured_inputs_and_300byte_governor() {
     let budgets = OverlayBudgets::default();
     // Historical D-R1-1 shape: one-entry map, 1-byte content.
     let dirty = DirtyChangeSet::from_changes(
@@ -1469,12 +1255,10 @@ fn s2d_remediation02_d_r1_tiny_clone_first_block_and_300byte_governor() {
     let mut gov = ResourceGovernor::new(unlimited_config());
     let mut trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
     drop(compile_with_trace_and_trace(&dirty, &BTreeMap::new(), &budgets, &mut gov, &mut trace).unwrap());
-    // Exact block-formula expectation: content 1 + key 4 + shadowed 4
-    // + one 544-byte map leaf + one 280-byte set leaf = 833.
-    assert_eq!(trace.source_clone_admission_bytes, 833);
-    assert!(trace.source_clone_admission_bytes >= 549, "must cover measured 549-byte clone");
+    assert_eq!(trace.source_clone_admission_bytes, 0);
+    assert_eq!(trace.captured_inventory_bytes, 4 + (std::mem::size_of::<priornoesis_graph::scanner::WorktreeInventoryEntry>() + std::mem::size_of::<&[u8]>()) as u64);
+    assert_ledger_zero(&gov);
 
-    // The historical 300-byte governor must now reject at the clone boundary.
     let mut finite_gov = ResourceGovernor::new(finite_working_config(300));
     let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
     let err = expect_compile_err(compile_with_trace_and_trace(
@@ -1484,16 +1268,11 @@ fn s2d_remediation02_d_r1_tiny_clone_first_block_and_300byte_governor() {
         &mut finite_gov,
         &mut finite_trace,
     ));
-    assert!(
-        err.to_string().contains("dirty-source-clone"),
-        "expected clone-boundary rejection at 300 bytes, got: {err}"
-    );
-    assert_eq!(finite_trace.source_clone_admission_bytes, 833);
+    assert!(matches!(err, DeltaViewError::ResourceBudget(_)), "{err}");
+    assert_eq!(finite_trace.serialization_frame_bytes, 0);
     assert_ledger_zero(&finite_gov);
 
-    // Multi-entry shape sweep: admission covers contents plus the full
-    // measured container-block structure at every count, including the
-    // split boundary at 12 entries and the 256-entry budget maximum.
+    // The archived input count sweep now exercises the exact catalog rows.
     let mut sweep_budgets = OverlayBudgets::default();
     sweep_budgets.max_overlay_files = 256;
     sweep_budgets.max_dirty_ops = 512;
@@ -1512,17 +1291,9 @@ fn s2d_remediation02_d_r1_tiny_clone_first_block_and_300byte_governor() {
         let mut g = ResourceGovernor::new(unlimited_config());
         let mut t = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
         drop(compile_with_trace_and_trace(&cs, &BTreeMap::new(), &sweep_budgets, &mut g, &mut t).unwrap());
-        let expected = (n as u64)
-            + 2 * key_bytes
-            + btree_block_formula_in_test(n as u64, 48)
-            + btree_block_formula_in_test(n as u64, 24);
-        assert_eq!(
-            t.source_clone_admission_bytes, expected,
-            "clone admission formula mismatch at n={n}"
-        );
-        // Lower bound independent of the formula constants: contents plus
-        // at least one full first leaf block (544) for the cloned map.
-        assert!(t.source_clone_admission_bytes >= key_bytes + n as u64 + 544);
+        let expected = key_bytes + (n * (std::mem::size_of::<priornoesis_graph::scanner::WorktreeInventoryEntry>() + std::mem::size_of::<&[u8]>())) as u64;
+        assert_eq!(t.captured_inventory_bytes, expected, "catalog bytes at n={n}");
+        assert_eq!(t.source_clone_admission_bytes, 0);
         assert_ledger_zero(&g);
     }
 }
@@ -1576,22 +1347,10 @@ fn s2d_remediation02_d_r2_wildcard_product_envelope_and_rejection() {
         }
     );
     assert_ledger_zero(&gov);
-    let per_edge = std::mem::size_of::<priornoesis_graph::IrEdge>() as u64
-        + std::mem::size_of::<usize>() as u64
-        + 160;
-    assert!(
-        trace.legacy_ir_envelope_bytes >= 360600 * per_edge,
-        "legacy envelope {} must cover actual edges at per-edge allowance {}",
-        trace.legacy_ir_envelope_bytes,
-        360600 * per_edge
-    );
-    assert!(
-        trace.source_clone_admission_bytes + trace.legacy_ir_envelope_bytes > 122_433_074,
-        "total admission must exceed the falsified historical limit"
-    );
+    assert_eq!(trace.legacy_ir_envelope_bytes, 0);
 
-    // At the historical exact limit the compile must now reject at the
-    // legacy envelope admission, before builder construction.
+    // The historical finite budget must reject real fanout during compact
+    // resolution without retaining any resources.
     let mut finite_gov = ResourceGovernor::new(finite_working_config(122_433_074));
     let mut finite_trace = priornoesis_graph::delta_view::DirtyOverlayResourceTrace::default();
     let err = expect_compile_err(compile_with_trace_and_trace(
@@ -1601,10 +1360,8 @@ fn s2d_remediation02_d_r2_wildcard_product_envelope_and_rejection() {
         &mut finite_gov,
         &mut finite_trace,
     ));
-    assert!(
-        err.to_string().contains("legacy-dirty-ir-envelope"),
-        "expected pre-construction legacy rejection at historical limit, got: {err}"
-    );
+    assert!(matches!(err, DeltaViewError::ResourceBudget(_)), "{err}");
+    assert_eq!(finite_trace.serialization_frame_bytes, 0);
     assert_ledger_zero(&finite_gov);
 
     // Node-before-edge precedence is preserved on the same fixture.
@@ -1666,7 +1423,8 @@ fn s2d_remediation02_d_r2_wildcard_product_envelope_and_rejection() {
             limit: 1,
         }
     );
-    assert!(trace3.legacy_ir_envelope_bytes >= 3660 * per_edge);
+    assert_eq!(trace3.legacy_ir_envelope_bytes, 0);
+    assert_ledger_zero(&gov3);
 }
 
 #[test]
@@ -1808,7 +1566,8 @@ fn s2d_validation_workspace_covered_in_scratch_cyclic_edges() {
     .unwrap();
     assert_eq!(view.edge_count(), 120);
     drop(view);
-    assert!(trace.validation_held_transient_bytes >= 2 * frame_len + 24 + 24);
+    assert_eq!(trace.validation_held_transient_bytes, frame_len + 24);
+    assert_eq!(trace.retained_view_bytes, frame_len.next_multiple_of(16) + 24);
     assert!(trace.serialization_scratch_upper_bytes >= trace.validation_held_transient_bytes);
     assert_ledger_zero(&gov);
 }
@@ -1851,8 +1610,8 @@ fn s2d_validation_long_and_unicode_paths_preserve_frames_and_reservations() {
         assert_eq!(allocations.live, legacy.len().next_multiple_of(16) as isize + 24);
         let integrated_peak = legacy.len() as u64 + u64::try_from(allocations.peak).unwrap();
         assert_eq!(view.edge_count(), if calls { 3 } else { 0 });
-        assert!(trace.validation_held_transient_bytes >= 2 * legacy.len() as u64 + 26);
-        assert!(trace.validation_held_transient_bytes >= integrated_peak);
+        assert_eq!(trace.validation_held_transient_bytes, legacy.len() as u64 + 2);
+        assert!(trace.validation_held_transient_bytes + trace.retained_view_bytes >= integrated_peak);
         assert_eq!(gov.ledger_snapshot().persistent_graph_bytes, legacy.len().next_multiple_of(16) as u64 + 24);
         println!("validation path_bytes={path_bytes} unicode={unicode} calls={calls} frame={} held={} retained={} requested_interval_peak={integrated_peak}",
             legacy.len(), trace.validation_held_transient_bytes, trace.retained_view_bytes);
@@ -1942,4 +1701,22 @@ fn s2d_validation_synchronized_views_hold_distinct_reservations() {
         }
     });
     assert_ledger_zero(&gov);
+}
+
+
+#[cfg(all(feature = "lang-typescript", feature = "lang-rust"))]
+#[test]
+fn s3d_captured_inventory_uses_legacy_normalized_paths() {
+    let budgets = OverlayBudgets::default();
+    let changes = DirtyChangeSet::from_changes(vec![
+        upsert(" app.ts", "export function replaced() {}"),
+        upsert("app.ts", "export function live() {}"),
+        upsert(" lib.rs", "pub fn live() {}"),
+    ], &budgets).unwrap();
+    let manifests = BTreeMap::from([(
+        " ./tsconfig.json".to_owned(), br#"{"compilerOptions":{"moduleResolution":"bundler"}}"#.to_vec(),
+    )]);
+    let expected = compile_legacy_bytes_independent(&changes, &manifests, &budgets);
+    let observed = compile_candidate_bytes_for_test(&changes, &manifests, &budgets).unwrap();
+    assert_eq!(observed, expected);
 }

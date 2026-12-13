@@ -1,3 +1,5 @@
+use crate::partition_driver::{add_work, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use crate::ast_v2::{
     ast_v2_metadata_compatible, compute_python_ast_v2, extract_python_docstring_literal_node,
     hash_canonical_ast_tokens, has_parse_error_in_subtree_or_scope, AST_V2_NORMALIZER_VER,
@@ -1510,13 +1512,66 @@ fn disambiguate_duplicate_symbols(symbols: &mut [PythonSymbol], sig_inputs: &[Sy
     }
 }
 
+#[derive(Default)]
+struct PythonExtractionRows {
+    symbols: usize,
+    imports: usize,
+    scope_depth: usize,
+}
+
+impl PythonExtractionRows {
+    /// Each visited definition can emit one symbol, signature, scope and link.
+    /// A visited import emits one import row. Decorated definitions consume
+    /// their child definition once. Only lexical definitions grow the stacks.
+    fn count(root: Node<'_>) -> Result<Self, ResourceBudgetError> {
+        const RESOURCE: &str = "python-extraction-census";
+        let is_definition = |kind: &str| matches!(kind, "class_definition" | "function_definition");
+        let mut rows = Self::default();
+        let mut cursor = root.walk();
+        let mut active_scopes = 0;
+        loop {
+            let node = cursor.node();
+            let defines_scope = is_definition(node.kind());
+            if defines_scope {
+                rows.symbols = add_work(rows.symbols, 1, RESOURCE)?;
+                rows.scope_depth = rows.scope_depth.max(add_work(active_scopes, 1, RESOURCE)?);
+            }
+            if matches!(node.kind(), "import_statement" | "import_from_statement") {
+                rows.imports = add_work(rows.imports, 1, RESOURCE)?;
+            }
+            if cursor.goto_first_child() {
+                if defines_scope {
+                    active_scopes = add_work(active_scopes, 1, RESOURCE)?;
+                }
+                continue;
+            }
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    return Ok(rows);
+                }
+                if is_definition(cursor.node().kind()) {
+                    active_scopes -= 1;
+                }
+            }
+        }
+    }
+}
+
 pub fn extract_python_file_from_tree(
     rel_path: &str,
     source_bytes: &[u8],
     tree: Option<&Tree>,
 ) -> PythonFileExtraction {
+    extract_python_file_in_batch(rel_path, source_bytes, tree, None)
+        .expect("unmetered Python extraction")
+}
+
+fn extract_python_file_in_batch(
+    rel_path: &str, source_bytes: &[u8], tree: Option<&Tree>,
+    mut scratch: Option<&mut RustBatchScratch>,
+) -> Result<PythonFileExtraction, ResourceBudgetError> {
     let Some(tree) = tree else {
-        return PythonFileExtraction {
+        return Ok(PythonFileExtraction {
             rel_path: rel_path.to_string(),
             parse_status: ParseStatus::Failed,
             symbols: Vec::new(),
@@ -1531,7 +1586,7 @@ pub fn extract_python_file_from_tree(
                 unresolved_references: 1,
             },
             parse_error_count: 1,
-        };
+        });
     };
 
     let root = tree.root_node();
@@ -1542,30 +1597,47 @@ pub fn extract_python_file_from_tree(
     let mut mod_nonlocal = Vec::new();
     collect_scope_declarations(root, source_bytes, &mut mod_global, &mut mod_nonlocal);
 
+    let rows = scratch.as_ref().filter(|scratch| scratch.uses_exact_extraction_layouts())
+        .map(|_| PythonExtractionRows::count(root)).transpose()?.unwrap_or_default();
+    let scope_rows = add_work(rows.symbols, 1, "python-extraction-scopes")?;
+    let stack_rows = add_work(rows.scope_depth, 1, "python-extraction-stack")?;
+    // Rust owns the emitted vectors. The active scratch lease precedes each
+    // backing allocation and spans the caller's use of the extraction.
+    macro_rules! rows {
+        ($capacity:expr, $site:literal) => {
+            match scratch.as_deref_mut() {
+                Some(scratch) => scratch.preallocate_extraction($capacity, $site)?,
+                None => Vec::new(),
+            }
+        };
+    }
     let mut extractor = Extractor {
         rel_path,
         source: source_bytes,
-        symbols: Vec::new(),
-        sig_inputs: Vec::new(),
-        imports: Vec::new(),
-        scopes: vec![PythonScope {
-            id: 0,
-            parent: None,
-            kind: ScopeKind::Module,
-            name: "<module>".to_string(),
-            start_line: 1,
-            end_line: total_lines,
-            start_byte: 0,
-            end_byte: source_bytes.len(),
-            bindings: Vec::new(),
-            global_names: mod_global,
-            nonlocal_names: mod_nonlocal,
-        }],
-        container_stack: Vec::new(),
-        scope_stack: vec![0],
-        branch_depth_stack: vec![0],
-        binding_symbol_links: Vec::new(),
+        symbols: rows!(rows.symbols, "python-extraction-symbols"),
+        sig_inputs: rows!(rows.symbols, "python-extraction-signatures"),
+        imports: rows!(rows.imports, "python-extraction-imports"),
+        scopes: rows!(scope_rows, "python-extraction-scopes"),
+        container_stack: rows!(rows.scope_depth, "python-extraction-containers"),
+        scope_stack: rows!(stack_rows, "python-extraction-scope-stack"),
+        branch_depth_stack: rows!(stack_rows, "python-extraction-branch-stack"),
+        binding_symbol_links: rows!(rows.symbols, "python-extraction-binding-links"),
     };
+    extractor.scopes.push(PythonScope {
+        id: 0,
+        parent: None,
+        kind: ScopeKind::Module,
+        name: "<module>".to_string(),
+        start_line: 1,
+        end_line: total_lines,
+        start_byte: 0,
+        end_byte: source_bytes.len(),
+        bindings: Vec::new(),
+        global_names: mod_global,
+        nonlocal_names: mod_nonlocal,
+    });
+    extractor.scope_stack.push(0);
+    extractor.branch_depth_stack.push(0);
 
     extractor.walk_block_or_module(root);
     disambiguate_duplicate_symbols(&mut extractor.symbols, &extractor.sig_inputs);
@@ -1593,7 +1665,7 @@ pub fn extract_python_file_from_tree(
     let has_any_error = has_parse_error_in_subtree_or_scope(root);
     let _ = has_any_error;
 
-    PythonFileExtraction {
+    Ok(PythonFileExtraction {
         rel_path: rel_path.to_string(),
         parse_status,
         symbols: extractor.symbols,
@@ -1608,7 +1680,7 @@ pub fn extract_python_file_from_tree(
             unresolved_references: parse_error_count,
         },
         parse_error_count,
-    }
+    })
 }
 
 pub fn extract_python_file_with_parser(
@@ -1616,10 +1688,24 @@ pub fn extract_python_file_with_parser(
     source_bytes: &[u8],
     parser: &mut Parser,
 ) -> (PythonFileExtraction, Option<Tree>) {
+    extract_python_file_with_syntax(rel_path, source_bytes, parser, None, |_, _| Ok(()))
+        .expect("unmetered Python extraction")
+}
+
+pub(crate) fn extract_python_file_with_syntax(
+    rel_path: &str,
+    source_bytes: &[u8],
+    parser: &mut Parser,
+    mut scratch: Option<&mut RustBatchScratch>,
+    admit_syntax: impl FnOnce(&Tree, &mut RustBatchScratch) -> Result<(), ResourceBudgetError>,
+) -> Result<(PythonFileExtraction, Option<Tree>), ResourceBudgetError> {
     PYTHON_PARSE_CALLS.fetch_add(1, Ordering::Relaxed);
     let tree = parser.parse(source_bytes, None);
-    let extraction = extract_python_file_from_tree(rel_path, source_bytes, tree.as_ref());
-    (extraction, tree)
+    if let (Some(tree), Some(scratch)) = (&tree, scratch.as_deref_mut()) {
+        admit_syntax(tree, scratch)?;
+    }
+    let extraction = extract_python_file_in_batch(rel_path, source_bytes, tree.as_ref(), scratch)?;
+    Ok((extraction, tree))
 }
 
 pub fn extract_python_file_with_tree(

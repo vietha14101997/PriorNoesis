@@ -1,6 +1,9 @@
+use crate::compact_ir::PartitionEdge;
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
-    verify_p1_ir_01_postcondition, EdgeProvenanceKind, FileIrSummary, GraphIr,
-    IncrementalUpdateReport, IrEdge, IrIdentityStability, IrInvariantError, IrNode,
+    verify_p1_ir_01_postcondition, EdgeProvenanceKind, FileIrSummary,
+    IncrementalUpdateReport, IrIdentityStability, IrInvariantError,
     IrResolutionCompleteness, NodeIdentityKind, UnresolvedRefKind, UnresolvedRefReason,
     UnresolvedReference,
 };
@@ -14,6 +17,8 @@ use crate::java_lang::{
     JavaJpmsRequires, JavaModifiers, JavaParamSpec, JavaParseStatus, JavaSymbol, JavaTypeParamSpec,
     JavaTypeRefSite, JavaTypeSpec, JavaVisibility,
 };
+use crate::export_index::{FileExportSummaries, SummaryLookup};
+use crate::partition_driver::{CompactResolverRows, DependencyKeyRows, DependencyKeySet, ResolvedRow, ResolverOutputAdmission, ResolverRows};
 use crate::scanner::JAVA_SEMANTICS_COMPAT_VER;
 use crate::{Confidence, FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
@@ -128,11 +133,20 @@ struct JavaParsedFile {
 #[derive(Debug, Clone)]
 struct JavaResolvedFile {
     summary: FileIrSummary,
-    nodes: BTreeMap<String, std::sync::Arc<IrNode>>,
-    edges: BTreeSet<std::sync::Arc<IrEdge>>,
+    nodes: BTreeMap<String, std::sync::Arc<JavaIrNodeDto>>,
+    edges: BTreeSet<std::sync::Arc<PartitionEdge>>,
     unresolved: BTreeSet<std::sync::Arc<UnresolvedReference>>,
     forward_file_deps: BTreeSet<String>,
     unresolved_waiters: BTreeSet<String>,
+}
+
+struct JavaFileResolution<E, U> {
+    summary: FileIrSummary,
+    nodes: BTreeMap<String, JavaIrNodeDto>,
+    edges: E,
+    unresolved: U,
+    forward_file_deps: DependencyKeySet,
+    unresolved_waiters: DependencyKeySet,
 }
 
 #[derive(Debug, Clone)]
@@ -213,21 +227,110 @@ struct JpmsRootInfo {
     readable_modules: BTreeSet<String>,
 }
 
+#[derive(Debug)]
+enum JavaIndexRows<T> {
+    Ordinary(Vec<T>),
+    Exact(crate::resource::BudgetedVec<T>),
+}
+
+impl<T> JavaIndexRows<T> {
+    fn new(
+        governor: Option<&crate::resource::ResourceGovernor>, resource: &'static str,
+    ) -> Result<Self, crate::resource::ResourceBudgetError> {
+        match governor {
+            Some(owner) => Ok(Self::Exact(owner.budgeted_vec(
+                crate::resource::CapacityClass::PersistentGraph, "compact-builder", resource,
+            )?)),
+            None => Ok(Self::Ordinary(Vec::new())),
+        }
+    }
+
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Exact(rows) => rows.as_slice(),
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        match self {
+            Self::Ordinary(rows) => rows,
+            Self::Exact(rows) => rows.as_mut_slice(),
+        }
+    }
+
+    fn insert(&mut self, position: usize, row: T) -> Result<(), crate::resource::ResourceBudgetError> {
+        match self {
+            Self::Ordinary(rows) => {
+                rows.insert(position, row);
+                Ok(())
+            }
+            Self::Exact(rows) => rows.try_insert(position, row),
+        }
+    }
+
+    fn push(&mut self, row: T) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.insert(self.as_slice().len(), row)
+    }
+}
+
+struct JavaDeclarationIndex<K, V> {
+    groups: JavaIndexRows<(K, JavaIndexRows<V>)>,
+    governor: Option<crate::resource::ResourceGovernor>,
+}
+
+impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for JavaDeclarationIndex<K, V> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.groups.fmt(formatter)
+    }
+}
+
+impl<K, V> Default for JavaDeclarationIndex<K, V> {
+    fn default() -> Self {
+        Self { groups: JavaIndexRows::Ordinary(Vec::new()), governor: None }
+    }
+}
+
+impl<K: Ord, V> JavaDeclarationIndex<K, V> {
+    fn new(governor: Option<&crate::resource::ResourceGovernor>) -> Result<Self, crate::resource::ResourceBudgetError> {
+        Ok(Self { groups: JavaIndexRows::new(governor, "java-declaration-index-keys")?, governor: governor.cloned() })
+    }
+
+    fn get<Q: Ord + ?Sized>(&self, key: &Q) -> Option<&[V]>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
+        self.groups.as_slice().binary_search_by(|(existing, _)| existing.borrow().cmp(key)).ok()
+            .map(|index| self.groups.as_slice()[index].1.as_slice())
+    }
+
+    fn push(&mut self, key: K, value: V) -> Result<(), crate::resource::ResourceBudgetError> {
+        let position = self.groups.as_slice().binary_search_by(|(existing, _)| existing.cmp(&key));
+        match position {
+            Ok(index) => self.groups.as_mut_slice()[index].1.push(value),
+            Err(index) => {
+                let mut values = JavaIndexRows::new(self.governor.as_ref(), "java-declaration-index-values")?;
+                values.push(value)?;
+                self.groups.insert(index, (key, values))
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct JavaWorkspaceModel {
-    files_by_path: BTreeMap<String, JavaParsedFile>,
-    types_by_fqn: BTreeMap<String, Vec<TypeEntry>>,
-    types_by_pkg: BTreeMap<String, Vec<TypeEntry>>,
-    callables_by_owner: BTreeMap<(TypeIdentity, String), Vec<CallableEntry>>,
-    fields_by_owner: BTreeMap<(TypeIdentity, String), Vec<FieldEntry>>,
-    heritage_by_owner: BTreeMap<TypeIdentity, Vec<JavaHeritageSpec>>,
+    files_by_path: FileExportSummaries<JavaParsedFile>,
+    types_by_fqn: JavaDeclarationIndex<String, TypeEntry>,
+    types_by_pkg: JavaDeclarationIndex<String, TypeEntry>,
+    callables_by_owner: JavaDeclarationIndex<(TypeIdentity, String), CallableEntry>,
+    fields_by_owner: JavaDeclarationIndex<(TypeIdentity, String), FieldEntry>,
+    heritage_by_owner: JavaDeclarationIndex<TypeIdentity, JavaHeritageSpec>,
     jpms_by_module_name: BTreeMap<String, JpmsRootInfo>,
     jpms_by_root_id: BTreeMap<String, String>,
-    known_packages: BTreeSet<String>,
     supertypes_memo: std::cell::RefCell<SupertypesMemo>,
 }
 
-type SupertypeResult = (Vec<TypeIdentity>, bool, BTreeSet<String>, BTreeSet<String>);
+type SupertypeResult = (Vec<TypeIdentity>, bool, DependencyKeySet, DependencyKeySet);
 
 #[derive(Default)]
 struct SupertypesMemo {
@@ -266,8 +369,8 @@ impl SupertypesMemo {
         key: &TypeIdentity,
         order: &[TypeIdentity],
         complete: bool,
-        deps: BTreeSet<String>,
-        waiters: BTreeSet<String>,
+        deps: DependencyKeySet,
+        waiters: DependencyKeySet,
     ) {
         let (bytes, reservation) = if let Some(gov) = &mut self.budget {
             use crate::resource::CapacityClass;
@@ -280,8 +383,15 @@ impl SupertypesMemo {
             for id in order {
                 bytes = bytes.saturating_add(64 + (id.file_path.len() + id.fqn.len()) as u64);
             }
-            for text in deps.iter().chain(&waiters) {
-                bytes = bytes.saturating_add(64 + text.len() as u64);
+            let mut owned_bytes = bytes;
+            for keys in [&deps, &waiters] {
+                for text in keys.keys() {
+                    let entry = 64 + text.len() as u64;
+                    bytes = bytes.saturating_add(entry);
+                    if !keys.is_exact() {
+                        owned_bytes = owned_bytes.saturating_add(entry);
+                    }
+                }
             }
             if bytes > limit {
                 return;
@@ -293,7 +403,7 @@ impl SupertypesMemo {
                 }
             }
             let Ok(reservation) = gov.try_admit_guard(
-                CapacityClass::TransientWorking, "compact-builder", "java-supertypes-memo", bytes,
+                CapacityClass::TransientWorking, "compact-builder", "java-supertypes-memo", owned_bytes,
             ) else { return };
             if self.fifo.try_reserve(1).is_err() {
                 return;
@@ -318,20 +428,21 @@ fn supertypes_memo_releases_governed_ownership_on_eviction_and_drop() {
         max_memo_bytes: 768,
         ..ResourceBudgetConfig::default()
     });
+    let empty = || DependencyKeySet::new(None, "java-memo-dependencies").unwrap();
     let mut memo = SupertypesMemo::default();
     memo.set_budget(&governor);
     let a = TypeIdentity { file_path: "A.java".into(), fqn: "A".into() };
     let b = TypeIdentity { file_path: "B.java".into(), fqn: "B".into() };
-    memo.insert(&a, std::slice::from_ref(&b), true, BTreeSet::new(), BTreeSet::new());
+    memo.insert(&a, std::slice::from_ref(&b), true, empty(), empty());
     let retained = governor.ledger_snapshot().transient_working_bytes;
     assert!(retained > 0);
     assert_eq!(memo.get(&a).unwrap().0.as_slice(), std::slice::from_ref(&b));
 
     let too_large = vec![b.clone(); 16];
-    memo.insert(&b, &too_large, true, BTreeSet::new(), BTreeSet::new());
+    memo.insert(&b, &too_large, true, empty(), empty());
     assert!(memo.get(&b).is_none());
     assert_eq!(governor.ledger_snapshot().transient_working_bytes, retained);
-    memo.insert(&b, std::slice::from_ref(&a), true, BTreeSet::new(), BTreeSet::new());
+    memo.insert(&b, std::slice::from_ref(&a), true, empty(), empty());
     assert!(memo.get(&a).is_none());
     assert!(memo.get(&b).is_some());
     assert_eq!(governor.ledger_snapshot().transient_working_bytes, retained);
@@ -339,6 +450,69 @@ fn supertypes_memo_releases_governed_ownership_on_eviction_and_drop() {
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }
 
+
+type JavaDependencyFailure = std::cell::RefCell<Option<crate::resource::ResourceBudgetError>>;
+
+// Semantic lookups keep their existing result types. This collector records
+// the first allocation failure, and the file resolver returns it before
+// emitting a row or transferring its dependency state.
+struct JavaDependencyKeys<'a> {
+    rows: Option<DependencyKeySet>,
+    failure: &'a JavaDependencyFailure,
+}
+
+impl<'a> JavaDependencyKeys<'a> {
+    fn new(
+        governor: Option<&crate::resource::ResourceGovernor>, resource: &'static str,
+        failure: &'a JavaDependencyFailure,
+    ) -> Self {
+        if failure.borrow().is_some() {
+            return Self { rows: None, failure };
+        }
+        let mut governor = governor.cloned();
+        let rows = match DependencyKeySet::new(governor.as_mut(), resource) {
+            Ok(rows) => Some(rows),
+            Err(error) => {
+                failure.replace(Some(error));
+                None
+            }
+        };
+        Self { rows, failure }
+    }
+
+    fn record(&mut self, parts: &[&str]) {
+        if self.failure.borrow().is_some() {
+            return;
+        }
+        if let Some(rows) = self.rows.as_mut() {
+            if let Err(error) = rows.record(parts) {
+                self.failure.replace(Some(error));
+            }
+        }
+    }
+
+    fn copy_from(&mut self, rows: &DependencyKeySet) {
+        for key in rows.keys() {
+            self.record(&[key]);
+        }
+    }
+
+    fn local(&self, resource: &'static str) -> Self {
+        Self::new(self.rows.as_ref().and_then(DependencyKeySet::governor), resource, self.failure)
+    }
+
+    fn exact_governor(&self) -> Option<&crate::resource::ResourceGovernor> {
+        self.rows.as_ref().and_then(DependencyKeySet::governor)
+            .filter(|owner| owner.uses_exact_vec_layouts())
+    }
+
+    fn record_failure(&self, error: crate::resource::ResourceBudgetError) {
+        if self.failure.borrow().is_none() {
+            self.failure.replace(Some(error));
+        }
+    }
+
+}
 
 fn fqn_for_type(pkg: Option<&str>, qname: &str) -> String {
     match pkg {
@@ -353,17 +527,24 @@ fn top_level_of_qname(qname: &str) -> &str {
 
 impl JavaWorkspaceModel {
     fn from_parsed_files(files: &BTreeMap<String, JavaFileCacheEntry>) -> Self {
-        Self::from_declarations(files.iter().map(|(path, file)| (path.clone(), file.parsed.clone())))
+        Self::from_declarations(FileExportSummaries::from_unmetered(
+            files.iter().map(|(path, file)| (path.clone(), file.parsed.clone())),
+        ), None).expect("unmetered Java declaration index")
     }
 
     fn from_declarations(
-        files: impl IntoIterator<Item = (String, JavaParsedFile)>,
-    ) -> Self {
-        let mut model = Self::default();
-        for (rel, parsed) in files {
-            if let Some(pkg) = &parsed.ext.package_name {
-                model.known_packages.insert(pkg.clone());
-            }
+        files: FileExportSummaries<JavaParsedFile>, governor: Option<&crate::resource::ResourceGovernor>,
+    ) -> Result<Self, crate::resource::ResourceBudgetError> {
+        let exact = governor.filter(|owner| owner.uses_exact_vec_layouts());
+        let mut model = Self {
+            types_by_fqn: JavaDeclarationIndex::new(exact)?,
+            types_by_pkg: JavaDeclarationIndex::new(exact)?,
+            callables_by_owner: JavaDeclarationIndex::new(exact)?,
+            fields_by_owner: JavaDeclarationIndex::new(exact)?,
+            heritage_by_owner: JavaDeclarationIndex::new(exact)?,
+            ..Self::default()
+        };
+        for (rel, parsed) in files.iter() {
             if let Some(jm) = &parsed.ext.jpms_module {
                 model.jpms_by_root_id.insert(
                     parsed.root.root_id.clone(),
@@ -380,7 +561,6 @@ impl JavaWorkspaceModel {
             }
             let pkg_opt = parsed.ext.package_name.as_deref();
             for sym in &parsed.ext.symbols {
-                let ck = sym.key.to_canonical_string();
                 match sym.kind.as_str() {
                     "class" | "interface" | "enum" | "record" | "annotation" => {
                         let fqn = fqn_for_type(pkg_opt, &sym.qualified_name);
@@ -389,17 +569,13 @@ impl JavaWorkspaceModel {
                             root: parsed.root.clone(),
                             package_name: parsed.ext.package_name.clone(),
                             fqn: fqn.clone(),
-                            node_key: ck,
+                            node_key: sym.key.to_canonical_string(),
                             visibility: sym.modifiers.visibility,
                             stability: sym.identity_stability,
                             has_parse_error: sym.has_parse_error,
                         };
-                        model.types_by_fqn.entry(fqn).or_default().push(te.clone());
-                        model
-                            .types_by_pkg
-                            .entry(parsed.ext.package_name.clone().unwrap_or_default())
-                            .or_default()
-                            .push(te);
+                        model.types_by_fqn.push(fqn, te.clone())?;
+                        model.types_by_pkg.push(parsed.ext.package_name.clone().unwrap_or_default(), te)?;
                     }
                     "method" | "constructor" => {
                         if let Some(cont) = &sym.container {
@@ -408,18 +584,14 @@ impl JavaWorkspaceModel {
                                 file_path: rel.clone(),
                                 fqn: owner_fqn.clone(),
                             };
-                            model
-                                .callables_by_owner
-                                .entry((owner_id, sym.name.clone()))
-                                .or_default()
-                                .push(CallableEntry {
+                            model.callables_by_owner.push((owner_id, sym.name.clone()), CallableEntry {
                                     file_path: rel.clone(),
                                     root: parsed.root.clone(),
                                     package_name: parsed.ext.package_name.clone(),
                                     top_level_owner: top_level_of_qname(cont).to_string(),
                                     owner_fqn,
                                     sym: sym.clone(),
-                                });
+                            })?;
                         }
                     }
                     "field" | "enum_constant" => {
@@ -429,18 +601,14 @@ impl JavaWorkspaceModel {
                                 file_path: rel.clone(),
                                 fqn: owner_fqn.clone(),
                             };
-                            model
-                                .fields_by_owner
-                                .entry((owner_id, sym.name.clone()))
-                                .or_default()
-                                .push(FieldEntry {
+                            model.fields_by_owner.push((owner_id, sym.name.clone()), FieldEntry {
                                     file_path: rel.clone(),
                                     root: parsed.root.clone(),
                                     package_name: parsed.ext.package_name.clone(),
                                     top_level_owner: top_level_of_qname(cont).to_string(),
                                     owner_fqn,
                                     sym: sym.clone(),
-                                });
+                            })?;
                         }
                     }
                     _ => {}
@@ -452,14 +620,10 @@ impl JavaWorkspaceModel {
                     file_path: rel.clone(),
                     fqn: owner_fqn,
                 };
-                model
-                    .heritage_by_owner
-                    .entry(owner_id)
-                    .or_default()
-                    .push(h.clone());
+                model.heritage_by_owner.push(owner_id, h.clone())?;
             }
-            model.files_by_path.insert(rel, parsed);
         }
+        model.files_by_path = files;
 
         // Compute JPMS transitive readability closure (direct requires + requires transitive)
         let mod_names: Vec<String> = model.jpms_by_module_name.keys().cloned().collect();
@@ -488,7 +652,7 @@ impl JavaWorkspaceModel {
             }
         }
 
-        model
+        Ok(model)
     }
 
     fn effective_jpms_sig_for_root(&self, root_id: &str) -> String {
@@ -505,7 +669,7 @@ impl JavaWorkspaceModel {
         &self,
         consumer: &JavaRootIdentity,
         provider: &TypeEntry,
-        deps: &mut BTreeSet<String>,
+        deps: &mut JavaDependencyKeys<'_>,
     ) -> Result<(), UnresolvedRefReason> {
         if consumer.root_id == provider.root.root_id {
             return Ok(());
@@ -544,8 +708,8 @@ impl JavaWorkspaceModel {
                 detail: format!("missing JPMS info for '{prov_mod_name}'"),
             });
         };
-        deps.insert(cons_jpms.module_file.clone());
-        deps.insert(prov_jpms.module_file.clone());
+        deps.record(&[&cons_jpms.module_file]);
+        deps.record(&[&prov_jpms.module_file]);
 
         if !cons_jpms.readable_modules.contains(prov_mod_name) {
             return Err(UnresolvedRefReason::UnsupportedBuildConfig {
@@ -601,8 +765,8 @@ fn resolve_type_name(
     file: &JavaParsedFile,
     enclosing_type_qnames: &[String],
     raw_type: &str,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> TypeLookupOutcome {
     let clean = raw_type.trim();
     if clean.is_empty() {
@@ -621,13 +785,13 @@ fn resolve_type_name(
                 }
             }
             if visible.len() == 1 {
-                deps.insert(visible[0].file_path.clone());
+                deps.record(&[&visible[0].file_path]);
                 return TypeLookupOutcome::Resolved(visible[0].clone());
             }
             if visible.len() > 1 {
                 for t in &visible {
-                    deps.insert(t.file_path.clone());
-                    waiters.insert(format!("fqn:{}", t.fqn));
+                    deps.record(&[&t.file_path]);
+                    waiters.record(&["fqn:", &t.fqn]);
                 }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
@@ -640,7 +804,7 @@ fn resolve_type_name(
         if clean.starts_with("java.lang.") {
             return TypeLookupOutcome::ExternalCoreJavaLang(clean.to_string());
         }
-        waiters.insert(format!("fqn:{clean}"));
+        waiters.record(&["fqn:", clean]);
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
     }
 
@@ -650,7 +814,7 @@ fn resolve_type_name(
         let nested_fqn = fqn_for_type(pkg_opt, &format!("{enc_qn}.{clean}"));
         if let Some(cands) = model.types_by_fqn.get(&nested_fqn) {
             if let Some(hit) = cands.iter().find(|c| c.file_path == file.rel_path) {
-                deps.insert(hit.file_path.clone());
+                deps.record(&[&hit.file_path]);
                 return TypeLookupOutcome::Resolved(hit.clone());
             }
         }
@@ -658,7 +822,7 @@ fn resolve_type_name(
         if enc_qn.rsplit('.').next() == Some(clean) {
             if let Some(cands) = model.types_by_fqn.get(&self_fqn) {
                 if let Some(hit) = cands.iter().find(|c| c.file_path == file.rel_path) {
-                    deps.insert(hit.file_path.clone());
+                    deps.record(&[&hit.file_path]);
                     return TypeLookupOutcome::Resolved(hit.clone());
                 }
             }
@@ -688,13 +852,13 @@ fn resolve_type_name(
                 }
             }
             if visible.len() == 1 {
-                deps.insert(visible[0].file_path.clone());
+                deps.record(&[&visible[0].file_path]);
                 return TypeLookupOutcome::Resolved(visible[0].clone());
             }
             if visible.len() > 1 {
                 for t in &visible {
-                    deps.insert(t.file_path.clone());
-                    waiters.insert(format!("fqn:{}", t.fqn));
+                    deps.record(&[&t.file_path]);
+                    waiters.record(&["fqn:", &t.fqn]);
                 }
                 return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                     candidates: visible.into_iter().map(|t| t.node_key.clone()).collect(),
@@ -707,7 +871,7 @@ fn resolve_type_name(
         if imp.raw_path.starts_with("java.lang.") {
             return TypeLookupOutcome::ExternalCoreJavaLang(imp.raw_path.clone());
         }
-        waiters.insert(format!("fqn:{}", imp.raw_path));
+        waiters.record(&["fqn:", &imp.raw_path]);
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::ExternalOrMissingModule);
     }
 
@@ -720,13 +884,13 @@ fn resolve_type_name(
                 && model.check_type_visibility(&file.root, t, deps).is_ok())
             .collect();
         if same_pkg.len() == 1 {
-            deps.insert(same_pkg[0].file_path.clone());
+            deps.record(&[&same_pkg[0].file_path]);
             return TypeLookupOutcome::Resolved(same_pkg[0].clone());
         }
         if same_pkg.len() > 1 {
             for t in &same_pkg {
-                deps.insert(t.file_path.clone());
-                waiters.insert(format!("fqn:{}", t.fqn));
+                deps.record(&[&t.file_path]);
+                waiters.record(&["fqn:", &t.fqn]);
             }
             return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
                 candidates: same_pkg.into_iter().map(|t| t.node_key.clone()).collect(),
@@ -743,7 +907,7 @@ fn resolve_type_name(
         .iter()
         .filter(|i| !i.is_static && i.is_wildcard)
     {
-        waiters.insert(format!("wild:{}", imp.raw_path));
+        waiters.record(&["wild:", &imp.raw_path]);
         if let Some(pkg_types) = model.types_by_pkg.get(&imp.raw_path) {
             for te in pkg_types {
                 let rel_qname = te
@@ -766,7 +930,7 @@ fn resolve_type_name(
     let is_core_java_lang = CORE_JAVA_LANG_TYPES.contains(&clean);
     if is_core_java_lang && !ondemand_workspace_cands.is_empty() {
         for t in &ondemand_workspace_cands {
-            deps.insert(t.file_path.clone());
+            deps.record(&[&t.file_path]);
         }
         let mut cands: Vec<String> = ondemand_workspace_cands
             .into_iter()
@@ -779,7 +943,7 @@ fn resolve_type_name(
     }
     if ondemand_workspace_cands.len() > 1 {
         for t in &ondemand_workspace_cands {
-            deps.insert(t.file_path.clone());
+            deps.record(&[&t.file_path]);
         }
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::AmbiguousTarget {
             candidates: ondemand_workspace_cands
@@ -793,7 +957,7 @@ fn resolve_type_name(
             return TypeLookupOutcome::Unresolved(UnresolvedRefReason::WildcardSourceUnavailable);
         }
         let hit = ondemand_workspace_cands.into_iter().next().unwrap();
-        deps.insert(hit.file_path.clone());
+        deps.record(&[&hit.file_path]);
         return TypeLookupOutcome::Resolved(hit.clone());
     }
     if is_core_java_lang {
@@ -803,7 +967,7 @@ fn resolve_type_name(
         return TypeLookupOutcome::Unresolved(UnresolvedRefReason::WildcardSourceUnavailable);
     }
 
-    waiters.insert(format!("type:{my_pkg}:{clean}"));
+    waiters.record(&["type:", my_pkg, ":", clean]);
     TypeLookupOutcome::Unresolved(UnresolvedRefReason::UnboundName)
 }
 
@@ -889,8 +1053,8 @@ fn resolve_type_spec_in_file(
     type_params: &BTreeSet<String>,
     raw_type_str: &str,
     extra_dims: u8,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ResolvedJavaType {
     let mut s = raw_type_str.trim();
     let mut dims = extra_dims;
@@ -929,8 +1093,8 @@ fn resolve_java_type_spec(
     enclosing_qnames: &[String],
     type_params: &BTreeSet<String>,
     ts: &JavaTypeSpec,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ResolvedJavaType {
     let has_generic_args = ts.normalized_source.contains('<');
     let base_raw = ts
@@ -1005,8 +1169,8 @@ fn is_proven_type_convertible(
     model: &JavaWorkspaceModel,
     src: &ResolvedJavaType,
     dst: &ResolvedJavaType,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ArgApp {
     if src.has_generic_args || dst.has_generic_args {
         if src.dims != dst.dims && matches!(dst.base, ResolvedBaseType::Primitive(_)) {
@@ -1180,6 +1344,74 @@ fn is_proven_type_convertible(
     }
 }
 
+struct JavaBodyLocals<'a> {
+    bindings: Vec<(&'a str, &'a str)>,
+    boundaries: Vec<usize>,
+    _bindings: Option<crate::resource::AdmissionGuard>,
+    _boundaries: Option<crate::resource::AdmissionGuard>,
+}
+
+impl<'a> JavaBodyLocals<'a> {
+    fn new(
+        events: &[JavaBodyEvent], governor: Option<&crate::resource::ResourceGovernor>,
+    ) -> Result<Self, crate::resource::ResourceBudgetError> {
+        let governor = governor.filter(|governor| governor.uses_exact_vec_layouts());
+        const BINDINGS: &str = "java-resolver-local-bindings";
+        const SCOPES: &str = "java-resolver-local-scope-boundaries";
+        let mut depth = 0usize;
+        let mut maximum_depth = 0;
+        let mut binding_count = 0;
+        if governor.is_some() {
+            for event in events {
+                match event {
+                    JavaBodyEvent::ScopeEnter => {
+                        depth = crate::partition_driver::add_work(depth, 1, SCOPES)?;
+                        maximum_depth = maximum_depth.max(depth);
+                    }
+                    JavaBodyEvent::ScopeExit => depth = depth.saturating_sub(1),
+                    JavaBodyEvent::LocalBind { .. } => {
+                        binding_count = crate::partition_driver::add_work(binding_count, 1, BINDINGS)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let (bindings, _bindings) = java_body_local_rows(governor, binding_count, BINDINGS)?;
+        let (boundaries, _boundaries) = java_body_local_rows(governor, maximum_depth, SCOPES)?;
+        Ok(Self { bindings, boundaries, _bindings, _boundaries })
+    }
+
+    fn enter(&mut self) {
+        self.boundaries.push(self.bindings.len());
+    }
+
+    fn exit(&mut self) {
+        if let Some(start) = self.boundaries.pop() {
+            self.bindings.truncate(start);
+        }
+    }
+
+    fn bind(&mut self, name: &'a str, type_expr: &'a str) {
+        self.bindings.push((name, type_expr));
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.bindings.iter().rev().find(|(candidate, _)| *candidate == name)
+            .map(|&(_, type_expr)| type_expr)
+    }
+}
+
+fn java_body_local_rows<T>(
+    governor: Option<&crate::resource::ResourceGovernor>, count: usize, resource: &'static str,
+) -> Result<(Vec<T>, Option<crate::resource::AdmissionGuard>), crate::resource::ResourceBudgetError> {
+    let Some(governor) = governor else { return Ok((Vec::new(), None)) };
+    let admission = crate::partition_driver::admit_working_set(
+        &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+    )?;
+    let rows = crate::resource::allocate_admitted_vec(count, "compact-builder", resource)?;
+    Ok((rows, Some(admission)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_arg_vs_param(
     arg: &JavaArgExpr,
@@ -1188,12 +1420,12 @@ fn classify_arg_vs_param(
     caller_file: &JavaParsedFile,
     caller_enclosing_qnames: &[String],
     caller_type_params: &BTreeSet<String>,
-    local_types: &BTreeMap<String, String>,
+    local_types: &JavaBodyLocals<'_>,
     cand_file: &JavaParsedFile,
     cand_enclosing_qnames: &[String],
     cand_type_params: &BTreeSet<String>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ArgApp {
     let dst = resolve_java_type_spec(
         model,
@@ -1302,9 +1534,9 @@ fn evaluate_fixed_applicability(
     caller_file: &JavaParsedFile,
     caller_enclosing_qnames: &[String],
     caller_type_params: &BTreeSet<String>,
-    local_types: &BTreeMap<String, String>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    local_types: &JavaBodyLocals<'_>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ArgApp {
     if args.len() != params.len() {
         return ArgApp::Inapplicable;
@@ -1352,9 +1584,9 @@ fn evaluate_expanded_varargs_applicability(
     caller_file: &JavaParsedFile,
     caller_enclosing_qnames: &[String],
     caller_type_params: &BTreeSet<String>,
-    local_types: &BTreeMap<String, String>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    local_types: &JavaBodyLocals<'_>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> ArgApp {
     if params.is_empty() {
         return ArgApp::Inapplicable;
@@ -1444,31 +1676,35 @@ fn type_has_parse_error(model: &JavaWorkspaceModel, id: &TypeIdentity) -> bool {
 fn collect_type_supertypes_bfs(
     model: &JavaWorkspaceModel,
     start: &TypeIdentity,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> (Vec<TypeIdentity>, bool) {
     if let Some((order, complete, memo_deps, memo_waiters)) =
         model.supertypes_memo.borrow().get(start)
     {
-        deps.extend(memo_deps.iter().cloned());
-        waiters.extend(memo_waiters.iter().cloned());
+        deps.copy_from(memo_deps);
+        waiters.copy_from(memo_waiters);
         return (order.clone(), *complete);
     }
-    let mut local_deps = BTreeSet::new();
-    let mut local_waiters = BTreeSet::new();
+    let mut local_deps = deps.local("java-memo-dependencies");
+    let mut local_waiters = waiters.local("java-memo-waiters");
     let (order, complete) =
         collect_type_supertypes_bfs_uncached(model, start, &mut local_deps, &mut local_waiters);
-    deps.extend(local_deps.iter().cloned());
-    waiters.extend(local_waiters.iter().cloned());
-    model.supertypes_memo.borrow_mut().insert(start, &order, complete, local_deps, local_waiters);
+    if let (Some(local_deps), Some(local_waiters)) = (local_deps.rows, local_waiters.rows) {
+        deps.copy_from(&local_deps);
+        waiters.copy_from(&local_waiters);
+        if deps.failure.borrow().is_none() {
+            model.supertypes_memo.borrow_mut().insert(start, &order, complete, local_deps, local_waiters);
+        }
+    }
     (order, complete)
 }
 
 fn collect_type_supertypes_bfs_uncached(
     model: &JavaWorkspaceModel,
     start: &TypeIdentity,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> (Vec<TypeIdentity>, bool) {
     let mut order = vec![start.clone()];
     let mut visited = BTreeSet::new();
@@ -1519,8 +1755,8 @@ fn collect_type_supertypes_bfs_uncached(
 fn collect_static_class_hierarchy_bfs(
     model: &JavaWorkspaceModel,
     start: &TypeIdentity,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> (Vec<TypeIdentity>, bool) {
     let mut order = vec![start.clone()];
     let mut visited = BTreeSet::new();
@@ -1552,7 +1788,7 @@ fn collect_static_class_hierarchy_bfs(
                             discovery_complete = false;
                         }
                         let next_id = te.id();
-                        deps.insert(next_id.file_path.clone());
+                        deps.record(&[&next_id.file_path]);
                         if visited.insert(next_id.clone()) {
                             order.push(next_id.clone());
                             queue.push_back(next_id);
@@ -1637,12 +1873,34 @@ fn check_member_accessibility(
     }
 }
 
+struct JavaConcreteParams {
+    values: Vec<ResolvedJavaType>,
+    _admission: Option<crate::resource::AdmissionGuard>,
+}
+
+impl std::ops::Deref for JavaConcreteParams {
+    type Target = [ResolvedJavaType];
+
+    fn deref(&self) -> &Self::Target {
+        &self.values
+    }
+}
+
+impl PartialEq for JavaConcreteParams {
+    fn eq(&self, other: &Self) -> bool {
+        self.values == other.values
+    }
+}
+
 fn resolve_callable_concrete_params(
     model: &JavaWorkspaceModel,
     cand: &CallableEntry,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
-) -> Option<Vec<ResolvedJavaType>> {
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
+) -> Option<JavaConcreteParams> {
+    if deps.failure.borrow().is_some() {
+        return None;
+    }
     let meta = cand.sym.callable.as_ref()?;
     let cand_file = model.files_by_path.get(&cand.file_path)?;
     let cand_enc = cand
@@ -1652,36 +1910,58 @@ fn resolve_callable_concrete_params(
         .map(enclosing_qname_prefixes)
         .unwrap_or_default();
     let cand_tps = collect_type_params_for_enclosing(cand_file, &cand_enc, Some(&cand.sym));
-    let mut out = Vec::with_capacity(meta.params.len());
-    for p in &meta.params {
-        let rt = resolve_java_type_spec(
-            model,
-            cand_file,
-            &cand_enc,
-            &cand_tps,
-            &p.ty,
-            deps,
-            waiters,
-        );
-        if rt.has_generic_args
-            || matches!(
-                rt.base,
-                ResolvedBaseType::Uncertain | ResolvedBaseType::TypeVariable(_)
-            )
-        {
+    let governor = deps.exact_governor().cloned();
+    let prepared = if governor.is_some() {
+        java_body_local_rows(governor.as_ref(), meta.params.len(), "java-retained-parameter-rows")
+    } else {
+        Ok((Vec::with_capacity(meta.params.len()), None))
+    };
+    let mut retained = match prepared {
+        Ok((values, admission)) => JavaConcreteParams { values, _admission: admission },
+        Err(error) => {
+            deps.record_failure(error);
             return None;
         }
-        out.push(rt);
+    };
+    for p in &meta.params {
+        let rt = resolve_java_type_spec(
+            model, cand_file, &cand_enc, &cand_tps, &p.ty, deps, waiters,
+        );
+        if deps.failure.borrow().is_some() || rt.has_generic_args {
+            return None;
+        }
+        let mut terms = [(0, 0); 2];
+        match &rt.base {
+            ResolvedBaseType::WorkspaceType { fqn, file_path } => {
+                terms = [(1, fqn.capacity()), (1, file_path.capacity())];
+            }
+            ResolvedBaseType::Primitive(text) | ResolvedBaseType::CoreJavaLang(text) => {
+                terms[0] = (1, text.capacity());
+            }
+            ResolvedBaseType::Uncertain | ResolvedBaseType::TypeVariable(_) => return None,
+        }
+        if let (Some(mut governor), Some(owner)) = (governor.clone(), retained._admission.as_mut()) {
+            // The query guard covers the current temporary result. Retain
+            // these actual buffers before resolving the next parameter.
+            match crate::partition_driver::admit_working_set(&mut governor, "java-retained-parameter-text", &terms) {
+                Ok(pending) => owner.absorb(pending),
+                Err(error) => {
+                    deps.record_failure(error);
+                    return None;
+                }
+            }
+        }
+        retained.values.push(rt);
     }
-    Some(out)
+    Some(retained)
 }
 
 fn is_cand_at_least_as_specific(
     model: &JavaWorkspaceModel,
     a: &CallableEntry,
     b: &CallableEntry,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> bool {
     let Some(pa) = resolve_callable_concrete_params(model, a, deps, waiters) else {
         return false;
@@ -1703,22 +1983,56 @@ fn is_cand_at_least_as_specific(
 fn prune_proven_overrides<'a>(
     model: &JavaWorkspaceModel,
     raw_cands: Vec<&'a CallableEntry>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> Vec<&'a CallableEntry> {
     if raw_cands.len() <= 1 {
         return raw_cands;
     }
+    let mut ancestry_owner: Option<crate::resource::AdmissionGuard> = None;
     let mut supers_by_owner: BTreeMap<TypeIdentity, BTreeSet<TypeIdentity>> = BTreeMap::new();
+    let mut governor = deps.exact_governor().cloned();
     for &c in &raw_cands {
         let owner_id = c.owner_id();
         if let std::collections::btree_map::Entry::Vacant(e) = supers_by_owner.entry(owner_id) {
-            let (s, _) = collect_type_supertypes_bfs(model, e.key(), deps, waiters);
-            e.insert(s.into_iter().collect());
+            let (supers, _) = collect_type_supertypes_bfs(model, e.key(), deps, waiters);
+            if deps.failure.borrow().is_some() {
+                return Vec::new();
+            }
+            if let Some(governor) = &mut governor {
+                let reserve = (|| {
+                    const RESOURCE: &str = "java-override-ancestry";
+                    const ENTRY: usize = 12 * (std::mem::size_of::<TypeIdentity>() + std::mem::size_of::<usize>()) + 128;
+                    let mut text = 0;
+                    for item in std::iter::once(e.key()).chain(&supers) {
+                        text = crate::partition_driver::add_work(text, item.file_path.capacity(), RESOURCE)?;
+                        text = crate::partition_driver::add_work(text, item.fqn.capacity(), RESOURCE)?;
+                    }
+                    crate::partition_driver::admit_working_set(
+                        governor, RESOURCE, &[
+                            (supers.len(), ENTRY), (1, text), (1, ENTRY + 12 * std::mem::size_of::<BTreeSet<TypeIdentity>>()),
+                        ],
+                    )
+                })();
+                match reserve {
+                    Ok(pending) => {
+                        if let Some(owner) = &mut ancestry_owner {
+                            owner.absorb(pending);
+                        } else {
+                            ancestry_owner = Some(pending);
+                        }
+                    }
+                    Err(error) => {
+                        deps.record_failure(error);
+                        return Vec::new();
+                    }
+                }
+            }
+            e.insert(supers.into_iter().collect());
         }
     }
 
-    let params_by_idx: Vec<Option<Vec<ResolvedJavaType>>> = raw_cands
+    let params_by_idx: Vec<Option<JavaConcreteParams>> = raw_cands
         .iter()
         .map(|c| resolve_callable_concrete_params(model, c, deps, waiters))
         .collect();
@@ -1774,15 +2088,15 @@ fn prune_proven_static_hiding<'a>(
     model: &JavaWorkspaceModel,
     chain: &[TypeIdentity],
     raw_cands: Vec<&'a CallableEntry>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> Vec<&'a CallableEntry> {
     if raw_cands.len() <= 1 {
         return raw_cands;
     }
     let pos_by_owner: BTreeMap<&TypeIdentity, usize> =
         chain.iter().enumerate().map(|(i, id)| (id, i)).collect();
-    let params_by_idx: Vec<Option<Vec<ResolvedJavaType>>> = raw_cands
+    let params_by_idx: Vec<Option<JavaConcreteParams>> = raw_cands
         .iter()
         .map(|c| resolve_callable_concrete_params(model, c, deps, waiters))
         .collect();
@@ -1860,8 +2174,8 @@ fn collect_eligible_inherited_static_methods<'a>(
     owner_top: &str,
     enclosing_supers: &[(TypeIdentity, BTreeSet<TypeIdentity>)],
     access_ctx: MemberAccessContext<'_>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> Vec<&'a CallableEntry> {
     let mut raw = Vec::new();
     for (idx, st) in chain.iter().enumerate() {
@@ -1874,7 +2188,7 @@ fn collect_eligible_inherited_static_methods<'a>(
                     && c.sym.modifiers.is_static
                     && is_static_member_inherited_along_chain(model, chain, idx, c)
                 {
-                    deps.insert(c.file_path.clone());
+                    deps.record(&[&c.file_path]);
                     raw.push(c);
                 }
             }
@@ -1907,9 +2221,9 @@ fn select_unique_callable_target<'a>(
     caller_file: &JavaParsedFile,
     caller_enclosing_qnames: &[String],
     caller_type_params: &BTreeSet<String>,
-    local_types: &BTreeMap<String, String>,
-    deps: &mut BTreeSet<String>,
-    waiters: &mut BTreeSet<String>,
+    local_types: &JavaBodyLocals<'_>,
+    deps: &mut JavaDependencyKeys<'_>,
+    waiters: &mut JavaDependencyKeys<'_>,
 ) -> Result<(Option<&'a CallableEntry>, Confidence), UnresolvedRefReason> {
     let mut fixed_exact: Vec<&'a CallableEntry> = Vec::new();
     let mut fixed_sub: Vec<&'a CallableEntry> = Vec::new();
@@ -2064,10 +2378,7 @@ fn is_package_provider(kind: &str) -> bool {
     matches!(kind, "class" | "interface" | "enum" | "record" | "annotation")
 }
 
-fn java_declarations(
-    model: &JavaWorkspaceModel, parsed: &JavaParsedFile,
-) -> (String, String, String, BTreeMap<String, IrNode>) {
-    let mut nodes = BTreeMap::new();
+fn java_declaration_metadata(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> (String, String, String) {
     let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
     let module_node_key = format!("{}::<module>#module", parsed.rel_path);
     let mod_display = if parsed.ext.is_module_info {
@@ -2096,73 +2407,136 @@ fn java_declarations(
     }]);
     eff_res_h.update(model.effective_jpms_sig_for_root(&parsed.root.root_id).as_bytes());
     let eff_resolution_fp = hex::encode(&eff_res_h.finalize().as_bytes()[..16]);
-    let max_end_line = parsed
-        .ext
-        .symbols
-        .iter()
-        .map(|s| s.end_line)
-        .max()
-        .unwrap_or(1)
-        .max(1);
+    (module_node_key, mod_display, eff_resolution_fp)
+}
 
-    nodes.insert(
-        module_node_key.clone(),
-        IrNode {
-            canonical_key: module_node_key.clone(),
-            file_path: parsed.rel_path.clone(),
-            module_name: mod_display.clone(),
+fn java_node_fields<'a>(
+    parsed: &'a JavaParsedFile,
+    canonical_key: &'a str,
+    module_name: &'a str,
+    resolution_fp: &'a str,
+    symbol: Option<&'a crate::java_lang::JavaSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key, module_name, resolution_fp,
+            container: symbol.container.as_deref(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: &symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: NodeIdentityKind::Symbol,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            docstring: symbol.docstring.as_deref(),
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key, module_name, resolution_fp,
             container: None,
-            name: "<module>".to_string(),
-            qualified_name: mod_display.clone(),
-            kind: "module".to_string(),
+            name: "<module>",
+            qualified_name: module_name,
+            kind: "module",
             start_line: 1,
-            end_line: max_end_line,
+            end_line: parsed.ext.symbols.iter().map(|symbol| symbol.end_line).max().unwrap_or(1).max(1),
             identity_kind: NodeIdentityKind::Module,
             identity_stability: IrIdentityStability::DurableCanonical,
             has_parse_error: parsed.ext.parse_status != JavaParseStatus::Ok,
             ast_v2_fp: None,
-            resolution_fp: eff_resolution_fp.clone(),
             docstring: None,
-        },
-    );
-
-    for sym in &parsed.ext.symbols {
-        let ck = sym.key.to_canonical_string();
-        nodes.insert(
-            ck.clone(),
-            IrNode {
-                canonical_key: ck,
-                file_path: parsed.rel_path.clone(),
-                module_name: mod_display.clone(),
-                container: sym.container.clone(),
-                name: sym.name.clone(),
-                qualified_name: sym.qualified_name.clone(),
-                kind: sym.kind.clone(),
-                start_line: sym.start_line,
-                end_line: sym.end_line,
-                identity_kind: NodeIdentityKind::Symbol,
-                identity_stability: sym.identity_stability,
-                has_parse_error: sym.has_parse_error,
-                ast_v2_fp: sym.fingerprint.as_ref().map(|f| f.as_storage_string()),
-                resolution_fp: eff_resolution_fp.clone(),
-                docstring: sym.docstring.clone(),
-            },
-        );
+        }
     }
-    (module_node_key, mod_display, eff_resolution_fp, nodes)
+}
+
+fn java_declaration_rows<'a>(
+    parsed: &'a JavaParsedFile, module_node_key: &'a str, mod_display: &'a str, eff_resolution_fp: &'a str,
+) -> impl Iterator<Item = JavaIrNodeDto> + 'a {
+    std::iter::once(None)
+        .chain(parsed.ext.symbols.iter().map(Some))
+        .map(|symbol| {
+            let symbol_key = symbol.map(|symbol| symbol.key.to_canonical_string());
+            let key = symbol_key.as_deref().unwrap_or(module_node_key);
+            let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| value.as_storage_string());
+            let node = java_node_fields(parsed, key, mod_display, eff_resolution_fp, symbol, fingerprint.as_deref());
+            JavaIrNodeDto {
+                canonical_key: node.canonical_key.to_owned(),
+                file_path: parsed.rel_path.clone(),
+                module_name: node.module_name.to_owned(),
+                container: node.container.map(str::to_owned),
+                name: node.name.to_owned(),
+                qualified_name: node.qualified_name.to_owned(),
+                kind: node.kind.to_owned(),
+                start_line: node.start_line,
+                end_line: node.end_line,
+                is_mod: node.identity_kind == NodeIdentityKind::Module,
+                is_ord: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+                has_parse_error: node.has_parse_error,
+                resolution_fp: node.resolution_fp.to_owned(),
+                docstring: node.docstring.map(str::to_owned),
+                ast_v2_fp: fingerprint,
+            }
+        })
 }
 
 fn resolve_java_file(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> JavaResolvedFile {
-    resolve_java_file_with_groups(model, parsed, false, None).expect("unmetered Java resolution")
+    let resolved = resolve_java_file_with_groups::<BTreeSet<_>, BTreeSet<_>>(model, parsed, false, true, None)
+        .expect("unmetered Java resolution");
+    JavaResolvedFile {
+        summary: resolved.summary,
+        nodes: resolved.nodes.into_iter().map(|(key, row)| (key, std::sync::Arc::new(row))).collect(),
+        edges: resolved.edges.into_iter().map(std::sync::Arc::new).collect(),
+        unresolved: resolved.unresolved.into_iter().map(std::sync::Arc::new).collect(),
+        forward_file_deps: resolved.forward_file_deps.into_unmetered_keys(),
+        unresolved_waiters: resolved.unresolved_waiters.into_unmetered_keys(),
+    }
 }
 
-fn resolve_java_file_with_groups(
+fn emit_java_resolution<T: Ord + ResolvedRow + 'static>(
+    failure: &JavaDependencyFailure, admission: &mut Option<&mut ResolverOutputAdmission>,
+    rows: &mut impl ResolverRows<T>, row: T,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    if let Some(error) = failure.take() {
+        return Err(error);
+    }
+    ResolverOutputAdmission::insert(admission, rows, row)
+}
+
+fn resolve_java_file_with_groups<E, U>(
     model: &JavaWorkspaceModel,
     parsed: &JavaParsedFile,
     grouped: bool,
-    mut admission: Option<&mut crate::partition_driver::ResolverOutputAdmission>,
-) -> Result<JavaResolvedFile, crate::resource::ResourceBudgetError> {
-    use crate::partition_driver::ResolverOutputAdmission;
+    emit_declarations: bool,
+    admission: Option<&mut ResolverOutputAdmission>,
+) -> Result<JavaFileResolution<E, U>, crate::resource::ResourceBudgetError>
+where
+    E: ResolverRows<PartitionEdge>,
+    U: ResolverRows<UnresolvedReference>,
+{
+    let failure = JavaDependencyFailure::default();
+    let result = resolve_java_file_with_dependencies(model, parsed, grouped, emit_declarations, admission, &failure);
+    match failure.into_inner() {
+        Some(error) => Err(error),
+        None => result,
+    }
+}
+
+fn resolve_java_file_with_dependencies<E, U>(
+    model: &JavaWorkspaceModel,
+    parsed: &JavaParsedFile,
+    grouped: bool,
+    emit_declarations: bool,
+    mut admission: Option<&mut ResolverOutputAdmission>,
+    failure: &JavaDependencyFailure,
+) -> Result<JavaFileResolution<E, U>, crate::resource::ResourceBudgetError>
+where
+    E: ResolverRows<PartitionEdge>,
+    U: ResolverRows<UnresolvedReference>,
+{
     // Per-file canonical-key index: preserves first-match semantics for duplicate keys.
     let mut sym_index_by_ck: std::collections::HashMap<String, usize> =
         std::collections::HashMap::with_capacity(parsed.ext.symbols.len());
@@ -2171,27 +2545,34 @@ fn resolve_java_file_with_groups(
             .entry(sym.key.to_canonical_string())
             .or_insert(i);
     }
-    let mut edges = BTreeSet::new();
-    let mut unresolved = BTreeSet::new();
-    let mut deps = BTreeSet::new();
-    let mut waiters = BTreeSet::new();
+    let mut edges = E::empty(admission.as_deref(), "resolver-edges")?;
+    let mut unresolved = U::empty(admission.as_deref(), "resolver-unresolved")?;
+    let governor = admission.as_deref().map(ResolverOutputAdmission::governor);
+    let mut deps = JavaDependencyKeys::new(governor, "resolver-dependency-files", failure);
+    let mut waiters = JavaDependencyKeys::new(governor, "resolver-dependency-waiters", failure);
 
     let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
-    let (module_node_key, mod_display, eff_resolution_fp, nodes) = java_declarations(model, parsed);
+    let (module_node_key, mod_display, eff_resolution_fp) = java_declaration_metadata(model, parsed);
+    let nodes = if emit_declarations {
+        java_declaration_rows(parsed, &module_node_key, &mod_display, &eff_resolution_fp)
+            .map(|node| (node.canonical_key.clone(), node)).collect()
+    } else {
+        BTreeMap::new()
+    };
 
     // Same-package peers & root module-info are dependencies for conservative invalidation
     if let Some(pkg_peers) = model.types_by_pkg.get(pkg_name).filter(|_| !grouped) {
         for peer in pkg_peers {
             if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root
             {
-                deps.insert(peer.file_path.clone());
+                deps.record(&[&peer.file_path]);
             }
         }
     }
     if let Some(mod_name) = model.jpms_by_root_id.get(&parsed.root.root_id) {
         if let Some(jm) = model.jpms_by_module_name.get(mod_name) {
             if jm.module_file != parsed.rel_path {
-                deps.insert(jm.module_file.clone());
+                deps.record(&[&jm.module_file]);
             }
         }
     }
@@ -2199,11 +2580,11 @@ fn resolve_java_file_with_groups(
     // JPMS requires -> ImportsFrom between module-info.java files
     if let Some(jm) = &parsed.ext.jpms_module {
         for req in &jm.requires {
-            waiters.insert(format!("jpms:{}", req.module_name));
+            waiters.record(&["jpms:", &req.module_name]);
             if let Some(target_jm) = model.jpms_by_module_name.get(&req.module_name) {
                 let dst_mod_key = format!("{}::<module>#module", target_jm.module_file);
-                deps.insert(target_jm.module_file.clone());
-                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                deps.record(&[&target_jm.module_file]);
+                emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                     module_node_key.clone(),
                     dst_mod_key,
                     RelationKind::ImportsFrom,
@@ -2215,7 +2596,7 @@ fn resolve_java_file_with_groups(
             } else if !req.module_name.starts_with("java.")
                 && !req.module_name.starts_with("jdk.")
             {
-                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(module_node_key.clone()),
                     line: req.line,
@@ -2231,7 +2612,7 @@ fn resolve_java_file_with_groups(
     for imp in &parsed.ext.imports {
         if imp.is_wildcard {
             if imp.is_static {
-                waiters.insert(format!("swild:{}", imp.raw_path));
+                waiters.record(&["swild:", &imp.raw_path]);
                 if let Some(cands) = model.types_by_fqn.get(&imp.raw_path) {
                     let visible: Vec<&TypeEntry> = cands
                         .iter()
@@ -2239,9 +2620,9 @@ fn resolve_java_file_with_groups(
                         .collect();
                     if visible.len() == 1 {
                         let t = visible[0];
-                        deps.insert(t.file_path.clone());
+                        deps.record(&[&t.file_path]);
                         if t.stability == IrIdentityStability::DurableCanonical {
-                            ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                            emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                 module_node_key.clone(),
                                 t.node_key.clone(),
                                 RelationKind::ImportsFrom,
@@ -2254,15 +2635,15 @@ fn resolve_java_file_with_groups(
                     }
                 }
             } else {
-                waiters.insert(format!("wild:{}", imp.raw_path));
+                waiters.record(&["wild:", &imp.raw_path]);
                 if let Some(pkg_types) = model.types_by_pkg.get(&imp.raw_path) {
                     let mut linked_files = BTreeSet::new();
                     for t in pkg_types {
                         if model.check_type_visibility(&parsed.root, t, &mut deps).is_ok()
                             && linked_files.insert(t.file_path.clone())
                         {
-                            deps.insert(t.file_path.clone());
-                            ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                            deps.record(&[&t.file_path]);
+                            emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                 module_node_key.clone(),
                                 format!("{}::<module>#module", t.file_path),
                                 RelationKind::ImportsFrom,
@@ -2276,7 +2657,7 @@ fn resolve_java_file_with_groups(
                 }
             }
         } else if !imp.is_static {
-            waiters.insert(format!("fqn:{}", imp.raw_path));
+            waiters.record(&["fqn:", &imp.raw_path]);
             if let Some(cands) = model.types_by_fqn.get(&imp.raw_path) {
                 let mut visible = Vec::new();
                 let mut blocked = None;
@@ -2288,9 +2669,9 @@ fn resolve_java_file_with_groups(
                 }
                 if visible.len() == 1 {
                     let t = visible[0];
-                    deps.insert(t.file_path.clone());
+                    deps.record(&[&t.file_path]);
                     if t.stability == IrIdentityStability::DurableCanonical {
-                        ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                        emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                             module_node_key.clone(),
                             t.node_key.clone(),
                             RelationKind::ImportsFrom,
@@ -2301,7 +2682,7 @@ fn resolve_java_file_with_groups(
                         ))?;
                     }
                 } else if visible.len() > 1 {
-                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                    emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(module_node_key.clone()),
                         line: imp.line,
@@ -2312,7 +2693,7 @@ fn resolve_java_file_with_groups(
                         },
                     })?;
                 } else if let Some(r) = blocked {
-                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                    emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(module_node_key.clone()),
                         line: imp.line,
@@ -2322,7 +2703,7 @@ fn resolve_java_file_with_groups(
                     })?;
                 }
             } else if !imp.raw_path.starts_with("java.") && !imp.raw_path.starts_with("javax.") {
-                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(module_node_key.clone()),
                     line: imp.line,
@@ -2353,7 +2734,7 @@ fn resolve_java_file_with_groups(
         match resolve_type_name(model, parsed, &enc, raw_t, &mut deps, &mut waiters) {
             TypeLookupOutcome::Resolved(te) => {
                 if te.stability == IrIdentityStability::SnapshotOrdinalOnly {
-                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                    emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                         file: parsed.rel_path.clone(),
                         enclosing_symbol: Some(src_key),
                         line: h.line,
@@ -2375,7 +2756,7 @@ fn resolve_java_file_with_groups(
                             EdgeProvenanceKind::ExplicitClassBase
                         }
                     };
-                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                    emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                         src_key,
                         te.node_key,
                         RelationKind::Inherits,
@@ -2388,7 +2769,7 @@ fn resolve_java_file_with_groups(
             }
             TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
             TypeLookupOutcome::Unresolved(reason) => {
-                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(src_key),
                     line: h.line,
@@ -2435,7 +2816,7 @@ fn resolve_java_file_with_groups(
                     } else {
                         EdgeProvenanceKind::TypeAnnotationReference
                     };
-                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                    emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                         src_key,
                         te.node_key,
                         RelationKind::References,
@@ -2448,7 +2829,7 @@ fn resolve_java_file_with_groups(
             }
             TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
             TypeLookupOutcome::Unresolved(reason) => {
-                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                     file: parsed.rel_path.clone(),
                     enclosing_symbol: Some(src_key),
                     line: tr.line,
@@ -2513,30 +2894,14 @@ fn resolve_java_file_with_groups(
         let caller_tps =
             collect_type_params_for_enclosing(parsed, &enc_type_qnames, caller_sym);
 
-        let mut scopes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new()];
-        let flat_locals = |sc: &[BTreeMap<String, String>]| -> BTreeMap<String, String> {
-            let mut m = BTreeMap::new();
-            for s in sc {
-                for (k, v) in s {
-                    m.insert(k.clone(), v.clone());
-                }
-            }
-            m
-        };
-
+        let mut locals = JavaBodyLocals::new(
+            &be.events, admission.as_deref().map(ResolverOutputAdmission::governor),
+        )?;
         for ev in &be.events {
             match ev {
-                JavaBodyEvent::ScopeEnter => scopes.push(BTreeMap::new()),
-                JavaBodyEvent::ScopeExit => {
-                    if scopes.len() > 1 {
-                        scopes.pop();
-                    }
-                }
-                JavaBodyEvent::LocalBind { name, type_expr } => {
-                    if let Some(top) = scopes.last_mut() {
-                        top.insert(name.clone(), type_expr.clone());
-                    }
-                }
+                JavaBodyEvent::ScopeEnter => locals.enter(),
+                JavaBodyEvent::ScopeExit => locals.exit(),
+                JavaBodyEvent::LocalBind { name, type_expr } => locals.bind(name, type_expr),
                 JavaBodyEvent::TypeRef { type_expr, line } => {
                     let base_type = type_expr
                         .trim()
@@ -2560,7 +2925,7 @@ fn resolve_java_file_with_groups(
                     ) {
                         TypeLookupOutcome::Resolved(te) => {
                             if te.stability == IrIdentityStability::DurableCanonical {
-                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                                emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                     src_key.clone(),
                                     te.node_key,
                                     RelationKind::References,
@@ -2573,7 +2938,7 @@ fn resolve_java_file_with_groups(
                         }
                         TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
                         TypeLookupOutcome::Unresolved(reason) => {
-                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
@@ -2608,7 +2973,7 @@ fn resolve_java_file_with_groups(
                             if declared_ctors.is_empty() {
                                 // D2: No synthetic implicit constructor nodes and no Calls edges targeting type nodes!
                                 if te.stability == IrIdentityStability::DurableCanonical {
-                                    ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                                    emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                         src_key.clone(),
                                         te.node_key,
                                         RelationKind::References,
@@ -2637,7 +3002,7 @@ fn resolve_java_file_with_groups(
                                     })
                                     .collect();
                                 if ctors.is_empty() {
-                                    ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                                    emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                         file: parsed.rel_path.clone(),
                                         enclosing_symbol: Some(src_key.clone()),
                                         line: *line,
@@ -2646,7 +3011,6 @@ fn resolve_java_file_with_groups(
                                         reason: UnresolvedRefReason::SymbolNotFoundInModule,
                                     })?;
                                 } else {
-                                    let locals = flat_locals(&scopes);
                                     match select_unique_callable_target(
                                         &ctors,
                                         args,
@@ -2662,7 +3026,7 @@ fn resolve_java_file_with_groups(
                                             if winner.sym.identity_stability
                                                 == IrIdentityStability::SnapshotOrdinalOnly
                                             {
-                                                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                                                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                                     file: parsed.rel_path.clone(),
                                                     enclosing_symbol: Some(src_key.clone()),
                                                     line: *line,
@@ -2682,7 +3046,7 @@ fn resolve_java_file_with_groups(
                                                 } else {
                                                     EdgeProvenanceKind::ConstructorBindingMethodDispatch
                                                 };
-                                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                                                emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                                     src_key.clone(),
                                                     winner.sym.key.to_canonical_string(),
                                                     RelationKind::Calls,
@@ -2694,7 +3058,7 @@ fn resolve_java_file_with_groups(
                                             }
                                         }
                                         Ok((None, _)) => {
-                                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                                 file: parsed.rel_path.clone(),
                                                 enclosing_symbol: Some(src_key.clone()),
                                                 line: *line,
@@ -2704,7 +3068,7 @@ fn resolve_java_file_with_groups(
                                             })?;
                                         }
                                         Err(reason) => {
-                                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                                 file: parsed.rel_path.clone(),
                                                 enclosing_symbol: Some(src_key.clone()),
                                                 line: *line,
@@ -2719,7 +3083,7 @@ fn resolve_java_file_with_groups(
                         }
                         TypeLookupOutcome::ExternalCoreJavaLang(_) => {}
                         TypeLookupOutcome::Unresolved(reason) => {
-                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
@@ -2736,7 +3100,6 @@ fn resolve_java_file_with_groups(
                     line,
                 } => {
                     // Method references NEVER emit Calls; emit References only when uniquely bound & discovery_complete.
-                    let locals = flat_locals(&scopes);
                     let is_this_ref = target == "this";
                     let target_id_opt = if is_this_ref {
                         Some(TypeIdentity {
@@ -2773,7 +3136,7 @@ fn resolve_java_file_with_groups(
                         }
                     };
                     let Some(target_id) = target_id_opt else {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -2786,7 +3149,7 @@ fn resolve_java_file_with_groups(
                     let (supertypes, disc_ok) =
                         collect_type_supertypes_bfs(model, &target_id, &mut deps, &mut waiters);
                     if !disc_ok {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -2824,7 +3187,7 @@ fn resolve_java_file_with_groups(
                                         &c.root,
                                     )
                                 {
-                                    deps.insert(c.file_path.clone());
+                                    deps.record(&[&c.file_path]);
                                     raw_cands.push(c);
                                 }
                             }
@@ -2837,7 +3200,7 @@ fn resolve_java_file_with_groups(
                         } else {
                             EdgeProvenanceKind::ImportedSymbolReference
                         };
-                        ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                        emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                             src_key.clone(),
                             cands[0].sym.key.to_canonical_string(),
                             RelationKind::References,
@@ -2847,7 +3210,7 @@ fn resolve_java_file_with_groups(
                             vec![format!("{target}::{method_name}")],
                         ))?;
                     } else if cands.len() > 1 {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -2861,7 +3224,7 @@ fn resolve_java_file_with_groups(
                             },
                         })?;
                     } else {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -2877,7 +3240,6 @@ fn resolve_java_file_with_groups(
                     args,
                     line,
                 } => {
-                    let locals = flat_locals(&scopes);
                     let mut cands: Vec<&CallableEntry> = Vec::new();
                     let mut discovery_complete = true;
                     let mut receiver_start_id: Option<TypeIdentity> = None;
@@ -2937,7 +3299,7 @@ fn resolve_java_file_with_groups(
                                                         &c.root,
                                                     )
                                                 {
-                                                    deps.insert(c.file_path.clone());
+                                                    deps.record(&[&c.file_path]);
                                                     raw_inst_cands.push(c);
                                                 }
                                             }
@@ -3030,7 +3392,7 @@ fn resolve_java_file_with_groups(
                                     }
                                 }
 
-                                let mut single_static_sigs: Vec<Vec<ResolvedJavaType>> = Vec::new();
+                            let mut single_static_sigs: Vec<JavaConcreteParams> = Vec::new();
                                 for &sc in &single_static_cands {
                                     if let Some(ps) = resolve_callable_concrete_params(
                                         model,
@@ -3049,7 +3411,7 @@ fn resolve_java_file_with_groups(
                                     .iter()
                                     .filter(|i| i.is_static && i.is_wildcard)
                                 {
-                                    waiters.insert(format!("swild:{}", imp.raw_path));
+                                    waiters.record(&["swild:", &imp.raw_path]);
                                     if let Some(t_cands) = model.types_by_fqn.get(&imp.raw_path) {
                                         let visible: Vec<&TypeEntry> = t_cands
                                             .iter()
@@ -3205,7 +3567,7 @@ fn resolve_java_file_with_groups(
                                                 &c.root,
                                             )
                                         {
-                                            deps.insert(c.file_path.clone());
+                                            deps.record(&[&c.file_path]);
                                             raw_inst_cands.push(c);
                                         }
                                     }
@@ -3269,7 +3631,7 @@ fn resolve_java_file_with_groups(
                                                 &c.root,
                                             )
                                         {
-                                            deps.insert(c.file_path.clone());
+                                            deps.record(&[&c.file_path]);
                                             raw_cands.push(c);
                                         }
                                     }
@@ -3329,7 +3691,7 @@ fn resolve_java_file_with_groups(
                                                             &c.root,
                                                         )
                                                     {
-                                                        deps.insert(c.file_path.clone());
+                                                        deps.record(&[&c.file_path]);
                                                         raw_cands.push(c);
                                                     }
                                                 }
@@ -3432,7 +3794,7 @@ fn resolve_java_file_with_groups(
                                                         &c.root,
                                                     )
                                                 {
-                                                    deps.insert(c.file_path.clone());
+                                                    deps.record(&[&c.file_path]);
                                                     raw_cands.push(c);
                                                 }
                                             }
@@ -3457,7 +3819,7 @@ fn resolve_java_file_with_groups(
 
                     // J-C03: Incomplete candidate discovery MUST fail closed! No directly-declared exact-match bypass!
                     if !discovery_complete {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -3469,7 +3831,7 @@ fn resolve_java_file_with_groups(
                     }
 
                     if static_cross_tier_ambiguous {
-                        ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                        emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                             file: parsed.rel_path.clone(),
                             enclosing_symbol: Some(src_key.clone()),
                             line: *line,
@@ -3500,7 +3862,7 @@ fn resolve_java_file_with_groups(
                             if winner.sym.identity_stability
                                 == IrIdentityStability::SnapshotOrdinalOnly
                             {
-                                ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                                emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                     file: parsed.rel_path.clone(),
                                     enclosing_symbol: Some(src_key.clone()),
                                     line: *line,
@@ -3525,7 +3887,7 @@ fn resolve_java_file_with_groups(
                                 } else {
                                     EdgeProvenanceKind::ImportedDirectCall
                                 };
-                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                                emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                     src_key.clone(),
                                     winner.sym.key.to_canonical_string(),
                                     RelationKind::Calls,
@@ -3537,7 +3899,7 @@ fn resolve_java_file_with_groups(
                             }
                         }
                         Ok((None, _)) => {
-                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
@@ -3547,7 +3909,7 @@ fn resolve_java_file_with_groups(
                             })?;
                         }
                         Err(reason) => {
-                            ResolverOutputAdmission::insert(&mut admission, &mut unresolved, UnresolvedReference {
+                            emit_java_resolution(failure, &mut admission, &mut unresolved, UnresolvedReference {
                                 file: parsed.rel_path.clone(),
                                 enclosing_symbol: Some(src_key.clone()),
                                 line: *line,
@@ -3563,7 +3925,6 @@ fn resolve_java_file_with_groups(
                     field_name,
                     line,
                 } => {
-                    let locals = flat_locals(&scopes);
                     enum FieldRecv {
                         SelfType(TypeIdentity),
                         Instance {
@@ -3663,13 +4024,13 @@ fn resolve_java_file_with_groups(
                                     &flist[0].root,
                                 )
                             {
-                                deps.insert(flist[0].file_path.clone());
+                                deps.record(&[&flist[0].file_path]);
                                 let prov = if flist[0].file_path == parsed.rel_path {
                                     EdgeProvenanceKind::LexicalSymbolReference
                                 } else {
                                     EdgeProvenanceKind::ImportedSymbolReference
                                 };
-                                ResolverOutputAdmission::insert(&mut admission, &mut edges, IrEdge::new(
+                                emit_java_resolution(failure, &mut admission, &mut edges, PartitionEdge::new(
                                     src_key.clone(),
                                     flist[0].sym.key.to_canonical_string(),
                                     RelationKind::References,
@@ -3687,7 +4048,12 @@ fn resolve_java_file_with_groups(
         }
     }
 
-    deps.remove(&parsed.rel_path);
+    if let Some(error) = failure.take() {
+        return Err(error);
+    }
+    let mut deps = deps.rows.expect("completed Java resolution has dependency storage");
+    let waiters = waiters.rows.expect("completed Java resolution has waiter storage");
+    deps.retain(|path| path != &parsed.rel_path);
     if grouped {
         // Semantic dependencies already represented by the conservative package
         // group can share that representation with the implicit peer relation.
@@ -3719,10 +4085,10 @@ fn resolve_java_file_with_groups(
         } else {
             "java_ast_v2_cross_file".to_string()
         },
-        unresolved_references: unresolved.len() as u32,
+        unresolved_references: unresolved.iter_rows().len() as u32,
     };
 
-    Ok(JavaResolvedFile {
+    Ok(JavaFileResolution {
         summary: FileIrSummary {
             rel_path: parsed.rel_path.clone(),
             module_name: mod_display,
@@ -3734,27 +4100,25 @@ fn resolve_java_file_with_groups(
             parse_error_count: parsed.ext.parse_error_count,
             capability,
         },
-        nodes: nodes
-            .into_iter()
-            .map(|(k, v)| (k, std::sync::Arc::new(v)))
-            .collect(),
-        edges: edges.into_iter().map(std::sync::Arc::new).collect(),
-        unresolved: unresolved.into_iter().map(std::sync::Arc::new).collect(),
+        nodes,
+        edges,
+        unresolved,
         forward_file_deps: deps,
         unresolved_waiters: waiters,
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn assemble_java_graph_ir(files: &BTreeMap<String, JavaFileCacheEntry>) -> Result<GraphIr, IrInvariantError> {
     let mut ir = GraphIr::default();
     for (rel, entry) in files {
         let res = &entry.resolved;
         ir.files.insert(rel.clone(), res.summary.clone());
         for (k, n) in &res.nodes {
-            ir.nodes.insert(k.clone(), std::sync::Arc::clone(n));
+            ir.nodes.insert(k.clone(), std::sync::Arc::new(n.compact_fields().to_legacy_node(&n.file_path)));
         }
         for e in &res.edges {
-            ir.edges.insert(std::sync::Arc::clone(e));
+            ir.edges.insert(std::sync::Arc::new(e.to_legacy_edge()));
         }
         for u in &res.unresolved {
             ir.unresolved_references.insert(std::sync::Arc::clone(u));
@@ -3778,11 +4142,42 @@ fn assemble_java_graph_ir(files: &BTreeMap<String, JavaFileCacheEntry>) -> Resul
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct JavaGraphBuilder {
     files: BTreeMap<String, JavaFileCacheEntry>,
     graph: GraphIr,
 }
 
+fn affected_java_surface<'a>(
+    parsed: impl IntoIterator<Item = &'a JavaParsedFile>,
+) -> (BTreeSet<String>, BTreeSet<(String, String)>, BTreeSet<String>) {
+    let mut active_waiter_hits = BTreeSet::new();
+    let mut affected_pkg_roots = BTreeSet::new();
+    let mut affected_type_fqns = BTreeSet::new();
+    for parsed in parsed {
+        let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+        affected_pkg_roots.insert((parsed.root.module_root.clone(), pkg.to_string()));
+        active_waiter_hits.insert(format!("wild:{pkg}"));
+        for s in &parsed.ext.symbols {
+            if matches!(
+                s.kind.as_str(),
+                "class" | "interface" | "enum" | "record" | "annotation"
+            ) {
+                let fqn = fqn_for_type(parsed.ext.package_name.as_deref(), &s.qualified_name);
+                affected_type_fqns.insert(fqn.clone());
+                active_waiter_hits.insert(format!("fqn:{fqn}"));
+                active_waiter_hits.insert(format!("type:{pkg}:{}", s.name));
+                active_waiter_hits.insert(format!("swild:{fqn}"));
+            }
+        }
+        if let Some(jm) = &parsed.ext.jpms_module {
+            active_waiter_hits.insert(format!("jpms:{}", jm.module_name));
+        }
+    }
+    (active_waiter_hits, affected_pkg_roots, affected_type_fqns)
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 impl JavaGraphBuilder {
     pub fn build_full_from_map(sources: &BTreeMap<String, Vec<u8>>) -> Result<Self, IrInvariantError> {
         Self::build_full_from_map_with_manifests(sources, &BTreeMap::new())
@@ -4027,31 +4422,10 @@ impl JavaGraphBuilder {
         } else if !changed_or_removed_res.is_empty() {
             // Conservatively re-resolve any file whose waiters match newly added/changed packages/types/wildcards,
             // same-package peers in the same module root, or files with wildcard imports.
-            let mut active_waiter_hits: BTreeSet<String> = BTreeSet::new();
-            let mut affected_pkg_roots: BTreeSet<(String, String)> = BTreeSet::new();
-            let mut affected_type_fqns: BTreeSet<String> = BTreeSet::new();
-            for f in &changed_or_removed_res {
-                for entry in [self.files.get(f), next_files.get(f)].into_iter().flatten() {
-                    let pkg = entry.parsed.ext.package_name.as_deref().unwrap_or("");
-                    affected_pkg_roots.insert((entry.parsed.root.module_root.clone(), pkg.to_string()));
-                    active_waiter_hits.insert(format!("wild:{pkg}"));
-                    for s in &entry.parsed.ext.symbols {
-                        if matches!(
-                            s.kind.as_str(),
-                            "class" | "interface" | "enum" | "record" | "annotation"
-                        ) {
-                            let fqn = fqn_for_type(entry.parsed.ext.package_name.as_deref(), &s.qualified_name);
-                            affected_type_fqns.insert(fqn.clone());
-                            active_waiter_hits.insert(format!("fqn:{fqn}"));
-                            active_waiter_hits.insert(format!("type:{pkg}:{}", s.name));
-                            active_waiter_hits.insert(format!("swild:{fqn}"));
-                        }
-                    }
-                    if let Some(jm) = &entry.parsed.ext.jpms_module {
-                        active_waiter_hits.insert(format!("jpms:{}", jm.module_name));
-                    }
-                }
-            }
+            let (active_waiter_hits, affected_pkg_roots, affected_type_fqns) = affected_java_surface(
+                changed_or_removed_res.iter().flat_map(|f| [self.files.get(f), next_files.get(f)])
+                    .flatten().map(|entry| &entry.parsed),
+            );
             if !affected_type_fqns.is_empty() {
                 for (peer_rel, peer_entry) in &self.files {
                     let declares_affected = peer_entry.parsed.ext.symbols.iter().any(|s| {
@@ -4148,35 +4522,7 @@ impl JavaGraphBuilder {
     }
 
     pub(crate) fn export_cache_entries(&self) -> Result<Vec<ExportedPartitionFile>, IrCacheError> {
-        let mut out = Vec::with_capacity(self.files.len());
-        for (rel, entry) in &self.files {
-            let parsed_dto = JavaParsedFileDto::from(&entry.parsed);
-            let resolved_dto = JavaResolvedFileDto::try_from(&entry.resolved)?;
-            let parsed_payload = frame_java_payload(encode_rkyv(&parsed_dto)?);
-            let resolved_payload = frame_java_payload(encode_rkyv(&resolved_dto)?);
-            let ps_str = entry.resolved.summary.capability.parse_status.clone();
-            let comp_str = match entry.resolved.summary.resolution_completeness {
-                IrResolutionCompleteness::Complete => "complete",
-                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
-            };
-            out.push(ExportedPartitionFile {
-                rel_path: rel.clone(),
-                partition: "java",
-                content_blake3: entry.parsed.content_blake3.clone(),
-                body_fp: entry.parsed.ext.body_fp.clone(),
-                file_resolution_fp: entry.parsed.ext.resolution_fp.clone(),
-                resolution_fp: entry.resolved.summary.resolution_fp.clone(),
-                resolution_completeness: comp_str,
-                parse_status: ps_str,
-                parse_error_count: entry.parsed.ext.parse_error_count,
-                has_wildcard_import: entry.parsed.ext.has_wildcard_import,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps: entry.resolved.forward_file_deps.clone(),
-                unresolved_waiter_keys: entry.resolved.unresolved_waiters.clone(),
-            });
-        }
-        Ok(out)
+        self.files.values().map(|entry| encode_cache_row(&entry.parsed, &entry.resolved)).collect()
     }
 
     pub(crate) fn from_hydrated_entries(
@@ -4188,45 +4534,55 @@ impl JavaGraphBuilder {
     ) -> Result<Self, IrCacheError> {
         let mut files = BTreeMap::new();
         for h in entries {
-            let parsed_inner = unframe_java_payload(
-                &h.parsed_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
-                &h.rel_path,
+            let (parsed, resolved) = decode_verified_java_file(
+                h, max_blob_bytes, max_total_bytes, decoded_acc,
             )?;
-            let resolved_inner = unframe_java_payload(
-                &h.resolved_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
-                &h.rel_path,
-            )?;
-            let parsed_dto: JavaParsedFileDto =
-                decode_rkyv(parsed_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
-            let resolved_dto: JavaResolvedFileDto =
-                decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
-            let parsed: JavaParsedFile = parsed_dto.into();
-            let resolved = JavaResolvedFile::try_from(resolved_dto)?;
-            if parsed.rel_path != h.rel_path
-                || resolved.summary.rel_path != h.rel_path
-                || parsed.content_blake3 != h.content_blake3
-                || parsed.ext.body_fp != h.body_fp
-                || parsed.ext.resolution_fp != h.file_resolution_fp
-                || resolved.summary.resolution_fp != h.resolution_fp
-                || resolved.forward_file_deps != h.expected_file_deps
-                || resolved.unresolved_waiters != h.expected_waiter_keys
-            {
-                return Err(IrCacheError::Integrity(format!(
-                    "hydrated Java cache metadata mismatch for '{}'",
-                    h.rel_path
-                )));
-            }
             files.insert(h.rel_path.clone(), JavaFileCacheEntry { parsed, resolved });
         }
         let graph = assemble_java_graph_ir(&files)?;
         Ok(Self { files, graph })
     }
+}
+
+fn decode_verified_java_file(
+    h: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(JavaParsedFile, JavaResolvedFile), IrCacheError> {
+    let parsed_inner = unframe_java_payload(
+        &h.parsed_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+        &h.rel_path,
+    )?;
+    let resolved_inner = unframe_java_payload(
+        &h.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+        &h.rel_path,
+    )?;
+    let parsed_dto: JavaParsedFileDto =
+        decode_rkyv(parsed_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
+    let resolved_dto: JavaResolvedFileDto =
+        decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
+    let parsed: JavaParsedFile = parsed_dto.into();
+    let resolved = JavaResolvedFile::try_from(resolved_dto)?;
+    if parsed.rel_path != h.rel_path
+        || resolved.summary.rel_path != h.rel_path
+        || parsed.content_blake3 != h.content_blake3
+        || parsed.ext.body_fp != h.body_fp
+        || parsed.ext.resolution_fp != h.file_resolution_fp
+        || resolved.summary.resolution_fp != h.resolution_fp
+        || resolved.forward_file_deps != h.expected_file_deps
+        || resolved.unresolved_waiters != h.expected_waiter_keys
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Java cache metadata mismatch for '{}'",
+            h.rel_path
+        )));
+    }
+    Ok((parsed, resolved))
 }
 
 fn frame_java_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
@@ -5046,6 +5402,32 @@ struct JavaIrNodeDto {
     docstring: Option<String>,
 }
 
+impl JavaIrNodeDto {
+    fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: self.container.as_deref(),
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: if self.is_mod { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol },
+            identity_stability: if self.is_ord {
+                IrIdentityStability::SnapshotOrdinalOnly
+            } else {
+                IrIdentityStability::DurableCanonical
+            },
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: self.docstring.as_deref(),
+        }
+    }
+}
+
+
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct JavaResolvedFileDto {
     rel_path: String,
@@ -5117,25 +5499,30 @@ fn decode_prov_kind(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
     }
 }
 
-impl TryFrom<&JavaResolvedFile> for JavaResolvedFileDto {
-    type Error = IrCacheError;
-
-    fn try_from(r: &JavaResolvedFile) -> Result<Self, IrCacheError> {
-        let mut encoded_edges = Vec::with_capacity(r.edges.len());
-        for e in &r.edges {
+impl JavaResolvedFileDto {
+    fn from_rows<'a>(
+        summary: &FileIrSummary,
+        nodes: impl Iterator<Item = &'a JavaIrNodeDto>,
+        edges: impl ExactSizeIterator<Item = &'a PartitionEdge>,
+        unresolved: impl ExactSizeIterator<Item = &'a UnresolvedReference>,
+        forward_file_deps: impl Iterator<Item = &'a String>,
+        unresolved_waiters: impl Iterator<Item = &'a String>,
+    ) -> Result<Self, IrCacheError> {
+        let mut encoded_edges = Vec::with_capacity(edges.len());
+        for e in edges {
             encoded_edges.push((
                 e.src.clone(),
                 e.dst.clone(),
-                e.relation as u8,
-                if e.confidence == Confidence::Extracted { 0 } else { 1 },
-                encode_prov_kind(e.provenance.kind)?,
-                e.provenance.site_file.clone(),
-                e.provenance.site_line,
-                e.provenance.evidence.clone(),
+                e.fields().relation as u8,
+                if e.fields().confidence == Confidence::Extracted { 0 } else { 1 },
+                encode_prov_kind(e.fields().kind)?,
+                e.site_file.clone(),
+                e.site_line,
+                e.evidence.clone(),
             ));
         }
-        let mut encoded_unresolved = Vec::with_capacity(r.unresolved.len());
-        for u in &r.unresolved {
+        let mut encoded_unresolved = Vec::with_capacity(unresolved.len());
+        for u in unresolved {
             let kind = match u.kind {
                 UnresolvedRefKind::Import => 0,
                 UnresolvedRefKind::Call => 1,
@@ -5176,49 +5563,29 @@ impl TryFrom<&JavaResolvedFile> for JavaResolvedFileDto {
             ));
         }
         Ok(Self {
-            rel_path: r.summary.rel_path.clone(),
-            module_name: r.summary.module_name.clone(),
-            content_blake3: r.summary.content_blake3.clone(),
-            body_fp: r.summary.body_fp.clone(),
-            resolution_fp: r.summary.resolution_fp.clone(),
-            completeness: if r.summary.resolution_completeness == IrResolutionCompleteness::Complete {
+            rel_path: summary.rel_path.clone(),
+            module_name: summary.module_name.clone(),
+            content_blake3: summary.content_blake3.clone(),
+            body_fp: summary.body_fp.clone(),
+            resolution_fp: summary.resolution_fp.clone(),
+            completeness: if summary.resolution_completeness == IrResolutionCompleteness::Complete {
                 0
             } else {
                 1
             },
-            has_wildcard_import: r.summary.has_wildcard_import,
-            parse_error_count: r.summary.parse_error_count,
-            cap_language: r.summary.capability.language.clone(),
-            cap_tier: r.summary.capability.analysis_tier,
-            cap_parse_status: r.summary.capability.parse_status.clone(),
-            cap_sym_res: r.summary.capability.symbol_resolution.clone(),
-            cap_call_graph: r.summary.capability.call_graph.clone(),
-            cap_unresolved: r.summary.capability.unresolved_references,
-            nodes: r
-                .nodes
-                .values()
-                .map(|n| JavaIrNodeDto {
-                    canonical_key: n.canonical_key.clone(),
-                    file_path: n.file_path.clone(),
-                    module_name: n.module_name.clone(),
-                    container: n.container.clone(),
-                    name: n.name.clone(),
-                    qualified_name: n.qualified_name.clone(),
-                    kind: n.kind.clone(),
-                    start_line: n.start_line,
-                    end_line: n.end_line,
-                    is_mod: n.identity_kind == NodeIdentityKind::Module,
-                    is_ord: n.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
-                    has_parse_error: n.has_parse_error,
-                    ast_v2_fp: n.ast_v2_fp.clone(),
-                    resolution_fp: n.resolution_fp.clone(),
-                    docstring: n.docstring.clone(),
-                })
-                .collect(),
+            has_wildcard_import: summary.has_wildcard_import,
+            parse_error_count: summary.parse_error_count,
+            cap_language: summary.capability.language.clone(),
+            cap_tier: summary.capability.analysis_tier,
+            cap_parse_status: summary.capability.parse_status.clone(),
+            cap_sym_res: summary.capability.symbol_resolution.clone(),
+            cap_call_graph: summary.capability.call_graph.clone(),
+            cap_unresolved: summary.capability.unresolved_references,
+            nodes: nodes.cloned().collect(),
             edges: encoded_edges,
             unresolved: encoded_unresolved,
-            forward_file_deps: r.forward_file_deps.iter().cloned().collect(),
-            unresolved_waiters: r.unresolved_waiters.iter().cloned().collect(),
+            forward_file_deps: forward_file_deps.cloned().collect(),
+            unresolved_waiters: unresolved_waiters.cloned().collect(),
         })
     }
 }
@@ -5227,37 +5594,9 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
     type Error = IrCacheError;
 
     fn try_from(d: JavaResolvedFileDto) -> Result<Self, IrCacheError> {
-        let mut nodes = BTreeMap::new();
-        for n in d.nodes {
-            nodes.insert(
-                n.canonical_key.clone(),
-                IrNode {
-                    canonical_key: n.canonical_key,
-                    file_path: n.file_path,
-                    module_name: n.module_name,
-                    container: n.container,
-                    name: n.name,
-                    qualified_name: n.qualified_name,
-                    kind: n.kind,
-                    start_line: n.start_line,
-                    end_line: n.end_line,
-                    identity_kind: if n.is_mod {
-                        NodeIdentityKind::Module
-                    } else {
-                        NodeIdentityKind::Symbol
-                    },
-                    identity_stability: if n.is_ord {
-                        IrIdentityStability::SnapshotOrdinalOnly
-                    } else {
-                        IrIdentityStability::DurableCanonical
-                    },
-                    has_parse_error: n.has_parse_error,
-                    ast_v2_fp: n.ast_v2_fp,
-                    resolution_fp: n.resolution_fp,
-                    docstring: n.docstring,
-                },
-            );
-        }
+        let nodes = d.nodes.into_iter().map(|node| {
+            (node.canonical_key.clone(), std::sync::Arc::new(node))
+        }).collect();
         let mut edges = BTreeSet::new();
         for (src, dst, rel_u8, _conf_u8, pk_u8, site_file, site_line, evidence) in d.edges {
             let rel = match rel_u8 {
@@ -5273,7 +5612,7 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
                     )))
                 }
             };
-            edges.insert(IrEdge::new(
+            edges.insert(PartitionEdge::new(
                 src,
                 dst,
                 rel,
@@ -5351,10 +5690,7 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
                     unresolved_references: d.cap_unresolved,
                 },
             },
-            nodes: nodes
-                .into_iter()
-                .map(|(k, v)| (k, std::sync::Arc::new(v)))
-                .collect(),
+            nodes,
             edges: edges.into_iter().map(std::sync::Arc::new).collect(),
             unresolved: unresolved.into_iter().map(std::sync::Arc::new).collect(),
             forward_file_deps: d.forward_file_deps.into_iter().collect(),
@@ -5364,10 +5700,67 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
 }
 
 
+fn encode_cache_row(
+    parsed: &JavaParsedFile, resolved: &JavaResolvedFile,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let dto = JavaResolvedFileDto::from_rows(
+        &resolved.summary, resolved.nodes.values().map(std::sync::Arc::as_ref),
+        resolved.edges.iter().map(std::sync::Arc::as_ref),
+        resolved.unresolved.iter().map(std::sync::Arc::as_ref),
+        resolved.forward_file_deps.iter(), resolved.unresolved_waiters.iter(),
+    )?;
+    encode_cache_row_dto(parsed, &resolved.summary, resolved.forward_file_deps.iter(), resolved.unresolved_waiters.iter(), dto)
+}
+
+fn encode_compact_cache_row(
+    parsed: &JavaParsedFile, resolved: &JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let dto = JavaResolvedFileDto::from_rows(
+        &resolved.summary, resolved.nodes.values(),
+        resolved.edges.iter_rows(), resolved.unresolved.iter_rows(),
+        resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(),
+    )?;
+    encode_cache_row_dto(parsed, &resolved.summary, resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(), dto)
+}
+
+fn encode_cache_row_dto<'a>(
+    parsed: &JavaParsedFile,
+    summary: &FileIrSummary,
+    forward_file_deps: impl Iterator<Item = &'a String>,
+    unresolved_waiters: impl Iterator<Item = &'a String>,
+    resolved_dto: JavaResolvedFileDto,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let parsed_dto = JavaParsedFileDto::from(parsed);
+    let parsed_payload = frame_java_payload(encode_rkyv(&parsed_dto)?);
+    let resolved_payload = frame_java_payload(encode_rkyv(&resolved_dto)?);
+    let ps_str = summary.capability.parse_status.clone();
+    let comp_str = match summary.resolution_completeness {
+        IrResolutionCompleteness::Complete => "complete",
+        IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+    };
+    Ok(ExportedPartitionFile {
+        rel_path: parsed.rel_path.clone(),
+        partition: "java",
+        content_blake3: parsed.content_blake3.clone(),
+        body_fp: parsed.ext.body_fp.clone(),
+        file_resolution_fp: parsed.ext.resolution_fp.clone(),
+        resolution_fp: summary.resolution_fp.clone(),
+        resolution_completeness: comp_str,
+        parse_status: ps_str,
+        parse_error_count: parsed.ext.parse_error_count,
+        has_wildcard_import: parsed.ext.has_wildcard_import,
+        parsed_payload,
+        resolved_payload,
+        forward_file_deps: forward_file_deps.cloned().collect(),
+        unresolved_waiter_keys: unresolved_waiters.cloned().collect(),
+    })
+}
+
 mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
-    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::export_index::SummaryCapacity;
+    use crate::ir_cache::CacheRowVisitor;
     use crate::partition_driver::{
         add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
         DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch, SourceBatch,
@@ -5380,9 +5773,9 @@ mod compact_driver {
     pub(crate) struct JavaPartitionDriver {
         parser: Option<tree_sitter::Parser>,
         model: JavaWorkspaceModel,
-        // The model owns the declarations transferred out of the export map.
-        // Keep both reservations until the model has been dropped.
-        exports: ExportSummaryIndex<JavaParsedFile>,
+        // The model takes ownership of the declaration store before resolution.
+        // Its derived indexes retain a separate admission until the model drops.
+        exports: FileExportSummaries<JavaParsedFile>,
         index_admission: Option<AdmissionGuard>,
         resolver_keys: usize,
         resolver_declarations: usize,
@@ -5394,7 +5787,7 @@ mod compact_driver {
         fn default() -> Self {
             Self {
                 parser: new_java_parser(),
-                exports: ExportSummaryIndex::default(),
+                exports: FileExportSummaries::default(),
                 model: JavaWorkspaceModel::default(),
                 index_admission: None,
                 resolver_keys: 0,
@@ -5428,26 +5821,76 @@ mod compact_driver {
             let mut symbol_payload = 0;
             let mut modules = 0;
             let mut module_names = 0;
-            for (path, parsed) in self.exports.entries() {
+            let mut read_names = SummaryCapacity::default();
+            let mut projected_text = SummaryCapacity::default();
+            // A conservative node allowance includes the key and child slots
+            // of a tree node even when the insertion only adds one string.
+            const READ_NAME_ROW: usize = 12 * (std::mem::size_of::<String>() + std::mem::size_of::<usize>()) + 128;
+            for (path, parsed) in self.exports.iter() {
                 declarations = add_work(declarations, parsed.ext.symbols.len(), RESOURCE)?;
                 key_bytes = add_work(key_bytes, declaration_bytes(&parsed.ext, RESOURCE)?, RESOURCE)?;
-                file_bytes = add_work(file_bytes, path.len() + 128, RESOURCE)?;
+                file_bytes = add_work(file_bytes, add_work(path.len(), 128, RESOURCE)?, RESOURCE)?;
                 symbol_payload = add_work(symbol_payload, summary_capacity(parsed)?.bytes(), RESOURCE)?;
+                let package = parsed.ext.package_name.as_deref().unwrap_or_default();
+                let package_prefix = add_work(package.len(), usize::from(!package.is_empty()), RESOURCE)?;
+                let root = add_work(parsed.root.root_id.len(), parsed.root.module_root.len(), RESOURCE)?;
+                let file_and_root = add_work(path.len(), root, RESOURCE)?;
+                let file_root_package = add_work(file_and_root, package.len(), RESOURCE)?;
+                for sym in &parsed.ext.symbols {
+                    match sym.kind.as_str() {
+                        "class" | "interface" | "enum" | "record" | "annotation" => {
+                            // Two TypeEntries, an FQN index key, and a package index key.
+                            for _ in 0..2 {
+                                projected_text.add(file_root_package)?;
+                                for part in sym.key.canonical_parts() {
+                                    projected_text.add(part.len())?;
+                                }
+                            }
+                            let fqn = add_work(package_prefix, sym.qualified_name.len(), RESOURCE)?;
+                            // The original formatted FQN may grow; the two clones copy its length.
+                            projected_text.add(crate::partition_driver::mul_work(4, fqn, RESOURCE)?)?;
+                            projected_text.add(package.len())?;
+                        }
+                        "method" | "constructor" | "field" | "enum_constant" => {
+                            if let Some(container) = &sym.container {
+                                projected_text.add(file_root_package)?;
+                                projected_text.add(path.len())?; // owner identity
+                                projected_text.add(sym.name.len())?; // group key
+                                projected_text.add(top_level_of_qname(container).len())?;
+                                let fqn = add_work(package_prefix, container.len(), RESOURCE)?;
+                                projected_text.add(crate::partition_driver::mul_work(3, fqn, RESOURCE)?)?;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for item in &parsed.ext.heritage {
+                    projected_text.add(path.len())?;
+                    let owner = add_work(package_prefix, item.owner_qualified_name.len(), RESOURCE)?;
+                    projected_text.add(crate::partition_driver::mul_work(2, owner, RESOURCE)?)?;
+                }
                 if let Some(module) = &parsed.ext.jpms_module {
                     modules = add_work(modules, 1, RESOURCE)?;
-                    module_names = add_work(module_names, module.module_name.len() + 128, RESOURCE)?;
-                    for req in &module.requires {
-                        module_names = add_work(module_names, req.module_name.len() + 128, RESOURCE)?;
+                    projected_text.texts([&parsed.root.root_id, &module.module_name, path])?;
+                    projected_text.text(&module.module_name)?;
+                    for name in std::iter::once(&module.module_name)
+                        .chain(module.requires.iter().map(|item| &item.module_name))
+                    {
+                        module_names = add_work(module_names, add_work(name.len(), 128, RESOURCE)?, RESOURCE)?;
+                        read_names.add(READ_NAME_ROW)?;
+                        read_names.text(name)?;
                     }
                 }
             }
-            // Package and FQN own type rows, callable/field tables own typed
-            // rows, and the JPMS read graph owns root and module identities.
+            // The symbol census covers each cloned symbol, heritage and module descriptor.
+            // Projected identities are charged separately. Each JPMS read set draws from the
+            // module names and requires above, including unresolved names. The active queue
+            // and module order can coexist with every completed read set.
             let row = 2 * std::mem::size_of::<TypeEntry>() + std::mem::size_of::<CallableEntry>()
                 + std::mem::size_of::<FieldEntry>() + std::mem::size_of::<JavaHeritageSpec>() + 256;
             self.index_admission = Some(admit_partition_index(gov, RESOURCE, &[
-                (declarations, row), (8, key_bytes), (8, file_bytes),
-                (2, symbol_payload), (modules + 2, module_names),
+                (declarations, row), (1, projected_text.bytes()), (2, symbol_payload),
+                (add_work(modules, 2, RESOURCE)?, read_names.bytes()),
             ])?);
             self.resolver_keys = key_bytes;
             self.resolver_declarations = symbol_payload;
@@ -5495,7 +5938,7 @@ mod compact_driver {
             let mut order = gov.budgeted_vec_with_capacity(
                 files.len(), CapacityClass::TransientWorking, "compact-builder", "java-package-order",
             )?;
-            for (path, file) in files {
+            for (path, file) in files.iter() {
                 let group = (
                     file.root.module_root.as_str(), file.ext.package_name.as_deref().unwrap_or(""),
                 );
@@ -5604,6 +6047,241 @@ mod compact_driver {
         Ok(bytes)
     }
 
+    fn insert_java_summary(
+        exports: &mut FileExportSummaries<JavaParsedFile>, mut parsed: JavaParsedFile,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), ResourceBudgetError> {
+        parsed.ext.body_events = Vec::new();
+        parsed.ext.type_refs = Vec::new();
+        let capacity = summary_capacity(&parsed)?;
+        exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.rel_path.as_str()), capacity, gov)
+    }
+
+    fn add_java_cache_peers(
+        model: &JavaWorkspaceModel,
+        parsed: &JavaParsedFile,
+        resolved: &mut JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
+    ) -> Result<(), ResourceBudgetError> {
+        let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+        if let Some(peers) = model.types_by_pkg.get(pkg) {
+            for peer in peers {
+                if peer.file_path != parsed.rel_path && peer.root.module_root == parsed.root.module_root {
+                    resolved.forward_file_deps.record(&[&peer.file_path])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_cached_java_edits(
+        rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
+        limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
+        use crate::dep_store::{CompactFileId, DependencyStore, FileBitSet, GenerationFileReconciliation};
+        use crate::ir_cache::cache_reconcile_error;
+        use std::mem::size_of;
+
+        let previous = std::mem::take(rows);
+        let mut work = SummaryCapacity::default();
+        for row in &previous {
+            work.add(row.rel_path.len())?;
+        }
+        for entry in batches.entries(PartitionKind::Java) {
+            work.add(entry.rel_path.len())?;
+        }
+        let _plan = admit_working_set(gov, "java-cache-edit-plan", &[
+            (6, work.bytes()),
+            (previous.len(), size_of::<&str>() + 192),
+            (batches.entries(PartitionKind::Java).count(), size_of::<HydratedPartitionFile>()
+                + size_of::<(Vec<u8>, AdmissionGuard)>() + 512),
+        ])?;
+        let entries: Vec<_> = batches.entries(PartitionKind::Java).collect();
+        let old_paths: Vec<_> = previous.iter().map(|row| row.rel_path.as_str()).collect();
+        let paths: Vec<_> = entries.iter().map(|entry| entry.rel_path.as_str()).collect();
+        let generation = GenerationFileReconciliation::from_sorted_canonical_paths(&old_paths, &paths, gov)
+            .map_err(cache_reconcile_error)?;
+        let mut reachable = FileBitSet::new(generation.shared_count(), gov)?;
+        for shared in 0..generation.shared_count() {
+            reachable.set(shared);
+        }
+        let old_id = |idx| generation.old_to_shared(CompactFileId(idx as u32)).expect("bound cached Java path");
+        let new_id = |idx| generation.new_to_shared(CompactFileId(idx as u32)).expect("bound current Java path");
+        let shared_path = |path: &str| paths.binary_search(&path).ok().map(new_id)
+            .or_else(|| old_paths.binary_search(&path).ok().map(old_id));
+        let new_index = |shared| generation.shared_to_new(shared).map(|id| id.0 as usize);
+        let mut old_members = gov.budgeted_vec_with_capacity(
+            previous.len(), CapacityClass::TransientWorking, "java-cache-edit-plan", "old-package-members",
+        )?;
+        let mut member_text = admit_working_set(gov, "java-cached-group-text", &[])?;
+        let mut driver = JavaPartitionDriver::default();
+        let mut before_changed = FileExportSummaries::default();
+        let mut changed = BTreeSet::new();
+        let mut edits = BTreeMap::new();
+        let mut dirty = BTreeSet::new();
+        let mut module_info_changed = false;
+        let mut decoded = 0;
+        for row in &previous {
+            let _scratch = admit_working_set(gov, "java-cached-file", &[
+                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
+            ])?;
+            let (parsed, _) = decode_verified_java_file(row, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+            member_text.absorb(admit_working_set(gov, "java-cached-group-text", &[
+                (1, parsed.root.module_root.len()), (1, pkg.len()),
+            ])?);
+            old_members.try_push(CachedJavaMember {
+                root: parsed.root.module_root.clone(), package: pkg.to_owned(),
+                provider: parsed.ext.symbols.iter().any(|sym| is_package_provider(&sym.kind)),
+            })?;
+            if let Ok(idx) = paths.binary_search(&row.rel_path.as_str()) {
+                let mut digest = [0; 32];
+                if hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entries[idx].content_blake3
+                {
+                    insert_java_summary(&mut driver.exports, parsed, gov)?;
+                    continue;
+                }
+            } else {
+                module_info_changed |= row.rel_path.ends_with("module-info.java");
+                changed.insert(row.rel_path.clone());
+            }
+            insert_java_summary(&mut before_changed, parsed, gov)?;
+        }
+        for (idx, entry) in entries.into_iter().enumerate() {
+            if driver.exports.get(&entry.rel_path).is_some() {
+                continue;
+            }
+            let batch = batches.read_batch(entry, gov)?;
+            let mut scratch = batch.rust_scratch(gov)?;
+            let parsed = driver.parse(&batch, &mut scratch)?;
+            if before_changed.get(&entry.rel_path)
+                .is_none_or(|old| old.ext.resolution_fp != parsed.ext.resolution_fp)
+            {
+                changed.insert(entry.rel_path.clone());
+            }
+            module_info_changed |= entry.rel_path.ends_with("module-info.java");
+            let payload = frame_java_payload(encode_rkyv(&JavaParsedFileDto::from(&parsed))?);
+            let hold = admit_working_set(gov, "java-cached-edited-payload", &[(1, payload.capacity())])?;
+            edits.insert(idx, (payload, hold));
+            dirty.insert(idx);
+            insert_java_summary(&mut driver.exports, parsed, gov)?;
+        }
+
+        let before = java_cached_dependency_store(&previous, old_members.as_slice(), gov)?;
+        drop(old_members);
+        drop(member_text);
+        let empty = DependencyStore::new_for_canonical_paths(paths.iter().copied(), gov)
+            .map_err(cache_reconcile_error)?;
+        let expand = |other: &DependencyStore, seeds: &BTreeSet<u32>| {
+            let seeds: Vec<_> = seeds.iter().copied().collect();
+            DependencyStore::expand_transitive_dependents_union(
+                &before, other, &generation, &seeds, &reachable, generation.shared_count(),
+            ).map_err(cache_reconcile_error)
+        };
+        let after = &driver.exports;
+        let variants = || changed.iter().flat_map(|path| [before_changed.get(path), after.get(path)]).flatten();
+        let mut surface = SummaryCapacity::default();
+        let mut declarations = 0;
+        for parsed in variants() {
+            surface.add(summary_capacity(parsed)?.bytes())?;
+            declarations = add_work(declarations, parsed.ext.symbols.len(), "java-cache-resolution-keys")?;
+        }
+        let _surface_hold = admit_working_set(gov, "java-cache-resolution-keys", &[
+            (declarations, 512), (6, surface.bytes()),
+        ])?;
+        let mut seeds: BTreeSet<_> = changed.iter().filter_map(|path| shared_path(path)).collect();
+        let approximate: BTreeSet<_> = changed.iter().filter(|path| {
+            [before_changed.get(*path), after.get(*path)].into_iter().flatten().any(|file| {
+                file.ext.has_wildcard_import || file.ext.parse_error_count > 0 || file.ext.parse_status != JavaParseStatus::Ok
+            })
+        }).filter_map(|path| shared_path(path)).collect();
+        if module_info_changed {
+            dirty.extend(0..paths.len());
+        } else if !changed.is_empty() {
+            let (waiters, packages, types) = affected_java_surface(variants());
+            for (idx, row) in previous.iter().enumerate() {
+                if let Some(parsed) = before_changed.get(&row.rel_path).or_else(|| after.get(&row.rel_path)) {
+                    if parsed.ext.symbols.iter().any(|sym| is_package_provider(&sym.kind)
+                        && types.contains(&fqn_for_type(parsed.ext.package_name.as_deref(), &sym.qualified_name)))
+                    {
+                        let shared = old_id(idx);
+                        seeds.insert(shared);
+                        dirty.extend(new_index(shared));
+                    }
+                }
+                if row.expected_waiter_keys.iter().any(|key| waiters.contains(key)) {
+                    dirty.extend(new_index(old_id(idx)));
+                }
+            }
+            for (idx, &path) in paths.iter().enumerate() {
+                let parsed = after.get(path).expect("current Java declaration retained");
+                let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+                if parsed.ext.has_wildcard_import
+                    || packages.contains(&(parsed.root.module_root.clone(), pkg.to_owned()))
+                {
+                    dirty.insert(idx);
+                }
+            }
+            dirty.extend(expand(&empty, &seeds)?.iter().filter_map(|&id| new_index(id)));
+        }
+        drop(empty);
+        drop(before_changed);
+        drop(old_paths);
+        driver.admit_index(gov)?;
+        driver.model = JavaWorkspaceModel::from_declarations(std::mem::take(&mut driver.exports), Some(gov))?;
+        driver.model.supertypes_memo.borrow_mut().set_budget(gov);
+        let parsed_count = edits.len();
+        let mut previous = previous.into_iter().peekable();
+        for (idx, &path) in paths.iter().enumerate() {
+            while previous.peek().is_some_and(|row| row.rel_path.as_str() < path) {
+                previous.next();
+            }
+            let mut old = previous.next_if(|row| row.rel_path == path);
+            if let Some(row) = old.take_if(|_| !dirty.contains(&idx)) {
+                rows.push(row);
+                continue;
+            }
+            let edit = edits.remove(&idx);
+            let payload = edit.as_ref().map(|(bytes, _)| bytes.as_slice())
+                .or_else(|| old.as_ref().map(|row| row.parsed_payload.as_slice()))
+                .expect("dirty Java path has a parsed V2 payload");
+            let _decode = admit_working_set(gov, "java-cached-edit", &[(4, payload.len())])?;
+            let max_blob = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
+            let max_total = limits.max_total_hydrated_bytes.max(payload.len());
+            let mut decoded = 0;
+            let bytes = unframe_java_payload(payload, max_blob, max_total, &mut decoded, path)?;
+            let dto: JavaParsedFileDto = decode_rkyv(bytes, max_blob, max_total, &mut decoded)?;
+            let parsed = dto.into();
+            let _query = driver.admit_resolution(&parsed, payload.len(), gov)?;
+            let mut output = ResolverOutputAdmission::new(gov)?;
+            let mut result = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
+                &driver.model, &parsed, true, true, Some(&mut output),
+            )?;
+            add_java_cache_peers(&driver.model, &parsed, &mut result)?;
+            rows.push(encode_compact_cache_row(&parsed, &result)?.into_hydrated());
+        }
+
+        if !approximate.is_empty() {
+            let member_envelope = admit_working_set(gov, "java-cache-p1-members", &[
+                (1, work.bytes()), (rows.len(), size_of::<CachedJavaMember>() + 128),
+            ])?;
+            let members: Vec<_> = driver.model.files_by_path.iter().map(|(_, file)| file).map(|file| CachedJavaMember {
+                root: file.root.module_root.clone(), package: file.ext.package_name.clone().unwrap_or_default(),
+                provider: file.ext.symbols.iter().any(|sym| is_package_provider(&sym.kind)),
+            }).collect();
+            let current = java_cached_dependency_store(rows, &members, gov)?;
+            if expand(&current, &approximate)?.iter().filter_map(|&shared| new_index(shared))
+                .any(|idx| !dirty.contains(&idx))
+            {
+                return Err(IrCacheError::Integrity("Java cache invalidation closure was incomplete".into()).into());
+            }
+            drop(members);
+            drop(member_envelope);
+        }
+        Ok((parsed_count, dirty.len()))
+    }
+
     impl LanguagePartitionDriver for JavaPartitionDriver {
         fn kind(&self) -> PartitionKind {
             PartitionKind::Java
@@ -5613,11 +6291,8 @@ mod compact_driver {
             &mut self, batch: &SourceBatch<'_>, _: &mut CompactGraphSink, gov: &mut ResourceGovernor,
         ) -> Result<(), PublishError> {
             let mut scratch = batch.rust_scratch(gov)?;
-            let mut parsed = self.parse(batch, &mut scratch)?;
-            parsed.ext.body_events = Vec::new();
-            parsed.ext.type_refs = Vec::new();
-            let capacity = summary_capacity(&parsed)?;
-            self.exports.insert(parsed.rel_path.clone(), parsed, capacity, gov)?;
+            let parsed = self.parse(batch, &mut scratch)?;
+            insert_java_summary(&mut self.exports, parsed, gov)?;
             Ok(())
         }
 
@@ -5627,20 +6302,26 @@ mod compact_driver {
         ) -> Result<(), PublishError> {
             batches.process(self.kind(), gov, |batch, gov| self.extract_batch(batch, sink, gov))?;
             self.admit_index(gov)?;
-            self.model = JavaWorkspaceModel::from_declarations(self.exports.take_entries());
+            self.model = JavaWorkspaceModel::from_declarations(std::mem::take(&mut self.exports), Some(gov))?;
             self.model.supertypes_memo.borrow_mut().set_budget(gov);
-            for parsed in self.model.files_by_path.values() {
+            for (_, parsed) in self.model.files_by_path.iter() {
                 let _declarations = admit_working_set(gov, "java-declaration-lowering", &[
                     (parsed.ext.symbols.len(), RESOLVER_ROW_WIDTH),
                     (4, declaration_bytes(&parsed.ext, "java-declaration-lowering")?),
                     (2, self.resolver_modules),
                 ])?;
-                let (_, module, _, nodes) = java_declarations(&self.model, parsed);
+                let (_, module, fp) = java_declaration_metadata(&self.model, parsed);
                 let summary = declaration_file(&parsed.rel_path, &module, &parsed.ext.body_fp);
                 let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
-                for (key, node) in &nodes {
-                    sink.emit_node(file, key, node, gov).map_err(compact_error)?;
-                }
+                crate::partition_driver::visit_keyed_declarations(
+                    &parsed.rel_path, &parsed.ext.symbols, |symbol| &symbol.key, gov,
+                    |key, symbol, gov| {
+                        let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                            .map(|value| value.as_storage_string());
+                        let fields = java_node_fields(parsed, key, &module, &fp, symbol, fingerprint.as_deref());
+                        sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+                    },
+                )?;
             }
             // Docstrings were emitted with the pass-one nodes and are not used by resolution.
             for parsed in self.model.files_by_path.values_mut() {
@@ -5654,6 +6335,7 @@ mod compact_driver {
         fn resolve_partition(
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
         ) -> Result<(), PublishError> {
             self.install_groups(sink, gov)?;
             let kind = self.kind();
@@ -5662,25 +6344,220 @@ mod compact_driver {
                 let parsed = self.parse(batch, &mut scratch)?;
                 let _resolution = self.admit_resolution(&parsed, batch.bytes().len(), gov)?;
                 let mut output = ResolverOutputAdmission::new(gov)?;
-                let resolved = resolve_java_file_with_groups(&self.model, &parsed, true, Some(&mut output))?;
+                let mut resolved = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
+                    &self.model, &parsed, true, cache_rows.is_some(), Some(&mut output),
+                )?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
-                for edge in &resolved.edges {
-                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                for edge in resolved.edges.iter_rows() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
                 }
-                for unresolved in &resolved.unresolved {
+                for unresolved in resolved.unresolved.iter_rows() {
                     sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
                 }
                 deps.emit(
-                    sink, kind, &parsed.rel_path, resolved.forward_file_deps.iter().map(String::as_str),
-                    resolved.unresolved_waiters.iter().map(String::as_str), false, gov,
-                )
+                    sink, kind, &parsed.rel_path, resolved.forward_file_deps.keys().map(String::as_str),
+                    resolved.unresolved_waiters.keys().map(String::as_str), false, gov,
+                )?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    add_java_cache_peers(&self.model, &parsed, &mut resolved)?;
+                    if !capture(encode_compact_cache_row(&parsed, &resolved)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
             })?;
             self.model = JavaWorkspaceModel::default();
-            self.exports = ExportSummaryIndex::default();
+            self.exports = FileExportSummaries::default();
             self.index_admission = None;
             Ok(())
         }
     }
 }
 
-pub(crate) use compact_driver::JavaPartitionDriver;
+#[derive(Debug)]
+struct CachedJavaMember {
+    root: String,
+    package: String,
+    provider: bool,
+}
+
+pub(crate) struct CachedJavaGroups {
+    files: crate::resource::BudgetedVec<CachedJavaMember>,
+    _text: crate::resource::AdmissionGuard,
+}
+
+pub(crate) fn emit_cached_java_nodes(
+    rows: &[HydratedPartitionFile], limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink, gov: &mut crate::resource::ResourceGovernor,
+) -> Result<CachedJavaGroups, crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{add_work, admit_working_set, compact_error};
+    use crate::resource::CapacityClass::TransientWorking;
+    const PHASE: &str = "java-cached-groups";
+    const PAYLOAD: &str = "group-metadata";
+    let mut files = gov.budgeted_vec_with_capacity(rows.len(), TransientWorking, PHASE, PAYLOAD)?;
+    let mut text = gov.try_admit_guard(TransientWorking, PHASE, PAYLOAD, 0)?;
+    let mut decoded = 0;
+    for row in rows {
+        let _scratch = admit_working_set(gov, "java-cached-file", &[
+            (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
+        ])?;
+        let (parsed, resolved) = decode_verified_java_file(
+            row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+        )?;
+        let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
+        for (key, node) in &resolved.nodes {
+            sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error)?;
+        }
+        let member = CachedJavaMember {
+            root: parsed.root.module_root,
+            package: parsed.ext.package_name.unwrap_or_default(),
+            provider: parsed.ext.symbols.iter().any(|symbol| is_package_provider(&symbol.kind)),
+        };
+        let bytes = add_work(member.root.capacity(), member.package.capacity(), PAYLOAD)?;
+        text.absorb(gov.try_admit_guard(TransientWorking, PHASE, PAYLOAD, bytes as u64)?);
+        files.try_push(member)?;
+    }
+    Ok(CachedJavaGroups { files, _text: text })
+}
+
+fn install_cached_java_groups(
+    rows: &[HydratedPartitionFile], files: &[CachedJavaMember],
+    sink: &mut crate::compact_ir::CompactGraphSink, gov: &mut crate::resource::ResourceGovernor,
+) -> Result<crate::resource::BudgetedVec<Option<usize>>, crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::compact_error;
+    use crate::resource::CapacityClass::TransientWorking;
+    const PHASE: &str = "java-cached-groups";
+
+    let mut order = gov.budgeted_vec_with_capacity(rows.len(), TransientWorking, PHASE, "group-order")?;
+    for (index, file) in files.iter().enumerate() {
+        order.try_push((file.root.as_str(), file.package.as_str(), file.provider, index))?;
+    }
+    order.sort_unstable_by(Ord::cmp);
+    let mut membership = gov.budgeted_vec_with_capacity(rows.len(), TransientWorking, PHASE, "group-memberships")?;
+    membership.try_resize(rows.len(), None::<usize>)?;
+    let mut ids = gov.budgeted_vec::<crate::dep_store::CompactFileId>(TransientWorking, PHASE, "group-file-ids")?;
+    for (group_index, group) in order.as_slice().chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
+        let split = group.partition_point(|entry| !entry.2);
+        let providers = &group[split..];
+        if providers.is_empty() || !group.iter().all(|entry| {
+            let row = &rows[entry.3];
+            providers.iter().all(|provider| entry.3 == provider.3
+                || row.expected_file_deps.contains(&rows[provider.3].rel_path))
+        }) {
+            // The group is an encoding of rows already present in V2. A
+            // sparse archived group remains exact through explicit pairs.
+            continue;
+        }
+        ids.clear();
+        for entry in group {
+            ids.try_push(sink.file_id(&rows[entry.3].rel_path).map_err(compact_error)?)?;
+            membership.as_mut_slice()[entry.3] = Some(group_index);
+        }
+        let (consumers, providers) = ids.as_slice().split_at(split);
+        let (root, package, _, _) = group[0];
+        sink.install_java_group(root, package, providers, consumers, gov).map_err(compact_error)?;
+    }
+
+    Ok(membership)
+}
+
+fn java_cached_explicit_targets<'a>(
+    rows: &'a [HydratedPartitionFile], files: &'a [CachedJavaMember], membership: &'a [Option<usize>],
+    index: usize, targets: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a str> + 'a {
+    targets.iter().map(String::as_str).filter(move |target| {
+        let Some(group) = membership[index] else { return true };
+        let Ok(peer) = rows.binary_search_by(|row| row.rel_path.as_str().cmp(target)) else { return true };
+        !files[peer].provider || membership[peer] != Some(group) || index == peer
+    })
+}
+
+fn java_cached_dependency_store(
+    rows: &[HydratedPartitionFile], members: &[CachedJavaMember],
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<crate::dep_store::DependencyStore, crate::ir_cache::CompactCacheLoadError> {
+    use crate::compact_ir::CompactGraphSink;
+    use crate::partition_driver::{compact_error, declaration_file, DependencySink};
+    use crate::workspace_ir::PartitionKind;
+    let mut sink = CompactGraphSink::new(gov).map_err(compact_error)?;
+    for row in rows {
+        sink.emit_file(&declaration_file(&row.rel_path, "", &row.content_blake3), gov).map_err(compact_error)?;
+    }
+    sink.finalize_nodes(gov).map_err(compact_error)?;
+    let membership = install_cached_java_groups(rows, members, &mut sink, gov)?;
+    let mut deps = DependencySink::new(gov)?;
+    for (index, row) in rows.iter().enumerate() {
+        let targets = java_cached_explicit_targets(rows, members, membership.as_slice(), index, &row.expected_file_deps);
+        deps.emit(&mut sink, PartitionKind::Java, &row.rel_path, targets, std::iter::empty(), false, gov)?;
+    }
+    Ok(deps.finish(sink)?.dependencies)
+}
+
+pub(crate) fn emit_cached_java_relationships(
+    rows: &[HydratedPartitionFile], groups: CachedJavaGroups, limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink, deps: &mut crate::partition_driver::DependencySink,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::workspace_ir::PartitionKind;
+
+    let files = groups.files.as_slice();
+    let membership = install_cached_java_groups(rows, files, sink, gov)?;
+    let mut decoded = 0;
+    for (index, row) in rows.iter().enumerate() {
+        let _scratch = admit_working_set(gov, "java-cached-file", &[(4, row.resolved_payload.len())])?;
+        let bytes = unframe_java_payload(
+            &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path,
+        )?;
+        let archive: JavaResolvedFileDto = decode_rkyv(bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+        let resolved = JavaResolvedFile::try_from(archive)?;
+        for edge in &resolved.edges {
+            sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+        }
+        for reference in &resolved.unresolved {
+            sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+        }
+        let targets = java_cached_explicit_targets(rows, files, membership.as_slice(), index, &resolved.forward_file_deps);
+        deps.emit(sink, PartitionKind::Java, &row.rel_path, targets,
+            resolved.unresolved_waiters.iter().map(String::as_str), false, gov)?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+#[test]
+fn s3d_java_v2_cache_restores_package_dependencies_as_groups() {
+    use crate::compact_ir::CompactGraphSink;
+    use crate::partition_driver::DependencySink;
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+
+    let sources = BTreeMap::from([
+        ("src/main/java/p/A.java".to_owned(), b"package p; class A { int evaluate() { return new B().value(); } }".to_vec()),
+        ("src/main/java/p/B.java".to_owned(), b"package p; class B { int value() { return 4; } }".to_vec()),
+    ]);
+    let baseline = JavaGraphBuilder::build_full_from_map(&sources).unwrap();
+    let rows: Vec<_> = baseline.export_cache_entries().unwrap().into_iter()
+        .map(ExportedPartitionFile::into_hydrated).collect();
+    let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+    let limits = priornoesis_storage::IrCacheLimits::default();
+    let mut sink = CompactGraphSink::new(&mut governor).unwrap();
+    let groups = emit_cached_java_nodes(&rows, limits, &mut sink, &mut governor).unwrap();
+    sink.finalize_nodes(&governor).unwrap();
+    let a = sink.file_id("src/main/java/p/A.java").unwrap();
+    let b = sink.file_id("src/main/java/p/B.java").unwrap();
+    let mut deps = DependencySink::new(&governor).unwrap();
+    emit_cached_java_relationships(&rows, groups, limits, &mut sink, &mut deps, &mut governor).unwrap();
+    let compact = deps.finish(sink).unwrap();
+    assert!(compact.dependencies.logical_forward_contains(a, b));
+    assert!(compact.dependencies.logical_forward_contains(b, a));
+    assert!(compact.dependencies.explicit_forward_deps(a).is_empty());
+    assert!(compact.dependencies.explicit_forward_deps(b).is_empty());
+    let legacy = crate::workspace_ir::WorkspaceGraphBuilder::build_full_from_map_with_manifests(
+        &sources, &BTreeMap::new(),
+    ).unwrap();
+    assert_eq!(&compact.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(compact);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+pub(crate) use compact_driver::{resolve_cached_java_edits, JavaPartitionDriver};

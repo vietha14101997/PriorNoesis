@@ -51,5 +51,7 @@ tree-sitter-swift = { workspace = true, optional = true }
 libc.workspace = true
 
 [dev-dependencies]
+# Historical integration tests call the legacy projection directly.
+priornoesis-graph = { path = ".", default-features = false, features = ["compact-test-support"] }
 serde_json.workspace = true
 tempfile.workspace = true

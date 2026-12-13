@@ -4,7 +4,9 @@ use crate::compact_ir::{
 };
 use crate::csr::truncate_utf8_max_bytes;
 use crate::dep_store::CanonicalPathBinding;
-use crate::ir::{GraphIr, IrIdentityStability, NodeIdentityKind};
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
+use crate::ir::{IrIdentityStability, NodeIdentityKind};
 use crate::resource::{
     AdmissionGuard, BudgetedVec, CapacityClass, ResourceBudgetError, ResourceGovernor,
 };
@@ -1070,6 +1072,7 @@ fn rel_dir_of(rel: &str) -> &str {
 type StructuralProjectionWithIndex<'a> = (Vec<String>, BTreeMap<&'a str, usize>, BTreeSet<(usize, usize)>);
 type GoPkgTopLevelDecls<'a> = BTreeMap<(&'a str, &'a str, &'a str), Vec<(usize, bool)>>;
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn project_graph_ir_structural_pairs_with_index<'a>(
     ir: &'a GraphIr,
 ) -> StructuralProjectionWithIndex<'a> {
@@ -1245,6 +1248,7 @@ fn project_graph_ir_structural_pairs_with_index<'a>(
 }
 
 /// Shared structural-pair projection for CSR connectivity validation (avoids Leiden graph construction).
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn project_graph_ir_structural_pairs(
     ir: &GraphIr,
 ) -> (Vec<String>, BTreeSet<(usize, usize)>) {
@@ -1254,6 +1258,7 @@ pub(crate) fn project_graph_ir_structural_pairs(
 
 /// Project `GraphIr` into canonical CSR node order + Leiden undirected weighted graph + sorted semantic edges,
 /// together with a deterministic BLAKE3 digest of the projected structural edges.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn project_graph_ir_with_struct_fp(
     ir: &GraphIr,
 ) -> Result<(ProjectedLeidenGraph, [u8; 32]), LeidenError> {
@@ -1302,6 +1307,7 @@ pub(crate) fn project_graph_ir_with_struct_fp(
 }
 
 /// Project `GraphIr` into canonical CSR node order + Leiden undirected weighted graph + sorted semantic edges.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenError> {
     Ok(project_graph_ir_with_struct_fp(ir)?.0)
 }
@@ -1309,6 +1315,7 @@ pub fn project_graph_ir(ir: &GraphIr) -> Result<ProjectedLeidenGraph, LeidenErro
 /// Compute canonical `FileRecord.community_id` majority vote for every file in `ir.files`.
 /// Majority of non-module symbols; ties break toward `<module>` node's community, then smallest `cid`.
 /// Files with 0 non-module symbols use `<module>`'s community, or `0` if the file has no nodes.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn compute_file_communities_majority_vote(
     ir: &GraphIr,
     canonical_node_keys: &[String],
@@ -1362,6 +1369,7 @@ pub(crate) fn compute_file_communities_majority_vote(
 }
 
 /// Materialize canonical 1-based community IDs, hub names, and FileRecord majority-vote IDs.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn materialize_community_assignment(
     ir: &GraphIr,
     canonical_node_keys: &[String],
@@ -1460,6 +1468,7 @@ pub fn materialize_community_assignment(
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn detect_communities(
     ir: &GraphIr,
     cfg: &LeidenConfig,
@@ -1496,6 +1505,7 @@ fn symmetric_edge_delta(a: &[(u32, u32)], b: &[(u32, u32)]) -> u64 {
 
 /// Decide whether to reuse cached communities (`<= threshold_bps` cumulative symmetric edge delta
 /// vs baseline Leiden run + identical node set + intact connectivity) or recompute Pure-Rust Leiden.
+#[cfg(any(test, feature = "compact-test-support"))]
 pub fn decide_or_recompute_communities(
     ir: &GraphIr,
     cached: Option<&CommunityCacheState>,
@@ -1869,6 +1879,10 @@ impl CompactCommunityDecision {
     pub fn baseline_edges(&self) -> u64 {
         self.baseline_edges
     }
+
+    pub(crate) fn into_cache_state(self) -> (CommunityCacheState, AdmissionGuard) {
+        (self.cache_state, self._cache_guard)
+    }
 }
 
 /// Direct Leiden projection over a `CompactGraphStore`: canonical node order,
@@ -1907,6 +1921,17 @@ impl CompactLeidenProjection {
 
     pub fn struct_edges_blake3(&self) -> [u8; 32] {
         self.struct_edges_blake3
+    }
+
+    pub(crate) fn matches_node_keys(&self, store: &CompactGraphStore, keys: &[String]) -> bool {
+        keys.len() == self.canonical_order.len() && self.canonical_order.as_slice().iter()
+            .zip(keys).all(|(&index, key)| {
+                let Some((segments, len)) = store.validation_canonical_segments(index) else {
+                    return false;
+                };
+                CompactGraphStore::cmp_validation_segments(&segments, len, &[key.as_str(), "", ""], 1)
+                    == std::cmp::Ordering::Equal
+            })
     }
 
     pub fn graph(&self) -> &LeidenGraph {
@@ -2907,24 +2932,7 @@ pub fn decide_or_recompute_compact_with_projection(
     if let (CommunityPolicy::IncrementalHysteresis { threshold_bps }, Some(prev)) =
         (policy, cached)
     {
-        let keys_equal = prev.baseline_node_keys.len() == projection.canonical_order.len()
-            && projection
-                .canonical_order
-                .as_slice()
-                .iter()
-                .enumerate()
-                .all(|(pos, &store_idx)| {
-                    let Some((segs, len)) = store.validation_canonical_segments(store_idx)
-                    else {
-                        return false;
-                    };
-                    CompactGraphStore::cmp_validation_segments(
-                        &segs,
-                        len,
-                        &[prev.baseline_node_keys[pos].as_str(), "", ""],
-                        1,
-                    ) == std::cmp::Ordering::Equal
-                });
+        let keys_equal = projection.matches_node_keys(store, &prev.baseline_node_keys);
         if keys_equal
             && prev.baseline_node_communities.len() == projection.canonical_order.len()
             && (!has_go || prev.baseline_struct_edges_blake3 == projection.struct_edges_blake3)

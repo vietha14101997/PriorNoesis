@@ -2,12 +2,14 @@
 //! Independent of `c_lang.rs`; no general preprocessor, template instantiation,
 //! or build-system execution is performed.
 
-use crate::ast_v2::{assign_sig_hashes, compute_cpp_ast_v2_reusing, SigCandidate};
+use crate::ast_v2::{assign_sig_hashes_admitted, compute_cpp_ast_v2_reusing, SigCandidate};
 use crate::cc_preproc::{
     detect_canonical_include_guard, is_cpp_header_path, is_cpp_source_admitted, is_pragma_once,
     normalize_cc_rel_path, parse_quoted_include_literal, CPP_ADMISSION_RULE_VER,
 };
 use crate::ir::{IrIdentityStability, NodeIdentityKind};
+use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
+use crate::resource::ResourceBudgetError;
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -3066,20 +3068,17 @@ pub fn extract_cpp_file_with_parser(
     rel_path: &str,
     source_bytes: &[u8],
 ) -> CppFileExtraction {
-    match extract_cpp_file_with_syntax(parser_opt, rel_path, source_bytes, |_| {
-        Ok::<_, std::convert::Infallible>(())
-    }) {
-        Ok(extraction) => extraction,
-        Err(never) => match never {},
-    }
+    extract_cpp_file_with_syntax(parser_opt, rel_path, source_bytes, None, |_, _| Ok(()))
+        .unwrap_or_else(|never| unreachable!("ordinary Cpp extraction has no governor: {never}"))
 }
 
-pub(crate) fn extract_cpp_file_with_syntax<E>(
+pub(crate) fn extract_cpp_file_with_syntax(
     parser_opt: Option<&mut Parser>,
     rel_path: &str,
     source_bytes: &[u8],
-    admit_syntax: impl FnOnce(&Tree) -> Result<(), E>,
-) -> Result<CppFileExtraction, E> {
+    mut scratch: Option<&mut RustBatchScratch>,
+    admit_syntax: impl FnOnce(&mut RustBatchScratch, &Tree) -> Result<(), ResourceBudgetError>,
+) -> Result<CppFileExtraction, ResourceBudgetError> {
     let norm_rel = normalize_cc_rel_path(rel_path);
     let module_name = cpp_module_name_from_path(&norm_rel);
     let is_header = is_cpp_header_path(&norm_rel);
@@ -3146,7 +3145,9 @@ pub(crate) fn extract_cpp_file_with_syntax<E>(
         return Ok(ext);
     };
 
-    admit_syntax(&tree)?;
+    if let Some(scratch) = scratch.as_deref_mut() {
+        admit_syntax(scratch, &tree)?;
+    }
     let root = tree.root_node();
     let parse_error_count = count_syntax_errors(root);
     let has_parse_errors = parse_error_count > 0 || root.has_error();
@@ -3185,21 +3186,33 @@ pub(crate) fn extract_cpp_file_with_syntax<E>(
     let referenced_idents =
         collect_referenced_idents(root, source_bytes, canonical_guard_macro.as_deref());
 
+    let (include_sites, call_sites) = if scratch.as_ref().is_some_and(|scratch| scratch.uses_exact_extraction_layouts()) {
+        const CENSUS: &str = "cpp-extraction-census";
+        (
+            count_extraction_sites(root, |kind| kind == "preproc_include", CENSUS)?,
+            count_extraction_sites(root, |kind| kind == "call_expression", CENSUS)?,
+        )
+    } else {
+        (0, 0)
+    };
+
     let mut ctx = ExtractCtx {
         rel_path: &norm_rel,
         source: source_bytes,
         is_header,
         parse_cursor: root.walk(),
-        ast_buf: Vec::with_capacity(crate::ast_v2::BOUNDED_HASH_BUF_CAP),
+        ast_buf: reserve_extraction_rows(
+            scratch.as_deref_mut(), crate::ast_v2::BOUNDED_HASH_BUF_CAP, "cpp-extraction-hash",
+        )?,
         anon_counter: 0,
         has_unsupported_preproc: false,
         defined_macros: BTreeSet::new(),
         undefd_macros: BTreeSet::new(),
         conditional_idents: BTreeSet::new(),
-        includes: Vec::new(),
+        includes: reserve_extraction_rows(scratch.as_deref_mut(), include_sites, "cpp-extraction-includes")?,
         items: Vec::new(),
-        calls: Vec::new(),
-        call_enclosing_sym_idx: Vec::new(),
+        calls: reserve_extraction_rows(scratch.as_deref_mut(), call_sites, "cpp-extraction-calls")?,
+        call_enclosing_sym_idx: reserve_extraction_rows(scratch.as_deref_mut(), call_sites, "cpp-extraction-call-owners")?,
         pending_syms: Vec::new(),
         dup_func_keys: BTreeMap::new(),
     };
@@ -3217,18 +3230,19 @@ pub(crate) fn extract_cpp_file_with_syntax<E>(
     }
 
     // Disambiguate overloads/duplicates via ast_v2::assign_sig_hashes
-    let sig_cands: Vec<SigCandidate> = ctx
-        .pending_syms
-        .iter()
-        .map(|s| SigCandidate {
-            group_key: (s.container.clone(), s.name.clone(), s.kind.clone()),
-            always_hash: false,
-            full_sig: s.sig_str.clone(),
-        })
-        .collect();
-    let assigned = assign_sig_hashes(&sig_cands);
+    let mut sig_cands = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.pending_syms.len(), "cpp-extraction-signatures",
+    )?;
+    sig_cands.extend(ctx.pending_syms.iter().map(|s| SigCandidate {
+        group_key: (s.container.clone(), s.name.clone(), s.kind.clone()),
+        always_hash: false,
+        full_sig: s.sig_str.clone(),
+    }));
+    let assigned = assign_sig_hashes_admitted(&sig_cands, scratch.as_deref_mut())?;
 
-    let mut symbols = Vec::with_capacity(ctx.pending_syms.len());
+    let mut symbols = reserve_extraction_rows(
+        scratch.as_deref_mut(), ctx.pending_syms.len(), "cpp-extraction-symbols",
+    )?;
     for (ps, (sig_hash_opt, is_ordinal)) in ctx.pending_syms.into_iter().zip(assigned) {
         let eff_stability = if ps.is_conditional || ps.has_parse_error || ps.is_template || is_ordinal {
             IrIdentityStability::SnapshotOrdinalOnly

@@ -2,6 +2,7 @@
 //! and lossless `CPPIRV` v1 cache codec.
 //! Independent of `c_ir.rs` and `c_lang.rs`.
 
+use crate::compact_ir::PartitionEdge;
 use crate::cc_preproc::{
     is_cpp_candidate_path, is_cpp_header_path, is_cpp_source_admitted, normalize_cc_rel_path,
     resolve_relative_include_path, CPP_ADMISSION_RULE_VER,
@@ -14,14 +15,17 @@ use crate::cpp_lang::{
     CppNsAliasInfo, CppParseStatus, CppScalarType, CppSigStatus, CppSymbol, CppTopLevelItem,
     CppType, CppTypeAliasInfo, CppUsingDeclInfo, CppUsingDirectiveInfo,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir::GraphIr;
 use crate::ir::{
-    EdgeProvenanceKind, FileIrSummary, GraphIr, IncrementalUpdateReport, InvalidationReason,
-    IrEdge, IrIdentityStability, IrInvariantError, IrNode, IrResolutionCompleteness,
+    EdgeProvenanceKind, FileIrSummary, IncrementalUpdateReport, InvalidationReason,
+    IrIdentityStability, IrInvariantError, IrResolutionCompleteness,
     NodeIdentityKind, ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason,
     UnresolvedReference,
 };
 use crate::ir_cache::{ExportedPartitionFile, HydratedPartitionFile, IrCacheError};
-use crate::partition_driver::ResolverOutputAdmission;
+use crate::export_index::SummaryLookup;
+use crate::partition_driver::{DependencyKeyRows, DependencyKeySet, ResolverOutputAdmission, ResolverVec};
 use crate::resource::{ResourceBudgetError, ResourceGovernor};
 use crate::{Confidence, FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
@@ -52,16 +56,17 @@ fn cpp_capability(parse_status: CppParseStatus, unresolved_references: u32) -> F
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct PerFileResolution {
+struct PerFileResolution<E = Vec<PartitionEdge>, U = Vec<UnresolvedReference>, D = BTreeSet<String>> {
     file_summary: Option<FileIrSummary>,
-    nodes: Vec<IrNode>,
-    edges: Vec<IrEdge>,
-    unresolved: Vec<UnresolvedReference>,
-    deps: BTreeSet<String>,
-    waiters: BTreeSet<String>,
+    nodes: Vec<CppNodeDto>,
+    edges: E,
+    unresolved: U,
+    deps: D,
+    waiters: D,
 }
 
 #[derive(Debug, Clone)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub struct CppGraphBuilder {
     raw_sources: BTreeMap<String, Vec<u8>>,
     extractions: BTreeMap<String, CppFileExtraction>,
@@ -72,6 +77,7 @@ pub struct CppGraphBuilder {
     rdeps: ReverseDependencyIndex,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 impl CppGraphBuilder {
     pub fn build_from_sources(sources: &BTreeMap<String, Vec<u8>>) -> Self {
         Self::build_from_sources_with_rejected_headers(sources, &BTreeSet::new())
@@ -342,7 +348,14 @@ impl CppGraphBuilder {
                 filter_header_relationships(ext, &mut file, includers.get(path), &ctx, None)
                     .expect("compatibility resolver has no budget admission");
             }
-            self.per_file.insert(path.clone(), file);
+            self.per_file.insert(path.clone(), PerFileResolution {
+                nodes: file.nodes,
+                edges: file.edges.into_unmetered_rows(),
+                unresolved: file.unresolved.into_unmetered_rows(),
+                deps: file.deps.into_unmetered_keys(),
+                waiters: file.waiters.into_unmetered_keys(),
+                file_summary: file.file_summary,
+            });
         }
     }
 
@@ -353,10 +366,10 @@ impl CppGraphBuilder {
                 graph.files.insert(rel.clone(), sum.clone());
             }
             for node in &res.nodes {
-                graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.clone()));
+                graph.nodes.insert(node.canonical_key.clone(), std::sync::Arc::new(node.compact_fields().to_legacy_node(&node.file_path)));
             }
             for edge in &res.edges {
-                graph.edges.insert(std::sync::Arc::new(edge.clone()));
+                graph.edges.insert(std::sync::Arc::new(edge.to_legacy_edge()));
             }
             for unres in &res.unresolved {
                 graph.unresolved_references.insert(std::sync::Arc::new(unres.clone()));
@@ -387,30 +400,7 @@ impl CppGraphBuilder {
             let res = self.per_file.get(rel_path).ok_or_else(|| {
                 IrCacheError::Integrity(format!("missing PerFileResolution for '{rel_path}'"))
             })?;
-            let summary = res.file_summary.as_ref().ok_or_else(|| {
-                IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
-            })?;
-            let parsed_payload = encode_cpp_parsed_v1(ext)?;
-            let resolved_payload = encode_cpp_resolved_v1(res, &self.known_rejected_headers)?;
-            out.push(ExportedPartitionFile {
-                rel_path: rel_path.clone(),
-                partition: "cpp",
-                content_blake3: summary.content_blake3.clone(),
-                body_fp: ext.body_fp.clone(),
-                file_resolution_fp: ext.provider_fp.clone(),
-                resolution_fp: ext.resolution_fp.clone(),
-                resolution_completeness: match summary.resolution_completeness {
-                    IrResolutionCompleteness::Complete => "complete",
-                    IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
-                },
-                parse_status: summary.capability.parse_status.clone(),
-                parse_error_count: summary.parse_error_count,
-                has_wildcard_import: summary.has_wildcard_import,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps: res.deps.iter().cloned().collect(),
-                unresolved_waiter_keys: res.waiters.iter().cloned().collect(),
-            });
+            out.push(encode_cache_row(rel_path, ext, res, &self.known_rejected_headers)?);
         }
         Ok(out)
     }
@@ -424,116 +414,14 @@ impl CppGraphBuilder {
         let mut extractions = BTreeMap::new();
         let mut per_file = BTreeMap::new();
 
-        let mut seen_ver: Option<u32> = None;
-        for entry in entries {
-            if entry.partition != "cpp" {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "expected partition 'cpp', got '{}'",
-                    entry.partition
-                )));
-            }
-            if !is_cpp_candidate_path(&entry.rel_path) {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "non-C++ path '{}' in C++ cache partition",
-                    entry.rel_path
-                )));
-            }
-            let (p_ver, _) = inspect_cpp_header(&entry.parsed_payload)?;
-            let (r_ver, _) = inspect_cpp_header(&entry.resolved_payload)?;
-            if p_ver != r_ver {
-                return Err(IrCacheError::Codec(format!(
-                    "mixed CPPIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
-                    entry.rel_path
-                )));
-            }
-            if let Some(prev_ver) = seen_ver {
-                if prev_ver != p_ver {
-                    return Err(IrCacheError::Codec(format!(
-                        "mixed CPPIRV framing across C++ partition entries ({prev_ver} vs {p_ver})"
-                    )));
-                }
-            } else {
-                seen_ver = Some(p_ver);
-            }
-        }
-        if let Some(ver) = seen_ver {
-            if ver != CPP_IR_CACHE_FORMAT_VER {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "C++ cache payload version {ver} != expected {CPP_IR_CACHE_FORMAT_VER}"
-                )));
-            }
-        }
+        validate_cpp_cache_headers(entries.iter().copied())?;
 
         let mut expected_rejected_headers: Option<BTreeSet<String>> = None;
 
         for entry in entries {
-            let ext = decode_cpp_parsed_v1(
-                &entry.parsed_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
+            let (ext, res) = decode_verified_cpp_file(
+                entry, max_blob_bytes, max_total_bytes, decoded_acc, &mut expected_rejected_headers,
             )?;
-            if ext.rel_path != entry.rel_path
-                || ext.admission_rule_ver != CPP_ADMISSION_RULE_VER
-                || !ext.is_admitted
-                || ext.is_header != is_cpp_header_path(&entry.rel_path)
-            {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "invalid or incompatible C++ admission metadata for '{}'",
-                    entry.rel_path
-                )));
-            }
-            if ext.body_fp != entry.content_blake3
-                || ext.body_fp != entry.body_fp
-                || recompute_cpp_provider_fp(&ext) != entry.file_resolution_fp
-                || recompute_cpp_resolution_fp(&ext) != entry.resolution_fp
-            {
-                return Err(IrCacheError::IncompatiblePartition(format!(
-                    "stale or mismatched C++ cache metadata for '{}'",
-                    entry.rel_path
-                )));
-            }
-
-            let (res, entry_rejected) = decode_cpp_resolved_v1(
-                &entry.resolved_payload,
-                max_blob_bytes,
-                max_total_bytes,
-                decoded_acc,
-            )?;
-            let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
-            if let Some(prev_rej) = &expected_rejected_headers {
-                if prev_rej != &entry_rej_set {
-                    return Err(IrCacheError::Integrity(format!(
-                        "mismatched rejected-header inventory in hydrated C++ entry '{}'",
-                        entry.rel_path
-                    )));
-                }
-            } else {
-                expected_rejected_headers = Some(entry_rej_set);
-            }
-
-            let summary = res.file_summary.as_ref().ok_or_else(|| {
-                IrCacheError::Integrity(format!(
-                    "missing FileIrSummary in hydrated C++ entry '{}'",
-                    entry.rel_path
-                ))
-            })?;
-            if summary.rel_path != entry.rel_path
-                || summary.content_blake3 != entry.content_blake3
-                || summary.body_fp != ext.body_fp
-                || summary.resolution_fp != ext.resolution_fp
-            {
-                return Err(IrCacheError::Integrity(format!(
-                    "summary mismatch during C++ hydration for '{}'",
-                    entry.rel_path
-                )));
-            }
-            if res.deps != entry.expected_file_deps || res.waiters != entry.expected_waiter_keys {
-                return Err(IrCacheError::Integrity(format!(
-                    "dependency/waiter mismatch during C++ hydration for '{}'",
-                    entry.rel_path
-                )));
-            }
             extractions.insert(entry.rel_path.clone(), ext);
             per_file.insert(entry.rel_path.clone(), res);
         }
@@ -581,38 +469,87 @@ struct ProviderDefEntry<'a> {
     linkage_conflict: bool,
 }
 
+struct CppProviderRows<T> {
+    rows: Vec<T>,
+    _admission: Option<crate::resource::AdmissionGuard>,
+}
+
+impl<T> CppProviderRows<T> {
+    fn new(
+        count: usize, governor: Option<&ResourceGovernor>, resource: &'static str,
+    ) -> Result<Self, ResourceBudgetError> {
+        if let Some(governor) = governor {
+            let admission = crate::partition_driver::admit_working_set(
+                &mut governor.clone(), resource, &[(count, std::mem::size_of::<T>())],
+            )?;
+            let rows = crate::resource::allocate_admitted_vec(count, "compact-builder", resource)?;
+            return Ok(Self { rows, _admission: Some(admission) });
+        }
+        Ok(Self { rows: Vec::new(), _admission: None })
+    }
+}
+
+type CppDefinitions<'a> = CppProviderRows<(usize, ProviderDefEntry<'a>)>;
+
+impl<'a> CppDefinitions<'a> {
+    fn push(&mut self, entry: ProviderDefEntry<'a>) {
+        self.rows.push((self.rows.len(), entry));
+    }
+
+    fn get(
+        &self, compare: impl Fn(&CppFuncDefInfo) -> std::cmp::Ordering,
+    ) -> Option<&[(usize, ProviderDefEntry<'a>)]> {
+        let start = self.rows.partition_point(|(_, entry)| compare(entry.def).is_lt());
+        let count = self.rows[start..].partition_point(|(_, entry)| compare(entry.def).is_eq());
+        (count != 0).then_some(&self.rows[start..start + count])
+    }
+}
+
 #[allow(clippy::type_complexity)]
 struct GlobalCppContext<'a> {
-    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    extractions: &'a dyn SummaryLookup<CppFileExtraction>,
     admitted_headers: BTreeSet<String>,
     rejected_headers: &'a BTreeSet<String>,
     /// External-linkage physical free function definitions from `.cpp` TUs keyed by `(ns_scope, name)`.
-    ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
+    ext_free_defs: CppDefinitions<'a>,
     /// External-linkage physical member definitions from `.cpp` TUs keyed by `(ns_scope, class_chain, name)`.
-    ext_member_defs: BTreeMap<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'a>>>,
-    ordinal_symbols: Option<&'a BTreeMap<String, BTreeSet<String>>>,
-    query_cohorts: BTreeMap<String, usize>,
+    ext_member_defs: CppDefinitions<'a>,
+    ordinal_symbols: Option<&'a dyn SummaryLookup<compact_driver::OrdinalKeys>>,
+    query_cohorts: CppProviderRows<(&'a str, usize)>,
 }
 
 impl<'a> GlobalCppContext<'a> {
     #[allow(clippy::type_complexity)]
     fn build(
-        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        extractions: &'a dyn SummaryLookup<CppFileExtraction>,
         rejected_headers: &'a BTreeSet<String>,
-        ordinal_symbols: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+        ordinal_symbols: Option<&'a dyn SummaryLookup<compact_driver::OrdinalKeys>>,
         mut governor: Option<&mut ResourceGovernor>,
     ) -> Result<Self, ResourceBudgetError> {
-        let admitted_headers = extractions.iter().filter(|(_, ext)| ext.is_header)
+        let admitted_headers = extractions.iter_items().filter(|(_, ext)| ext.is_header)
             .map(|(path, _)| path.clone()).collect();
 
-        let mut ext_free_defs: BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'a>>> =
-            BTreeMap::new();
-        let mut ext_member_defs: BTreeMap<
-            (Vec<String>, Vec<String>, String),
-            Vec<ProviderDefEntry<'a>>,
-        > = BTreeMap::new();
+        let exact = governor.as_deref().filter(|owner| owner.uses_exact_vec_layouts()).cloned();
+        let exact = exact.as_ref();
+        let mut free = 0;
+        let mut members = 0;
+        if exact.is_some() {
+            for (_, ext) in extractions.iter_items().filter(|(_, ext)| !ext.is_header) {
+                for item in &ext.items {
+                    if let CppTopLevelItem::FuncDef(definition) = item {
+                        if definition.is_method {
+                            members = crate::partition_driver::add_work(members, 1, "cpp-provider-member-rows")?;
+                        } else {
+                            free = crate::partition_driver::add_work(free, 1, "cpp-provider-free-rows")?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut ext_free_defs = CppDefinitions::new(free, exact, "cpp-provider-free-rows")?;
+        let mut ext_member_defs = CppDefinitions::new(members, exact, "cpp-provider-member-rows")?;
 
-        for (rel, ext) in extractions {
+        for (rel, ext) in extractions.iter_items() {
             if ext.is_header {
                 // R03-C: Header definitions are only visible when included in a TU, never globally.
                 continue;
@@ -685,60 +622,69 @@ impl<'a> GlobalCppContext<'a> {
                         linkage_conflict,
                     };
                     if fd.is_method {
-                        ext_member_defs
-                            .entry((
-                                fd.ns_scope.clone(),
-                                fd.owner_class_chain.clone(),
-                                fd.name.clone(),
-                            ))
-                            .or_default()
-                            .push(entry);
+                        ext_member_defs.push(entry);
                     } else {
-                        ext_free_defs
-                            .entry((fd.ns_scope.clone(), fd.name.clone()))
-                            .or_default()
-                            .push(entry);
+                        ext_free_defs.push(entry);
                     }
                 }
             }
         }
 
+        ext_free_defs.rows.sort_unstable_by(|(left_ordinal, left), (right_ordinal, right)| {
+            (&left.def.ns_scope, &left.def.name).cmp(&(&right.def.ns_scope, &right.def.name))
+                .then_with(|| left_ordinal.cmp(right_ordinal))
+        });
+        ext_member_defs.rows.sort_unstable_by(|(left_ordinal, left), (right_ordinal, right)| {
+            (&left.def.ns_scope, &left.def.owner_class_chain, &left.def.name)
+                .cmp(&(&right.def.ns_scope, &right.def.owner_class_chain, &right.def.name))
+                .then_with(|| left_ordinal.cmp(right_ordinal))
+        });
         let query_cohorts = if ordinal_symbols.is_some() {
-            compact_driver::query_cohorts(&ext_free_defs, &ext_member_defs)?
+            compact_driver::query_cohorts(&ext_free_defs, &ext_member_defs, exact)?
         } else {
-            BTreeMap::new()
+            CppProviderRows::new(0, None, "cpp-provider-query-cohorts")?
         };
         Ok(Self {
             extractions, admitted_headers, rejected_headers, ext_free_defs, ext_member_defs,
             ordinal_symbols, query_cohorts,
         })
     }
+
+    fn external_free(&self, namespace: &[String], name: &str) -> Option<impl Iterator<Item = &ProviderDefEntry<'a>> + '_> {
+        self.ext_free_defs.get(|def| (def.ns_scope.as_slice(), def.name.as_str()).cmp(&(namespace, name)))
+            .map(|rows| rows.iter().map(|(_, entry)| entry))
+    }
+
+    fn external_members(
+        &self, namespace: &[String], owner: &[String], name: &str,
+    ) -> Option<impl Iterator<Item = &ProviderDefEntry<'a>> + '_> {
+        self.ext_member_defs.get(|def| {
+            (def.ns_scope.as_slice(), def.owner_class_chain.as_slice(), def.name.as_str())
+                .cmp(&(namespace, owner, name))
+        }).map(|rows| rows.iter().map(|(_, entry)| entry))
+    }
+
+    fn query_cohort(&self, name: &str) -> usize {
+        self.query_cohorts.rows.binary_search_by_key(&name, |(key, _)| *key)
+            .ok().map_or(0, |index| self.query_cohorts.rows[index].1)
+    }
+
 }
 
-fn competing_header_candidates_raw(
-    raw_inc: &str,
-    admitted_headers: &BTreeSet<String>,
-    rejected_headers: &BTreeSet<String>,
-) -> Vec<String> {
-    let fname = raw_inc.rsplit(['/', '\\']).next().unwrap_or(raw_inc);
-    let mut out = BTreeSet::new();
-    for h in admitted_headers {
-        if h.rsplit('/').next().unwrap_or(h) == fname {
-            out.insert(h.clone());
-        }
-    }
-    for h in rejected_headers {
-        if h.rsplit('/').next().unwrap_or(h) == fname {
-            out.insert(h.clone());
-        }
-    }
-    out.into_iter().collect()
+fn competing_headers<'a>(
+    raw_inc: &'a str,
+    admitted_headers: &'a BTreeSet<String>,
+    rejected_headers: &'a BTreeSet<String>,
+) -> impl Iterator<Item = &'a str> + Clone {
+    let filename = raw_inc.rsplit(['/', '\\']).next().unwrap_or(raw_inc);
+    admitted_headers.union(rejected_headers).map(String::as_str)
+        .filter(move |path| path.rsplit('/').next().unwrap_or(path) == filename)
 }
 
 enum IncludeResolve {
     Admitted(String),
     Rejected(String),
-    Ambiguous(Vec<String>),
+    Ambiguous,
     Missing(String),
     Unsupported,
 }
@@ -761,9 +707,8 @@ fn resolve_include_target_raw(
     if !is_cpp_header_path(&rel_cand) {
         return IncludeResolve::Missing(inc.raw_text.clone());
     }
-    let cands = competing_header_candidates_raw(&inc.raw_text, admitted_headers, rejected_headers);
-    if cands.len() > 1 {
-        return IncludeResolve::Ambiguous(cands);
+    if competing_headers(&inc.raw_text, admitted_headers, rejected_headers).take(2).count() > 1 {
+        return IncludeResolve::Ambiguous;
     }
     if admitted_headers.contains(&rel_cand) {
         IncludeResolve::Admitted(rel_cand)
@@ -790,7 +735,7 @@ struct TuClosure {
 
 fn collect_tu_closure(
     root_path: &str,
-    extractions: &BTreeMap<String, CppFileExtraction>,
+    extractions: &dyn SummaryLookup<CppFileExtraction>,
     ctx: &GlobalCppContext<'_>,
 ) -> TuClosure {
     collect_tu_closure_raw(root_path, extractions, &ctx.admitted_headers, ctx.rejected_headers)
@@ -798,7 +743,7 @@ fn collect_tu_closure(
 
 fn collect_tu_closure_raw(
     root_path: &str,
-    extractions: &BTreeMap<String, CppFileExtraction>,
+    extractions: &dyn SummaryLookup<CppFileExtraction>,
     admitted_headers: &BTreeSet<String>,
     rejected_headers: &BTreeSet<String>,
 ) -> TuClosure {
@@ -813,7 +758,7 @@ fn collect_tu_closure_raw(
         cur_path: &str,
         is_root: bool,
         root_inc_byte: Option<usize>,
-        extractions: &BTreeMap<String, CppFileExtraction>,
+        extractions: &dyn SummaryLookup<CppFileExtraction>,
         admitted_headers: &BTreeSet<String>,
         rejected_headers: &BTreeSet<String>,
         visited: &mut BTreeSet<String>,
@@ -1089,49 +1034,93 @@ impl<'a> CandItem<'a> {
     }
 }
 
-fn cpp_declaration_nodes(rel_path: &str, ext: &CppFileExtraction) -> Vec<IrNode> {
-    let mut nodes = Vec::new();
-    let mod_ck = cpp_module_canonical_key(rel_path);
-    // Module node
-    nodes.push(IrNode {
-        canonical_key: mod_ck.clone(),
-        file_path: rel_path.to_string(),
-        module_name: ext.module_name.clone(),
-        container: None,
-        name: "<module>".to_string(),
-        qualified_name: ext.module_name.clone(),
-        kind: "module".to_string(),
-        start_line: 1,
-        end_line: 1,
-        identity_kind: NodeIdentityKind::Module,
-        identity_stability: IrIdentityStability::DurableCanonical,
-        has_parse_error: ext.has_parse_errors,
-        ast_v2_fp: None,
-        resolution_fp: ext.resolution_fp.clone(),
-        docstring: None,
-    });
-
-    for sym in &ext.symbols {
-        nodes.push(IrNode {
-            canonical_key: sym.key.to_canonical_string(),
-            file_path: rel_path.to_string(),
-            module_name: ext.module_name.clone(),
-            container: sym.container.clone(),
-            name: sym.name.clone(),
-            qualified_name: sym.qualified_name.clone(),
-            kind: sym.kind.clone(),
-            start_line: sym.start_line,
-            end_line: sym.end_line,
-            identity_kind: sym.identity_kind,
-            identity_stability: sym.identity_stability,
-            has_parse_error: sym.has_parse_error,
-            ast_v2_fp: sym.fingerprint.as_ref().map(Fingerprint::as_storage_string),
-            resolution_fp: ext.resolution_fp.clone(),
+fn cpp_node_fields<'a>(
+    ext: &'a CppFileExtraction,
+    key: &'a str,
+    symbol: Option<&'a crate::cpp_lang::CppSymbol>,
+    fingerprint: Option<&'a str>,
+) -> crate::compact_ir::CompactNodeFields<'a> {
+    use crate::compact_ir::CompactNodeFields;
+    if let Some(symbol) = symbol {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: &ext.module_name,
+            container: symbol.container.as_deref(),
+            name: &symbol.name,
+            qualified_name: &symbol.qualified_name,
+            kind: &symbol.kind,
+            start_line: symbol.start_line,
+            end_line: symbol.end_line,
+            identity_kind: symbol.identity_kind,
+            identity_stability: symbol.identity_stability,
+            has_parse_error: symbol.has_parse_error,
+            ast_v2_fp: fingerprint,
+            resolution_fp: &ext.resolution_fp,
             docstring: None,
-        });
+        }
+    } else {
+        CompactNodeFields {
+            canonical_key: key,
+            module_name: &ext.module_name,
+            container: None,
+            name: "<module>",
+            qualified_name: &ext.module_name,
+            kind: "module",
+            start_line: 1,
+            end_line: 1,
+            identity_kind: NodeIdentityKind::Module,
+            identity_stability: IrIdentityStability::DurableCanonical,
+            has_parse_error: ext.has_parse_errors,
+            ast_v2_fp: None,
+            resolution_fp: &ext.resolution_fp,
+            docstring: None,
+        }
     }
+}
 
-    nodes
+fn cpp_declaration_nodes<'a>(rel_path: &'a str, ext: &'a CppFileExtraction) -> impl Iterator<Item = CppNodeDto> + 'a {
+    let path = rel_path;
+    std::iter::once(None)
+        .chain(ext.symbols.iter().map(Some))
+        .map(move |symbol| {
+            let key = symbol.map(|symbol| symbol.key.to_canonical_string())
+                .unwrap_or_else(|| cpp_module_canonical_key(path));
+            let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| value.as_storage_string());
+            let fields = cpp_node_fields(ext, &key, symbol, fingerprint.as_deref());
+            CppNodeDto {
+                file_path: path.to_owned(),
+                module_name: fields.module_name.to_owned(),
+                container: fields.container.map(str::to_owned),
+                name: fields.name.to_owned(),
+                qualified_name: fields.qualified_name.to_owned(),
+                kind: fields.kind.to_owned(),
+                start_line: fields.start_line,
+                end_line: fields.end_line,
+                is_module: fields.identity_kind == NodeIdentityKind::Module,
+                is_type: false,
+                is_durable: fields.identity_stability == IrIdentityStability::DurableCanonical,
+                has_parse_error: fields.has_parse_error,
+                resolution_fp: fields.resolution_fp.to_owned(),
+                ast_v2_fp: fingerprint,
+                canonical_key: key,
+            }
+        })
+}
+
+type CompactCppResolution = PerFileResolution<ResolverVec<PartitionEdge>, ResolverVec<UnresolvedReference>, DependencyKeySet>;
+
+fn cpp_resolution_rows(
+    mut output: Option<&mut ResolverOutputAdmission>,
+) -> Result<CompactCppResolution, ResourceBudgetError> {
+    Ok(PerFileResolution {
+        nodes: Vec::new(),
+        edges: ResolverVec::for_query(output.as_deref_mut(), "resolver-edges")?,
+        unresolved: ResolverVec::for_query(output.as_deref_mut(), "resolver-unresolved")?,
+        deps: DependencyKeySet::for_query(output.as_deref_mut(), "resolver-dependency-files")?,
+        waiters: DependencyKeySet::for_query(output, "resolver-dependency-waiters")?,
+        file_summary: None,
+    })
 }
 
 fn resolve_single_file(
@@ -1140,36 +1129,39 @@ fn resolve_single_file(
     ctx: &GlobalCppContext<'_>,
     emit_declarations: bool,
     mut output: Option<&mut ResolverOutputAdmission>,
-) -> Result<PerFileResolution, ResourceBudgetError> {
-    let mut res = PerFileResolution::default();
+) -> Result<CompactCppResolution, ResourceBudgetError> {
+    let include_owner = output.as_deref().map(ResolverOutputAdmission::governor)
+        .filter(|governor| governor.uses_exact_vec_layouts()).cloned();
+    let include_owner = include_owner.as_ref();
+    let mut res = cpp_resolution_rows(output.as_deref_mut())?;
     let mod_ck = cpp_module_canonical_key(rel_path);
     let tu = collect_tu_closure(rel_path, ctx.extractions, ctx);
 
     if emit_declarations {
-        res.nodes = cpp_declaration_nodes(rel_path, ext);
+        res.nodes = cpp_declaration_nodes(rel_path, ext).collect();
     }
 
     let mut is_complete = !ext.has_parse_errors && !ext.has_unsupported_preproc && !tu.tainted_tous_wide;
 
     // Resolve includes
     for inc in &ext.includes {
-        ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
+
         if inc.is_conditional {
             is_complete = false;
-            res.unresolved.push(UnresolvedReference {
+            res.unresolved.try_push(UnresolvedReference {
                 file: rel_path.to_string(),
                 enclosing_symbol: None,
                 line: inc.line,
                 kind: UnresolvedRefKind::Import,
                 raw_target: inc.raw_text.clone(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
+            })?;
             continue;
         }
         match resolve_include_target(rel_path, inc, ctx) {
             IncludeResolve::Admitted(target) => {
-                res.deps.insert(target.clone());
-                res.edges.push(IrEdge::new(
+                res.deps.record(&[&target])?;
+                res.edges.try_push(PartitionEdge::new(
                     mod_ck.clone(),
                     cpp_module_canonical_key(&target),
                     RelationKind::ImportsFrom,
@@ -1177,12 +1169,12 @@ fn resolve_single_file(
                     rel_path,
                     inc.line,
                     vec![format!("#include \"{}\"", inc.raw_text)],
-                ));
+                ))?;
             }
             IncludeResolve::Rejected(target) => {
                 is_complete = false;
-                res.waiters.insert(format!("inc:{target}"));
-                res.unresolved.push(UnresolvedReference {
+                res.waiters.record(&["inc:", &target])?;
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.to_string(),
                     enclosing_symbol: None,
                     line: inc.line,
@@ -1191,48 +1183,64 @@ fn resolve_single_file(
                     reason: UnresolvedRefReason::UnsupportedBuildConfig {
                         detail: "included C++ header failed admission".to_string(),
                     },
-                });
+                })?;
             }
-            IncludeResolve::Ambiguous(cands) => {
+            IncludeResolve::Ambiguous => {
                 is_complete = false;
-                for c in &cands {
-                    if ctx.admitted_headers.contains(c) {
-                        res.deps.insert(c.clone());
+                let matches = competing_headers(&inc.raw_text, &ctx.admitted_headers, ctx.rejected_headers);
+                let length = matches.clone().try_fold(0, |length, path| {
+                    crate::partition_driver::add_work(length, path.len(), "cpp-include-candidate-text")
+                })?;
+                let mut governor = include_owner.cloned();
+                let _text = governor.as_mut().map(|governor| {
+                    crate::partition_driver::admit_working_set(governor, "cpp-include-candidate-text", &[(1, length)])
+                }).transpose()?;
+                let mut candidates = CppProviderRows::new(matches.clone().count(), include_owner, "cpp-include-candidate-rows")?;
+                for path in matches {
+                    if ctx.admitted_headers.contains(path) {
+                        res.deps.record(&[path])?;
                     } else {
-                        res.waiters.insert(format!("inc:{c}"));
+                        res.waiters.record(&["inc:", path])?;
                     }
+                    let mut bytes = if include_owner.is_some() {
+                        crate::resource::allocate_admitted_vec(path.len(), "compact-builder", "cpp-include-candidate-text")?
+                    } else {
+                        Vec::with_capacity(path.len())
+                    };
+                    bytes.extend_from_slice(path.as_bytes());
+                    candidates.rows.push(String::from_utf8(bytes).expect("copied UTF-8 C++ header path"));
                 }
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.to_string(),
                     enclosing_symbol: None,
                     line: inc.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: inc.raw_text.clone(),
-                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                });
+                    reason: UnresolvedRefReason::AmbiguousTarget { candidates: candidates.rows },
+                })?;
             }
             IncludeResolve::Missing(target) => {
                 is_complete = false;
-                res.waiters.insert(format!("inc:{target}"));
-                res.unresolved.push(UnresolvedReference {
+                res.waiters.record(&["inc:", &target])?;
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.to_string(),
                     enclosing_symbol: None,
                     line: inc.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: inc.raw_text.clone(),
                     reason: UnresolvedRefReason::ExternalOrMissingModule,
-                });
+                })?;
             }
             IncludeResolve::Unsupported => {
                 is_complete = false;
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.to_string(),
                     enclosing_symbol: None,
                     line: inc.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: inc.raw_text.clone(),
                     reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                });
+                })?;
             }
         }
     }
@@ -1246,20 +1254,20 @@ fn resolve_single_file(
         if let IncludeResolve::Admitted(t) = resolve_include_target(rel_path, inc, ctx) {
             if header_reaches_target(&t, rel_path, ctx, &mut BTreeSet::new()) {
                 is_complete = false;
-                res.unresolved.push(UnresolvedReference {
+                res.unresolved.try_push(UnresolvedReference {
                     file: rel_path.to_string(),
                     enclosing_symbol: None,
                     line: inc.line,
                     kind: UnresolvedRefKind::Import,
                     raw_target: inc.raw_text.clone(),
                     reason: UnresolvedRefReason::ReExportCycle,
-                });
+                })?;
             }
         }
     }
 
     // Build ordered visible items for this TU (headers before current file items after their include line)
-    ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
+
     let ordered_items = collect_tu_ordered_items(rel_path, ext, ctx);
 
     // Resolve CPP-4 explicit single/direct inheritance (gated on TU completeness!)
@@ -1281,19 +1289,19 @@ fn resolve_single_file(
             {
                 is_complete = false;
                 for base in &ci.bases {
-                    res.unresolved.push(UnresolvedReference {
+                    res.unresolved.try_push(UnresolvedReference {
                         file: rel_path.to_string(),
                         enclosing_symbol: Some(ci.canonical_key.clone()),
                         line: ci.line,
                         kind: UnresolvedRefKind::Inheritance,
                         raw_target: base.raw_name.clone(),
                         reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-                    });
+                    })?;
                 }
                 continue;
             }
             for base in &ci.bases {
-                ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
+
                 match resolve_class_in_tu(
                     &base.raw_name,
                     &ci.ns_scope,
@@ -1307,7 +1315,7 @@ fn resolve_single_file(
                         if target_ci.canonical_key != ci.canonical_key {
                             if !cpp_ck_is_durable(target_file, &target_ci.canonical_key, ctx) {
                                 is_complete = false;
-                                res.unresolved.push(UnresolvedReference {
+                                res.unresolved.try_push(UnresolvedReference {
                                     file: rel_path.to_string(),
                                     enclosing_symbol: Some(ci.canonical_key.clone()),
                                     line: ci.line,
@@ -1316,12 +1324,12 @@ fn resolve_single_file(
                                     reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                                         candidates: vec![target_ci.canonical_key.clone()],
                                     },
-                                });
+                                })?;
                             } else {
                                 if target_file != rel_path {
-                                    res.deps.insert(target_file.to_string());
+                                    res.deps.record(&[target_file])?;
                                 }
-                                res.edges.push(IrEdge::new(
+                                res.edges.try_push(PartitionEdge::new(
                                     ci.canonical_key.clone(),
                                     target_ci.canonical_key.clone(),
                                     RelationKind::Inherits,
@@ -1329,32 +1337,32 @@ fn resolve_single_file(
                                     rel_path,
                                     ci.line,
                                     vec![format!("{} : {}", ci.name, base.raw_name)],
-                                ));
+                                ))?;
                             }
                         }
                     }
                     ClassLookup::Ambiguous(cands) => {
                         is_complete = false;
-                        res.unresolved.push(UnresolvedReference {
+                        res.unresolved.try_push(UnresolvedReference {
                             file: rel_path.to_string(),
                             enclosing_symbol: Some(ci.canonical_key.clone()),
                             line: ci.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: base.raw_name.clone(),
                             reason: UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                        });
+                        })?;
                     }
                     ClassLookup::NotFound => {
                         is_complete = false;
-                        res.waiters.insert(format!("sym:{}", base.raw_name));
-                        res.unresolved.push(UnresolvedReference {
+                        res.waiters.record(&["sym:", &base.raw_name])?;
+                        res.unresolved.try_push(UnresolvedReference {
                             file: rel_path.to_string(),
                             enclosing_symbol: Some(ci.canonical_key.clone()),
                             line: ci.line,
                             kind: UnresolvedRefKind::Inheritance,
                             raw_target: base.raw_name.clone(),
                             reason: UnresolvedRefReason::UnboundName,
-                        });
+                        })?;
                     }
                 }
             }
@@ -1363,14 +1371,12 @@ fn resolve_single_file(
 
     // Resolve calls
     for call in &ext.calls {
-        ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
+
         let _query = output.as_mut().map(|output| compact_driver::admit_call_query(output, call, ctx)).transpose()?;
-        resolve_call_site(rel_path, ext, call, &tu, &ordered_items, ctx, &mut res, &mut is_complete);
+        resolve_call_site(rel_path, ext, call, &tu, &ordered_items, ctx, &mut res, &mut is_complete)?;
     }
 
-    ResolverOutputAdmission::record_step(&mut output, &res.edges, &res.unresolved)?;
-    res.unresolved.sort();
-    res.unresolved.dedup();
+    res.unresolved.sort_and_dedup();
 
     let summary = FileIrSummary {
         rel_path: rel_path.to_string(),
@@ -1460,7 +1466,7 @@ fn item_start_byte(it: &CppTopLevelItem) -> usize {
 fn collect_tu_ordered_items_raw<'a>(
     root_path: &'a str,
     root_ext: &'a CppFileExtraction,
-    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    extractions: &'a dyn SummaryLookup<CppFileExtraction>,
     admitted_headers: &BTreeSet<String>,
     rejected_headers: &BTreeSet<String>,
 ) -> Vec<OrderedTuItem<'a>> {
@@ -1472,7 +1478,7 @@ fn collect_tu_ordered_items_raw<'a>(
     fn expand_header<'a>(
         hdr_path: &'a str,
         root_byte: usize,
-        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        extractions: &'a dyn SummaryLookup<CppFileExtraction>,
         admitted_headers: &BTreeSet<String>,
         rejected_headers: &BTreeSet<String>,
         visited: &mut BTreeSet<String>,
@@ -2154,31 +2160,31 @@ fn resolve_call_site(
     tu: &TuClosure,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
+) -> Result<(), ResourceBudgetError> {
     let caller_ck = call
         .enclosing_func_ck
         .clone()
         .unwrap_or_else(|| cpp_module_canonical_key(rel_path));
 
-    let push_unres = |res: &mut PerFileResolution,
+    let push_unres = |res: &mut CompactCppResolution,
                       is_complete: &mut bool,
                       reason: UnresolvedRefReason| {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason,
-        });
+        })
     };
 
     if call.has_parse_error || call.enclosing_has_parse_error || ext.has_parse_errors {
-        push_unres(res, is_complete, UnresolvedRefReason::ParseErrorInSite);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::ParseErrorInSite)?;
+        return Ok(());
     }
 
     if call.in_conditional
@@ -2189,38 +2195,38 @@ fn resolve_call_site(
             .earliest_unavailable_byte
             .is_some_and(|eb| eb <= call.start_byte)
     {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     }
 
     if check_guard_collision(call, tu, ctx) {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     }
 
     if call.shadowed_by_local || call.shadowed_by_param || call.shadowed_as_non_func_local {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+        return Ok(());
     }
 
     match call.kind {
         CppCallKind::UnsupportedCallee => {
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
         }
         CppCallKind::FieldMember => {
             // CPP-3b concrete object receivers & ptr->m() / ref.m() are explicitly deferred
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
         }
         CppCallKind::ThisArrowMember => {
             if effective_enclosing_static_status(ext, call, ordered_items)
                 != EnclosingStaticStatus::NonStatic
             {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             }
             let Some(ref mname) = call.callee_name else {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             };
             resolve_same_class_member_call(
                 rel_path,
@@ -2231,20 +2237,20 @@ fn resolve_call_site(
                 ctx,
                 res,
                 is_complete,
-            );
+            )?;
         }
         CppCallKind::UnqualifiedIdent => {
             let Some(ref cname) = call.callee_name else {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+                return Ok(());
             };
             // CPP-R02-R2: Both static and non-static member bodies retain class-scope lookup first.
             if !call.enclosing_class_chain.is_empty() {
                 match lookup_in_class_hierarchy(call, cname, ordered_items, ctx) {
                     ClassScopeLookup::ProvablyAbsent => {}
                     ClassScopeLookup::Blocked(reason) => {
-                        push_unres(res, is_complete, reason);
-                        return;
+                        push_unres(res, is_complete, reason)?;
+                        return Ok(());
                     }
                     ClassScopeLookup::FoundInClass => {
                         match effective_enclosing_static_status(ext, call, ordered_items) {
@@ -2258,7 +2264,7 @@ fn resolve_call_site(
                                     ctx,
                                     res,
                                     is_complete,
-                                );
+                                )?;
                             }
                             EnclosingStaticStatus::NonStatic => {
                                 resolve_same_class_member_call(
@@ -2270,21 +2276,21 @@ fn resolve_call_site(
                                     ctx,
                                     res,
                                     is_complete,
-                                );
+                                )?;
                             }
                             EnclosingStaticStatus::Indeterminate => {
-                                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
+                                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
                             }
                         }
-                        return;
+                        return Ok(());
                     }
                 }
             }
 
             // ADL-free restriction (CPP-C23): unqualified call with non-scalar arg may invoke ADL -> block!
             if !args_are_adl_free(&call.args) {
-                push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::UnboundName)?;
+                return Ok(());
             }
 
             // Check `using namespace ...;` taint in enclosing scopes
@@ -2292,8 +2298,8 @@ fn resolve_call_site(
                 if oi.root_order_byte <= call.start_byte {
                     if let CppTopLevelItem::UsingDirective(ud) = oi.item {
                         if call.enclosing_ns.starts_with(&ud.enclosing_ns) {
-                            push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-                            return;
+                            push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+                            return Ok(());
                         }
                     }
                 }
@@ -2371,8 +2377,8 @@ fn resolve_call_site(
                 if has_non_func
                     || (!has_local_funcs && local_usings.is_empty() && has_type_or_ns_blocker)
                 {
-                    push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-                    return;
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+                    return Ok(());
                 }
                 if !local_usings.is_empty() {
                     if has_local_funcs || local_usings.len() > 1 {
@@ -2387,8 +2393,8 @@ fn resolve_call_site(
                             res,
                             is_complete,
                             UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                        );
-                        return;
+                        )?;
+                        return Ok(());
                     }
                     let (ud_oi, ud) = local_usings[0];
                     resolve_free_call_via_using_decl(
@@ -2402,8 +2408,8 @@ fn resolve_call_site(
                         ctx,
                         res,
                         is_complete,
-                    );
-                    return;
+                    )?;
+                    return Ok(());
                 }
 
                 let prov = if ordered_items.iter().any(|oi| {
@@ -2432,17 +2438,17 @@ fn resolve_call_site(
                     ctx,
                     res,
                     is_complete,
-                );
-                return;
+                )?;
+                return Ok(());
             }
 
-            res.waiters.insert(format!("sym:{cname}"));
-            push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
+            res.waiters.record(&["sym:", &cname])?;
+            push_unres(res, is_complete, UnresolvedRefReason::UnboundName)?;
         }
         CppCallKind::QualifiedIdent => {
             let Some(ref cname) = call.callee_name else {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+                return Ok(());
             };
             let resolved_segs = if call.is_global_qualified {
                 call.scope_segments.clone()
@@ -2457,8 +2463,8 @@ fn resolve_call_site(
                 ) {
                     NsAliasLookup::Resolved(r) => r,
                     NsAliasLookup::Blocked => {
-                        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-                        return;
+                        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+                        return Ok(());
                     }
                     NsAliasLookup::NotAlias => {
                         // R02-C: Determine winning lexical scope for leading scope segment FIRST;
@@ -2482,8 +2488,8 @@ fn resolve_call_site(
                                 }
                             }
                             let Some(ws) = win_prefix else {
-                                push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
-                                return;
+                                push_unres(res, is_complete, UnresolvedRefReason::UnboundName)?;
+                                return Ok(());
                             };
                             ws
                         } else {
@@ -2539,8 +2545,8 @@ fn resolve_call_site(
                         .iter()
                         .any(|(_, c)| c.is_template || c.is_conditional || c.has_parse_error);
                     if has_non_class_blocker || has_bad_cand || body_cands.is_empty() {
-                        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                        return;
+                        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                        return Ok(());
                     }
                     let mut cks: Vec<&str> = body_cands.iter().map(|(_, c)| c.canonical_key.as_str()).collect();
                     cks.sort_unstable();
@@ -2552,8 +2558,8 @@ fn resolve_call_site(
                             UnresolvedRefReason::AmbiguousTarget {
                                 candidates: cks.into_iter().map(ToString::to_string).collect(),
                             },
-                        );
-                        return;
+                        )?;
+                        return Ok(());
                     }
                     let (cls_file, ci) = body_cands[0];
                     resolve_static_member_call(
@@ -2567,12 +2573,12 @@ fn resolve_call_site(
                         ctx,
                         res,
                         is_complete,
-                    );
-                    return;
+                    )?;
+                    return Ok(());
                 }
                 if has_non_class_blocker {
-                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                    return;
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                    return Ok(());
                 }
             }
 
@@ -2584,8 +2590,8 @@ fn resolve_call_site(
                     call.start_byte,
                     ordered_items,
                 ) {
-                    push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-                    return;
+                    push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+                    return Ok(());
                 }
             }
 
@@ -2594,8 +2600,8 @@ fn resolve_call_site(
                     && matches!(oi.item, CppTopLevelItem::NonFuncDecl(v) if v.ns_scope == target_ns && v.name == *cname)
             });
             if has_non_func {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+                return Ok(());
             }
             let ns_usings: Vec<(&OrderedTuItem<'_>, &CppUsingDeclInfo)> = ordered_items
                 .iter()
@@ -2638,8 +2644,8 @@ fn resolve_call_site(
                         res,
                         is_complete,
                         UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-                    );
-                    return;
+                    )?;
+                    return Ok(());
                 }
                 let (ud_oi, ud) = ns_usings[0];
                 resolve_free_call_via_using_decl(
@@ -2653,8 +2659,8 @@ fn resolve_call_site(
                     ctx,
                     res,
                     is_complete,
-                );
-                return;
+                )?;
+                return Ok(());
             }
             let has_type_or_ns_blocker = ordered_items.iter().any(|oi| {
                 oi.root_order_byte <= call.start_byte
@@ -2681,8 +2687,8 @@ fn resolve_call_site(
                     }
             });
             if !has_local_funcs && ns_usings.is_empty() && has_type_or_ns_blocker {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+                return Ok(());
             }
 
             resolve_free_call_in_ns(
@@ -2696,9 +2702,10 @@ fn resolve_call_site(
                 ctx,
                 res,
                 is_complete,
-            );
+            )?;
         }
     }
+    Ok(())
 }
 
 fn ns_visible_match(
@@ -2726,21 +2733,21 @@ fn resolve_free_call_via_using_decl(
     prov: EdgeProvenanceKind,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
+) -> Result<(), ResourceBudgetError> {
     let Some((target_ns, target_name)) = resolve_using_decl_target_ns(ud_oi, ud, ordered_items)
     else {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-        });
-        return;
+        })?;
+        return Ok(());
     };
     for depth in 0..=target_ns.len() {
         if namespace_has_using_directive_or_inline_before(
@@ -2751,15 +2758,15 @@ fn resolve_free_call_via_using_decl(
             ordered_items,
         ) {
             *is_complete = false;
-            res.unresolved.push(UnresolvedReference {
+            res.unresolved.try_push(UnresolvedReference {
                 file: rel_path.to_string(),
                 enclosing_symbol: call.enclosing_func_ck.clone(),
                 line: call.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: call.raw_callee.clone(),
                 reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-            });
-            return;
+            })?;
+            return Ok(());
         }
     }
     let has_blocker_in_target = ordered_items.iter().any(|oi| {
@@ -2776,15 +2783,15 @@ fn resolve_free_call_via_using_decl(
     });
     if has_blocker_in_target {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::DynamicCallee,
-        });
-        return;
+        })?;
+        return Ok(());
     }
     let mut cands: Vec<CandItem<'_>> = Vec::new();
     for oi in ordered_items {
@@ -2821,7 +2828,8 @@ fn resolve_free_call_via_using_decl(
         ctx,
         res,
         is_complete,
-    );
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2834,9 +2842,9 @@ fn resolve_free_call_in_ns(
     prov: EdgeProvenanceKind,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
+) -> Result<(), ResourceBudgetError> {
     let mut cands: Vec<CandItem<'_>> = Vec::new();
     for oi in ordered_items {
         if oi.root_order_byte > call.start_byte {
@@ -2872,7 +2880,8 @@ fn resolve_free_call_in_ns(
         ctx,
         res,
         is_complete,
-    );
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2886,22 +2895,22 @@ fn resolve_free_call_with_cands(
     cands: Vec<CandItem<'_>>,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
+) -> Result<(), ResourceBudgetError> {
 
     if cands.is_empty() {
-        res.waiters.insert(format!("sym:{cname}"));
+        res.waiters.record(&["sym:", &cname])?;
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::UnboundName,
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     // O2 overload / template / deleted / defaulted competition across >= 2 candidates -> AmbiguousTarget
@@ -2914,7 +2923,7 @@ fn resolve_free_call_with_cands(
         })
     {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
@@ -2923,22 +2932,22 @@ fn resolve_free_call_with_cands(
             reason: UnresolvedRefReason::AmbiguousTarget {
                 candidates: vec![cname.to_string()],
             },
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     // Any unsupported / template / conditional / error / deleted / extern_c conflict blocks!
     if cands.iter().any(CandItem::is_blocked_spec) {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     // Check `extern "C"` consistency among visible declarations/definitions
@@ -2952,7 +2961,7 @@ fn resolve_free_call_with_cands(
     });
     if any_ext_c && !all_ext_c {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
@@ -2961,8 +2970,8 @@ fn resolve_free_call_with_cands(
             reason: UnresolvedRefReason::UnsupportedBuildConfig {
                 detail: "conflicting extern \"C\" linkage".to_string(),
             },
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     // CPP-C21: Deduplicate positively compatible redeclarations; any >= 2 incompatible signatures -> AmbiguousTarget (O2!)
@@ -2970,7 +2979,7 @@ fn resolve_free_call_with_cands(
     for other in &cands[1..] {
         if !sigs_compatible(first_sig, other.sig()) {
             *is_complete = false;
-            res.unresolved.push(UnresolvedReference {
+            res.unresolved.try_push(UnresolvedReference {
                 file: rel_path.to_string(),
                 enclosing_symbol: call.enclosing_func_ck.clone(),
                 line: call.line,
@@ -2979,35 +2988,35 @@ fn resolve_free_call_with_cands(
                 reason: UnresolvedRefReason::AmbiguousTarget {
                     candidates: vec![cname.to_string()],
                 },
-            });
-            return;
+            })?;
+            return Ok(());
         }
     }
 
     let CppSigStatus::Supported { params, .. } = first_sig else {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-        });
-        return;
+        })?;
+        return Ok(());
     };
 
     if !args_positively_match_params(&call.args, params) {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::DynamicCallee,
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     // Locate eligible physical definitions (included headers + same-TU + .cpp external providers)
@@ -3033,7 +3042,7 @@ fn resolve_free_call_with_cands(
             }
         }
     }
-    if let Some(ext_entries) = ctx.ext_free_defs.get(&(target_ns.to_vec(), cname.to_string())) {
+    if let Some(ext_entries) = ctx.external_free(target_ns, &cname) {
         for entry in ext_entries {
             if seen_locs.insert((entry.file, entry.def.start_byte)) {
                 candidates.push(entry.clone());
@@ -3048,22 +3057,22 @@ fn resolve_free_call_with_cands(
     }
 
     if candidates.is_empty() {
-        res.waiters.insert(format!("sym:{cname}"));
+        res.waiters.record(&["sym:", &cname])?;
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::SymbolNotFoundInModule,
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     if candidates.len() > 1 {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
@@ -3075,8 +3084,8 @@ fn resolve_free_call_with_cands(
                     .filter_map(|e| e.def.canonical_key.clone())
                     .collect(),
             },
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     let entry = &candidates[0];
@@ -3097,33 +3106,33 @@ fn resolve_free_call_with_cands(
         || !sigs_compatible(first_sig, &target_def.sig)
     {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::MacroOrCfgUnsupported,
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     let Some(ref target_ck) = target_def.canonical_key else {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason: UnresolvedRefReason::UnrepresentableSymbolName,
-        });
-        return;
+        })?;
+        return Ok(());
     };
 
     if !cpp_ck_is_durable(target_file, target_ck, ctx) {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
@@ -3132,14 +3141,14 @@ fn resolve_free_call_with_cands(
             reason: UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                 candidates: vec![target_ck.clone()],
             },
-        });
-        return;
+        })?;
+        return Ok(());
     }
 
     if target_file != rel_path {
-        res.deps.insert(target_file.to_string());
+        res.deps.record(&[target_file])?;
     }
-    res.edges.push(IrEdge::new(
+    res.edges.try_push(PartitionEdge::new(
         caller_ck.to_string(),
         target_ck.clone(),
         RelationKind::Calls,
@@ -3147,7 +3156,8 @@ fn resolve_free_call_with_cands(
         rel_path,
         call.line,
         vec![format!("{}()", call.raw_callee)],
-    ));
+    ))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3160,21 +3170,21 @@ fn resolve_static_member_call(
     mname: &str,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
-    let push_unres = |res: &mut PerFileResolution,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |res: &mut CompactCppResolution,
                       is_complete: &mut bool,
                       reason: UnresolvedRefReason| {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason,
-        });
+        })
     };
 
     if ci.is_template
@@ -3186,8 +3196,8 @@ fn resolve_static_member_call(
         || ci.data_member_names.contains(mname)
         || ci.nested_type_names.contains(mname)
     {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let mut target_chain = ci.owner_class_chain.clone();
@@ -3220,8 +3230,8 @@ fn resolve_static_member_call(
 
     let total_members = decls.len() + in_cls_defs.len();
     if total_members == 0 {
-        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule)?;
+        return Ok(());
     }
     if total_members > 1 {
         push_unres(
@@ -3230,8 +3240,8 @@ fn resolve_static_member_call(
             UnresolvedRefReason::AmbiguousTarget {
                 candidates: vec![format!("{}::{mname}", ci.name)],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let (is_static, access, sig, blocked) = if let Some((_, d)) = decls.first() {
@@ -3252,24 +3262,24 @@ fn resolve_static_member_call(
     };
 
     if !is_static || blocked {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let inside_same_class =
         call.enclosing_ns == ci.ns_scope && call.enclosing_class_chain == target_chain;
     if !inside_same_class && access != CppAccess::Public {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let CppSigStatus::Supported { params, .. } = sig else {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     };
     if !args_positively_match_params(&call.args, params) {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+        return Ok(());
     }
 
     let mut defs: Vec<ProviderDefEntry<'_>> = Vec::new();
@@ -3288,9 +3298,7 @@ fn resolve_static_member_call(
             });
         }
     }
-    if let Some(ext_entries) = ctx
-        .ext_member_defs
-        .get(&(ci.ns_scope.clone(), target_chain, mname.to_string()))
+    if let Some(ext_entries) = ctx.external_members(&ci.ns_scope, &target_chain, mname)
     {
         for entry in ext_entries {
             if seen_locs.insert((entry.file, entry.def.start_byte)) {
@@ -3299,8 +3307,8 @@ fn resolve_static_member_call(
         }
     }
     if defs.is_empty() {
-        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule)?;
+        return Ok(());
     }
     if defs.len() > 1 {
         let mut cands: Vec<String> = defs
@@ -3313,8 +3321,8 @@ fn resolve_static_member_call(
             res,
             is_complete,
             UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let entry = &defs[0];
     let (target_file, target_def) = (entry.file, entry.def);
@@ -3327,12 +3335,12 @@ fn resolve_static_member_call(
         || target_def.is_duplicate_in_file
         || target_def.has_unsupported_attr
     {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     }
     let Some(ref target_ck) = target_def.canonical_key else {
-        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName)?;
+        return Ok(());
     };
     if !cpp_ck_is_durable(target_file, target_ck, ctx) {
         push_unres(
@@ -3341,16 +3349,16 @@ fn resolve_static_member_call(
             UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                 candidates: vec![target_ck.clone()],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if cls_file != rel_path {
-        res.deps.insert(cls_file.to_string());
+        res.deps.record(&[cls_file])?;
     }
     if target_file != rel_path {
-        res.deps.insert(target_file.to_string());
+        res.deps.record(&[target_file])?;
     }
-    res.edges.push(IrEdge::new(
+    res.edges.try_push(PartitionEdge::new(
         caller_ck.to_string(),
         target_ck.clone(),
         RelationKind::Calls,
@@ -3358,7 +3366,8 @@ fn resolve_static_member_call(
         rel_path,
         call.line,
         vec![format!("{}()", call.raw_callee)],
-    ));
+    ))?;
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -3566,21 +3575,21 @@ fn resolve_unqualified_static_member_call(
     mname: &str,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
-    let push_unres = |res: &mut PerFileResolution,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |res: &mut CompactCppResolution,
                       is_complete: &mut bool,
                       reason: UnresolvedRefReason| {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason,
-        });
+        })
     };
 
     let cls_name = call.enclosing_class_chain.last().unwrap();
@@ -3600,8 +3609,8 @@ fn resolve_unqualified_static_member_call(
         })
         .collect();
     if cls_cands.len() != 1 {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
     let (_, start_ci, start_ord) = cls_cands[0];
 
@@ -3618,8 +3627,8 @@ fn resolve_unqualified_static_member_call(
             || ci.has_using_member_decl
             || ci.bases.len() > 1
         {
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-            return;
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+            return Ok(());
         }
         hierarchy.push((cf, ci, is_self, via_priv));
         if ci.bases.is_empty() {
@@ -3627,12 +3636,12 @@ fn resolve_unqualified_static_member_call(
         } else {
             let bspec = &ci.bases[0];
             if bspec.is_virtual {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             }
             let Some(prev_ord) = ci_ord.checked_sub(1) else {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             };
             let next_via_priv = via_priv || bspec.access == CppAccess::Private;
             match resolve_class_in_tu(
@@ -3648,8 +3657,8 @@ fn resolve_unqualified_static_member_call(
                     cur_opt = Some((bf, bci, bord, false, next_via_priv));
                 }
                 _ => {
-                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                    return;
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                    return Ok(());
                 }
             }
         }
@@ -3663,8 +3672,8 @@ fn resolve_unqualified_static_member_call(
             || hci.nested_type_names.contains(mname)
             || class_declares_nested_type_item(&hci.ns_scope, &hchain, mname, ordered_items)
         {
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-            return;
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+            return Ok(());
         }
         let has_m = ordered_items.iter().any(|oi| match oi.item {
             CppTopLevelItem::FuncDecl(d) => {
@@ -3682,8 +3691,8 @@ fn resolve_unqualified_static_member_call(
     }
 
     let Some((win_file, win_ci, is_self, via_priv)) = winning else {
-        push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::UnboundName)?;
+        return Ok(());
     };
 
     let mut win_chain = win_ci.owner_class_chain.clone();
@@ -3721,8 +3730,8 @@ fn resolve_unqualified_static_member_call(
             UnresolvedRefReason::AmbiguousTarget {
                 candidates: vec![format!("{}::{mname}", win_ci.name)],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let (is_static, access, sig, blocked) = if let Some((_, d)) = decls.first() {
@@ -3760,8 +3769,8 @@ fn resolve_unqualified_static_member_call(
 
     // Static member body cannot invoke non-static member without an object/this receiver!
     if !is_static || blocked || (!is_self && (via_priv || access == CppAccess::Private)) {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let CppSigStatus::Supported {
@@ -3773,13 +3782,13 @@ fn resolve_unqualified_static_member_call(
         ..
     } = sig
     else {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     };
 
     if !args_positively_match_params(&call.args, params) {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+        return Ok(());
     }
 
     let mut defs: Vec<ProviderDefEntry<'_>> = Vec::new();
@@ -3798,9 +3807,7 @@ fn resolve_unqualified_static_member_call(
             });
         }
     }
-    if let Some(ext_entries) = ctx
-        .ext_member_defs
-        .get(&(win_ci.ns_scope.clone(), win_chain, mname.to_string()))
+    if let Some(ext_entries) = ctx.external_members(&win_ci.ns_scope, &win_chain, mname)
     {
         for entry in ext_entries {
             if seen_locs.insert((entry.file, entry.def.start_byte)) {
@@ -3809,8 +3816,8 @@ fn resolve_unqualified_static_member_call(
         }
     }
     if defs.is_empty() {
-        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule)?;
+        return Ok(());
     }
     if defs.len() > 1 {
         let mut cands: Vec<String> = defs
@@ -3823,8 +3830,8 @@ fn resolve_unqualified_static_member_call(
             res,
             is_complete,
             UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let entry = &defs[0];
     let (target_file, target_def) = (entry.file, entry.def);
@@ -3837,12 +3844,12 @@ fn resolve_unqualified_static_member_call(
         || target_def.is_duplicate_in_file
         || target_def.has_unsupported_attr
     {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     }
     let Some(ref target_ck) = target_def.canonical_key else {
-        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName)?;
+        return Ok(());
     };
 
     if !cpp_ck_is_durable(target_file, target_ck, ctx) {
@@ -3852,18 +3859,18 @@ fn resolve_unqualified_static_member_call(
             UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                 candidates: vec![target_ck.clone()],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if win_file != rel_path {
-        res.deps.insert(win_file.to_string());
+        res.deps.record(&[win_file])?;
     }
     if target_file != rel_path {
-        res.deps.insert(target_file.to_string());
+        res.deps.record(&[target_file])?;
     }
     // D-CPP-RES-PROV (Option A): Direct same-class static-to-static member binding;
     // does NOT assert an implicit `this` receiver.
-    res.edges.push(IrEdge::new(
+    res.edges.try_push(PartitionEdge::new(
         caller_ck.to_string(),
         target_ck.clone(),
         RelationKind::Calls,
@@ -3871,7 +3878,8 @@ fn resolve_unqualified_static_member_call(
         rel_path,
         call.line,
         vec![format!("{}()", call.raw_callee)],
-    ));
+    ))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3882,26 +3890,26 @@ fn resolve_same_class_member_call(
     mname: &str,
     ordered_items: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
-    res: &mut PerFileResolution,
+    res: &mut CompactCppResolution,
     is_complete: &mut bool,
-) {
-    let push_unres = |res: &mut PerFileResolution,
+) -> Result<(), ResourceBudgetError> {
+    let push_unres = |res: &mut CompactCppResolution,
                       is_complete: &mut bool,
                       reason: UnresolvedRefReason| {
         *is_complete = false;
-        res.unresolved.push(UnresolvedReference {
+        res.unresolved.try_push(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: call.enclosing_func_ck.clone(),
             line: call.line,
             kind: UnresolvedRefKind::Call,
             raw_target: call.raw_callee.clone(),
             reason,
-        });
+        })
     };
 
     if call.enclosing_class_chain.is_empty() || call.enclosing_is_static_method {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let cls_name = call.enclosing_class_chain.last().unwrap();
@@ -3921,8 +3929,8 @@ fn resolve_same_class_member_call(
         })
         .collect();
     if cls_cands.len() != 1 {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
     let (_, start_ci, start_ord) = cls_cands[0];
 
@@ -3940,8 +3948,8 @@ fn resolve_same_class_member_call(
             || ci.has_using_member_decl
             || ci.bases.len() > 1
         {
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-            return;
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+            return Ok(());
         }
         hierarchy.push((cf, ci, is_self));
         if ci.bases.is_empty() {
@@ -3949,12 +3957,12 @@ fn resolve_same_class_member_call(
         } else {
             let bspec = &ci.bases[0];
             if bspec.is_virtual || bspec.access == CppAccess::Private {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             }
             let Some(prev_ord) = ci_ord.checked_sub(1) else {
-                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                return;
+                push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                return Ok(());
             };
             match resolve_class_in_tu(
                 &bspec.raw_name,
@@ -3969,8 +3977,8 @@ fn resolve_same_class_member_call(
                     cur_opt = Some((bf, bci, bord, false));
                 }
                 _ => {
-                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-                    return;
+                    push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+                    return Ok(());
                 }
             }
         }
@@ -3998,8 +4006,8 @@ fn resolve_same_class_member_call(
             _ => false,
         });
         if has_virt {
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-            return;
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+            return Ok(());
         }
     }
 
@@ -4008,8 +4016,8 @@ fn resolve_same_class_member_call(
     for &(hf, hci, is_self) in &hierarchy {
         if hci.data_member_names.contains(mname) || hci.nested_type_names.contains(mname) {
             // CPP-C22: derived data member / nested type hides base functions -> never fall through!
-            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-            return;
+            push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+            return Ok(());
         }
         let mut hchain = hci.owner_class_chain.clone();
         hchain.push(hci.name.clone());
@@ -4029,8 +4037,8 @@ fn resolve_same_class_member_call(
     }
 
     let Some((win_file, win_ci, is_self)) = winning else {
-        push_unres(res, is_complete, UnresolvedRefReason::UnboundName);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::UnboundName)?;
+        return Ok(());
     };
 
     let mut win_chain = win_ci.owner_class_chain.clone();
@@ -4068,8 +4076,8 @@ fn resolve_same_class_member_call(
             UnresolvedRefReason::AmbiguousTarget {
                 candidates: vec![format!("{}::{mname}", win_ci.name)],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
 
     let (is_static_target, access, sig, blocked) = if let Some((_, d)) = decls.first() {
@@ -4090,8 +4098,8 @@ fn resolve_same_class_member_call(
     };
 
     if blocked || (!is_self && access == CppAccess::Private) {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     let CppSigStatus::Supported {
@@ -4104,18 +4112,18 @@ fn resolve_same_class_member_call(
         ..
     } = sig
     else {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     };
 
     if call.enclosing_is_const_method && !is_static_target && !*is_const_method {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicReceiver)?;
+        return Ok(());
     }
 
     if !args_positively_match_params(&call.args, params) {
-        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::DynamicCallee)?;
+        return Ok(());
     }
 
     let mut defs: Vec<ProviderDefEntry<'_>> = Vec::new();
@@ -4134,9 +4142,7 @@ fn resolve_same_class_member_call(
             });
         }
     }
-    if let Some(ext_entries) = ctx
-        .ext_member_defs
-        .get(&(win_ci.ns_scope.clone(), win_chain, mname.to_string()))
+    if let Some(ext_entries) = ctx.external_members(&win_ci.ns_scope, &win_chain, mname)
     {
         for entry in ext_entries {
             if seen_locs.insert((entry.file, entry.def.start_byte)) {
@@ -4145,8 +4151,8 @@ fn resolve_same_class_member_call(
         }
     }
     if defs.is_empty() {
-        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::SymbolNotFoundInModule)?;
+        return Ok(());
     }
     if defs.len() > 1 {
         let mut cands: Vec<String> = defs
@@ -4159,8 +4165,8 @@ fn resolve_same_class_member_call(
             res,
             is_complete,
             UnresolvedRefReason::AmbiguousTarget { candidates: cands },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     let entry = &defs[0];
     let (target_file, target_def) = (entry.file, entry.def);
@@ -4173,12 +4179,12 @@ fn resolve_same_class_member_call(
         || target_def.is_duplicate_in_file
         || target_def.has_unsupported_attr
     {
-        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::MacroOrCfgUnsupported)?;
+        return Ok(());
     }
     let Some(ref target_ck) = target_def.canonical_key else {
-        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName);
-        return;
+        push_unres(res, is_complete, UnresolvedRefReason::UnrepresentableSymbolName)?;
+        return Ok(());
     };
 
     if !cpp_ck_is_durable(target_file, target_ck, ctx) {
@@ -4188,16 +4194,16 @@ fn resolve_same_class_member_call(
             UnresolvedRefReason::SnapshotOrdinalOnlyTarget {
                 candidates: vec![target_ck.clone()],
             },
-        );
-        return;
+        )?;
+        return Ok(());
     }
     if win_file != rel_path {
-        res.deps.insert(win_file.to_string());
+        res.deps.record(&[win_file])?;
     }
     if target_file != rel_path {
-        res.deps.insert(target_file.to_string());
+        res.deps.record(&[target_file])?;
     }
-    res.edges.push(IrEdge::new(
+    res.edges.try_push(PartitionEdge::new(
         caller_ck.to_string(),
         target_ck.clone(),
         RelationKind::Calls,
@@ -4205,7 +4211,8 @@ fn resolve_same_class_member_call(
         rel_path,
         call.line,
         vec![format!("{}()", call.raw_callee)],
-    ));
+    ))?;
+    Ok(())
 }
 
 fn collect_tu_ordered_items_for_header<'a>(
@@ -4224,7 +4231,7 @@ fn collect_tu_ordered_items_for_header<'a>(
         cur_hdr: &'a str,
         target_hdr: &'a str,
         root_byte: usize,
-        extractions: &'a BTreeMap<String, CppFileExtraction>,
+        extractions: &'a dyn SummaryLookup<CppFileExtraction>,
         admitted_headers: &BTreeSet<String>,
         rejected_headers: &BTreeSet<String>,
         visited: &mut BTreeSet<String>,
@@ -4328,7 +4335,7 @@ fn collect_tu_ordered_items_for_header<'a>(
 fn build_header_site_prefix_items<'a>(
     tu_root: &'a str,
     hdr_path: &'a str,
-    extractions: &'a BTreeMap<String, CppFileExtraction>,
+    extractions: &'a dyn SummaryLookup<CppFileExtraction>,
     ctx: &'a GlobalCppContext<'a>,
 ) -> Option<(Vec<OrderedTuItem<'a>>, TuClosure)> {
     let root_ext = extractions.get(tu_root)?;
@@ -4347,15 +4354,15 @@ fn build_header_site_prefix_items<'a>(
 
 fn header_call_agrees(
     hdr_ext: &CppFileExtraction,
-    edge: &IrEdge,
+    edge: &PartitionEdge,
     prefix: &[OrderedTuItem<'_>],
     tu: &TuClosure,
     ctx: &GlobalCppContext<'_>,
     mut output: Option<&mut ResolverOutputAdmission>,
 ) -> Result<bool, ResourceBudgetError> {
-    let ev_first = edge.provenance.evidence.first().map(String::as_str);
+    let ev_first = edge.evidence.first().map(String::as_str);
     let Some(call) = hdr_ext.calls.iter().find(|c| {
-        c.line == edge.provenance.site_line
+        c.line == edge.site_line
             && c.enclosing_func_ck.as_deref() == Some(&edge.src)
             && ev_first.is_none_or(|ev| ev == format!("{}()", c.raw_callee))
     }) else {
@@ -4365,24 +4372,24 @@ fn header_call_agrees(
         return Ok(false);
     }
     let _query = output.as_mut().map(|output| compact_driver::admit_call_query(output, call, ctx)).transpose()?;
-    let mut simulated = PerFileResolution::default();
+    let mut simulated = cpp_resolution_rows(output.as_deref_mut())?;
     let mut complete = true;
-    resolve_call_site(&hdr_ext.rel_path, hdr_ext, call, tu, prefix, ctx, &mut simulated, &mut complete);
+    resolve_call_site(&hdr_ext.rel_path, hdr_ext, call, tu, prefix, ctx, &mut simulated, &mut complete)?;
     Ok(complete && simulated.unresolved.is_empty() && simulated.edges.iter().any(|e| {
-        e.src == edge.src && e.dst == edge.dst && e.relation == edge.relation
-            && e.provenance.kind == edge.provenance.kind
+        e.src == edge.src && e.dst == edge.dst && e.fields().relation == edge.fields().relation
+            && e.fields().kind == edge.fields().kind
     }))
 }
 
 fn header_inheritance_agrees(
     hdr_ext: &CppFileExtraction,
-    edge: &IrEdge,
+    edge: &PartitionEdge,
     prefix: &[OrderedTuItem<'_>],
     ctx: &GlobalCppContext<'_>,
 ) -> bool {
     let Some(ci) = hdr_ext.items.iter().find_map(|it| match it {
         CppTopLevelItem::Class(c)
-            if c.has_body && c.canonical_key == edge.src && c.line == edge.provenance.site_line =>
+            if c.has_body && c.canonical_key == edge.src && c.line == edge.site_line =>
         {
             Some(c)
         }
@@ -4390,7 +4397,7 @@ fn header_inheritance_agrees(
     }) else {
         return false;
     };
-    let ev_first = edge.provenance.evidence.first().map(String::as_str);
+    let ev_first = edge.evidence.first().map(String::as_str);
     ci.bases.iter().any(|b| {
         ev_first.is_none_or(|ev| ev == format!("{} : {}", ci.name, b.raw_name))
             && matches!(
@@ -4408,7 +4415,7 @@ fn collect_header_includers(
     ctx: &GlobalCppContext<'_>, mut admission: Option<&mut compact_driver::IncluderAdmission>,
 ) -> Result<HeaderIncluders, ResourceBudgetError> {
     let mut includers = HeaderIncluders::new();
-    for (root, ext) in ctx.extractions {
+    for (root, ext) in ctx.extractions.iter_items() {
         if ext.is_header {
             continue;
         }
@@ -4428,13 +4435,13 @@ fn collect_header_includers(
 }
 
 fn filter_header_relationships(
-    ext: &CppFileExtraction, resolved: &mut PerFileResolution,
+    ext: &CppFileExtraction, resolved: &mut CompactCppResolution,
     includers: Option<&BTreeSet<String>>, ctx: &GlobalCppContext<'_>,
     mut governor: Option<&mut ResourceGovernor>,
 ) -> Result<(), ResourceBudgetError> {
     let mut output = governor.as_mut().map(|gov| ResolverOutputAdmission::new(gov)).transpose()?;
     let mut active: Vec<bool> = resolved.edges.iter().map(|edge| {
-        matches!(edge.relation, RelationKind::Calls | RelationKind::Inherits)
+        matches!(edge.fields().relation, RelationKind::Calls | RelationKind::Inherits)
     }).collect();
     let mut remaining = active.iter().filter(|&&test| test).count();
     for root in includers.into_iter().flatten() {
@@ -4442,7 +4449,7 @@ fn filter_header_relationships(
             break;
         }
         if root != &ext.rel_path {
-            resolved.deps.insert(root.clone());
+            resolved.deps.record(&[root])?;
         }
         let _working = governor.as_mut().map(|gov| {
             compact_driver::admit_tu(root, ctx.extractions, &ctx.admitted_headers, ctx.rejected_headers, gov)
@@ -4455,7 +4462,7 @@ fn filter_header_relationships(
             if !*active {
                 continue;
             }
-            let agree = if edge.relation == RelationKind::Calls {
+            let agree = if edge.fields().relation == RelationKind::Calls {
                 header_call_agrees(ext, edge, &prefix, &tu, ctx, output.as_mut())?
             } else {
                 header_inheritance_agrees(ext, edge, &prefix, ctx)
@@ -4467,39 +4474,39 @@ fn filter_header_relationships(
         }
     }
     let has_includers = includers.is_some_and(|roots| !roots.is_empty());
-    let mut added_unresolved = Vec::new();
+    let rejected = |edge: &PartitionEdge, index: usize| {
+        matches!(edge.fields().relation, RelationKind::Calls | RelationKind::Inherits)
+            && (!has_includers || !active[index])
+    };
+    for (index, edge) in resolved.edges.iter().enumerate() {
+        if rejected(edge, index) {
+            resolved.unresolved.try_push(UnresolvedReference {
+                file: ext.rel_path.clone(),
+                enclosing_symbol: Some(edge.src.clone()),
+                line: edge.site_line,
+                kind: if edge.fields().relation == RelationKind::Calls {
+                    UnresolvedRefKind::Call
+                } else {
+                    UnresolvedRefKind::Inheritance
+                },
+                raw_target: edge.evidence.first().cloned().unwrap_or_else(|| edge.dst.clone()),
+                reason: if has_includers {
+                    UnresolvedRefReason::MacroOrCfgUnsupported
+                } else {
+                    UnresolvedRefReason::UnsupportedBuildConfig {
+                        detail: "header-originating relationship lacks supporting C++ translation unit includer".to_owned(),
+                    }
+                },
+            })?;
+        }
+    }
     let mut index = 0;
     resolved.edges.retain(|edge| {
-        let keep = match edge.relation {
-            RelationKind::Calls | RelationKind::Inherits if !has_includers || !active[index] => {
-                added_unresolved.push(UnresolvedReference {
-                    file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(edge.src.clone()),
-                    line: edge.provenance.site_line,
-                    kind: if edge.relation == RelationKind::Calls {
-                        UnresolvedRefKind::Call
-                    } else {
-                        UnresolvedRefKind::Inheritance
-                    },
-                    raw_target: edge.provenance.evidence.first().cloned().unwrap_or_else(|| edge.dst.clone()),
-                    reason: if has_includers {
-                        UnresolvedRefReason::MacroOrCfgUnsupported
-                    } else {
-                        UnresolvedRefReason::UnsupportedBuildConfig {
-                            detail: "header-originating relationship lacks supporting C++ translation unit includer".to_owned(),
-                        }
-                    },
-                });
-                false
-            }
-            _ => true,
-        };
+        let keep = !rejected(edge, index);
         index += 1;
         keep
     });
-    resolved.unresolved.extend(added_unresolved);
-    resolved.unresolved.sort();
-    resolved.unresolved.dedup();
+    resolved.unresolved.sort_and_dedup();
     if let Some(summary) = &mut resolved.file_summary {
         summary.capability.unresolved_references = resolved.unresolved.len() as u32;
         if !resolved.unresolved.is_empty() {
@@ -4649,6 +4656,32 @@ struct CppNodeDto {
     ast_v2_fp: Option<String>,
     resolution_fp: String,
 }
+
+impl CppNodeDto {
+    fn compact_fields(&self) -> crate::compact_ir::CompactNodeFields<'_> {
+        crate::compact_ir::CompactNodeFields {
+            canonical_key: &self.canonical_key,
+            module_name: &self.module_name,
+            container: self.container.as_deref(),
+            name: &self.name,
+            qualified_name: &self.qualified_name,
+            kind: &self.kind,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            identity_kind: if self.is_module { NodeIdentityKind::Module } else { NodeIdentityKind::Symbol },
+            identity_stability: if self.is_durable {
+                IrIdentityStability::DurableCanonical
+            } else {
+                IrIdentityStability::SnapshotOrdinalOnly
+            },
+            has_parse_error: self.has_parse_error,
+            ast_v2_fp: self.ast_v2_fp.as_deref(),
+            resolution_fp: &self.resolution_fp,
+            docstring: None,
+        }
+    }
+}
+
 
 #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize, Debug, Clone, PartialEq, Eq)]
 struct CppEdgeDto {
@@ -4966,6 +4999,36 @@ fn inspect_cpp_header(bytes: &[u8]) -> Result<(u32, &[u8]), IrCacheError> {
     }
     let ver = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
     Ok((ver, &bytes[CPP_IR_CACHE_HEADER_LEN..]))
+}
+
+fn encode_cache_row(
+    rel_path: &str, ext: &CppFileExtraction, res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    rejected: &BTreeSet<String>,
+) -> Result<ExportedPartitionFile, IrCacheError> {
+    let summary = res.file_summary.as_ref().ok_or_else(|| {
+        IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
+    })?;
+    let parsed_payload = encode_cpp_parsed_v1(ext)?;
+    let resolved_payload = encode_cpp_resolved_v1(res, rejected)?;
+    Ok(ExportedPartitionFile {
+        rel_path: rel_path.to_owned(),
+        partition: "cpp",
+        content_blake3: summary.content_blake3.clone(),
+        body_fp: ext.body_fp.clone(),
+        file_resolution_fp: ext.provider_fp.clone(),
+        resolution_fp: ext.resolution_fp.clone(),
+        resolution_completeness: match summary.resolution_completeness {
+            IrResolutionCompleteness::Complete => "complete",
+            IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+        },
+        parse_status: summary.capability.parse_status.clone(),
+        parse_error_count: summary.parse_error_count,
+        has_wildcard_import: summary.has_wildcard_import,
+        parsed_payload,
+        resolved_payload,
+        forward_file_deps: res.deps.keys().cloned().collect(),
+        unresolved_waiter_keys: res.waiters.keys().cloned().collect(),
+    })
 }
 
 fn encode_cpp_parsed_v1(ext: &CppFileExtraction) -> Result<Vec<u8>, IrCacheError> {
@@ -5729,7 +5792,7 @@ fn decode_cpp_parsed_v1(
 }
 
 fn encode_cpp_resolved_v1(
-    res: &PerFileResolution,
+    res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     known_rejected_headers: &BTreeSet<String>,
 ) -> Result<Vec<u8>, IrCacheError> {
     let summary = res
@@ -5737,41 +5800,22 @@ fn encode_cpp_resolved_v1(
         .as_ref()
         .ok_or_else(|| IrCacheError::Integrity("missing FileIrSummary".to_string()))?;
     let dto = CppResolvedDto {
-        nodes: res
-            .nodes
-            .iter()
-            .map(|n| CppNodeDto {
-                canonical_key: n.canonical_key.clone(),
-                file_path: n.file_path.clone(),
-                module_name: n.module_name.clone(),
-                container: n.container.clone(),
-                name: n.name.clone(),
-                qualified_name: n.qualified_name.clone(),
-                kind: n.kind.clone(),
-                start_line: n.start_line,
-                end_line: n.end_line,
-                is_module: n.identity_kind == NodeIdentityKind::Module,
-                is_type: false,
-                is_durable: n.identity_stability == IrIdentityStability::DurableCanonical,
-                has_parse_error: n.has_parse_error,
-                ast_v2_fp: n.ast_v2_fp.clone(),
-                resolution_fp: n.resolution_fp.clone(),
-            })
-            .collect(),
+        nodes: res.nodes.clone(),
         edges: res
             .edges
+            .as_ref()
             .iter()
             .map(|e| CppEdgeDto {
                 src: e.src.clone(),
                 dst: e.dst.clone(),
-                relation: match e.relation {
+                relation: match e.fields().relation {
                     RelationKind::Calls => 0,
                     RelationKind::ImportsFrom => 1,
                     RelationKind::Inherits => 2,
                     _ => 255,
                 },
-                confidence: e.confidence as u8,
-                prov_kind: match e.provenance.kind {
+                confidence: e.fields().confidence as u8,
+                prov_kind: match e.fields().kind {
                     EdgeProvenanceKind::RelativeImportModule => 0,
                     EdgeProvenanceKind::LexicalDirectCall => 1,
                     EdgeProvenanceKind::ImportedDirectCall => 2,
@@ -5780,13 +5824,14 @@ fn encode_cpp_resolved_v1(
                     EdgeProvenanceKind::ExplicitClassBase => 5,
                     _ => 255,
                 },
-                site_file: e.provenance.site_file.clone(),
-                site_line: e.provenance.site_line,
-                evidence: e.provenance.evidence.clone(),
+                site_file: e.site_file.clone(),
+                site_line: e.site_line,
+                evidence: e.evidence.clone(),
             })
             .collect(),
         unresolved: res
             .unresolved
+            .as_ref()
             .iter()
             .map(|u| {
                 let (reason_tag, reason_text, candidates) = match &u.reason {
@@ -5835,8 +5880,8 @@ fn encode_cpp_resolved_v1(
         parse_status: summary.capability.parse_status.clone(),
         parse_error_count: summary.parse_error_count,
         unresolved_count: summary.capability.unresolved_references,
-        module_deps: res.deps.iter().cloned().collect(),
-        waiters: res.waiters.iter().cloned().collect(),
+        module_deps: res.deps.keys().cloned().collect(),
+        waiters: res.waiters.keys().cloned().collect(),
         known_rejected_headers: known_rejected_headers.iter().cloned().collect(),
     };
     let body = encode_rkyv(&dto)?;
@@ -5872,33 +5917,10 @@ fn decode_cpp_resolved_v1(
     }
     let dto = decode_rkyv::<CppResolvedDto>(body)?;
 
-    let mut nodes = Vec::with_capacity(dto.nodes.len());
-    for n in dto.nodes {
-        nodes.push(IrNode {
-            canonical_key: n.canonical_key,
-            file_path: n.file_path,
-            module_name: n.module_name,
-            container: n.container,
-            name: n.name,
-            qualified_name: n.qualified_name,
-            kind: n.kind,
-            start_line: n.start_line,
-            end_line: n.end_line,
-            identity_kind: if n.is_module {
-                NodeIdentityKind::Module
-            } else {
-                NodeIdentityKind::Symbol
-            },
-            identity_stability: if n.is_durable {
-                IrIdentityStability::DurableCanonical
-            } else {
-                IrIdentityStability::SnapshotOrdinalOnly
-            },
-            has_parse_error: n.has_parse_error,
-            ast_v2_fp: n.ast_v2_fp,
-            resolution_fp: n.resolution_fp,
-            docstring: None,
-        });
+    let mut nodes = dto.nodes;
+    // The historical decoder ignores this compatibility flag.
+    for node in &mut nodes {
+        node.is_type = false;
     }
 
     let mut edges = Vec::with_capacity(dto.edges.len());
@@ -5923,18 +5945,9 @@ fn decode_cpp_resolved_v1(
             1 => Confidence::Inferred,
             v => return Err(IrCacheError::Codec(format!("invalid confidence {v}"))),
         };
-        edges.push(IrEdge {
-            src: e.src,
-            dst: e.dst,
-            relation,
-            confidence,
-            provenance: crate::ir::EdgeProvenance {
-                kind: prov_kind,
-                site_file: e.site_file,
-                site_line: e.site_line,
-                evidence: e.evidence,
-            },
-        });
+        edges.push(PartitionEdge::new(
+            e.src, e.dst, relation, prov_kind, e.site_file, e.site_line, e.evidence,
+        ).with_confidence(confidence));
     }
 
     let mut unresolved = Vec::with_capacity(dto.unresolved.len());
@@ -6084,14 +6097,15 @@ mod compact_driver {
     use super::*;
     use crate::compact_ir::CompactGraphSink;
     use crate::cpp_lang::extract_cpp_file_with_syntax;
-    use crate::export_index::{ExportSummaryIndex, SummaryCapacity};
+    use crate::export_index::{FileExportSummaries, SummaryCapacity};
+    use crate::ir_cache::CacheRowVisitor;
     use crate::partition_driver::{
-        add_work, admit_partition_index, admit_working_set, compact_error, declaration_file,
+        add_work, admit_partition_index, admit_working_set, compact_error, declaration_file, mul_work,
         DependencySink, LanguagePartitionDriver, ResolverOutputAdmission, RustBatchScratch,
         SourceBatch, SourceBatches,
     };
     use crate::publish::PublishError;
-    use crate::resource::AdmissionGuard;
+    use crate::resource::{AdmissionGuard, BudgetedVec, CapacityClass};
     use crate::workspace_ir::PartitionKind;
     use std::mem::size_of;
     use tree_sitter::Parser;
@@ -6099,8 +6113,8 @@ mod compact_driver {
     #[derive(Default)]
     pub(crate) struct CppPartitionDriver {
         parser: Option<Parser>,
-        exports: ExportSummaryIndex<CppFileExtraction>,
-        ordinals: ExportSummaryIndex<BTreeSet<String>>,
+        exports: FileExportSummaries<CppFileExtraction>,
+        ordinals: FileExportSummaries<OrdinalKeys>,
     }
 
     fn tree_row<K, V>() -> usize {
@@ -6224,33 +6238,61 @@ mod compact_driver {
         Ok(bytes)
     }
 
-    fn ordinal_keys(ext: &CppFileExtraction) -> Result<(BTreeSet<String>, SummaryCapacity), ResourceBudgetError> {
-        let mut set = BTreeSet::new();
-        let mut bytes = SummaryCapacity::default();
+    pub(super) struct OrdinalKeys {
+        keys: BudgetedVec<String>,
+        _text: AdmissionGuard,
+    }
+
+    impl OrdinalKeys {
+        pub(super) fn contains(&self, key: &str) -> bool {
+            self.keys.as_slice().binary_search_by(|candidate| candidate.as_str().cmp(key)).is_ok()
+        }
+    }
+
+    fn ordinal_keys(
+        ext: &CppFileExtraction, gov: &mut ResourceGovernor,
+    ) -> Result<OrdinalKeys, ResourceBudgetError> {
+        const PHASE: &str = "compact-builder";
+        const TEXT: &str = "cpp-ordinal-text";
+        let mut keys = gov.budgeted_vec::<String>(CapacityClass::PersistentGraph, PHASE, "cpp-ordinal-keys")?;
+        let mut text = admit_partition_index(gov, TEXT, &[])?;
         for symbol in ext.symbols.iter().filter(|symbol|
             symbol.identity_stability != IrIdentityStability::DurableCanonical)
         {
-            let key = symbol.key.to_canonical_string();
             let first = ext.symbols.iter().find(|other| other.key == symbol.key);
-            if first.is_some_and(|first| first.identity_stability != IrIdentityStability::DurableCanonical)
-                && !set.contains(&key)
-            {
-                bytes.add(name_row())?;
-                bytes.text(&key)?;
-                set.insert(key);
+            if first.is_some_and(|first| first.identity_stability == IrIdentityStability::DurableCanonical) {
+                continue;
             }
+            let parts = symbol.key.canonical_parts();
+            let Err(index) = keys.as_slice().binary_search_by(|key| {
+                key.bytes().cmp(parts.iter().flat_map(|part| part.bytes()))
+            }) else {
+                continue;
+            };
+            let len = parts.iter().try_fold(0usize, |len, part| add_work(len, part.len(), TEXT))?;
+            let reservation = admit_partition_index(gov, TEXT, &[(1, len)])?;
+            let mut bytes = crate::resource::allocate_admitted_vec(len, PHASE, TEXT)?;
+            for part in parts {
+                bytes.extend_from_slice(part.as_bytes());
+            }
+            let key = String::from_utf8(bytes).expect("copied UTF-8 ordinal key");
+            keys.try_insert(index, key)?;
+            text.absorb(reservation);
         }
-        Ok((set, bytes))
+        Ok(OrdinalKeys { keys, _text: text })
     }
 
     fn model_capacity(
-        exports: &BTreeMap<String, CppFileExtraction>,
+        exports: &dyn SummaryLookup<CppFileExtraction>, exact_providers: bool,
     ) -> Result<SummaryCapacity, ResourceBudgetError> {
         let mut bytes = SummaryCapacity::default();
-        for (path, ext) in exports {
+        for (path, ext) in exports.iter_items() {
             if ext.is_header {
                 bytes.add(name_row())?;
                 bytes.text(path)?;
+                continue;
+            }
+            if exact_providers {
                 continue;
             }
             for item in &ext.items {
@@ -6267,42 +6309,55 @@ mod compact_driver {
         Ok(bytes)
     }
 
-    pub(super) fn query_cohorts(
-        free: &BTreeMap<(Vec<String>, String), Vec<ProviderDefEntry<'_>>>,
-        member: &BTreeMap<(Vec<String>, Vec<String>, String), Vec<ProviderDefEntry<'_>>>,
-    ) -> Result<BTreeMap<String, usize>, ResourceBudgetError> {
-        let mut cohorts = BTreeMap::<String, usize>::new();
-        for (name, entries) in free.iter().map(|((_, name), entries)| (name, entries))
-            .chain(member.iter().map(|((_, _, name), entries)| (name, entries)))
-        {
-            let cohort = cohorts.entry(name.clone()).or_default();
-            for entry in entries {
-                let mut size = SummaryCapacity::default();
+    pub(super) fn query_cohorts<'a>(
+        free: &CppDefinitions<'a>, member: &CppDefinitions<'a>, governor: Option<&ResourceGovernor>,
+    ) -> Result<CppProviderRows<(&'a str, usize)>, ResourceBudgetError> {
+        let entries = free.rows.iter().chain(&member.rows).map(|(_, entry)| entry);
+        let count = add_work(free.rows.len(), member.rows.len(), "cpp-provider-query-order")?;
+        let mut order = CppProviderRows::new(count, governor, "cpp-provider-query-order")?;
+        order.rows.extend(entries);
+        order.rows.sort_unstable_by(|left, right| left.def.name.cmp(&right.def.name));
+        let groups = order.rows.chunk_by(|left, right| left.def.name == right.def.name);
+        let mut cohorts = CppProviderRows::new(groups.clone().count(), governor, "cpp-provider-query-cohorts")?;
+        for group in groups {
+            let mut size = SummaryCapacity::default();
+            for entry in group {
                 // Borrowed candidates, copied diagnostic keys and dependency paths.
                 size.add(4 * size_of::<ProviderDefEntry<'_>>() + name_row() + 2 * size_of::<String>())?;
                 size.add(entry.file.len())?;
                 size.texts(&entry.def.canonical_key)?;
-                *cohort = add_work(*cohort, size.bytes(), "cpp-call-query")?;
             }
+            cohorts.rows.push((group[0].def.name.as_str(), size.bytes()));
         }
         Ok(cohorts)
     }
 
     pub(super) fn admit_tu(
-        root: &str, exports: &BTreeMap<String, CppFileExtraction>,
+        root: &str, exports: &dyn SummaryLookup<CppFileExtraction>,
         headers: &BTreeSet<String>, rejected: &BTreeSet<String>, gov: &mut ResourceGovernor,
     ) -> Result<AdmissionGuard, ResourceBudgetError> {
         const RESOURCE: &str = "cpp-tu-working";
-        let mut reservation = admit_working_set(gov, RESOURCE, &[(1, name_row() + size_of::<&str>())])?;
-        let mut queued = BTreeSet::from([root]);
-        let mut pending = vec![root];
+        let mut reservation = admit_working_set(gov, RESOURCE, &[])?;
+        let mut queued = gov.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", "cpp-tu-reachability-seen",
+        )?;
+        let mut pending = gov.budgeted_vec(
+            CapacityClass::TransientWorking, "compact-builder", "cpp-tu-reachability-frontier",
+        )?;
+        queued.try_push(root)?;
+        pending.try_push(root)?;
         while let Some(file) = pending.pop() {
             let Some(ext) = exports.get(file) else { continue };
             let mut size = SummaryCapacity::default();
             // Root, closure order/references, recursion and visited state each own paths.
             size.add(6 * name_row())?;
             size.add(6 * file.len())?;
-            size.texts(&ext.canonical_guard_macro)?;
+            if let Some(guard) = &ext.canonical_guard_macro {
+                // Closure owns the guard map's key and one member row per reached file.
+                size.add(tree_row::<String, Vec<String>>() + 4 * size_of::<String>())?;
+                size.text(guard)?;
+                size.add(file.len())?;
+            }
             names(&mut size, &ext.defined_macros)?;
             names(&mut size, &ext.undefd_macros)?;
             names(&mut size, &ext.conditional_idents)?;
@@ -6332,10 +6387,18 @@ mod compact_driver {
             for inc in &ext.includes {
                 let fname = inc.raw_text.rsplit(['/', '\\']).next().unwrap_or(&inc.raw_text);
                 let mut size = SummaryCapacity::default();
-                size.add(name_row() + size_of::<IrEdge>() + size_of::<UnresolvedReference>())?;
+                size.add(name_row() + size_of::<PartitionEdge>() + size_of::<UnresolvedReference>())?;
                 size.add(file.len())?;
                 size.text(&inc.raw_text)?;
                 if inc.kind == CppIncludeKind::Quoted {
+                    // The relative normalizer keeps normalized source and include
+                    // strings, the joined result and one growable slice of path parts.
+                    let path_bytes = add_work(file.len(), inc.raw_text.len(), RESOURCE)?;
+                    size.add(mul_work(4, path_bytes, RESOURCE)?)?;
+                    let separators = file.bytes().chain(inc.raw_text.bytes())
+                        .filter(|&byte| matches!(byte, b'/' | b'\\')).count();
+                    let components = add_work(separators, 2, RESOURCE)?.max(4);
+                    size.add(mul_work(components, 4 * size_of::<&str>(), RESOURCE)?)?;
                     for path in headers.iter().chain(rejected).filter(|path|
                         path.rsplit('/').next().unwrap_or(path) == fname)
                     {
@@ -6346,8 +6409,9 @@ mod compact_driver {
                 reservation.absorb(admit_working_set(gov, RESOURCE, &[(1, size.bytes())])?);
                 if let IncludeResolve::Admitted(target) = resolve_include_target_raw(file, inc, headers, rejected) {
                     if let Some((path, _)) = exports.get_key_value(&target) {
-                        if queued.insert(path.as_str()) {
-                            pending.push(path);
+                        if let Err(index) = queued.as_slice().binary_search(&path.as_str()) {
+                            queued.try_insert(index, path.as_str())?;
+                            pending.try_push(path.as_str())?;
                         }
                     }
                 }
@@ -6359,7 +6423,7 @@ mod compact_driver {
     pub(super) fn admit_call_query(
         output: &mut ResolverOutputAdmission, call: &CppCallSite, ctx: &GlobalCppContext<'_>,
     ) -> Result<AdmissionGuard, ResourceBudgetError> {
-        let cohort = call.callee_name.as_ref().and_then(|callee| ctx.query_cohorts.get(callee)).copied().unwrap_or(0);
+        let cohort = call.callee_name.as_ref().map_or(0, |callee| ctx.query_cohort(callee));
         let mut bytes = SummaryCapacity::default();
         bytes.text(&call.raw_callee)?;
         bytes.texts(&call.enclosing_func_ck)?;
@@ -6371,19 +6435,19 @@ mod compact_driver {
             }
         }
         output.admit_query("cpp-call-query", &[
-            (1, cohort), (2, bytes.bytes()), (1, size_of::<IrEdge>() + size_of::<UnresolvedReference>()),
+            (1, cohort), (2, bytes.bytes()), (1, size_of::<PartitionEdge>() + size_of::<UnresolvedReference>()),
         ])
     }
 
     pub(super) fn admit_filter(
-        gov: &mut ResourceGovernor, edges: &[IrEdge], includers: Option<&BTreeSet<String>>,
+        gov: &mut ResourceGovernor, edges: &[PartitionEdge], includers: Option<&BTreeSet<String>>,
     ) -> Result<AdmissionGuard, ResourceBudgetError> {
         let mut bytes = SummaryCapacity::default();
-        for edge in edges.iter().filter(|edge| matches!(edge.relation, RelationKind::Calls | RelationKind::Inherits)) {
+        for edge in edges.iter().filter(|edge| matches!(edge.fields().relation, RelationKind::Calls | RelationKind::Inherits)) {
             // Rejected edges may coexist with their diagnostic payload during partitioning.
             bytes.add(4 * size_of::<UnresolvedReference>() + 88)?;
-            bytes.texts([&edge.src, &edge.dst, &edge.provenance.site_file])?;
-            bytes.texts(edge.provenance.evidence.first())?;
+            bytes.texts([&edge.src, &edge.dst, &edge.site_file])?;
+            bytes.texts(edge.evidence.first())?;
         }
         if let Some(includers) = includers {
             names(&mut bytes, includers)?;
@@ -6412,14 +6476,14 @@ mod compact_driver {
     impl CppPartitionDriver {
         fn parse(&mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch) -> Result<CppFileExtraction, ResourceBudgetError> {
             let parser = self.parser.get_or_insert_with(|| new_cpp_parser().expect("embedded C++ grammar"));
-            let ext = extract_cpp_file_with_syntax(Some(parser), &batch.entry.rel_path, batch.bytes(), |tree| {
+            let ext = extract_cpp_file_with_syntax(Some(parser), &batch.entry.rel_path, batch.bytes(), Some(scratch), |scratch, tree| {
                 scratch.admit_syntax(tree.root_node(), |node| match node.kind() {
-                    "function_definition" => size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<IrNode>(),
+                    "function_definition" => size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>(),
                     "declaration" | "field_declaration" | "namespace_definition" | "namespace_alias_definition"
                     | "alias_declaration" | "using_declaration" | "type_definition" | "preproc_if"
                     | "preproc_ifdef" | "preproc_def" | "preproc_function_def" => size_of::<CppTopLevelItem>(),
                     "class_specifier" | "struct_specifier" | "union_specifier" =>
-                        size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<IrNode>(),
+                        size_of::<CppTopLevelItem>() + size_of::<CppSymbol>() + size_of::<crate::compact_ir::CompactNodeFields<'_>>(),
                     "preproc_include" => size_of::<CppTopLevelItem>() + size_of::<CppIncludeSite>(),
                     "call_expression" => size_of::<CppCallSite>(),
                     "parameter_declaration" | "pointer_declarator" | "reference_declarator" => size_of::<CppType>(),
@@ -6435,6 +6499,126 @@ mod compact_driver {
         }
     }
 
+    fn insert_cpp_summary(
+        driver: &mut CppPartitionDriver, mut ext: CppFileExtraction, gov: &mut ResourceGovernor,
+    ) -> Result<(), ResourceBudgetError> {
+        let ordinals = ordinal_keys(&ext, gov)?;
+        if !ordinals.keys.is_empty() {
+            driver.ordinals.insert_at_path(&ext.rel_path, ordinals, SummaryCapacity::default(), gov)?;
+        }
+        ext.calls = Vec::new();
+        ext.symbols = Vec::new();
+        let bytes = export_capacity(&ext)?;
+        driver.exports.insert(ext, |ext| std::borrow::Cow::Borrowed(ext.rel_path.as_str()), bytes, gov)
+    }
+
+    fn cpp_resolution_context<'a>(
+        exports: &'a dyn SummaryLookup<CppFileExtraction>,
+        ordinals: &'a dyn SummaryLookup<OrdinalKeys>,
+        rejected: &'a BTreeSet<String>, gov: &mut ResourceGovernor,
+    ) -> Result<(GlobalCppContext<'a>, BTreeMap<String, BTreeSet<String>>, AdmissionGuard, IncluderAdmission), ResourceBudgetError> {
+        let bytes = model_capacity(exports, gov.uses_exact_vec_layouts())?;
+        let model = admit_partition_index(gov, "cpp-provider-index", &[(1, bytes.bytes())])?;
+        let ctx = GlobalCppContext::build(exports, rejected, Some(ordinals), Some(gov))?;
+        let mut admission = IncluderAdmission {
+            reservation: admit_partition_index(gov, "cpp-header-includers", &[])?,
+            governor: gov.clone(),
+        };
+        let includers = collect_header_includers(&ctx, Some(&mut admission))?;
+        Ok((ctx, includers, model, admission))
+    }
+
+    fn resolve_cpp_with_includers(
+        ext: &CppFileExtraction, ctx: &GlobalCppContext<'_>, includers: &BTreeMap<String, BTreeSet<String>>,
+        emit_declarations: bool, gov: &mut ResourceGovernor,
+    ) -> Result<(CompactCppResolution, ResolverOutputAdmission, Option<AdmissionGuard>), ResourceBudgetError> {
+        let mut output = ResolverOutputAdmission::new(gov)?;
+        let filter_admission;
+        let mut resolved = resolve_single_file(&ext.rel_path, ext, ctx, emit_declarations, Some(&mut output))?;
+        filter_admission = if ext.is_header {
+            Some(admit_filter(gov, &resolved.edges, includers.get(&ext.rel_path))?)
+        } else {
+            None
+        };
+        if filter_admission.is_some() {
+            filter_header_relationships(ext, &mut resolved, includers.get(&ext.rel_path), ctx, Some(gov))?;
+        }
+        Ok((resolved, output, filter_admission))
+    }
+
+    pub(crate) fn resolve_cached_cpp_edits(
+        rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
+        limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
+    ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
+        validate_cpp_cache_headers(rows.iter())?;
+        let previous = std::mem::take(rows);
+        let count = batches.entries(PartitionKind::Cpp).count();
+        let _plan = admit_working_set(gov, "cpp-cache-edit-plan", &[
+            (previous.len(), size_of::<Option<HydratedPartitionFile>>()),
+            (count, size_of::<Option<HydratedPartitionFile>>() + size_of::<Option<(Vec<u8>, AdmissionGuard)>>()),
+        ])?;
+        let mut parser = CppPartitionDriver::default();
+        let mut rejected_before = None;
+        let mut decoded = 0;
+        let mut old = previous.into_iter().peekable();
+        let mut parsed = Vec::with_capacity(count);
+        let mut validation = |row: &HydratedPartitionFile, gov: &mut ResourceGovernor| {
+            let _scratch = admit_working_set(gov, "cpp-cached-file", &[
+                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
+            ])?;
+            let (ext, _) = decode_verified_cpp_file(row, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded, &mut rejected_before)?;
+            Ok::<_, crate::ir_cache::CompactCacheLoadError>((ext, _scratch))
+        };
+        let mut edits = 0;
+        for entry in batches.entries(PartitionKind::Cpp) {
+            while old.peek().is_some_and(|row| row.rel_path < entry.rel_path) {
+                validation(&old.next().expect("peeked C++ cache row"), gov)?;
+            }
+            let row = old.next_if(|row| row.rel_path == entry.rel_path);
+            let cached = row.as_ref().map(|row| validation(row, gov)).transpose()?;
+            let unchanged = row.as_ref().is_some_and(|row| {
+                let mut digest = [0; 32];
+                hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
+                    && digest == entry.content_blake3
+            });
+            if let Some((ext, _hold)) = cached.filter(|_| unchanged) {
+                insert_cpp_summary(&mut parser, ext, gov)?;
+                parsed.push((row, None));
+            } else {
+                let batch = batches.read_batch(entry, gov)?;
+                let mut scratch = batch.rust_scratch(gov)?;
+                let ext = parser.parse(&batch, &mut scratch)?;
+                let payload = encode_cpp_parsed_v1(&ext)?;
+                let held = admit_working_set(gov, "cpp-cached-edited-payload", &[(1, payload.capacity())])?;
+                parsed.push((None, Some((payload, held))));
+                insert_cpp_summary(&mut parser, ext, gov)?;
+                edits += 1;
+            }
+        }
+        for row in old {
+            validation(&row, gov)?;
+        }
+        let rejected = &batches.inventory.cpp_rejected_header_paths;
+        let (ctx, includers, _model, _includer_storage) = cpp_resolution_context(
+            &parser.exports, &parser.ordinals, rejected, gov,
+        )?;
+        // The original C++ incremental path re-resolves every translation
+        // unit when an admitted source or the rejected-header set changes.
+        for (row, edit) in parsed {
+            let bytes = edit.as_ref().map(|(payload, _)| payload.as_slice())
+                .or_else(|| row.as_ref().map(|row| row.parsed_payload.as_slice()))
+                .expect("C++ resolution requires a checked or freshly parsed payload");
+            let cap = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
+            let _scratch = admit_working_set(gov, "cpp-cached-edit", &[(4, bytes.len())])?;
+            let ext = decode_cpp_parsed_v1(bytes, cap, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
+            let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, true, gov)?;
+            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)?.into_hydrated());
+        }
+        Ok((edits, rows.len()))
+    }
+
     impl LanguagePartitionDriver for CppPartitionDriver {
         fn kind(&self) -> PartitionKind { PartitionKind::Cpp }
 
@@ -6442,80 +6626,250 @@ mod compact_driver {
             &mut self, batch: &SourceBatch<'_>, sink: &mut CompactGraphSink, gov: &mut ResourceGovernor,
         ) -> Result<(), PublishError> {
             let mut scratch = batch.rust_scratch(gov)?;
-            let mut ext = self.parse(batch, &mut scratch)?;
+            let ext = self.parse(batch, &mut scratch)?;
             if !ext.is_admitted {
                 return Ok(());
             }
             let summary = declaration_file(&ext.rel_path, &ext.module_name, &ext.content_blake3);
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
-            for node in cpp_declaration_nodes(&ext.rel_path, &ext) {
-                sink.emit_node(file, &node.canonical_key, &node, gov).map_err(compact_error)?;
-            }
-            let (ordinals, bytes) = ordinal_keys(&ext)?;
-            if !ordinals.is_empty() {
-                self.ordinals.insert(ext.rel_path.clone(), ordinals, bytes, gov)?;
-            }
-            ext.calls = Vec::new();
-            ext.symbols = Vec::new();
-            let bytes = export_capacity(&ext)?;
-            self.exports.insert(ext.rel_path.clone(), ext, bytes, gov)?;
+            crate::partition_driver::visit_keyed_declarations(
+                &ext.rel_path, &ext.symbols, |symbol| &symbol.key, gov,
+                |key, symbol, gov| {
+                    let fingerprint = symbol.and_then(|symbol| symbol.fingerprint.as_ref())
+                        .map(|value| value.as_storage_string());
+                    let fields = cpp_node_fields(&ext, key, symbol, fingerprint.as_deref());
+                    sink.emit_node_fields(file, key, fields, gov).map_err(compact_error)
+                },
+            )?;
+            insert_cpp_summary(self, ext, gov)?;
             Ok(())
         }
 
         fn resolve_partition(
             &mut self, batches: &SourceBatches<'_>, sink: &mut CompactGraphSink,
             deps: &mut DependencySink, gov: &mut ResourceGovernor,
+            mut cache_rows: Option<CacheRowVisitor<'_>>,
         ) -> Result<(), PublishError> {
             let exports = std::mem::take(&mut self.exports);
             let ordinals = std::mem::take(&mut self.ordinals);
             let rejected = &batches.inventory.cpp_rejected_header_paths;
-            let bytes = model_capacity(exports.entries())?;
-            let _model = admit_partition_index(gov, "cpp-provider-index", &[(1, bytes.bytes())])?;
-            let ctx = GlobalCppContext::build(exports.entries(), rejected, Some(ordinals.entries()), Some(gov))?;
-            let mut admission = IncluderAdmission {
-                reservation: admit_partition_index(gov, "cpp-header-includers", &[])?,
-                governor: gov.clone(),
-            };
-            let includers = collect_header_includers(&ctx, Some(&mut admission))?;
+            let (ctx, includers, _model, _includer_storage) =
+                cpp_resolution_context(&exports, &ordinals, rejected, gov)?;
             let kind = self.kind();
             batches.process(kind, gov, |batch, gov| {
-                if !exports.entries().contains_key(&batch.entry.rel_path) {
+                if exports.get(&batch.entry.rel_path).is_none() {
                     return Ok(());
                 }
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.parse(batch, &mut scratch)?;
-                let mut output = ResolverOutputAdmission::new(gov)?;
-                let _working = admit_tu(&ext.rel_path, exports.entries(), &ctx.admitted_headers, rejected, gov)?;
-                let filter_admission;
-                let mut resolved = resolve_single_file(&ext.rel_path, &ext, &ctx, false, Some(&mut output))?;
-                filter_admission = if ext.is_header {
-                    Some(admit_filter(gov, &resolved.edges, includers.get(&ext.rel_path))?)
-                } else {
-                    None
-                };
-                if filter_admission.is_some() {
-                    filter_header_relationships(&ext, &mut resolved, includers.get(&ext.rel_path), &ctx, Some(gov))?;
-                }
+                let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
+                let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, cache_rows.is_some(), gov)?;
                 let summary = resolved.file_summary.as_ref().expect("C++ file summary");
                 sink.update_file(summary, gov).map_err(compact_error)?;
-                for edge in &resolved.edges {
-                    sink.emit_edge(edge, gov).map_err(compact_error)?;
+                for edge in resolved.edges.iter() {
+                    sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
                 }
-                for unresolved in &resolved.unresolved {
+                for unresolved in resolved.unresolved.iter() {
                     sink.emit_unresolved(unresolved, gov).map_err(compact_error)?;
                 }
-                deps.emit(sink, kind, &ext.rel_path, resolved.deps.iter().map(String::as_str),
-                    resolved.waiters.iter().map(String::as_str), false, gov)
+                deps.emit(sink, kind, &ext.rel_path, resolved.deps.keys().map(String::as_str),
+                    resolved.waiters.keys().map(String::as_str), false, gov)?;
+                if let Some(capture) = cache_rows.as_deref_mut() {
+                    if !capture(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)) {
+                        cache_rows = None;
+                    }
+                }
+                Ok(())
             })
         }
     }
 }
 
-pub(crate) use compact_driver::CppPartitionDriver;
+fn validate_cpp_cache_headers<'a>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+) -> Result<(), IrCacheError> {
+    let mut seen_ver: Option<u32> = None;
+    for entry in entries {
+        if entry.partition != "cpp" {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "expected partition 'cpp', got '{}'",
+                entry.partition
+            )));
+        }
+        if !is_cpp_candidate_path(&entry.rel_path) {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "non-C++ path '{}' in C++ cache partition",
+                entry.rel_path
+            )));
+        }
+        let (p_ver, _) = inspect_cpp_header(&entry.parsed_payload)?;
+        let (r_ver, _) = inspect_cpp_header(&entry.resolved_payload)?;
+        if p_ver != r_ver {
+            return Err(IrCacheError::Codec(format!(
+                "mixed CPPIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
+                entry.rel_path
+            )));
+        }
+        if let Some(prev_ver) = seen_ver {
+            if prev_ver != p_ver {
+                return Err(IrCacheError::Codec(format!(
+                    "mixed CPPIRV framing across C++ partition entries ({prev_ver} vs {p_ver})"
+                )));
+            }
+        } else {
+            seen_ver = Some(p_ver);
+        }
+    }
+    if let Some(ver) = seen_ver {
+        if ver != CPP_IR_CACHE_FORMAT_VER {
+            return Err(IrCacheError::IncompatiblePartition(format!(
+                "C++ cache payload version {ver} != expected {CPP_IR_CACHE_FORMAT_VER}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn decode_verified_cpp_file(
+    entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+) -> Result<(CppFileExtraction, PerFileResolution), IrCacheError> {
+    let ext = decode_cpp_parsed_v1(
+        &entry.parsed_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    if ext.rel_path != entry.rel_path
+        || ext.admission_rule_ver != CPP_ADMISSION_RULE_VER
+        || !ext.is_admitted
+        || ext.is_header != is_cpp_header_path(&entry.rel_path)
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "invalid or incompatible C++ admission metadata for '{}'",
+            entry.rel_path
+        )));
+    }
+    if ext.body_fp != entry.content_blake3
+        || ext.body_fp != entry.body_fp
+        || recompute_cpp_provider_fp(&ext) != entry.file_resolution_fp
+        || recompute_cpp_resolution_fp(&ext) != entry.resolution_fp
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "stale or mismatched C++ cache metadata for '{}'",
+            entry.rel_path
+        )));
+    }
+
+    let (res, entry_rejected) = decode_cpp_resolved_v1(
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
+    if let Some(prev_rej) = expected_rejected_headers {
+        if prev_rej != &entry_rej_set {
+            return Err(IrCacheError::Integrity(format!(
+                "mismatched rejected-header inventory in hydrated C++ entry '{}'",
+                entry.rel_path
+            )));
+        }
+    } else {
+        *expected_rejected_headers = Some(entry_rej_set);
+    }
+
+    let summary = res.file_summary.as_ref().ok_or_else(|| {
+        IrCacheError::Integrity(format!(
+            "missing FileIrSummary in hydrated C++ entry '{}'",
+            entry.rel_path
+        ))
+    })?;
+    if summary.rel_path != entry.rel_path
+        || summary.content_blake3 != entry.content_blake3
+        || summary.body_fp != ext.body_fp
+        || summary.resolution_fp != ext.resolution_fp
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "summary mismatch during C++ hydration for '{}'",
+            entry.rel_path
+        )));
+    }
+    if res.deps != entry.expected_file_deps || res.waiters != entry.expected_waiter_keys {
+        return Err(IrCacheError::Integrity(format!(
+            "dependency/waiter mismatch during C++ hydration for '{}'",
+            entry.rel_path
+        )));
+    }
+    Ok((ext, res))
+}
+
+pub(crate) fn cached_cpp_inventory_matches(
+    first: &HydratedPartitionFile, rejected: &BTreeSet<String>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<bool, crate::ir_cache::CompactCacheLoadError> {
+    let (_, bytes) = inspect_cpp_header(&first.resolved_payload)?;
+    crate::ir_cache::with_checked_cache_archive::<CppResolvedDto, _>(
+        bytes, gov, "cpp-cached-header-inventory", |resolved| {
+            Ok(resolved.known_rejected_headers.len() == rejected.len()
+                && resolved.known_rejected_headers.iter().zip(rejected)
+                    .all(|(old, live)| old.as_str() == live))
+        },
+    )
+}
+
+pub(crate) fn emit_cached_cpp(
+    rows: &[HydratedPartitionFile], limits: priornoesis_storage::IrCacheLimits,
+    sink: &mut crate::compact_ir::CompactGraphSink,
+    mut relationships: Option<&mut crate::partition_driver::DependencySink>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    use crate::workspace_ir::PartitionKind;
+
+    if relationships.is_none() {
+        validate_cpp_cache_headers(rows)?;
+    }
+    let mut rejected = None;
+    let mut decoded = 0;
+    for row in rows {
+        let _scratch = admit_working_set(gov, "cpp-cached-file", &[
+            (4, row.resolved_payload.len()),
+            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
+        ])?;
+        if let Some(deps) = relationships.as_deref_mut() {
+            let (resolved, _) = decode_cpp_resolved_v1(
+                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            )?;
+            for edge in &resolved.edges {
+                sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
+            }
+            for reference in &resolved.unresolved {
+                sink.emit_unresolved(reference, gov).map_err(compact_error)?;
+            }
+            deps.emit(sink, PartitionKind::Cpp, &row.rel_path, resolved.deps.iter().map(String::as_str),
+                resolved.waiters.iter().map(String::as_str), false, gov)?;
+        } else {
+            let (_, resolved) = decode_verified_cpp_file(
+                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &mut rejected,
+            )?;
+            let summary = resolved.file_summary.as_ref().expect("validated C++ cached summary");
+            let file = sink.emit_file(summary, gov).map_err(compact_error)?;
+            visit_borrowed_declarations(
+                &resolved.nodes, |node| node.canonical_key.as_str(), gov,
+                |key, node, gov| sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) use compact_driver::{resolve_cached_cpp_edits, CppPartitionDriver};
 
 #[cfg(all(test, feature = "compact-test-support"))]
 #[test]
 fn s3c_cpp_streaming_projection() {
+
     let root = tempfile::tempdir().unwrap();
     let sources = BTreeMap::from([
         ("clean.hpp".to_owned(), b"#pragma once\ninline int clean_leaf(int x) { return x; }\ninline int clean_call(int x) { return clean_leaf(x); }\n".to_vec()),
@@ -6568,4 +6922,15 @@ fn s3c_cpp_streaming_projection() {
         )) if resource == boundary));
         assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
     }
+
+    let mut rows = Vec::new();
+    let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
+        root.path(), &scan, opts.enabled_langs_mask, &mut governor,
+        Some(&mut |row| { rows.push(row.unwrap()); true }),
+    ).unwrap();
+    rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
+    assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
+    drop(graph);
+    assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
 }
