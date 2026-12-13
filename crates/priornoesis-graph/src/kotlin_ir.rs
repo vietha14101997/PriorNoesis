@@ -3701,6 +3701,7 @@ fn write_kt_header(out: &mut Vec<u8>) {
     out.extend_from_slice(&KT_ADMISSION_POLICY_VER.to_le_bytes());
 }
 
+#[allow(dead_code)]
 fn frame_kt_blob(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(KT_HEADER_LEN + payload.len());
     write_kt_header(&mut out);
@@ -3759,9 +3760,9 @@ fn encode_cache_row_with_parsed(
 
 fn encode_kt_parsed_v1(ext: &KotlinFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = ext_to_dto(ext);
-    let raw = rkyv::to_bytes::<rancor::Error>(&dto)
-        .map_err(|e| IrCacheError::Codec(format!("KTIRV parsed serialize failed: {e}")))?;
-    Ok(frame_kt_blob(&raw))
+    let mut prefix = Vec::with_capacity(KT_HEADER_LEN);
+    write_kt_header(&mut prefix);
+    crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, priornoesis_storage::MAX_BLOB_BYTES)
 }
 
 fn decode_kt_parsed_v1(
@@ -3800,9 +3801,9 @@ fn encode_kt_resolved_v1(
     inv: &KotlinPhysicalInventory,
 ) -> Result<Vec<u8>, IrCacheError> {
     let dto = res_to_dto(res, inv);
-    let raw = rkyv::to_bytes::<rancor::Error>(&dto)
-        .map_err(|e| IrCacheError::Codec(format!("KTIRV resolved serialize failed: {e}")))?;
-    Ok(frame_kt_blob(&raw))
+    let mut prefix = Vec::with_capacity(KT_HEADER_LEN);
+    write_kt_header(&mut prefix);
+    crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, priornoesis_storage::MAX_BLOB_BYTES)
 }
 
 fn decode_kt_resolved_v1(

@@ -141,6 +141,7 @@ impl CacheStagingSkip {
 struct StagedV2Rows {
     files: crate::resource::BudgetedVec<crate::ir_cache::ExportedPartitionFile>,
     retained: crate::resource::AdmissionGuard,
+    raw_blob_bytes: usize,
     blob_bytes: usize,
     file_deps: usize,
     waiters: usize,
@@ -162,32 +163,60 @@ impl StagedV2Rows {
             retained: gov
                 .try_admit_guard(PersistentGraph, Self::PHASE, Self::ROWS, 0)
                 .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?,
-            blob_bytes: 0, file_deps: 0, waiters: 0,
+            raw_blob_bytes: 0,
+            blob_bytes: 0,
+            file_deps: 0,
+            waiters: 0,
         })
     }
 
     fn push(
-        &mut self, row: crate::ir_cache::ExportedPartitionFile, limits: IrCacheLimits,
+        &mut self, mut row: crate::ir_cache::ExportedPartitionFile, limits: IrCacheLimits,
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), CacheStagingSkip> {
+        use crate::ir_cache::{
+            maybe_compress_cache_blob, IrCacheError, IR_CACHE_LZ4_FILE_MIN_BYTES,
+        };
         use crate::partition_driver::{add_work, mul_work};
         use crate::resource::CapacityClass::PersistentGraph;
         const MEMBERSHIP_ROW: usize = 12 * (std::mem::size_of::<String>() + std::mem::size_of::<usize>()) + 128;
         let add = |a, b| add_work(a, b, Self::ROWS).map_err(|error| CacheStagingSkip::Failed(error.to_string()));
-        let blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
-        let blob_bytes = add(self.blob_bytes, blobs)?;
+        let map_cache_err = |err: IrCacheError| match err {
+            IrCacheError::CapExceeded(reason) => CacheStagingSkip::QuotaExceeded(reason),
+            other => CacheStagingSkip::Failed(other.to_string()),
+        };
+        let raw_blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
+        let raw_blob_bytes = add(self.raw_blob_bytes, raw_blobs)?;
         let file_deps = add(self.file_deps, row.forward_file_deps.len())?;
         let waiters = add(self.waiters, row.unresolved_waiter_keys.len())?;
         if limits.max_db_bytes < 4096
-            || (blob_bytes as u64) > limits.max_db_bytes
             || self.files.len() >= limits.max_cached_files
             || row.parsed_payload.len().max(row.resolved_payload.len()) > limits.max_blob_bytes
-            || blob_bytes > Self::MAX_STAGED_PAYLOAD_BYTES
+            || raw_blob_bytes > Self::MAX_STAGED_PAYLOAD_BYTES
             || file_deps > limits.max_file_deps
             || waiters > limits.max_unresolved_waiters
         {
             return Err(CacheStagingSkip::QuotaExceeded(
                 "V2 cache staging exceeds configured cache limits".to_owned(),
+            ));
+        }
+        row.parsed_payload = maybe_compress_cache_blob(
+            row.parsed_payload,
+            IR_CACHE_LZ4_FILE_MIN_BYTES,
+            Some(gov),
+        )
+        .map_err(map_cache_err)?;
+        row.resolved_payload = maybe_compress_cache_blob(
+            row.resolved_payload,
+            IR_CACHE_LZ4_FILE_MIN_BYTES,
+            Some(gov),
+        )
+        .map_err(map_cache_err)?;
+        let blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
+        let blob_bytes = add(self.blob_bytes, blobs)?;
+        if (blob_bytes as u64) > limits.max_db_bytes {
+            return Err(CacheStagingSkip::QuotaExceeded(
+                "V2 cache staging exceeds configured max_db_bytes".to_owned(),
             ));
         }
         let group_strings = row.dep_group.as_ref().map_or(0usize, |g| {
@@ -214,6 +243,7 @@ impl StagedV2Rows {
             .try_push(row)
             .map_err(|error| CacheStagingSkip::Failed(error.to_string()))?;
         self.retained.absorb(hold);
+        self.raw_blob_bytes = raw_blob_bytes;
         self.blob_bytes = blob_bytes;
         self.file_deps = file_deps;
         self.waiters = waiters;
@@ -3172,5 +3202,143 @@ print(f'{g}:{ic}')",
             .unwrap();
         assert!(py_out3.status.success());
         assert_eq!(String::from_utf8_lossy(&py_out3.stdout).trim(), "3:ok");
+    }
+
+    #[cfg(all(feature = "lang-java", feature = "compact-test-support"))]
+    #[test]
+    fn s4_t1_role_change_waiters_and_old_new_dep_closure() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let p0 = root.path().join("src/p0");
+        let p1 = root.path().join("src/p1");
+        fs::create_dir_all(&p0).unwrap();
+        fs::create_dir_all(&p1).unwrap();
+
+        // State 1: Consumer.java in p1 depends on Provider (p0) + waits on unresolved WaiterTarget (p0).
+        fs::write(p0.join("Provider.java"), "package p0;\npublic class Provider { public int val() { return 1; } }\n").unwrap();
+        fs::write(
+            p1.join("Consumer.java"),
+            "package p1;\nimport p0.Provider;\nimport p0.WaiterTarget;\npublic class Consumer { public int run() { return new Provider().val() + new WaiterTarget().k(); } }\n",
+        )
+        .unwrap();
+
+        let opts = PublishOptions::default();
+        let scan = ScanOptions {
+            enabled_langs_mask: crate::scanner::LANG_MASK_JAVA,
+            ..ScanOptions::default()
+        };
+        let p_1 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &opts, &mut PublishHooks::default(), scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(p_1.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // State 2: Add WaiterTarget.java (waiter wakeup) + move/role-change Helper into p0.
+        fs::write(
+            p0.join("WaiterTarget.java"),
+            "package p0;\npublic class WaiterTarget { public int k() { return 2; } }\n",
+        )
+        .unwrap();
+        let p_2 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &opts, &mut PublishHooks::default(), scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(p_2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert!(p_2.cache_stats.files_reresolved >= 2);
+        let fresh_graphs_2 = tempfile::tempdir().unwrap();
+        GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), fresh_graphs_2.path(), &opts, &mut PublishHooks::default(), scan, CachePolicy::Bypass, IrCacheLimits::default(),
+        )
+        .unwrap();
+        let csr_inc_2 = OwnedCsrView::open_latest(&GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap()).unwrap();
+        let csr_fresh_2 = OwnedCsrView::open_latest(&GraphPublisher::layout_for_worktree(root.path(), fresh_graphs_2.path()).unwrap()).unwrap();
+        assert_eq!(csr_inc_2.archived().files.len(), csr_fresh_2.archived().files.len());
+        assert_eq!(csr_inc_2.archived().nodes.len(), csr_fresh_2.archived().nodes.len());
+        assert_eq!(csr_inc_2.archived().out_edges.len(), csr_fresh_2.archived().out_edges.len());
+
+        // State 3: Delete WaiterTarget.java (old/new dependency closure back to unresolved waiter).
+        fs::remove_file(p0.join("WaiterTarget.java")).unwrap();
+        let p_3 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &opts, &mut PublishHooks::default(), scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(p_3.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        let fresh_graphs_3 = tempfile::tempdir().unwrap();
+        GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), fresh_graphs_3.path(), &opts, &mut PublishHooks::default(), scan, CachePolicy::Bypass, IrCacheLimits::default(),
+        )
+        .unwrap();
+        let csr_inc_3 = OwnedCsrView::open_latest(&GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap()).unwrap();
+        let csr_fresh_3 = OwnedCsrView::open_latest(&GraphPublisher::layout_for_worktree(root.path(), fresh_graphs_3.path()).unwrap()).unwrap();
+        assert_eq!(csr_inc_3.archived().files.len(), csr_fresh_3.archived().files.len());
+        assert_eq!(csr_inc_3.archived().nodes.len(), csr_fresh_3.archived().nodes.len());
+        assert_eq!(csr_inc_3.archived().out_edges.len(), csr_fresh_3.archived().out_edges.len());
+    }
+
+    #[cfg(all(feature = "lang-python", feature = "lang-java"))]
+    #[test]
+    fn s4_t1_supersession_failed_publish_and_feature_mask_freshness() {
+        let root = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("mod.py"), b"def alpha():\n    return 1\n").unwrap();
+        fs::write(root.path().join("J.java"), b"public class J { int x() { return 1; } }\n").unwrap();
+
+        let py_scan = ScanOptions {
+            enabled_langs_mask: crate::scanner::LANG_MASK_PYTHON,
+            ..ScanOptions::default()
+        };
+        let both_scan = ScanOptions {
+            enabled_langs_mask: crate::scanner::LANG_MASK_PYTHON | crate::scanner::LANG_MASK_JAVA,
+            ..ScanOptions::default()
+        };
+
+        // Gen 1 (Python only) -> Gen 2 supersession after edit.
+        let r1 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(), py_scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+        fs::write(root.path().join("mod.py"), b"def alpha():\n    return 2\n").unwrap();
+        let r2 = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(), py_scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(r2.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+        assert_eq!(r2.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+
+        // Failed pre-commit publish must NOT advance CURRENT beyond generation 2.
+        fs::write(root.path().join("mod.py"), b"def alpha():\n    return 3\n").unwrap();
+        let mut abort_hook = |stage: PublishStageHook| {
+            if stage == PublishStageHook::AfterTmpWriteBeforeRename {
+                Err("injected fault")
+            } else {
+                Ok(())
+            }
+        };
+        let mut hooks = PublishHooks {
+            on_stage: Some(&mut abort_hook),
+            ..PublishHooks::default()
+        };
+        let err = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut hooks, py_scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, PublishError::InjectedPreCommitFault { .. }));
+        let layout = GraphPublisher::layout_for_worktree(root.path(), graphs.path()).unwrap();
+        let manifest_after_fail = priornoesis_storage::GraphManifest::from_validated_json_bytes(
+            &fs::read(&layout.manifest_file).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest_after_fail.generation_id, 2);
+
+        // Changing enabled_langs_mask (Python -> Python|Java) triggers IncompatibleReset and clean rebuild.
+        let r_mask = GraphPublisher::publish_worktree_with_cache_options(
+            root.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(), both_scan, CachePolicy::Enabled, IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(r_mask.outcome, PublishOutcome::Published { .. }));
+        assert_eq!(r_mask.cache_stats.load_outcome, CacheLoadOutcome::IncompatibleReset);
+        assert_eq!(r_mask.cache_stats.write_status, CacheWriteStatus::Written);
     }
 }

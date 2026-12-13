@@ -256,6 +256,37 @@ pub(crate) fn mul_work(left: usize, right: usize, resource: &'static str) -> Res
     left.checked_mul(right).ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase: PHASE, resource })
 }
 
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust"))]
+pub(crate) fn try_collect_vec<T, U>(
+    resource: &'static str,
+    iter: impl ExactSizeIterator<Item = T>,
+    mut map: impl FnMut(T) -> U,
+) -> Result<Vec<U>, ResourceBudgetError> {
+    let len = iter.len();
+    let mut out = Vec::new();
+    if len > 0 {
+        out.try_reserve_exact(len).map_err(|_| ResourceBudgetError::AllocatorReserveFailed {
+            phase: PHASE,
+            resource,
+            requested_bytes: (len as u64).saturating_mul(std::mem::size_of::<U>() as u64),
+        })?;
+        for item in iter {
+            out.push(map(item));
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust"))]
+#[inline]
+pub(crate) fn rkyv_str_wire_lower_bound(s: &str) -> usize {
+    if s.len() <= 8 {
+        8
+    } else {
+        s.len().saturating_add(8)
+    }
+}
+
 pub(crate) fn admit_working_set(
     governor: &mut ResourceGovernor, resource: &'static str, terms: &[(usize, usize)],
 ) -> Result<AdmissionGuard, ResourceBudgetError> {
@@ -353,6 +384,7 @@ pub(crate) trait ResolverRows<T: 'static>: Sized {
     fn empty(owner: Option<&ResolverOutputAdmission>, resource: &'static str) -> Result<Self, ResourceBudgetError>;
     fn iter_rows(&self) -> impl ExactSizeIterator<Item = &T>;
     fn try_add(&mut self, row: T, owner: Option<&mut ResolverOutputAdmission>) -> Result<(), ResourceBudgetError>;
+    fn drain_into_vec(&mut self) -> Result<Vec<T>, ResourceBudgetError>;
 }
 
 #[cfg(any(feature = "lang-java", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-csharp", feature = "lang-kotlin", feature = "lang-go", feature = "lang-cpp", feature = "lang-c"))]
@@ -374,6 +406,19 @@ impl<T: Ord + ResolvedRow + 'static> ResolverRows<T> for std::collections::BTree
         }
         self.insert(row);
         Ok(())
+    }
+
+    fn drain_into_vec(&mut self) -> Result<Vec<T>, ResourceBudgetError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.len()).map_err(|_| ResourceBudgetError::AllocatorReserveFailed {
+            phase: PHASE,
+            resource: "resolver-output-drain",
+            requested_bytes: (self.len() as u64).saturating_mul(std::mem::size_of::<T>() as u64),
+        })?;
+        for row in std::mem::take(self) {
+            out.push(row);
+        }
+        Ok(out)
     }
 }
 
@@ -444,6 +489,22 @@ impl<T: Ord + ResolvedRow + 'static> ResolverRows<T> for CompactResolverRows<T> 
                     owner.retained.absorb(reservation);
                 }
                 Ok(())
+            }
+        }
+    }
+
+    fn drain_into_vec(&mut self) -> Result<Vec<T>, ResourceBudgetError> {
+        match self {
+            Self::Ordinary(rows) => rows.drain_into_vec(),
+            Self::Exact(rows) => {
+                let mut out = Vec::new();
+                out.try_reserve_exact(rows.len()).map_err(|_| ResourceBudgetError::AllocatorReserveFailed {
+                    phase: PHASE,
+                    resource: "resolver-output-drain",
+                    requested_bytes: (rows.len() as u64).saturating_mul(std::mem::size_of::<T>() as u64),
+                })?;
+                out.extend(rows.drain_all());
+                Ok(out)
             }
         }
     }

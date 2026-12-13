@@ -734,6 +734,10 @@ impl<T> BudgetedVec<T> {
         self.vec.iter()
     }
 
+    pub(crate) fn drain_all(&mut self) -> std::vec::Drain<'_, T> {
+        self.vec.drain(..)
+    }
+
     pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), ResourceBudgetError> {
         if additional == 0 {
             return Ok(());

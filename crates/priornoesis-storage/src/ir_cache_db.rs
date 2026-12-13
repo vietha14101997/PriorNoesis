@@ -5545,4 +5545,119 @@ mod reset_probe_classification_tests {
             0
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_t1_close_time_low_db_cap_wal_fault_preserves_integrity() {
+        use super::*;
+
+        let build_java800_snap = |wt_id: &str, gen_id: u64, payload_byte: u8| {
+            let mut base = make_valid_v2_snapshot(wt_id, gen_id);
+            base.meta.legacy.last_generation_id = gen_id;
+            base.meta.legacy.community_state_blake3 = "ee".repeat(32);
+            base.meta.legacy.community_state_blob = Some(vec![0x33u8; 214_572]);
+            let files: Vec<CachedFileRow> = (0..800usize)
+                .map(|i| CachedFileRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    partition: "java".to_string(),
+                    content_blake3: format!("{gen_id:02x}").repeat(32),
+                    body_fp: format!("{gen_id:02x}").repeat(32),
+                    file_resolution_fp: format!("{gen_id:02x}").repeat(32),
+                    resolution_fp: format!("{gen_id:02x}").repeat(32),
+                    resolution_completeness: "complete".to_string(),
+                    parse_status: "ok".to_string(),
+                    parse_error_count: 0,
+                    has_wildcard_import: false,
+                    parsed_payload_blake3: format!("{gen_id:02x}").repeat(32),
+                    parsed_payload: vec![payload_byte.wrapping_add((i & 0xff) as u8); 2424],
+                    resolved_payload_blake3: format!("{gen_id:02x}").repeat(32),
+                    resolved_payload: vec![payload_byte.wrapping_add(((i + 1) & 0xff) as u8); 2424],
+                    updated_at_unix: 1_700_000_000 + gen_id,
+                })
+                .collect();
+            let dep_groups: Vec<CachedDepGroupRow> = (0..800usize)
+                .map(|i| CachedDepGroupRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    group_kind: "java_pkg".to_string(),
+                    group_key: "\0fixture.p0".to_string(),
+                    role: "provider".to_string(),
+                })
+                .collect();
+            IrCacheSnapshotV3 {
+                meta: base.meta,
+                manifests: vec![],
+                files,
+                file_deps: vec![],
+                dep_groups,
+                unresolved_waiters: vec![],
+            }
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(tmp.path(), "wt_close_low_db").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+
+        // Populate generation 1 (800 files) so main DB reaches its steady-state page count.
+        let mut db1 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        let snap1 = build_java800_snap("wt_close_low_db", 1, 0);
+        let st1 = db1.write_snapshot_v3_with_stats(&snap1, &guard).unwrap();
+        assert!(st1.wal_checkpoint_completed());
+        drop(db1);
+        let db1_len = std::fs::metadata(&layout.ir_cache_file).unwrap().len();
+
+        // 1. Pin an active reader at gen 1 so checkpoint stays blocked and WAL retains frames.
+        let pinned_reader = Connection::open_with_flags(
+            &layout.ir_cache_file,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        pinned_reader.execute_batch("BEGIN; SELECT last_generation_id FROM cache_meta WHERE id=1;").unwrap();
+
+        // 2. Open an idle low-DB-cap handle (max_db_bytes = db1_len) while logical DB still fits db1_len.
+        let tight_limits = IrCacheLimits {
+            max_db_bytes: db1_len,
+            max_wal_bytes: 2 * 1024 * 1024,
+            ..IrCacheLimits::default()
+        };
+        let idle_low_db = IrCacheDb::open_existing(&layout, tight_limits, &guard)
+            .unwrap()
+            .unwrap();
+        let vfs_name = idle_low_db.quota_vfs.as_ref().unwrap().vfs_name_cstring();
+
+        // 3. A high-DB-cap writer commits gen 2 into WAL (pinned_reader blocks backfill).
+        let mut high_writer = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+            .unwrap()
+            .unwrap();
+        let mut snap2 = build_java800_snap("wt_close_low_db", 2, 1);
+        for f in snap2.files.iter_mut().take(64) {
+            f.parsed_payload = vec![0x7Au8; 10_240];
+            f.resolved_payload = vec![0x5Au8; 10_240];
+        }
+        let st2 = high_writer.write_snapshot_v3_with_stats(&snap2, &guard).unwrap();
+        assert_eq!(st2.wal_checkpoint_busy, 1);
+        assert!(!st2.wal_checkpoint_completed());
+        // Drop high_writer and pinned_reader BEFORE idle_low_db so idle_low_db is the last
+        // handle to close -> SQLite's close-time WAL backfill runs under tight_limits.max_db_bytes!
+        drop(high_writer);
+        drop(pinned_reader);
+        drop(idle_low_db);
+        assert!(!quota_vfs::is_vfs_registered(&vfs_name));
+
+        // Main DB must never exceed tight max_db_bytes; WAL stays intact; reopening recovers gen 2 + passes integrity_check.
+        let db_after_close = std::fs::metadata(&layout.ir_cache_file).unwrap().len();
+        assert!(db_after_close <= db1_len);
+        let reopened = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        let ic: String = reopened
+            .conn
+            .as_ref()
+            .unwrap()
+            .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ic, "ok");
+        let loaded = reopened.load_snapshot_v3().unwrap().unwrap();
+        assert_eq!(loaded.meta.legacy.last_generation_id, 2);
+        assert_eq!(loaded.files.len(), 800);
+    }
 }

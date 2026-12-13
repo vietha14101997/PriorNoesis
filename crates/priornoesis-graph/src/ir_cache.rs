@@ -32,9 +32,12 @@ use priornoesis_storage::{
     IrCacheMetaRow, IrCacheMetaV2,
 };
 use priornoesis_symbol::{Fingerprint, SymbolKey};
-use rkyv::rancor;
+use rkyv::rancor::{self, Source};
+use rkyv::ser::Positional;
 use rkyv::util::AlignedVec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem::MaybeUninit;
 use thiserror::Error;
 
 pub const IR_CODEC_VERSION: u32 = 3;
@@ -485,6 +488,763 @@ where
     Ok(aligned.into_vec())
 }
 
+// ---------------------------------------------------------------------------
+// Budgeted zero-copy rkyv serializer & pure-Rust LZ4 block blob framing
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Error)]
+#[error("{0}")]
+struct BudgetedRkyvWriterError(String);
+
+pub(crate) struct BudgetedRkyvWriter<'g> {
+    buf: Vec<u8>,
+    prefix_len: usize,
+    max_payload_bytes: usize,
+    gov: Option<&'g mut crate::resource::ResourceGovernor>,
+    buf_guard: Option<crate::resource::AdmissionGuard>,
+    cap_exceeded: Option<String>,
+}
+
+impl<'g> BudgetedRkyvWriter<'g> {
+    fn new(
+        prefix: &[u8],
+        max_payload_bytes: usize,
+        initial_payload_hint: usize,
+        mut gov: Option<&'g mut crate::resource::ResourceGovernor>,
+    ) -> Result<Self, IrCacheError> {
+        let max_total = prefix.len().saturating_add(max_payload_bytes);
+        let initial_cap = prefix
+            .len()
+            .saturating_add(initial_payload_hint.min(max_payload_bytes))
+            .clamp(prefix.len(), max_total.max(prefix.len()));
+        let buf_guard = if let Some(g) = gov.as_deref_mut() {
+            Some(
+                g.try_admit_guard(
+                    crate::resource::CapacityClass::TransientWorking,
+                    "ir-cache-encode",
+                    "rkyv-writer-buf",
+                    initial_cap as u64,
+                )
+                .map_err(|e| match e {
+                    crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+                        IrCacheError::CapExceeded(e.to_string())
+                    }
+                    other => IrCacheError::Codec(other.to_string()),
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut buf = Vec::new();
+        if initial_cap > 0 {
+            buf.try_reserve_exact(initial_cap).map_err(|_| {
+                IrCacheError::CapExceeded(format!(
+                    "rkyv writer initial reservation failed ({initial_cap} bytes)"
+                ))
+            })?;
+        }
+        buf.extend_from_slice(prefix);
+        Ok(Self {
+            buf,
+            prefix_len: prefix.len(),
+            max_payload_bytes,
+            gov,
+            buf_guard,
+            cap_exceeded: None,
+        })
+    }
+}
+
+impl rkyv::ser::Positional for BudgetedRkyvWriter<'_> {
+    #[inline]
+    fn pos(&self) -> usize {
+        self.buf.len() - self.prefix_len
+    }
+}
+
+impl rkyv::ser::Writer<rancor::Error> for BudgetedRkyvWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> Result<(), rancor::Error> {
+        let Some(next_payload) = self.pos().checked_add(bytes.len()) else {
+            let msg = "rkyv writer payload length overflow".to_owned();
+            self.cap_exceeded = Some(msg.clone());
+            return Err(rancor::Error::new(BudgetedRkyvWriterError(msg)));
+        };
+        if next_payload > self.max_payload_bytes {
+            let msg = format!(
+                "rkyv encoded payload {next_payload} bytes exceeds max_blob_bytes {}",
+                self.max_payload_bytes
+            );
+            self.cap_exceeded = Some(msg.clone());
+            return Err(rancor::Error::new(BudgetedRkyvWriterError(msg)));
+        }
+        let needed_len = self.buf.len() + bytes.len();
+        if needed_len > self.buf.capacity() {
+            let max_total = self.prefix_len.saturating_add(self.max_payload_bytes);
+            let target_cap = needed_len
+                .checked_next_power_of_two()
+                .unwrap_or(max_total)
+                .clamp(needed_len, max_total);
+            let old_cap = self.buf.capacity();
+            let delta = target_cap.saturating_sub(old_cap);
+            let mut overlap_guard = None;
+            if let Some(gov) = self.gov.as_deref_mut() {
+                if old_cap > 0 {
+                    match gov.try_admit_guard(
+                        crate::resource::CapacityClass::TransientWorking,
+                        "ir-cache-encode",
+                        "rkyv-writer-overlap",
+                        old_cap as u64,
+                    ) {
+                        Ok(guard) => overlap_guard = Some(guard),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            self.cap_exceeded = Some(msg.clone());
+                            return Err(rancor::Error::new(BudgetedRkyvWriterError(msg)));
+                        }
+                    }
+                }
+                if delta > 0 {
+                    match gov.try_admit_guard(
+                        crate::resource::CapacityClass::TransientWorking,
+                        "ir-cache-encode",
+                        "rkyv-writer-buf",
+                        delta as u64,
+                    ) {
+                        Ok(guard) => {
+                            if let Some(existing) = self.buf_guard.as_mut() {
+                                existing.absorb(guard);
+                            } else {
+                                self.buf_guard = Some(guard);
+                            }
+                        }
+                        Err(err) => {
+                            drop(overlap_guard);
+                            let msg = err.to_string();
+                            self.cap_exceeded = Some(msg.clone());
+                            return Err(rancor::Error::new(BudgetedRkyvWriterError(msg)));
+                        }
+                    }
+                }
+            }
+            if let Err(_e) = self.buf.try_reserve_exact(target_cap.saturating_sub(self.buf.len())) {
+                drop(overlap_guard);
+                let msg = format!(
+                    "rkyv writer buffer reserve failed ({target_cap} bytes)"
+                );
+                self.cap_exceeded = Some(msg.clone());
+                return Err(rancor::Error::new(BudgetedRkyvWriterError(msg)));
+            }
+            drop(overlap_guard);
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+fn encode_rkyv_with_prefix_core<T>(
+    value: &T,
+    prefix: &[u8],
+    max_blob_bytes: usize,
+    initial_payload_hint: usize,
+    initial_scratch_bytes: usize,
+    mut gov: Option<&mut crate::resource::ResourceGovernor>,
+) -> Result<(Vec<u8>, Option<crate::resource::AdmissionGuard>), IrCacheError>
+where
+    T: for<'a, 'g> rkyv::Serialize<
+        rkyv::rancor::Strategy<
+            rkyv::ser::Serializer<
+                BudgetedRkyvWriter<'g>,
+                rkyv::ser::allocator::SubAllocator<'a>,
+                rkyv::ser::sharing::Unshare,
+            >,
+            rancor::Error,
+        >,
+    >,
+{
+    let max_payload = max_blob_bytes.saturating_sub(prefix.len());
+    if max_blob_bytes < prefix.len() || initial_payload_hint > max_payload {
+        return Err(IrCacheError::CapExceeded(format!(
+            "encoded blob lower bound {} exceeds max_blob_bytes {}",
+            prefix.len().saturating_add(initial_payload_hint),
+            max_blob_bytes
+        )));
+    }
+    const MAX_SCRATCH_CAP: usize = 64 * 1024 * 1024;
+    let scratch_ceiling = max_blob_bytes.clamp(64 * 1024, MAX_SCRATCH_CAP);
+    let mut scratch_cap = initial_scratch_bytes.clamp(8 * 1024, scratch_ceiling);
+
+    loop {
+        let mut scratch_guard = if let Some(g) = gov.as_deref_mut() {
+            Some(
+                g.try_admit_guard(
+                    crate::resource::CapacityClass::TransientWorking,
+                    "ir-cache-encode",
+                    "rkyv-scratch",
+                    scratch_cap as u64,
+                )
+                .map_err(|e| match e {
+                    crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+                        IrCacheError::CapExceeded(e.to_string())
+                    }
+                    other => IrCacheError::Codec(other.to_string()),
+                })?,
+            )
+        } else {
+            None
+        };
+        let mut scratch_buf: Vec<MaybeUninit<u8>> = Vec::new();
+        scratch_buf.try_reserve_exact(scratch_cap).map_err(|_| {
+            IrCacheError::CapExceeded(format!(
+                "rkyv scratch reservation failed ({scratch_cap} bytes)"
+            ))
+        })?;
+        scratch_buf.resize_with(scratch_cap, MaybeUninit::uninit);
+
+        let writer = BudgetedRkyvWriter::new(
+            prefix,
+            max_payload,
+            initial_payload_hint,
+            gov.as_deref_mut(),
+        )?;
+        let res = {
+            let sub_alloc = rkyv::ser::allocator::SubAllocator::new(&mut scratch_buf);
+            let mut serializer = rkyv::ser::Serializer::new(
+                writer,
+                sub_alloc,
+                rkyv::ser::sharing::Unshare,
+            );
+            let ser_res = rkyv::api::serialize_using::<_, rancor::Error>(value, &mut serializer);
+            let (writer, _, _) = serializer.into_raw_parts();
+            ser_res.map(|_| (writer.buf, writer.buf_guard)).map_err(|e| {
+                if let Some(msg) = writer.cap_exceeded {
+                    (true, msg)
+                } else {
+                    (false, e.to_string())
+                }
+            })
+        };
+        drop(scratch_buf);
+        let _ = scratch_guard.take();
+        match res {
+            Ok((buf, buf_guard)) => return Ok((buf, buf_guard)),
+            Err((true, msg)) => return Err(IrCacheError::CapExceeded(msg)),
+            Err((false, msg)) => {
+                // In release builds without rancor/alloc, rancor::Error omits the
+                // SubAllocator error text, so retry on any non-writer failure until
+                // scratch_cap reaches scratch_ceiling (governor-admitted each step).
+                if scratch_cap < scratch_ceiling {
+                    scratch_cap = scratch_cap.saturating_mul(2).min(scratch_ceiling);
+                    continue;
+                }
+                return Err(IrCacheError::Codec(msg));
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_rkyv_admitted_with_prefix_guarded<T>(
+    value: &T,
+    prefix: &[u8],
+    max_blob_bytes: usize,
+    initial_payload_hint: usize,
+    initial_scratch_bytes: usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(Vec<u8>, crate::resource::AdmissionGuard), IrCacheError>
+where
+    T: for<'a, 'g> rkyv::Serialize<
+        rkyv::rancor::Strategy<
+            rkyv::ser::Serializer<
+                BudgetedRkyvWriter<'g>,
+                rkyv::ser::allocator::SubAllocator<'a>,
+                rkyv::ser::sharing::Unshare,
+            >,
+            rancor::Error,
+        >,
+    >,
+{
+    let (buf, guard) = encode_rkyv_with_prefix_core(
+        value,
+        prefix,
+        max_blob_bytes,
+        initial_payload_hint,
+        initial_scratch_bytes,
+        Some(gov),
+    )?;
+    Ok((
+        buf,
+        guard.expect("governor-admitted rkyv writer always returns an admission guard"),
+    ))
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_rkyv_admitted_with_prefix<T>(
+    value: &T,
+    prefix: &[u8],
+    max_blob_bytes: usize,
+    initial_payload_hint: usize,
+    initial_scratch_bytes: usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<Vec<u8>, IrCacheError>
+where
+    T: for<'a, 'g> rkyv::Serialize<
+        rkyv::rancor::Strategy<
+            rkyv::ser::Serializer<
+                BudgetedRkyvWriter<'g>,
+                rkyv::ser::allocator::SubAllocator<'a>,
+                rkyv::ser::sharing::Unshare,
+            >,
+            rancor::Error,
+        >,
+    >,
+{
+    encode_rkyv_admitted_with_prefix_guarded(
+        value,
+        prefix,
+        max_blob_bytes,
+        initial_payload_hint,
+        initial_scratch_bytes,
+        gov,
+    )
+    .map(|(buf, _guard)| buf)
+}
+
+#[allow(dead_code)]
+pub(crate) fn encode_rkyv_with_prefix<T>(
+    value: &T,
+    prefix: &[u8],
+    max_blob_bytes: usize,
+) -> Result<Vec<u8>, IrCacheError>
+where
+    T: for<'a, 'g> rkyv::Serialize<
+        rkyv::rancor::Strategy<
+            rkyv::ser::Serializer<
+                BudgetedRkyvWriter<'g>,
+                rkyv::ser::allocator::SubAllocator<'a>,
+                rkyv::ser::sharing::Unshare,
+            >,
+            rancor::Error,
+        >,
+    >,
+{
+    encode_rkyv_with_prefix_core(value, prefix, max_blob_bytes, 0, 64 * 1024, None)
+        .map(|(buf, _)| buf)
+}
+
+pub(crate) const IR_CACHE_LZ4_MAGIC: &[u8; 8] = b"PNLZ4V1\0";
+pub(crate) const IR_CACHE_LZ4_HEADER_LEN: usize = 16;
+pub(crate) const IR_CACHE_LZ4_FILE_MIN_BYTES: usize = 24_576;
+pub(crate) const IR_CACHE_LZ4_COMMUNITY_MIN_BYTES: usize = 524_288;
+
+fn lz4_hash4(src: &[u8], pos: usize) -> usize {
+    let v = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+    (v.wrapping_mul(2_654_435_761) >> 20) as usize
+}
+
+fn lz4_write_ext_len(out: &mut Vec<u8>, mut rem: usize) {
+    while rem >= 255 {
+        out.push(255);
+        rem -= 255;
+    }
+    out.push(rem as u8);
+}
+
+fn lz4_block_compress_into(src: &[u8], out: &mut Vec<u8>, max_out: usize) -> bool {
+    const MINMATCH: usize = 4;
+    const MFLIMIT: usize = 12;
+    const LASTLITERALS: usize = 5;
+    const MAX_DISTANCE: usize = 65_535;
+    const SKIP_STRENGTH: usize = 6;
+
+    if src.len() <= MFLIMIT {
+        let lit_ext = if src.len() >= 15 {
+            (src.len() - 15) / 255 + 1
+        } else {
+            0
+        };
+        if out
+            .len()
+            .saturating_add(1)
+            .saturating_add(lit_ext)
+            .saturating_add(src.len())
+            >= max_out
+        {
+            return false;
+        }
+        out.push(((src.len().min(15)) as u8) << 4);
+        if src.len() >= 15 {
+            lz4_write_ext_len(out, src.len() - 15);
+        }
+        out.extend_from_slice(src);
+        return out.len() < max_out;
+    }
+
+    let mut hash_table = [u32::MAX; 4096];
+    let limit = src.len() - MFLIMIT;
+    let match_limit = src.len() - LASTLITERALS;
+
+    hash_table[lz4_hash4(src, 0)] = 0;
+    let mut ip = 1usize;
+    let mut anchor = 0usize;
+
+    while ip < limit {
+        let mut forward = ip;
+        let mut step = 1usize;
+        let mut search_match_nb = 1usize << SKIP_STRENGTH;
+        let mut found_ref = None;
+
+        loop {
+            let cur = forward;
+            forward = cur + step;
+            step = search_match_nb >> SKIP_STRENGTH;
+            search_match_nb += 1;
+            if forward > limit {
+                break;
+            }
+            let h = lz4_hash4(src, cur);
+            let ref_idx = hash_table[h];
+            hash_table[h] = cur as u32;
+            if ref_idx != u32::MAX {
+                let r = ref_idx as usize;
+                if cur - r <= MAX_DISTANCE && src[r..r + 4] == src[cur..cur + 4] {
+                    ip = cur;
+                    found_ref = Some(r);
+                    break;
+                }
+            }
+        }
+
+        let Some(mut r) = found_ref else {
+            break;
+        };
+
+        while ip > anchor && r > 0 && src[ip - 1] == src[r - 1] {
+            ip -= 1;
+            r -= 1;
+        }
+
+        let lit_len = ip - anchor;
+        let lit_ext = if lit_len >= 15 {
+            (lit_len - 15) / 255 + 1
+        } else {
+            0
+        };
+        if out
+            .len()
+            .saturating_add(1)
+            .saturating_add(lit_ext)
+            .saturating_add(lit_len)
+            .saturating_add(2)
+            >= max_out
+        {
+            return false;
+        }
+        let tok_idx = out.len();
+        out.push(((lit_len.min(15)) as u8) << 4);
+        if lit_len >= 15 {
+            lz4_write_ext_len(out, lit_len - 15);
+        }
+        out.extend_from_slice(&src[anchor..ip]);
+
+        let mut ml = MINMATCH;
+        while ip + ml < match_limit && src[ip + ml] == src[r + ml] {
+            ml += 1;
+        }
+
+        let offset = (ip - r) as u16;
+        out.extend_from_slice(&offset.to_le_bytes());
+
+        let m_ext = ml - MINMATCH;
+        if m_ext >= 15 {
+            let m_ext_bytes = (m_ext - 15) / 255 + 1;
+            if out.len().saturating_add(m_ext_bytes) >= max_out {
+                return false;
+            }
+            out[tok_idx] |= 15;
+            lz4_write_ext_len(out, m_ext - 15);
+        } else {
+            out[tok_idx] |= m_ext as u8;
+        }
+
+        ip += ml;
+        anchor = ip;
+        if ip >= 2 && ip < limit {
+            hash_table[lz4_hash4(src, ip - 2)] = (ip - 2) as u32;
+        }
+    }
+
+    let last_lit = src.len() - anchor;
+    let est_ext = if last_lit >= 15 {
+        (last_lit - 15) / 255 + 1
+    } else {
+        0
+    };
+    if out.len().saturating_add(1).saturating_add(est_ext).saturating_add(last_lit) >= max_out {
+        return false;
+    }
+    out.push(((last_lit.min(15)) as u8) << 4);
+    if last_lit >= 15 {
+        lz4_write_ext_len(out, last_lit - 15);
+    }
+    out.extend_from_slice(&src[anchor..]);
+    out.len() < max_out
+}
+
+fn lz4_block_decompress_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>, IrCacheError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_len).map_err(|_| {
+        IrCacheError::CapExceeded(format!(
+            "LZ4 decompress target {expected_len} bytes could not be reserved"
+        ))
+    })?;
+    let mut pos = 0usize;
+    while pos < src.len() {
+        let token = src[pos];
+        pos += 1;
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                if pos >= src.len() {
+                    return Err(IrCacheError::Codec("truncated LZ4 literal length".to_owned()));
+                }
+                let b = src[pos];
+                pos += 1;
+                lit_len = lit_len
+                    .checked_add(b as usize)
+                    .ok_or_else(|| IrCacheError::Codec("LZ4 literal length overflow".to_owned()))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let lit_end = pos
+            .checked_add(lit_len)
+            .filter(|&end| end <= src.len())
+            .ok_or_else(|| IrCacheError::Codec("LZ4 literal exceeds input slice".to_owned()))?;
+        if out.len().checked_add(lit_len).is_none_or(|n| n > expected_len) {
+            return Err(IrCacheError::Codec(
+                "LZ4 literals exceed declared uncompressed_len".to_owned(),
+            ));
+        }
+        out.extend_from_slice(&src[pos..lit_end]);
+        pos = lit_end;
+        if pos == src.len() {
+            break;
+        }
+        if pos + 2 > src.len() {
+            return Err(IrCacheError::Codec("truncated LZ4 match offset".to_owned()));
+        }
+        let offset = u16::from_le_bytes([src[pos], src[pos + 1]]) as usize;
+        pos += 2;
+        if offset == 0 || offset > out.len() {
+            return Err(IrCacheError::Codec(format!(
+                "invalid LZ4 match offset {offset} at out_len {}",
+                out.len()
+            )));
+        }
+        let mut match_len = ((token & 0x0f) as usize) + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                if pos >= src.len() {
+                    return Err(IrCacheError::Codec("truncated LZ4 match length".to_owned()));
+                }
+                let b = src[pos];
+                pos += 1;
+                match_len = match_len
+                    .checked_add(b as usize)
+                    .ok_or_else(|| IrCacheError::Codec("LZ4 match length overflow".to_owned()))?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        if out.len().checked_add(match_len).is_none_or(|n| n > expected_len) {
+            return Err(IrCacheError::Codec(
+                "LZ4 match exceeds declared uncompressed_len".to_owned(),
+            ));
+        }
+        let match_start = out.len() - offset;
+        if offset >= match_len {
+            out.extend_from_within(match_start..match_start + match_len);
+        } else if offset == 1 {
+            let byte = out[match_start];
+            out.resize(out.len() + match_len, byte);
+        } else {
+            let mut rem = match_len;
+            while rem > 0 {
+                let avail = out.len() - match_start;
+                let step = rem.min(avail);
+                out.extend_from_within(match_start..match_start + step);
+                rem -= step;
+            }
+        }
+    }
+    if pos != src.len() || out.len() != expected_len {
+        return Err(IrCacheError::Codec(format!(
+            "LZ4 decoded {} bytes, expected {}",
+            out.len(),
+            expected_len
+        )));
+    }
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn maybe_compress_cache_blob(
+    raw: Vec<u8>,
+    min_threshold: usize,
+    mut gov: Option<&mut crate::resource::ResourceGovernor>,
+) -> Result<Vec<u8>, IrCacheError> {
+    if raw.starts_with(IR_CACHE_LZ4_MAGIC)
+        || raw.len() < min_threshold
+        || raw.len() > u32::MAX as usize
+    {
+        return Ok(raw);
+    }
+    let _scratch_guard = if let Some(g) = gov.as_deref_mut() {
+        Some(
+            g.try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "ir-cache-encode",
+                "lz4-compress-scratch",
+                raw.len().saturating_add(16_384) as u64,
+            )
+            .map_err(|e| match e {
+                crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+                    IrCacheError::CapExceeded(e.to_string())
+                }
+                other => IrCacheError::Codec(other.to_string()),
+            })?,
+        )
+    } else {
+        None
+    };
+
+    let mut scratch = Vec::new();
+    scratch.try_reserve_exact(raw.len()).map_err(|_| {
+        IrCacheError::CapExceeded(format!(
+            "LZ4 compression scratch reserve failed ({} bytes)",
+            raw.len()
+        ))
+    })?;
+    scratch.extend_from_slice(IR_CACHE_LZ4_MAGIC);
+    scratch.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    scratch.extend_from_slice(&0u32.to_le_bytes());
+    let compressed = lz4_block_compress_into(&raw, &mut scratch, raw.len());
+    if !compressed || scratch.len() >= raw.len() {
+        return Ok(raw);
+    }
+    let comp_len = (scratch.len() - IR_CACHE_LZ4_HEADER_LEN) as u32;
+    scratch[12..16].copy_from_slice(&comp_len.to_le_bytes());
+    let out_len = scratch.len();
+    let _out_guard = if let Some(g) = gov.as_deref_mut() {
+        Some(
+            g.try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "ir-cache-encode",
+                "lz4-compress-out",
+                out_len as u64,
+            )
+            .map_err(|e| match e {
+                crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+                    IrCacheError::CapExceeded(e.to_string())
+                }
+                other => IrCacheError::Codec(other.to_string()),
+            })?,
+        )
+    } else {
+        None
+    };
+    drop(raw);
+    let mut out = Vec::new();
+    out.try_reserve_exact(out_len).map_err(|_| {
+        IrCacheError::CapExceeded(format!("LZ4 exact output reserve failed ({out_len} bytes)"))
+    })?;
+    out.extend_from_slice(&scratch);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+pub(crate) fn maybe_decompress_cache_slice<'a>(
+    stored: &'a [u8],
+    max_blob_bytes: usize,
+    max_total_hydrated_bytes: usize,
+    hydrated_acc: &mut usize,
+) -> Result<Cow<'a, [u8]>, IrCacheError> {
+    if !stored.starts_with(IR_CACHE_LZ4_MAGIC) {
+        if stored.len() > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "blob len {} exceeds max_blob_bytes {}",
+                stored.len(),
+                max_blob_bytes
+            )));
+        }
+        let next = hydrated_acc.checked_add(stored.len()).ok_or_else(|| {
+            IrCacheError::CapExceeded("hydrated byte counter overflow".to_owned())
+        })?;
+        if next > max_total_hydrated_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "total hydrated bytes {next} exceeds max_total_hydrated_bytes {max_total_hydrated_bytes}"
+            )));
+        }
+        *hydrated_acc = next;
+        return Ok(Cow::Borrowed(stored));
+    }
+
+    if stored.len() < IR_CACHE_LZ4_HEADER_LEN {
+        return Err(IrCacheError::Codec(
+            "truncated PNLZ4V1 cache blob header".to_owned(),
+        ));
+    }
+    let uncompressed_len =
+        u32::from_le_bytes(stored[8..12].try_into().expect("4 bytes")) as usize;
+    let compressed_len =
+        u32::from_le_bytes(stored[12..16].try_into().expect("4 bytes")) as usize;
+    if IR_CACHE_LZ4_HEADER_LEN.checked_add(compressed_len) != Some(stored.len()) {
+        return Err(IrCacheError::Codec(format!(
+            "PNLZ4V1 length mismatch: header {} vs actual {}",
+            IR_CACHE_LZ4_HEADER_LEN.saturating_add(compressed_len),
+            stored.len()
+        )));
+    }
+    if uncompressed_len > max_blob_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "LZ4 uncompressed_len {uncompressed_len} exceeds max_blob_bytes {max_blob_bytes}"
+        )));
+    }
+    let next = hydrated_acc.checked_add(uncompressed_len).ok_or_else(|| {
+        IrCacheError::CapExceeded("hydrated byte counter overflow".to_owned())
+    })?;
+    if next > max_total_hydrated_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total hydrated bytes {next} exceeds max_total_hydrated_bytes {max_total_hydrated_bytes}"
+        )));
+    }
+    let decompressed =
+        lz4_block_decompress_exact(&stored[IR_CACHE_LZ4_HEADER_LEN..], uncompressed_len)?;
+    *hydrated_acc = next;
+    Ok(Cow::Owned(decompressed))
+}
+
+#[allow(dead_code)]
+pub(crate) fn maybe_decompress_cache_blob(
+    stored: Vec<u8>,
+    max_blob_bytes: usize,
+    max_total_hydrated_bytes: usize,
+    hydrated_acc: &mut usize,
+) -> Result<Vec<u8>, IrCacheError> {
+    match maybe_decompress_cache_slice(
+        &stored,
+        max_blob_bytes,
+        max_total_hydrated_bytes,
+        hydrated_acc,
+    )? {
+        Cow::Borrowed(_) => Ok(stored),
+        Cow::Owned(decompressed) => Ok(decompressed),
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn decode_rkyv<T>(
     bytes: &[u8],
@@ -613,6 +1373,18 @@ impl From<&SymbolKey> for SymbolKeyDto {
     }
 }
 
+impl From<SymbolKey> for SymbolKeyDto {
+    fn from(k: SymbolKey) -> Self {
+        Self {
+            rel_path: k.rel_path,
+            container: k.container,
+            name: k.name,
+            kind: k.kind,
+            sig_hash: k.sig_hash,
+        }
+    }
+}
+
 impl From<SymbolKeyDto> for SymbolKey {
     fn from(d: SymbolKeyDto) -> Self {
         Self {
@@ -655,6 +1427,25 @@ impl From<&Fingerprint> for FingerprintDto {
     }
 }
 
+impl From<Fingerprint> for FingerprintDto {
+    fn from(fp: Fingerprint) -> Self {
+        match fp {
+            Fingerprint::LegacyV1(s) => Self::LegacyV1(s),
+            Fingerprint::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            } => Self::AstV2 {
+                lang,
+                normalizer_ver,
+                grammar_epoch,
+                blake3_128,
+            },
+        }
+    }
+}
+
 impl From<FingerprintDto> for Fingerprint {
     fn from(d: FingerprintDto) -> Self {
         match d {
@@ -692,6 +1483,19 @@ impl From<&FileCapability> for FileCapabilityDto {
             parse_status: c.parse_status.clone(),
             symbol_resolution: c.symbol_resolution.clone(),
             call_graph: c.call_graph.clone(),
+            unresolved_references: c.unresolved_references,
+        }
+    }
+}
+
+impl From<FileCapability> for FileCapabilityDto {
+    fn from(c: FileCapability) -> Self {
+        Self {
+            language: c.language,
+            analysis_tier: c.analysis_tier,
+            parse_status: c.parse_status,
+            symbol_resolution: c.symbol_resolution,
+            call_graph: c.call_graph,
             unresolved_references: c.unresolved_references,
         }
     }
@@ -807,6 +1611,22 @@ impl From<&FileIrSummary> for FileIrSummaryDto {
             has_wildcard_import: s.has_wildcard_import,
             parse_error_count: s.parse_error_count,
             capability: (&s.capability).into(),
+        }
+    }
+}
+
+impl From<FileIrSummary> for FileIrSummaryDto {
+    fn from(s: FileIrSummary) -> Self {
+        Self {
+            rel_path: s.rel_path,
+            module_name: s.module_name,
+            content_blake3: s.content_blake3,
+            body_fp: s.body_fp,
+            resolution_fp: s.resolution_fp,
+            resolution_completeness: s.resolution_completeness.into(),
+            has_wildcard_import: s.has_wildcard_import,
+            parse_error_count: s.parse_error_count,
+            capability: s.capability.into(),
         }
     }
 }
@@ -1130,6 +1950,23 @@ impl IrEdgeDto {
         }
     }
 
+    pub(crate) fn from_owned_partition_edge(edge: crate::compact_ir::PartitionEdge) -> Self {
+        let fields = edge.fields();
+        let relation = fields.relation;
+        let confidence = fields.confidence;
+        let kind = fields.kind.into();
+        Self {
+            src: edge.src,
+            dst: edge.dst,
+            relation,
+            confidence,
+            prov_kind: kind,
+            prov_site_file: edge.site_file,
+            prov_site_line: edge.site_line,
+            prov_evidence: edge.evidence,
+        }
+    }
+
     pub(crate) fn into_partition_edge(self) -> crate::compact_ir::PartitionEdge {
         crate::compact_ir::PartitionEdge::new(
             self.src, self.dst, self.relation, self.prov_kind.into(),
@@ -1263,6 +2100,33 @@ impl From<&UnresolvedRefReason> for UnresolvedRefReasonDto {
     }
 }
 
+impl From<UnresolvedRefReason> for UnresolvedRefReasonDto {
+    fn from(r: UnresolvedRefReason) -> Self {
+        match r {
+            UnresolvedRefReason::ExternalOrMissingModule => Self::ExternalOrMissingModule,
+            UnresolvedRefReason::SymbolNotFoundInModule => Self::SymbolNotFoundInModule,
+            UnresolvedRefReason::UnboundName => Self::UnboundName,
+            UnresolvedRefReason::DynamicReceiver => Self::DynamicReceiver,
+            UnresolvedRefReason::DynamicCallee => Self::DynamicCallee,
+            UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                Self::AmbiguousTarget { candidates }
+            }
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                Self::SnapshotOrdinalOnlyTarget { candidates }
+            }
+            UnresolvedRefReason::ParseErrorInSite => Self::ParseErrorInSite,
+            UnresolvedRefReason::WildcardSourceUnavailable => Self::WildcardSourceUnavailable,
+            UnresolvedRefReason::ReExportCycle => Self::ReExportCycle,
+            UnresolvedRefReason::DynamicImportOrRequire => Self::DynamicImportOrRequire,
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                Self::UnsupportedBuildConfig { detail }
+            }
+            UnresolvedRefReason::MacroOrCfgUnsupported => Self::MacroOrCfgUnsupported,
+            UnresolvedRefReason::UnrepresentableSymbolName => Self::UnrepresentableSymbolName,
+        }
+    }
+}
+
 impl From<UnresolvedRefReasonDto> for UnresolvedRefReason {
     fn from(r: UnresolvedRefReasonDto) -> Self {
         match r {
@@ -1309,6 +2173,19 @@ impl From<&UnresolvedReference> for UnresolvedReferenceDto {
             kind: u.kind.into(),
             raw_target: u.raw_target.clone(),
             reason: (&u.reason).into(),
+        }
+    }
+}
+
+impl From<UnresolvedReference> for UnresolvedReferenceDto {
+    fn from(u: UnresolvedReference) -> Self {
+        Self {
+            file: u.file,
+            enclosing_symbol: u.enclosing_symbol,
+            line: u.line,
+            kind: u.kind.into(),
+            raw_target: u.raw_target,
+            reason: u.reason.into(),
         }
     }
 }
@@ -1365,6 +2242,16 @@ impl From<&ProbedTarget> for ProbedTargetDto {
         Self {
             specifier: p.specifier.clone(),
             probed_rel_path: p.probed_rel_path.clone(),
+            outcome: p.outcome.into(),
+        }
+    }
+}
+
+impl From<ProbedTarget> for ProbedTargetDto {
+    fn from(p: ProbedTarget) -> Self {
+        Self {
+            specifier: p.specifier,
+            probed_rel_path: p.probed_rel_path,
             outcome: p.outcome.into(),
         }
     }
@@ -1696,7 +2583,7 @@ impl IrCache {
         };
 
         let db_dev_ino = db.db_dev_ino();
-        let snap_res = Self::read_verified_cache_rows(&db, compat_key);
+        let snap_res = Self::read_verified_cache_rows(&db, compat_key, limits);
         // Close IrCacheDb BEFORE any potential reset (so lifecycle active_handles == 0).
         drop(db);
 
@@ -1747,6 +2634,9 @@ impl IrCache {
 
         let rows = match rows.expect("compatible metadata admits a row collection") {
             Ok(rows) => rows,
+            Err(IrCacheError::CapExceeded(_)) => {
+                return Ok((None, CacheLoadOutcome::CapExceededBypass, 0));
+            }
             Err(_) => return Self::reset_failed_v2_read(
                 layout, guard, db_dev_ino, limits, CacheLoadOutcome::CorruptReset,
             ),
@@ -1820,9 +2710,17 @@ impl IrCache {
         if digest.is_empty() || compute_community_state_blake3(worktree_id, blob) != digest {
             return None;
         }
-        if blob.starts_with(COMM_STATE_BLOB_MAGIC) {
-            let (header, body) = blob.split_at_checked(COMM_STATE_BLOB_HEADER_LEN)?;
-            if blob.len() > limits.max_blob_bytes
+        let mut comm_acc = 0usize;
+        let unwrapped = maybe_decompress_cache_slice(
+            blob,
+            limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes,
+            &mut comm_acc,
+        )
+        .ok()?;
+        if unwrapped.starts_with(COMM_STATE_BLOB_MAGIC) {
+            let (header, body) = unwrapped.split_at_checked(COMM_STATE_BLOB_HEADER_LEN)?;
+            if unwrapped.len() > limits.max_blob_bytes
                 || header.len() > limits.max_total_hydrated_bytes
                 || u32::from_le_bytes(header[8..12].try_into().ok()?) != COMM_STATE_FORMAT_VER_V2
             {
@@ -1835,7 +2733,7 @@ impl IrCache {
             return (state.baseline_node_keys.len() == state.baseline_node_communities.len())
                 .then_some(state);
         }
-        legacy_state(blob)
+        legacy_state(&unwrapped)
     }
 
     fn decode_legacy_communities(
@@ -1918,9 +2816,10 @@ impl IrCache {
 
     #[allow(clippy::type_complexity)]
     fn read_verified_cache_rows(
-        db: &IrCacheDb, compat_key: &IrCacheCompatKey,
+        db: &IrCacheDb, compat_key: &IrCacheCompatKey, limits: IrCacheLimits,
     ) -> Result<Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>, IrCacheDbError> {
         let mut staged = None;
+        let mut hydrated_acc = 0usize;
         db.visit_snapshot_v3(|event| {
             if let IrCacheSnapshotV3Row::Metadata(meta, counts) = event {
                 // An incompatible cache still completes the checked read so
@@ -1932,7 +2831,7 @@ impl IrCache {
                 }));
                 staged = Some((meta, rows));
             } else if let Some((_, Some(Ok(rows)))) = &mut staged {
-                if let Err(error) = Self::accept_cache_row(rows, event) {
+                if let Err(error) = Self::accept_cache_row(rows, event, limits, &mut hydrated_acc) {
                     staged.as_mut().expect("metadata precedes rows").1 = Some(Err(error));
                 }
             }
@@ -1953,6 +2852,7 @@ impl IrCache {
             manifests: BTreeMap::new(), files: Vec::with_capacity(snap.files.len()),
             orphan_membership: false,
         };
+        let mut hydrated_acc = 0usize;
         snap.files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
         for event in snap.manifests.into_iter().map(IrCacheSnapshotV3Row::Manifest)
             .chain(snap.files.into_iter().map(IrCacheSnapshotV3Row::File))
@@ -1960,7 +2860,7 @@ impl IrCache {
             .chain(snap.dep_groups.into_iter().map(IrCacheSnapshotV3Row::DepGroup))
             .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV3Row::Waiter(k, f)))
         {
-            Self::accept_cache_row(&mut rows, event)?;
+            Self::accept_cache_row(&mut rows, event, limits, &mut hydrated_acc)?;
         }
         Self::hydrate_verified_cache_rows(Self::finish_cache_rows(rows)?, limits)
     }
@@ -1978,7 +2878,10 @@ impl IrCache {
     }
 
     fn accept_cache_row(
-        rows: &mut ValidatedCacheRows, event: IrCacheSnapshotV3Row,
+        rows: &mut ValidatedCacheRows,
+        event: IrCacheSnapshotV3Row,
+        limits: IrCacheLimits,
+        hydrated_acc: &mut usize,
     ) -> Result<(), IrCacheError> {
         match event {
             IrCacheSnapshotV3Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
@@ -1991,7 +2894,9 @@ impl IrCache {
                 }
                 rows.manifests.insert(m.rel_path, m.raw_bytes);
             }
-            IrCacheSnapshotV3Row::File(file) => rows.files.push(Self::verify_file_row(file)?),
+            IrCacheSnapshotV3Row::File(file) => {
+                rows.files.push(Self::verify_file_row(file, limits, hydrated_acc)?);
+            }
             IrCacheSnapshotV3Row::Dependency(src, dst) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &src) {
                     rows.files[file].expected_file_deps.insert(dst);
@@ -2025,7 +2930,11 @@ impl IrCache {
         files.binary_search_by(|file| file.rel_path.as_str().cmp(path)).ok()
     }
 
-    fn verify_file_row(f: CachedFileRow) -> Result<HydratedPartitionFile, IrCacheError> {
+    fn verify_file_row(
+        f: CachedFileRow,
+        limits: IrCacheLimits,
+        hydrated_acc: &mut usize,
+    ) -> Result<HydratedPartitionFile, IrCacheError> {
         let expected_parsed_b3 = compute_framed_blob_blake3(
             b"PARSED",
             &f.rel_path,
@@ -2062,6 +2971,18 @@ impl IrCache {
                 f.rel_path
             )));
         }
+        let parsed_payload = maybe_decompress_cache_blob(
+            f.parsed_payload,
+            limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes,
+            hydrated_acc,
+        )?;
+        let resolved_payload = maybe_decompress_cache_blob(
+            f.resolved_payload,
+            limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes,
+            hydrated_acc,
+        )?;
 
         Ok(HydratedPartitionFile {
             rel_path: f.rel_path,
@@ -2074,8 +2995,8 @@ impl IrCache {
             parse_status: f.parse_status,
             parse_error_count: f.parse_error_count,
             has_wildcard_import: f.has_wildcard_import,
-            parsed_payload: f.parsed_payload,
-            resolved_payload: f.resolved_payload,
+            parsed_payload,
+            resolved_payload,
             expected_file_deps: BTreeSet::new(),
             expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
@@ -2216,6 +3137,36 @@ impl IrCache {
             for wk in ef.unresolved_waiter_keys {
                 unresolved_waiters.push((wk, ef.rel_path.clone()));
             }
+            let parsed_payload = match maybe_compress_cache_blob(
+                ef.parsed_payload,
+                IR_CACHE_LZ4_FILE_MIN_BYTES,
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        CacheWriteStatus::FailedSkipped {
+                            reason: e.to_string(),
+                        },
+                        None,
+                    ));
+                }
+            };
+            let resolved_payload = match maybe_compress_cache_blob(
+                ef.resolved_payload,
+                IR_CACHE_LZ4_FILE_MIN_BYTES,
+                None,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Ok((
+                        CacheWriteStatus::FailedSkipped {
+                            reason: e.to_string(),
+                        },
+                        None,
+                    ));
+                }
+            };
             let parsed_payload_blake3 = compute_framed_blob_blake3(
                 b"PARSED",
                 &ef.rel_path,
@@ -2226,7 +3177,7 @@ impl IrCache {
                 &ef.resolution_fp,
                 &ef.parse_status,
                 ef.resolution_completeness,
-                &ef.parsed_payload,
+                &parsed_payload,
             );
             let resolved_payload_blake3 = compute_framed_blob_blake3(
                 b"RESOLVED",
@@ -2238,7 +3189,7 @@ impl IrCache {
                 &ef.resolution_fp,
                 &ef.parse_status,
                 ef.resolution_completeness,
-                &ef.resolved_payload,
+                &resolved_payload,
             );
             files.push(CachedFileRow {
                 rel_path: ef.rel_path,
@@ -2252,23 +3203,23 @@ impl IrCache {
                 parse_error_count: ef.parse_error_count,
                 has_wildcard_import: ef.has_wildcard_import,
                 parsed_payload_blake3,
-                parsed_payload: ef.parsed_payload,
+                parsed_payload,
                 resolved_payload_blake3,
-                resolved_payload: ef.resolved_payload,
+                resolved_payload,
                 updated_at_unix: 0,
             });
         }
 
         let (community_state_blake3, community_state_blob) = if let Some(cs) = community_state {
-            match encode_rkyv(cs) {
-                Ok(raw_bytes) => {
-                    let bytes = frame_community_state_v2(raw_bytes);
-                    if bytes.len() <= limits.max_blob_bytes {
-                        let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
-                        (b3, Some(bytes))
-                    } else {
-                        (String::new(), None)
-                    }
+            let mut comm_prefix = [0u8; COMM_STATE_BLOB_HEADER_LEN];
+            comm_prefix[..8].copy_from_slice(COMM_STATE_BLOB_MAGIC);
+            comm_prefix[8..12].copy_from_slice(&COMM_STATE_FORMAT_VER_V2.to_le_bytes());
+            match encode_rkyv_with_prefix(cs, &comm_prefix, limits.max_blob_bytes)
+                .and_then(|bytes| maybe_compress_cache_blob(bytes, IR_CACHE_LZ4_COMMUNITY_MIN_BYTES, None))
+            {
+                Ok(bytes) => {
+                    let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
+                    (b3, Some(bytes))
                 }
                 _ => (String::new(), None),
             }
@@ -9276,6 +10227,214 @@ mod cpp_cache_tests {
             cold_d.graph(),
             true,
         );
+    }
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+mod s4_cache_pipeline_unit_tests {
+    use super::*;
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+    use priornoesis_storage::{MAX_BLOB_BYTES, MAX_TOTAL_HYDRATED_BYTES};
+
+    #[test]
+    fn s4_lz4_block_roundtrip_thresholds_and_edge_cases() {
+        // Below threshold (< 24_576 B) stays raw byte-for-byte.
+        let small = vec![0x42u8; 24_575];
+        let small_out = maybe_compress_cache_blob(small.clone(), IR_CACHE_LZ4_FILE_MIN_BYTES, None).unwrap();
+        assert_eq!(small_out, small);
+        assert!(!small_out.starts_with(IR_CACHE_LZ4_MAGIC));
+
+        // Exactly at threshold (24_576 B) compresses cleanly and roundtrips.
+        let at_thresh = vec![0x42u8; 24_576];
+        let comp = maybe_compress_cache_blob(at_thresh.clone(), IR_CACHE_LZ4_FILE_MIN_BYTES, None).unwrap();
+        assert!(comp.starts_with(IR_CACHE_LZ4_MAGIC));
+        assert!(comp.len() < at_thresh.len());
+        let mut acc = 0;
+        let round = maybe_decompress_cache_blob(comp.clone(), MAX_BLOB_BYTES, MAX_TOTAL_HYDRATED_BYTES, &mut acc).unwrap();
+        assert_eq!(round, at_thresh);
+        assert_eq!(acc, 24_576);
+
+        // Idempotent when already PNLZ4V1-framed.
+        let again = maybe_compress_cache_blob(comp.clone(), IR_CACHE_LZ4_FILE_MIN_BYTES, None).unwrap();
+        assert_eq!(again, comp);
+
+        // Multi-pattern payload crossing 64 KiB match distance + literals.
+        let mut pattern = Vec::with_capacity(262_144);
+        for i in 0..8192u32 {
+            pattern.extend_from_slice(&format!("pkg/mod_{:02}/Sym_{:04}#method;", i % 37, i % 97).into_bytes());
+        }
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let comp_pat = maybe_compress_cache_blob(pattern.clone(), IR_CACHE_LZ4_FILE_MIN_BYTES, Some(&mut gov)).unwrap();
+        assert!(comp_pat.starts_with(IR_CACHE_LZ4_MAGIC));
+        assert!(comp_pat.len() < pattern.len() / 2);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+        let mut acc2 = 0;
+        let decomp_pat = maybe_decompress_cache_blob(comp_pat, MAX_BLOB_BYTES, MAX_TOTAL_HYDRATED_BYTES, &mut acc2).unwrap();
+        assert_eq!(decomp_pat, pattern);
+        assert_eq!(acc2, pattern.len());
+
+        // Incompressible pseudo-random payload above threshold falls back to raw (< raw.len() guard).
+        let mut incomp = Vec::with_capacity(24_576);
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..24_576 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            incomp.push((state >> 56) as u8);
+        }
+        let out_incomp = maybe_compress_cache_blob(incomp.clone(), IR_CACHE_LZ4_FILE_MIN_BYTES, None).unwrap();
+        assert_eq!(out_incomp, incomp);
+    }
+
+    #[test]
+    fn s4_lz4_zip_bomb_cap_exceeded_bypass_and_corrupt_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(dir.path(), "wt_lz4_bomb").unwrap();
+        layout.ensure_dirs().unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+
+        let raw_payload = vec![b'A'; 65_536];
+        let comp = maybe_compress_cache_blob(raw_payload, IR_CACHE_LZ4_FILE_MIN_BYTES, None).unwrap();
+        assert!(comp.starts_with(IR_CACHE_LZ4_MAGIC));
+
+        let build_row = |parsed: Vec<u8>| -> IrCacheSnapshotV3 {
+            let resolved = vec![0u8; 32];
+            IrCacheSnapshotV3 {
+                meta: IrCacheMetaV2 {
+                    legacy: IrCacheMetaRow {
+                        worktree_id: compat.worktree_id.clone(),
+                        builder_semantics_ver: compat.builder_semantics_ver,
+                        ir_codec_version: compat.ir_codec_version,
+                        normalizer_ver: compat.normalizer_ver,
+                        py_grammar_epoch: compat.py_grammar_epoch,
+                        ts_grammar_epoch: compat.ts_grammar_epoch,
+                        js_grammar_epoch: compat.js_grammar_epoch,
+                        rs_grammar_epoch: compat.rs_grammar_epoch,
+                        enabled_langs_mask: compat.enabled_langs_mask,
+                        resolution_profile_id: compat.resolution_profile_id,
+                        last_generation_id: 1,
+                        last_dirty_sig_hex: "00".repeat(16),
+                        community_state_blake3: String::new(),
+                        community_state_blob: None,
+                        updated_at_unix: 0,
+                    },
+                    grammar_epochs: compat.grammar_epochs.clone(),
+                    grammar_epochs_json: compat.grammar_epochs_json.clone(),
+                    grammar_epochs_blake3: compat.grammar_epochs_blake3.clone(),
+                },
+                manifests: Vec::new(),
+                files: vec![CachedFileRow {
+                    rel_path: "a.py".into(),
+                    partition: "python".into(),
+                    content_blake3: "11".repeat(32),
+                    body_fp: "fp".into(),
+                    file_resolution_fp: "frfp".into(),
+                    resolution_fp: "rfp".into(),
+                    resolution_completeness: "complete".into(),
+                    parse_status: "ok".into(),
+                    parse_error_count: 0,
+                    has_wildcard_import: false,
+                    parsed_payload_blake3: compute_framed_blob_blake3(
+                        b"PARSED", "a.py", "python", &"11".repeat(32), "fp", "frfp", "rfp", "ok", "complete", &parsed,
+                    ),
+                    parsed_payload: parsed,
+                    resolved_payload_blake3: compute_framed_blob_blake3(
+                        b"RESOLVED", "a.py", "python", &"11".repeat(32), "fp", "frfp", "rfp", "ok", "complete", &resolved,
+                    ),
+                    resolved_payload: resolved,
+                    updated_at_unix: 0,
+                }],
+                file_deps: Vec::new(),
+                dep_groups: Vec::new(),
+                unresolved_waiters: Vec::new(),
+            }
+        };
+
+        // Case A: Compressed payload fits stored limit (32 KiB) cleanly, but declared uncompressed_len (65_536) > max_blob_bytes (32_768) -> CapExceededBypass (NO reset!).
+        {
+            let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&build_row(comp.clone()), &guard).unwrap();
+            drop(db);
+
+            let (loaded, outcome, resets) = IrCache::load_verified_v2(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits {
+                    max_blob_bytes: 32_768,
+                    max_total_hydrated_bytes: 128 * 1024,
+                    ..IrCacheLimits::default()
+                },
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(loaded.is_none());
+            assert_eq!(outcome, CacheLoadOutcome::CapExceededBypass);
+            assert_eq!(resets, 0);
+            assert!(layout.ir_cache_file.exists());
+        }
+
+        // Case B: Declared compressed blob has corrupt LZ4 stream (even with valid BLAKE3) -> CorruptReset.
+        {
+            let mut bad_lz4 = comp.clone();
+            let last = bad_lz4.len() - 1;
+            bad_lz4[last] ^= 0xff;
+            // Corrupt match offset to 0 / truncate stream inside valid length header:
+            let mut truncated_token = Vec::from(&IR_CACHE_LZ4_MAGIC[..]);
+            truncated_token.extend_from_slice(&4096u32.to_le_bytes());
+            truncated_token.extend_from_slice(&3u32.to_le_bytes());
+            truncated_token.extend_from_slice(&[0x0f, 0x00, 0x00]); // literal=0, offset=0 -> Codec error
+            let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&build_row(truncated_token), &guard).unwrap();
+            drop(db);
+
+            let (loaded, outcome, resets) = IrCache::load_verified_v2(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+            )
+            .unwrap();
+            assert!(loaded.is_none());
+            assert_eq!(outcome, CacheLoadOutcome::CorruptReset);
+            assert_eq!(resets, 1);
+            assert!(!layout.ir_cache_file.exists());
+        }
+    }
+
+    #[test]
+    fn s4_budgeted_rkyv_writer_denies_before_oversized_alloc() {
+        let large = vec!["A".repeat(4096); 32];
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        // Reject when encoded size exceeds max_blob_bytes during streaming write.
+        let err_cap = encode_rkyv_admitted_with_prefix(&large, &[], 16_384, 0, 8192, &mut gov).unwrap_err();
+        assert!(matches!(err_cap, IrCacheError::CapExceeded(_)));
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Reject when working budget is too tight for writer/scratch buffer.
+        let mut tight_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 4096,
+            ..ResourceBudgetConfig::default()
+        });
+        let err_budget = encode_rkyv_admitted_with_prefix(&large, &[], MAX_BLOB_BYTES, 0, 8192, &mut tight_gov).unwrap_err();
+        assert!(matches!(err_budget, IrCacheError::CapExceeded(_)));
+        assert_eq!(tight_gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Prefixed encode preserves alignment relative to payload byte 0.
+        let small = vec!["alpha".to_string(), "beta".to_string()];
+        let prefix = b"PREF01234567";
+        let (prefixed, guard) =
+            encode_rkyv_admitted_with_prefix_guarded(&small, prefix, MAX_BLOB_BYTES, 0, 8192, &mut gov).unwrap();
+        assert_eq!(&prefixed[..prefix.len()], prefix);
+        let unprefixed = encode_rkyv(&small).unwrap();
+        assert_eq!(&prefixed[prefix.len()..], unprefixed.as_slice());
+        drop(guard);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
     }
 }
 

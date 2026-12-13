@@ -4643,6 +4643,7 @@ fn decode_verified_java_file(
     Ok((parsed, resolved))
 }
 
+#[allow(dead_code)]
 fn frame_java_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(JAVA_IR_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(JAVA_IR_BLOB_MAGIC);
@@ -5800,8 +5801,19 @@ fn encode_cache_row_dto<'a>(
     resolved_dto: JavaResolvedFileDto,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
     let parsed_dto = JavaParsedFileDto::from(parsed);
-    let parsed_payload = frame_java_payload(encode_rkyv(&parsed_dto)?);
-    let resolved_payload = frame_java_payload(encode_rkyv(&resolved_dto)?);
+    let mut java_prefix = [0u8; JAVA_IR_HEADER_LEN];
+    java_prefix[..8].copy_from_slice(JAVA_IR_BLOB_MAGIC);
+    java_prefix[8..12].copy_from_slice(&JAVA_IR_CACHE_FORMAT_VER.to_le_bytes());
+    let parsed_payload = crate::ir_cache::encode_rkyv_with_prefix(
+        &parsed_dto,
+        &java_prefix,
+        priornoesis_storage::MAX_BLOB_BYTES,
+    )?;
+    let resolved_payload = crate::ir_cache::encode_rkyv_with_prefix(
+        &resolved_dto,
+        &java_prefix,
+        priornoesis_storage::MAX_BLOB_BYTES,
+    )?;
     let ps_str = summary.capability.parse_status.clone();
     let comp_str = match summary.resolution_completeness {
         IrResolutionCompleteness::Complete => "complete",

@@ -1435,7 +1435,7 @@ where
 {
     parse_rust_file_with_syntax(
         rel_path, bytes, parser, local_init_attempts, local_init_successes, local_parse_calls,
-        local_macro_parse_calls, body_hash_buf, parser_factory, false, None, |_, _| Ok(()),
+        local_macro_parse_calls, body_hash_buf, parser_factory, true, None, |_, _| Ok(()),
     ).expect("unmetered Rust extraction")
 }
 
@@ -4524,9 +4524,10 @@ fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr 
 mod cache_codec {
     use super::*;
     use crate::ir_cache::{
-        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
-        FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
-        IrIdentityStabilityDto, IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
+        completeness_str, decode_rkyv, encode_rkyv, encode_rkyv_admitted_with_prefix_guarded,
+        ExportedPartitionFile, FileCapabilityDto, FileIrSummaryDto, FingerprintDto,
+        HydratedPartitionFile, IrCacheError, IrEdgeDto, IrIdentityStabilityDto, IrNodeDto,
+        ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
     };
     use crate::rust_lang::{RustParseStatus, RustSymbol};
 
@@ -4543,6 +4544,16 @@ mod cache_codec {
                 CfgStatus::Unconditional => Self::Unconditional,
                 CfgStatus::CfgTest => Self::CfgTest,
                 CfgStatus::CfgUnknown(v) => Self::CfgUnknown(v.clone()),
+            }
+        }
+    }
+
+    impl From<CfgStatus> for CfgStatusDto {
+        fn from(c: CfgStatus) -> Self {
+            match c {
+                CfgStatus::Unconditional => Self::Unconditional,
+                CfgStatus::CfgTest => Self::CfgTest,
+                CfgStatus::CfgUnknown(v) => Self::CfgUnknown(v),
             }
         }
     }
@@ -4667,6 +4678,98 @@ mod cache_codec {
         unresolved_waiters: Vec<String>,
         probed_targets: Vec<ProbedTargetDto>,
         probed_mod_edges: Vec<(String, String)>,
+    }
+
+    fn parsed_to_dto_owned(p: ParsedRustFile) -> Result<ParsedRustFileDto, IrCacheError> {
+        use crate::partition_driver::try_collect_vec;
+        const RES: &str = "rust-cache-dto-spine";
+        let map_err = |e: ResourceBudgetError| IrCacheError::CapExceeded(e.to_string());
+        let symbols = try_collect_vec(RES, p.extraction.symbols.into_iter(), |s| RustSymbolDto {
+            key: s.key.into(),
+            name: s.name,
+            container: s.container,
+            qualified_name: s.qualified_name,
+            kind: s.kind,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            header_start_byte: s.header_start_byte as u64,
+            decl_start_byte: s.decl_start_byte as u64,
+            decl_end_byte: s.decl_end_byte as u64,
+            name_start_byte: s.name_start_byte as u64,
+            name_end_byte: s.name_end_byte as u64,
+            identity_stability: s.identity_stability.into(),
+            has_parse_error: s.has_parse_error,
+            fingerprint: s.fingerprint.map(Into::into),
+            docstring: s.docstring,
+            cfg_status: s.cfg_status.into(),
+            impl_trait: s.impl_trait,
+        })
+        .map_err(map_err)?;
+        let mod_decls = try_collect_vec(RES, p.mod_decls.into_iter(), |m| ModDeclDto {
+            name: m.name,
+            path_attr: m.path_attr,
+            has_non_literal_path: m.has_non_literal_path,
+            cfg: m.cfg.into(),
+            line: m.line,
+        })
+        .map_err(map_err)?;
+        let uses = try_collect_vec(RES, p.uses.into_iter(), |u| UseDeclDto {
+            prefix: u.prefix,
+            segments: u.segments,
+            local_alias: u.local_alias,
+            enclosing_container: u.enclosing_container,
+            is_glob: u.is_glob,
+            is_pub: u.is_pub,
+            cfg: u.cfg.into(),
+            line: u.line,
+        })
+        .map_err(map_err)?;
+        let impls = try_collect_vec(RES, p.impls.into_iter(), |i| ImplDeclDto {
+            trait_name: i.trait_name,
+            type_name: i.type_name,
+            cfg: i.cfg.into(),
+            line: i.line,
+        })
+        .map_err(map_err)?;
+        let calls = try_collect_vec(RES, p.calls.into_iter(), |c| RustCallSiteDto {
+            enclosing_key: c.enclosing_key,
+            expr_kind: match c.expr_kind {
+                RustCallKind::Path(s) => RustCallKindDto::Path(s),
+                RustCallKind::Method { receiver, method } => {
+                    RustCallKindDto::Method { receiver, method }
+                }
+                RustCallKind::MacroArgPath(s) => RustCallKindDto::MacroArgPath(s),
+                RustCallKind::UnsupportedMacro(s) => RustCallKindDto::UnsupportedMacro(s),
+            },
+            cfg: c.cfg.into(),
+            in_test_ctx: c.in_test_ctx,
+            line: c.line,
+            local_types: c.local_types,
+        })
+        .map_err(map_err)?;
+        Ok(ParsedRustFileDto {
+            extraction: RustFileExtractionDto {
+                rel_path: p.extraction.rel_path,
+                module_name: p.extraction.module_name,
+                parse_status: match p.extraction.parse_status {
+                    RustParseStatus::Ok => RustParseStatusDto::Ok,
+                    RustParseStatus::PartialError => RustParseStatusDto::PartialError,
+                    RustParseStatus::Failed => RustParseStatusDto::Failed,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols,
+                capability: p.extraction.capability.into(),
+            },
+            mod_decls,
+            uses,
+            impls,
+            calls,
+            has_macro_or_cfg_unknown: p.has_macro_or_cfg_unknown,
+            has_impl_or_trait: p.has_impl_or_trait,
+            content_blake3: p.content_blake3,
+            body_fp: p.body_fp,
+            file_resolution_fp: p.file_resolution_fp,
+        })
     }
 
     pub(super) fn encode_parsed(p: &ParsedRustFile) -> Result<Vec<u8>, IrCacheError> {
@@ -4880,6 +4983,231 @@ mod cache_codec {
             body_fp: d.body_fp,
             file_resolution_fp: d.file_resolution_fp,
         })
+    }
+
+    pub(super) fn encode_parsed_owned(
+        p: ParsedRustFile,
+        wire_lb: usize,
+        spine_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "Rust parsed wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _spine = crate::partition_driver::admit_working_set(
+            gov,
+            "rust-cache-dto-spine",
+            &[(1, spine_bytes)],
+        )
+        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = parsed_to_dto_owned(p)?;
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_spine);
+        res
+    }
+
+    pub(super) fn encode_parsed_admitted_ref(
+        p: &ParsedRustFile,
+        wire_lb: usize,
+        clone_working_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "Rust parsed wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _clone = crate::partition_driver::admit_working_set(
+            gov,
+            "rust-cache-dto-clone",
+            &[(1, clone_working_bytes)],
+        )
+        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = ParsedRustFileDto {
+            extraction: RustFileExtractionDto {
+                rel_path: p.extraction.rel_path.clone(),
+                module_name: p.extraction.module_name.clone(),
+                parse_status: match p.extraction.parse_status {
+                    RustParseStatus::Ok => RustParseStatusDto::Ok,
+                    RustParseStatus::PartialError => RustParseStatusDto::PartialError,
+                    RustParseStatus::Failed => RustParseStatusDto::Failed,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols: p
+                    .extraction
+                    .symbols
+                    .iter()
+                    .map(|s| RustSymbolDto {
+                        key: (&s.key).into(),
+                        name: s.name.clone(),
+                        container: s.container.clone(),
+                        qualified_name: s.qualified_name.clone(),
+                        kind: s.kind.clone(),
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as u64,
+                        decl_start_byte: s.decl_start_byte as u64,
+                        decl_end_byte: s.decl_end_byte as u64,
+                        name_start_byte: s.name_start_byte as u64,
+                        name_end_byte: s.name_end_byte as u64,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.as_ref().map(Into::into),
+                        docstring: s.docstring.clone(),
+                        cfg_status: (&s.cfg_status).into(),
+                        impl_trait: s.impl_trait.clone(),
+                    })
+                    .collect(),
+                capability: (&p.extraction.capability).into(),
+            },
+            mod_decls: p
+                .mod_decls
+                .iter()
+                .map(|m| ModDeclDto {
+                    name: m.name.clone(),
+                    path_attr: m.path_attr.clone(),
+                    has_non_literal_path: m.has_non_literal_path,
+                    cfg: (&m.cfg).into(),
+                    line: m.line,
+                })
+                .collect(),
+            uses: p
+                .uses
+                .iter()
+                .map(|u| UseDeclDto {
+                    prefix: u.prefix.clone(),
+                    segments: u.segments.clone(),
+                    local_alias: u.local_alias.clone(),
+                    enclosing_container: u.enclosing_container.clone(),
+                    is_glob: u.is_glob,
+                    is_pub: u.is_pub,
+                    cfg: (&u.cfg).into(),
+                    line: u.line,
+                })
+                .collect(),
+            impls: p
+                .impls
+                .iter()
+                .map(|i| ImplDeclDto {
+                    trait_name: i.trait_name.clone(),
+                    type_name: i.type_name.clone(),
+                    cfg: (&i.cfg).into(),
+                    line: i.line,
+                })
+                .collect(),
+            calls: p
+                .calls
+                .iter()
+                .map(|c| RustCallSiteDto {
+                    enclosing_key: c.enclosing_key.clone(),
+                    expr_kind: match &c.expr_kind {
+                        RustCallKind::Path(s) => RustCallKindDto::Path(s.clone()),
+                        RustCallKind::Method { receiver, method } => RustCallKindDto::Method {
+                            receiver: receiver.clone(),
+                            method: method.clone(),
+                        },
+                        RustCallKind::MacroArgPath(s) => RustCallKindDto::MacroArgPath(s.clone()),
+                        RustCallKind::UnsupportedMacro(s) => {
+                            RustCallKindDto::UnsupportedMacro(s.clone())
+                        }
+                    },
+                    cfg: (&c.cfg).into(),
+                    in_test_ctx: c.in_test_ctx,
+                    line: c.line,
+                    local_types: c.local_types.clone(),
+                })
+                .collect(),
+            has_macro_or_cfg_unknown: p.has_macro_or_cfg_unknown,
+            has_impl_or_trait: p.has_impl_or_trait,
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+        };
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_clone);
+        res
+    }
+
+    pub(super) fn encode_resolved_owned<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        mut r: ResolvedRustFile<E, U, D>,
+        wire_lb: usize,
+        spine_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        use crate::partition_driver::try_collect_vec;
+        const RES: &str = "rust-cache-dto-spine";
+        let map_err = |e: ResourceBudgetError| IrCacheError::CapExceeded(e.to_string());
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "Rust resolved wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _spine = crate::partition_driver::admit_working_set(
+            gov,
+            RES,
+            &[(1, spine_bytes)],
+        )
+        .map_err(map_err)?;
+        let raw_edges = r.edges.drain_into_vec().map_err(map_err)?;
+        let edges = try_collect_vec(RES, raw_edges.into_iter(), IrEdgeDto::from_owned_partition_edge)
+            .map_err(map_err)?;
+        let raw_unresolved = r.unresolved_references.drain_into_vec().map_err(map_err)?;
+        let unresolved_references =
+            try_collect_vec(RES, raw_unresolved.into_iter(), Into::into).map_err(map_err)?;
+        let forward_file_deps = r.forward_file_deps.drain_into_vec().map_err(map_err)?;
+        let unresolved_waiters = r.unresolved_waiters.drain_into_vec().map_err(map_err)?;
+        let probed_targets =
+            try_collect_vec(RES, r.probed_targets.into_iter(), Into::into).map_err(map_err)?;
+        let probed_mod_edges = r.probed_mod_edges.into_iter().collect();
+        let dto = ResolvedRustFileDto {
+            summary: r.summary.into(),
+            nodes: r.nodes,
+            edges,
+            unresolved_references,
+            forward_file_deps,
+            unresolved_waiters,
+            probed_targets,
+            probed_mod_edges,
+        };
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_spine);
+        res
     }
 
     pub(super) fn encode_resolved<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
@@ -6492,6 +6820,302 @@ mod compact_driver {
         }
     }
 
+    fn rust_min_str_heap(s: &str) -> usize {
+        if s.is_empty() { 0 } else { s.len().max(16) }
+    }
+
+    fn rust_parsed_wire_lower_bound(parsed: &ParsedRustFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+        const RESOURCE: &str = "rust-cache-encode";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut wire = 64usize;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.rel_path))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.module_name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.language))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.parse_status))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.symbol_resolution))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.call_graph))?;
+        for sym in &parsed.extraction.symbols {
+            wire = add(wire, 80)?;
+            for part in sym.key.canonical_parts() {
+                wire = add(wire, rkyv_str_wire_lower_bound(part))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&sym.name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&sym.qualified_name))?;
+            if let Some(c) = sym.container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+            if let Some(d) = sym.docstring.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(d))?;
+            }
+            if let Some(t) = sym.impl_trait.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(t))?;
+            }
+        }
+        for m in &parsed.mod_decls {
+            wire = add(wire, 16 + rkyv_str_wire_lower_bound(&m.name))?;
+            if let Some(p) = m.path_attr.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(p))?;
+            }
+        }
+        for u in &parsed.uses {
+            wire = add(wire, 24 + rkyv_str_wire_lower_bound(&u.prefix) + rkyv_str_wire_lower_bound(&u.local_alias))?;
+            for seg in &u.segments {
+                wire = add(wire, rkyv_str_wire_lower_bound(seg))?;
+            }
+            if let Some(c) = u.enclosing_container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+        }
+        for i in &parsed.impls {
+            wire = add(wire, 16 + rkyv_str_wire_lower_bound(&i.type_name))?;
+            if let Some(t) = i.trait_name.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(t))?;
+            }
+        }
+        for c in &parsed.calls {
+            wire = add(wire, 24 + rkyv_str_wire_lower_bound(&c.enclosing_key))?;
+            match &c.expr_kind {
+                RustCallKind::Path(s) | RustCallKind::MacroArgPath(s) | RustCallKind::UnsupportedMacro(s) => {
+                    wire = add(wire, rkyv_str_wire_lower_bound(s))?;
+                }
+                RustCallKind::Method { receiver, method } => {
+                    wire = add(wire, rkyv_str_wire_lower_bound(receiver) + rkyv_str_wire_lower_bound(method))?;
+                }
+            }
+            for (k, (v, _)) in &c.local_types {
+                wire = add(wire, 20 + rkyv_str_wire_lower_bound(k) + rkyv_str_wire_lower_bound(v))?;
+            }
+        }
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.content_blake3))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.body_fp))?;
+        add(wire, rkyv_str_wire_lower_bound(&parsed.file_resolution_fp))
+    }
+
+    fn rust_resolved_wire_lower_bound<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        resolved: &ResolvedRustFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+        const RESOURCE: &str = "rust-cache-encode";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut wire = 64usize;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.rel_path))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.module_name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.content_blake3))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.body_fp))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.resolution_fp))?;
+        for node in &resolved.nodes {
+            wire = add(wire, 64)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.canonical_key))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.file_path))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.module_name))?;
+            if let Some(c) = node.container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.qualified_name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.kind))?;
+            if let Some(fp) = node.ast_v2_fp.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(fp))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.resolution_fp))?;
+            if let Some(d) = node.docstring.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(d))?;
+            }
+        }
+        for edge in resolved.edges.iter_rows() {
+            let f = edge.fields();
+            wire = add(wire, 40 + rkyv_str_wire_lower_bound(f.src) + rkyv_str_wire_lower_bound(f.dst) + rkyv_str_wire_lower_bound(f.site_file))?;
+            for ev in f.evidence {
+                wire = add(wire, rkyv_str_wire_lower_bound(ev))?;
+            }
+        }
+        for u in resolved.unresolved_references.iter_rows() {
+            wire = add(wire, 24 + rkyv_str_wire_lower_bound(&u.file) + rkyv_str_wire_lower_bound(&u.raw_target))?;
+            if let Some(e) = u.enclosing_symbol.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(e))?;
+            }
+            match &u.reason {
+                UnresolvedRefReason::AmbiguousTarget { candidates }
+                | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                    for c in candidates {
+                        wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+                    }
+                }
+                UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                    wire = add(wire, rkyv_str_wire_lower_bound(detail))?;
+                }
+                _ => {}
+            }
+        }
+        for dep in resolved.forward_file_deps.iter_rows() {
+            wire = add(wire, rkyv_str_wire_lower_bound(dep))?;
+        }
+        for w in resolved.unresolved_waiters.iter_rows() {
+            wire = add(wire, rkyv_str_wire_lower_bound(w))?;
+        }
+        for p in &resolved.probed_targets {
+            wire = add(wire, 12 + rkyv_str_wire_lower_bound(&p.specifier) + rkyv_str_wire_lower_bound(&p.probed_rel_path))?;
+        }
+        for (a, b) in &resolved.probed_mod_edges {
+            wire = add(wire, rkyv_str_wire_lower_bound(a) + rkyv_str_wire_lower_bound(b))?;
+        }
+        Ok(wire)
+    }
+
+    fn rust_parsed_dto_spine_bytes(parsed: &ParsedRustFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "rust-cache-dto-spine";
+        let mut total = mul_work(parsed.extraction.symbols.len(), 320, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.mod_decls.len(), 96, RESOURCE)?, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.uses.len(), 128, RESOURCE)?, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.impls.len(), 96, RESOURCE)?, RESOURCE)?;
+        add_work(total, mul_work(parsed.calls.len(), 128, RESOURCE)?, RESOURCE)
+    }
+
+    fn rust_resolved_dto_spine_bytes<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        resolved: &ResolvedRustFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "rust-cache-dto-spine";
+        let mut total = mul_work(
+            resolved.edges.iter_rows().len(),
+            std::mem::size_of::<crate::ir_cache::IrEdgeDto>(),
+            RESOURCE,
+        )?;
+        total = add_work(
+            total,
+            mul_work(
+                resolved.unresolved_references.iter_rows().len(),
+                std::mem::size_of::<crate::ir_cache::UnresolvedReferenceDto>(),
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?;
+        total = add_work(
+            total,
+            mul_work(
+                resolved.forward_file_deps.iter_rows().len() + resolved.unresolved_waiters.iter_rows().len(),
+                size_of::<String>(),
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?;
+        total = add_work(
+            total,
+            mul_work(resolved.probed_targets.len(), std::mem::size_of::<crate::ir_cache::ProbedTargetDto>(), RESOURCE)?,
+            RESOURCE,
+        )?;
+        add_work(
+            total,
+            mul_work(resolved.probed_mod_edges.len(), size_of::<(String, String)>(), RESOURCE)?,
+            RESOURCE,
+        )
+    }
+
+    fn rust_parsed_clone_working_bytes(parsed: &ParsedRustFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "rust-cache-dto-clone";
+        const BTREE_LEAF_FLOOR: usize = 640;
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut total = rust_parsed_dto_spine_bytes(parsed)?;
+        total = add(
+            total,
+            rust_min_str_heap(&parsed.extraction.rel_path)
+                + rust_min_str_heap(&parsed.extraction.module_name)
+                + rust_min_str_heap(&parsed.content_blake3)
+                + rust_min_str_heap(&parsed.body_fp)
+                + rust_min_str_heap(&parsed.file_resolution_fp),
+        )?;
+        for sym in &parsed.extraction.symbols {
+            for part in sym.key.canonical_parts() {
+                total = add(total, rust_min_str_heap(part))?;
+            }
+            total = add(
+                total,
+                rust_min_str_heap(&sym.name)
+                    + rust_min_str_heap(&sym.qualified_name)
+                    + rust_min_str_heap(&sym.kind)
+                    + sym.container.as_deref().map_or(0, rust_min_str_heap)
+                    + sym.docstring.as_deref().map_or(0, rust_min_str_heap)
+                    + sym.impl_trait.as_deref().map_or(0, rust_min_str_heap),
+            )?;
+        }
+        for u in &parsed.uses {
+            total = add(
+                total,
+                rust_min_str_heap(&u.prefix)
+                    + rust_min_str_heap(&u.local_alias)
+                    + u.enclosing_container.as_deref().map_or(0, rust_min_str_heap)
+                    + mul_work(u.segments.len(), size_of::<String>(), RESOURCE)?,
+            )?;
+            for seg in &u.segments {
+                total = add(total, rust_min_str_heap(seg))?;
+            }
+        }
+        for c in &parsed.calls {
+            total = add(total, rust_min_str_heap(&c.enclosing_key))?;
+            match &c.expr_kind {
+                RustCallKind::Path(s) | RustCallKind::MacroArgPath(s) | RustCallKind::UnsupportedMacro(s) => {
+                    total = add(total, rust_min_str_heap(s))?;
+                }
+                RustCallKind::Method { receiver, method } => {
+                    total = add(total, rust_min_str_heap(receiver) + rust_min_str_heap(method))?;
+                }
+            }
+            if !c.local_types.is_empty() {
+                total = add(total, BTREE_LEAF_FLOOR)?;
+                for (k, (v, _)) in &c.local_types {
+                    total = add(
+                        total,
+                        tree_row::<String, (String, bool)>() + rust_min_str_heap(k) + rust_min_str_heap(v),
+                    )?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn rust_export_meta_bytes<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        parsed: &ParsedRustFile,
+        resolved: &ResolvedRustFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::add_work;
+        const RESOURCE: &str = "rust-cache-export-meta";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut total = rust_min_str_heap(&parsed.extraction.rel_path)
+            + rust_min_str_heap(&parsed.content_blake3)
+            + rust_min_str_heap(&parsed.body_fp)
+            + rust_min_str_heap(&parsed.file_resolution_fp)
+            + rust_min_str_heap(&resolved.summary.resolution_fp)
+            + rust_min_str_heap(parsed.extraction.parse_status.as_str());
+        if resolved.forward_file_deps.iter_rows().len() > 0 {
+            total = add(total, 640)?;
+            for d in resolved.forward_file_deps.iter_rows() {
+                total = add(total, tree_row::<String, ()>() + rust_min_str_heap(d))?;
+            }
+        }
+        if resolved.unresolved_waiters.iter_rows().len() > 0 {
+            total = add(total, 640)?;
+            for w in resolved.unresolved_waiters.iter_rows() {
+                total = add(total, tree_row::<String, ()>() + rust_min_str_heap(w))?;
+            }
+        }
+        Ok(total)
+    }
+
     fn retain_provider_summary(parsed: &mut ParsedRustFile) {
         parsed.calls = Vec::new();
         parsed.uses = Vec::new();
@@ -6524,8 +7148,7 @@ mod compact_driver {
         gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize, String), crate::ir_cache::CompactCacheLoadError> {
         use crate::ir_cache::CachedEditClosure;
-        use cache_codec::{decode_parsed, decode_resolved, encode_cache_row, encode_parsed,
-            read_provider_summary, validate_cached_file};
+        use cache_codec::{decode_parsed, decode_resolved, read_provider_summary, validate_cached_file};
 
         let inputs = crate_inputs(batches, gov)?;
         let old_manifest_fp = compute_effective_rust_manifest_fp(old_manifests);
@@ -6604,9 +7227,17 @@ mod compact_driver {
             } else {
                 let batch = batches.read_batch(entry, gov)?;
                 let mut scratch = batch.rust_scratch(gov)?;
-                let mut parsed = driver.parse(&batch, &mut scratch, false)?;
-                let payload = encode_parsed(&parsed)?;
-                let hold = admit_working_set(gov, "rust-cached-edited-payload", &[(1, payload.capacity())])?;
+                let mut parsed = driver.parse(&batch, &mut scratch, true)?;
+                let wire_lb = rust_parsed_wire_lower_bound(&parsed)?;
+                let clone_bytes = rust_parsed_clone_working_bytes(&parsed)?;
+                let (payload, hold) = cache_codec::encode_parsed_admitted_ref(
+                    &parsed,
+                    wire_lb,
+                    clone_bytes,
+                    limits.max_blob_bytes,
+                    gov,
+                )
+                .map_err(crate::ir_cache::CompactCacheLoadError::Cache)?;
                 edits.insert(index, (payload, hold));
                 if let Some(row) = old {
                     let surface = row.file_resolution_fp != parsed.file_resolution_fp;
@@ -6686,7 +7317,52 @@ mod compact_driver {
                 &row.rel_path, &parsed, &exports, &inputs.paths, &topology,
                 &inputs.fingerprint, true, Some(&mut output),
             )?;
-            Ok(encode_cache_row(&parsed, &resolved)?.into_hydrated())
+            let parsed_wire_lb = rust_parsed_wire_lower_bound(&parsed)?;
+            let parsed_spine = rust_parsed_dto_spine_bytes(&parsed)?;
+            let resolved_wire_lb = rust_resolved_wire_lower_bound(&resolved)?;
+            let resolved_spine = rust_resolved_dto_spine_bytes(&resolved)?;
+            let meta_bytes = rust_export_meta_bytes(&parsed, &resolved)?;
+            let _meta_guard = admit_working_set(gov, "rust-cache-export-meta", &[(1, meta_bytes)])?;
+            let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+            let rel_path = parsed.extraction.rel_path.clone();
+            let content_blake3 = parsed.content_blake3.clone();
+            let body_fp = parsed.body_fp.clone();
+            let file_resolution_fp = parsed.file_resolution_fp.clone();
+            let resolution_fp = resolved.summary.resolution_fp.clone();
+            let resolution_completeness = crate::ir_cache::completeness_str(resolved.summary.resolution_completeness);
+            let parse_status = parsed.extraction.parse_status.as_str().to_string();
+            let parse_error_count = parsed.extraction.parse_error_count;
+            let has_wildcard_import = parsed.uses.iter().any(|u| u.is_glob);
+            let forward_file_deps: BTreeSet<String> = resolved.forward_file_deps.iter_rows().cloned().collect();
+            let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
+            drop(_decode);
+            drop(_query);
+            drop(changed);
+            let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
+                parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
+            )?;
+            let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
+                resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
+            )?;
+            drop(output);
+            Ok(crate::ir_cache::ExportedPartitionFile {
+                rel_path,
+                partition: "rust",
+                content_blake3,
+                body_fp,
+                file_resolution_fp,
+                resolution_fp,
+                resolution_completeness,
+                parse_status,
+                parse_error_count,
+                has_wildcard_import,
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps,
+                dep_group: None,
+                unresolved_waiter_keys,
+            }
+            .into_hydrated())
         })?;
         Ok((parsed_count, resolved, inputs.fingerprint))
     }
@@ -6756,7 +7432,7 @@ mod compact_driver {
             let kind = self.kind();
             batches.process(kind, gov, |batch, gov| {
                 let mut scratch = batch.rust_scratch(gov)?;
-                let parsed = self.parse(batch, &mut scratch, cache_rows.is_none())?;
+                let parsed = self.parse(batch, &mut scratch, true)?;
                 let path = parsed.extraction.rel_path.as_str();
                 let _query = admit_working_set(gov, "rust-resolver", &[
                     (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
@@ -6777,7 +7453,92 @@ mod compact_driver {
                 deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
                     resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(cache_codec::encode_cache_row(&parsed, &resolved)) {
+                    let parsed_wire_lb = rust_parsed_wire_lower_bound(&parsed)?;
+                    let resolved_wire_lb = rust_resolved_wire_lower_bound(&resolved)?;
+                    let parsed_spine = rust_parsed_dto_spine_bytes(&parsed)?;
+                    let resolved_spine = rust_resolved_dto_spine_bytes(&resolved)?;
+                    let meta_bytes = rust_export_meta_bytes(&parsed, &resolved)?;
+                    let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+                    let encode_res = if parsed_wire_lb > max_blob || resolved_wire_lb > max_blob {
+                        Err(crate::ir_cache::IrCacheError::CapExceeded(format!(
+                            "Rust cache row wire lower bound ({parsed_wire_lb} / {resolved_wire_lb}) exceeds MAX_BLOB_BYTES {max_blob}"
+                        )))
+                    } else {
+                        match admit_working_set(gov, "rust-cache-export-meta", &[(1, meta_bytes)]) {
+                            Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => {
+                                Err(crate::ir_cache::IrCacheError::CapExceeded(
+                                    "Rust cache row metadata exceeds transient working budget".into(),
+                                ))
+                            }
+                            Err(error) => return Err(PublishError::ResourceBudget(error)),
+                            Ok(_meta_guard) => {
+                                let rel_path = parsed.extraction.rel_path.clone();
+                                let content_blake3 = parsed.content_blake3.clone();
+                                let body_fp = parsed.body_fp.clone();
+                                let file_resolution_fp = parsed.file_resolution_fp.clone();
+                                let resolution_fp = resolved.summary.resolution_fp.clone();
+                                let resolution_completeness = crate::ir_cache::completeness_str(
+                                    resolved.summary.resolution_completeness,
+                                );
+                                let parse_status = parsed.extraction.parse_status.as_str().to_string();
+                                let parse_error_count = parsed.extraction.parse_error_count;
+                                let has_wildcard_import = parsed.uses.iter().any(|u| u.is_glob);
+                                let forward_file_deps: BTreeSet<String> =
+                                    resolved.forward_file_deps.iter_rows().cloned().collect();
+                                let unresolved_waiter_keys: BTreeSet<String> =
+                                    resolved.unresolved_waiters.iter_rows().cloned().collect();
+                                drop(_query);
+                                match cache_codec::encode_parsed_owned(
+                                    parsed,
+                                    parsed_wire_lb,
+                                    parsed_spine,
+                                    max_blob,
+                                    gov,
+                                ) {
+                                    Err(err) => Err(err),
+                                    Ok((parsed_payload, _p_guard)) => {
+                                        drop(scratch);
+                                        match cache_codec::encode_resolved_owned(
+                                            resolved,
+                                            resolved_wire_lb,
+                                            resolved_spine,
+                                            max_blob,
+                                            gov,
+                                        ) {
+                                            Err(err) => Err(err),
+                                            Ok((resolved_payload, _r_guard)) => {
+                                                drop(output);
+                                                let keep = capture(Ok(
+                                                    crate::ir_cache::ExportedPartitionFile {
+                                                        rel_path,
+                                                        partition: "rust",
+                                                        content_blake3,
+                                                        body_fp,
+                                                        file_resolution_fp,
+                                                        resolution_fp,
+                                                        resolution_completeness,
+                                                        parse_status,
+                                                        parse_error_count,
+                                                        has_wildcard_import,
+                                                        parsed_payload,
+                                                        resolved_payload,
+                                                        forward_file_deps,
+                                                        dep_group: None,
+                                                        unresolved_waiter_keys,
+                                                    },
+                                                ));
+                                                if !keep {
+                                                    cache_rows = None;
+                                                }
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    if !capture(encode_res) {
                         cache_rows = None;
                     }
                 }
@@ -6834,4 +7595,76 @@ fn s3d_rust_streaming_projection() {
     assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "lang-rust"))]
+mod s4_rust_ownership_tests {
+    use crate::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus};
+    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+    use priornoesis_storage::IrCacheLimits;
+
+    #[test]
+    fn s4_rust_direct_and_member_call_long_type_cache_closure() {
+        let dir = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let long_ty = "T".repeat(16_384);
+        let direct_calls = "    target();\n".repeat(4_608);
+        let rs_direct = format!(
+            "pub struct {long_ty};\nfn target() {{}}\npub fn driver(param: {long_ty}) {{\n{direct_calls}}}\n"
+        );
+        std::fs::write(dir.path().join("Cargo.toml"), b"[package]\nname = \"rs_w\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), rs_direct.as_bytes()).unwrap();
+
+        let res = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(res.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+        assert_eq!(res.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // Warm incremental edit works cleanly.
+        let edited = rs_direct.replace("target();\n", "target();\n// comment\n");
+        std::fs::write(dir.path().join("src/lib.rs"), edited.as_bytes()).unwrap();
+        let res_edit = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(res_edit.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(res_edit.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // Adversarial member-call exceeding MAX_BLOB_BYTES fails closed cleanly pre-DTO/pre-rkyv.
+        let method_calls = "    x.run();\n".repeat(4_608);
+        let rs_member = format!(
+            "pub struct {long_ty};\npub fn driver(x: {long_ty}) {{\n{method_calls}}}\n"
+        );
+        std::fs::write(dir.path().join("src/lib.rs"), rs_member.as_bytes()).unwrap();
+        let res_member = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(res_member.outcome, PublishOutcome::Published { .. }));
+        assert!(matches!(
+            res_member.cache_stats.write_status,
+            CacheWriteStatus::QuotaExceededSkipped { .. }
+        ));
+    }
 }

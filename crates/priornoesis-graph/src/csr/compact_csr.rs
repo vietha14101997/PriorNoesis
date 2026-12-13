@@ -2174,4 +2174,48 @@ mod s4_csr_ownership_tests {
         assert_eq!(tight_gov.ledger_snapshot().transient_working_bytes, 0);
         assert_eq!(tight_gov.ledger_snapshot().persistent_graph_bytes, 0);
     }
+
+    #[test]
+    fn s4_t2_csr_multistage_denial_and_cleanup() {
+        let mut sources = BTreeMap::new();
+        let mut main_src = String::from("def entry():\n");
+        for i in 0..64 {
+            let fname = format!("m_{i}.py");
+            main_src.push_str(&format!("    from m_{i} import f_{i}\n    f_{i}()\n"));
+            sources.insert(fname, format!("def f_{i}():\n    return {i}\n").into_bytes());
+        }
+        sources.insert("main.py".to_string(), main_src.into_bytes());
+        let ir = crate::PythonGraphBuilder::build_full_from_map(&sources).unwrap().into_graph();
+        let mut conv_gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut conv_gov).unwrap();
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0; 32],
+            dirty_sig: [0; 16],
+            built_at_unix: 1_700_000_000,
+        };
+        let proj = crate::leiden::project_compact_graph(&store, &mut conv_gov).unwrap();
+        let ca = crate::leiden::detect_communities_compact_with_projection(
+            &store, &mut conv_gov, &crate::LeidenConfig::default(), &proj,
+        )
+        .unwrap();
+        let handoff = proj.into_handoff(&store);
+        let mut csr_gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let ok_csr = compile_compact_store_for_publication(&store, meta, &ca, &handoff, &mut csr_gov).unwrap();
+        let ok_peak = csr_gov.ledger_snapshot().peak_transient_working_bytes;
+        drop(ok_csr);
+
+        // Tight budget strictly inside multi-stage CSR peak denies mid-stage without leaking any allocation.
+        let budget = (ok_peak / 2).max(256);
+        let mut mid_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: budget,
+            ..ResourceBudgetConfig::default()
+        });
+        let err = compile_compact_store_for_publication(&store, meta, &ca, &handoff, &mut mid_gov)
+            .unwrap_err();
+        assert!(matches!(err, CompactCsrFailure::Resource(ResourceBudgetError::WorkingBudgetExceeded { .. })));
+        assert_eq!(mid_gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(mid_gov.ledger_snapshot().persistent_graph_bytes, 0);
+    }
 }

@@ -1519,7 +1519,7 @@ fn parse_ts_js_file(
     bytes: &[u8],
     parser_cache: &mut crate::ts_js::TsJsParserCache,
 ) -> ParsedTsJsFile {
-    parse_ts_js_file_with_syntax(rel_path, bytes, parser_cache, false, None, |_, _| Ok(()))
+    parse_ts_js_file_with_syntax(rel_path, bytes, parser_cache, true, None, |_, _| Ok(()))
         .expect("unmetered TS/JS extraction")
 }
 
@@ -3947,9 +3947,10 @@ fn assemble_ts_js_graph(files: &BTreeMap<String, TsJsFileCacheEntry>) -> GraphIr
 mod cache_codec {
     use super::*;
     use crate::ir_cache::{
-        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
-        FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
-        IrIdentityStabilityDto, IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
+        completeness_str, decode_rkyv, encode_rkyv, encode_rkyv_admitted_with_prefix_guarded,
+        ExportedPartitionFile, FileCapabilityDto, FileIrSummaryDto, FingerprintDto,
+        HydratedPartitionFile, IrCacheError, IrEdgeDto, IrIdentityStabilityDto, IrNodeDto,
+        ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
     };
     use crate::ts_js::{TsJsParseStatus, TsJsSymbol, UnrepresentableTsJsSymbol};
 
@@ -4074,6 +4075,112 @@ mod cache_codec {
         unresolved_waiters: Vec<String>,
         probed_targets: Vec<ProbedTargetDto>,
         has_unsupported_config: bool,
+    }
+
+    fn parsed_to_dto_owned(p: ParsedTsJsFile) -> Result<ParsedTsJsFileDto, IrCacheError> {
+        use crate::partition_driver::try_collect_vec;
+        const RES: &str = "ts-js-cache-dto-spine";
+        let map_err = |e: ResourceBudgetError| IrCacheError::CapExceeded(e.to_string());
+        let lang = p.extraction.language.to_string();
+        let symbols = try_collect_vec(RES, p.extraction.symbols.into_iter(), |s| TsJsSymbolDto {
+            key: s.key.into(),
+            name: s.name,
+            container: s.container,
+            qualified_name: s.qualified_name,
+            kind: s.kind,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            header_start_byte: s.header_start_byte as u64,
+            decl_start_byte: s.decl_start_byte as u64,
+            decl_end_byte: s.decl_end_byte as u64,
+            stmt_end_byte: s.stmt_end_byte as u64,
+            name_start_byte: s.name_start_byte as u64,
+            name_end_byte: s.name_end_byte as u64,
+            identity_stability: s.identity_stability.into(),
+            has_parse_error: s.has_parse_error,
+            fingerprint: s.fingerprint.map(Into::into),
+            docstring: s.docstring,
+            is_exported: s.is_exported,
+        })
+        .map_err(map_err)?;
+        let unrepresentable_symbols =
+            try_collect_vec(RES, p.extraction.unrepresentable_symbols.into_iter(), |u| {
+                UnrepresentableTsJsSymbolDto {
+                    raw_name: u.raw_name,
+                    container: u.container,
+                    kind: u.kind,
+                    line: u.line,
+                }
+            })
+            .map_err(map_err)?;
+        let imports = try_collect_vec(RES, p.imports.into_iter(), |i| ImportBindingDto {
+            local_name: i.local_name,
+            specifier: i.specifier,
+            imported_name: i.imported_name,
+            is_type_only: i.is_type_only,
+            is_require: i.is_require,
+            line: i.line,
+        })
+        .map_err(map_err)?;
+        let reexports = try_collect_vec(RES, p.reexports.into_iter(), |r| ReExportDeclDto {
+            specifier: r.specifier,
+            items: r.items,
+            is_wildcard: r.is_wildcard,
+            is_type_only: r.is_type_only,
+            line: r.line,
+        })
+        .map_err(map_err)?;
+        let calls = try_collect_vec(RES, p.calls.into_iter(), |c| CallSiteDto {
+            enclosing_key: c.enclosing_key,
+            callee_expr: c.callee_expr,
+            line: c.line,
+            local_types: c.local_types,
+        })
+        .map_err(map_err)?;
+        let dynamics = try_collect_vec(RES, p.dynamics.into_iter(), |d| DynamicSiteDto {
+            enclosing_key: d.enclosing_key,
+            raw_target: d.raw_target,
+            line: d.line,
+        })
+        .map_err(map_err)?;
+        let heritage = try_collect_vec(RES, p.heritage.into_iter(), |h| HeritageSiteDto {
+            sub_key: h.sub_key,
+            target_name: h.target_name,
+            is_implements: h.is_implements,
+            is_interface_extends: h.is_interface_extends,
+            line: h.line,
+        })
+        .map_err(map_err)?;
+        Ok(ParsedTsJsFileDto {
+            extraction: TsJsFileExtractionDto {
+                rel_path: p.extraction.rel_path,
+                module_name: p.extraction.module_name,
+                language: lang,
+                parse_status: match p.extraction.parse_status {
+                    TsJsParseStatus::Ok => TsJsParseStatusDto::Ok,
+                    TsJsParseStatus::PartialError => TsJsParseStatusDto::PartialError,
+                    TsJsParseStatus::Failed => TsJsParseStatusDto::Failed,
+                    TsJsParseStatus::UnsupportedLanguage => TsJsParseStatusDto::UnsupportedLanguage,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols,
+                unrepresentable_symbols,
+                capability: p.extraction.capability.into(),
+            },
+            imports,
+            side_effect_imports: p.side_effect_imports,
+            reexports,
+            exported_names: p.exported_names,
+            calls,
+            dynamics,
+            heritage,
+            inferred_returns: p.inferred_returns,
+            has_unannotated_factory: p.has_unannotated_factory,
+            has_exported_alias: p.has_exported_alias,
+            content_blake3: p.content_blake3,
+            body_fp: p.body_fp,
+            file_resolution_fp: p.file_resolution_fp,
+        })
     }
 
     pub(super) fn encode_parsed(p: &ParsedTsJsFile) -> Result<Vec<u8>, IrCacheError> {
@@ -4325,6 +4432,242 @@ mod cache_codec {
             body_fp: d.body_fp,
             file_resolution_fp: d.file_resolution_fp,
         })
+    }
+
+    pub(super) fn encode_parsed_owned(
+        p: ParsedTsJsFile,
+        wire_lb: usize,
+        spine_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "TS/JS parsed wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _spine = crate::partition_driver::admit_working_set(
+            gov,
+            "ts-js-cache-dto-spine",
+            &[(1, spine_bytes)],
+        )
+        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = parsed_to_dto_owned(p)?;
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_spine);
+        res
+    }
+
+    pub(super) fn encode_parsed_admitted_ref(
+        p: &ParsedTsJsFile,
+        wire_lb: usize,
+        clone_working_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "TS/JS parsed wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _clone = crate::partition_driver::admit_working_set(
+            gov,
+            "ts-js-cache-dto-clone",
+            &[(1, clone_working_bytes)],
+        )
+        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = ParsedTsJsFileDto {
+            extraction: TsJsFileExtractionDto {
+                rel_path: p.extraction.rel_path.clone(),
+                module_name: p.extraction.module_name.clone(),
+                language: p.extraction.language.to_string(),
+                parse_status: match p.extraction.parse_status {
+                    TsJsParseStatus::Ok => TsJsParseStatusDto::Ok,
+                    TsJsParseStatus::PartialError => TsJsParseStatusDto::PartialError,
+                    TsJsParseStatus::Failed => TsJsParseStatusDto::Failed,
+                    TsJsParseStatus::UnsupportedLanguage => TsJsParseStatusDto::UnsupportedLanguage,
+                },
+                parse_error_count: p.extraction.parse_error_count,
+                symbols: p
+                    .extraction
+                    .symbols
+                    .iter()
+                    .map(|s| TsJsSymbolDto {
+                        key: (&s.key).into(),
+                        name: s.name.clone(),
+                        container: s.container.clone(),
+                        qualified_name: s.qualified_name.clone(),
+                        kind: s.kind.clone(),
+                        start_line: s.start_line,
+                        end_line: s.end_line,
+                        header_start_byte: s.header_start_byte as u64,
+                        decl_start_byte: s.decl_start_byte as u64,
+                        decl_end_byte: s.decl_end_byte as u64,
+                        stmt_end_byte: s.stmt_end_byte as u64,
+                        name_start_byte: s.name_start_byte as u64,
+                        name_end_byte: s.name_end_byte as u64,
+                        identity_stability: s.identity_stability.into(),
+                        has_parse_error: s.has_parse_error,
+                        fingerprint: s.fingerprint.as_ref().map(Into::into),
+                        docstring: s.docstring.clone(),
+                        is_exported: s.is_exported,
+                    })
+                    .collect(),
+                unrepresentable_symbols: p
+                    .extraction
+                    .unrepresentable_symbols
+                    .iter()
+                    .map(|u| UnrepresentableTsJsSymbolDto {
+                        raw_name: u.raw_name.clone(),
+                        container: u.container.clone(),
+                        kind: u.kind.clone(),
+                        line: u.line,
+                    })
+                    .collect(),
+                capability: (&p.extraction.capability).into(),
+            },
+            imports: p
+                .imports
+                .iter()
+                .map(|i| ImportBindingDto {
+                    local_name: i.local_name.clone(),
+                    specifier: i.specifier.clone(),
+                    imported_name: i.imported_name.clone(),
+                    is_type_only: i.is_type_only,
+                    is_require: i.is_require,
+                    line: i.line,
+                })
+                .collect(),
+            side_effect_imports: p.side_effect_imports.clone(),
+            reexports: p
+                .reexports
+                .iter()
+                .map(|r| ReExportDeclDto {
+                    specifier: r.specifier.clone(),
+                    items: r.items.clone(),
+                    is_wildcard: r.is_wildcard,
+                    is_type_only: r.is_type_only,
+                    line: r.line,
+                })
+                .collect(),
+            exported_names: p.exported_names.clone(),
+            calls: p
+                .calls
+                .iter()
+                .map(|c| CallSiteDto {
+                    enclosing_key: c.enclosing_key.clone(),
+                    callee_expr: c.callee_expr.clone(),
+                    line: c.line,
+                    local_types: c.local_types.clone(),
+                })
+                .collect(),
+            dynamics: p
+                .dynamics
+                .iter()
+                .map(|d| DynamicSiteDto {
+                    enclosing_key: d.enclosing_key.clone(),
+                    raw_target: d.raw_target.clone(),
+                    line: d.line,
+                })
+                .collect(),
+            heritage: p
+                .heritage
+                .iter()
+                .map(|h| HeritageSiteDto {
+                    sub_key: h.sub_key.clone(),
+                    target_name: h.target_name.clone(),
+                    is_implements: h.is_implements,
+                    is_interface_extends: h.is_interface_extends,
+                    line: h.line,
+                })
+                .collect(),
+            inferred_returns: p.inferred_returns.clone(),
+            has_unannotated_factory: p.has_unannotated_factory,
+            has_exported_alias: p.has_exported_alias,
+            content_blake3: p.content_blake3.clone(),
+            body_fp: p.body_fp.clone(),
+            file_resolution_fp: p.file_resolution_fp.clone(),
+        };
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_clone);
+        res
+    }
+
+    pub(super) fn encode_resolved_owned<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        mut r: ResolvedTsJsFile<E, U, D>,
+        wire_lb: usize,
+        spine_bytes: usize,
+        max_blob_bytes: usize,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(Vec<u8>, AdmissionGuard), IrCacheError> {
+        use crate::partition_driver::try_collect_vec;
+        const RES: &str = "ts-js-cache-dto-spine";
+        let map_err = |e: ResourceBudgetError| IrCacheError::CapExceeded(e.to_string());
+        if wire_lb > max_blob_bytes {
+            return Err(IrCacheError::CapExceeded(format!(
+                "TS/JS resolved wire lower bound {wire_lb} exceeds max_blob_bytes {max_blob_bytes}"
+            )));
+        }
+        let _spine = crate::partition_driver::admit_working_set(
+            gov,
+            RES,
+            &[(1, spine_bytes)],
+        )
+        .map_err(map_err)?;
+        let raw_edges = r.edges.drain_into_vec().map_err(map_err)?;
+        let edges = try_collect_vec(RES, raw_edges.into_iter(), IrEdgeDto::from_owned_partition_edge)
+            .map_err(map_err)?;
+        let raw_unresolved = r.unresolved_references.drain_into_vec().map_err(map_err)?;
+        let unresolved_references =
+            try_collect_vec(RES, raw_unresolved.into_iter(), Into::into).map_err(map_err)?;
+        let forward_file_deps = r.forward_file_deps.drain_into_vec().map_err(map_err)?;
+        let unresolved_waiters = r.unresolved_waiters.drain_into_vec().map_err(map_err)?;
+        let probed_targets =
+            try_collect_vec(RES, r.probed_targets.into_iter(), Into::into).map_err(map_err)?;
+        let dto = ResolvedTsJsFileDto {
+            summary: r.summary.into(),
+            nodes: r.nodes,
+            edges,
+            unresolved_references,
+            forward_file_deps,
+            unresolved_waiters,
+            probed_targets,
+            has_unsupported_config: r.has_unsupported_config,
+        };
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob_bytes.max(64 * 1024));
+        let res = encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &[],
+            max_blob_bytes,
+            wire_lb,
+            initial_scratch,
+            gov,
+        );
+        drop(dto);
+        drop(_spine);
+        res
     }
 
     fn encode_resolved<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
@@ -5151,7 +5494,319 @@ mod compact_driver {
         }
     }
 
-    fn ts_js_cache_encode_working_bytes<
+    pub(super) fn ts_js_parsed_wire_lower_bound(parsed: &ParsedTsJsFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+        const RESOURCE: &str = "ts-js-cache-encode";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut wire = 64usize;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.rel_path))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.module_name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(parsed.extraction.language))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.language))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.parse_status))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.symbol_resolution))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.extraction.capability.call_graph))?;
+        for sym in &parsed.extraction.symbols {
+            wire = add(wire, 80)?;
+            for part in sym.key.canonical_parts() {
+                wire = add(wire, rkyv_str_wire_lower_bound(part))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&sym.name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&sym.qualified_name))?;
+            if let Some(c) = sym.container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+            if let Some(d) = sym.docstring.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(d))?;
+            }
+            if let Some(priornoesis_symbol::Fingerprint::AstV2 { lang, .. }) = sym.fingerprint.as_ref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(lang) + 24)?;
+            } else if let Some(priornoesis_symbol::Fingerprint::LegacyV1(s)) = sym.fingerprint.as_ref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(s) + 8)?;
+            }
+        }
+        for u in &parsed.extraction.unrepresentable_symbols {
+            wire = add(wire, 24)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&u.raw_name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&u.kind))?;
+            if let Some(c) = u.container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+        }
+        for imp in &parsed.imports {
+            wire = add(wire, 24)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&imp.local_name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&imp.specifier))?;
+            if let Some(n) = imp.imported_name.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(n))?;
+            }
+        }
+        for (spec, _) in &parsed.side_effect_imports {
+            wire = add(wire, 12 + rkyv_str_wire_lower_bound(spec))?;
+        }
+        for re in &parsed.reexports {
+            wire = add(wire, 20 + rkyv_str_wire_lower_bound(&re.specifier))?;
+            for (orig, alias) in &re.items {
+                wire = add(wire, rkyv_str_wire_lower_bound(orig) + rkyv_str_wire_lower_bound(alias))?;
+            }
+        }
+        for (k, v) in &parsed.exported_names {
+            wire = add(wire, 16 + rkyv_str_wire_lower_bound(k) + rkyv_str_wire_lower_bound(v))?;
+        }
+        for call in &parsed.calls {
+            wire = add(wire, 24)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&call.enclosing_key))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&call.callee_expr))?;
+            for (k, v) in &call.local_types {
+                wire = add(wire, 16 + rkyv_str_wire_lower_bound(k) + rkyv_str_wire_lower_bound(v))?;
+            }
+        }
+        for dyn_site in &parsed.dynamics {
+            wire = add(wire, 16)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&dyn_site.enclosing_key))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&dyn_site.raw_target))?;
+        }
+        for her in &parsed.heritage {
+            wire = add(wire, 16)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&her.sub_key))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&her.target_name))?;
+        }
+        for (k, v) in &parsed.inferred_returns {
+            wire = add(wire, 16 + rkyv_str_wire_lower_bound(k) + rkyv_str_wire_lower_bound(v))?;
+        }
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.content_blake3))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&parsed.body_fp))?;
+        add(wire, rkyv_str_wire_lower_bound(&parsed.file_resolution_fp))
+    }
+
+    fn ts_js_resolved_wire_lower_bound<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        resolved: &ResolvedTsJsFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+        const RESOURCE: &str = "ts-js-cache-encode";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut wire = 64usize;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.rel_path))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.module_name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.content_blake3))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.body_fp))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&resolved.summary.resolution_fp))?;
+        for node in &resolved.nodes {
+            wire = add(wire, 64)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.canonical_key))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.file_path))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.module_name))?;
+            if let Some(c) = node.container.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.qualified_name))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.kind))?;
+            if let Some(fp) = node.ast_v2_fp.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(fp))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&node.resolution_fp))?;
+            if let Some(d) = node.docstring.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(d))?;
+            }
+        }
+        for edge in resolved.edges.iter_rows() {
+            let f = edge.fields();
+            wire = add(wire, 40)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(f.src))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(f.dst))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(f.site_file))?;
+            for ev in f.evidence {
+                wire = add(wire, rkyv_str_wire_lower_bound(ev))?;
+            }
+        }
+        for u in resolved.unresolved_references.iter_rows() {
+            wire = add(wire, 24)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&u.file))?;
+            if let Some(e) = u.enclosing_symbol.as_deref() {
+                wire = add(wire, rkyv_str_wire_lower_bound(e))?;
+            }
+            wire = add(wire, rkyv_str_wire_lower_bound(&u.raw_target))?;
+            match &u.reason {
+                UnresolvedRefReason::AmbiguousTarget { candidates }
+                | UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                    for c in candidates {
+                        wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+                    }
+                }
+                UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                    wire = add(wire, rkyv_str_wire_lower_bound(detail))?;
+                }
+                _ => {}
+            }
+        }
+        for dep in resolved.forward_file_deps.iter_rows() {
+            wire = add(wire, rkyv_str_wire_lower_bound(dep))?;
+        }
+        for w in resolved.unresolved_waiters.iter_rows() {
+            wire = add(wire, rkyv_str_wire_lower_bound(w))?;
+        }
+        for p in &resolved.probed_targets {
+            wire = add(wire, 12)?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&p.specifier))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(&p.probed_rel_path))?;
+        }
+        Ok(wire)
+    }
+
+    pub(super) fn ts_js_parsed_dto_spine_bytes(parsed: &ParsedTsJsFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "ts-js-cache-dto-spine";
+        let mut total = min_string_heap_bytes(parsed.extraction.language);
+        total = add_work(total, mul_work(parsed.extraction.symbols.len(), 280, RESOURCE)?, RESOURCE)?;
+        total = add_work(
+            total,
+            mul_work(parsed.extraction.unrepresentable_symbols.len(), 96, RESOURCE)?,
+            RESOURCE,
+        )?;
+        total = add_work(total, mul_work(parsed.imports.len(), 96, RESOURCE)?, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.reexports.len(), 64, RESOURCE)?, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.calls.len(), 96, RESOURCE)?, RESOURCE)?;
+        total = add_work(total, mul_work(parsed.dynamics.len(), 64, RESOURCE)?, RESOURCE)?;
+        add_work(total, mul_work(parsed.heritage.len(), 64, RESOURCE)?, RESOURCE)
+    }
+
+    fn ts_js_resolved_dto_spine_bytes<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        resolved: &ResolvedTsJsFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "ts-js-cache-dto-spine";
+        let mut total = 0usize;
+        total = add_work(
+            total,
+            mul_work(resolved.edges.iter_rows().len(), std::mem::size_of::<crate::ir_cache::IrEdgeDto>(), RESOURCE)?,
+            RESOURCE,
+        )?;
+        total = add_work(
+            total,
+            mul_work(
+                resolved.unresolved_references.iter_rows().len(),
+                std::mem::size_of::<crate::ir_cache::UnresolvedReferenceDto>(),
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?;
+        total = add_work(
+            total,
+            mul_work(
+                resolved.forward_file_deps.iter_rows().len() + resolved.unresolved_waiters.iter_rows().len(),
+                size_of::<String>(),
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?;
+        add_work(
+            total,
+            mul_work(resolved.probed_targets.len(), std::mem::size_of::<crate::ir_cache::ProbedTargetDto>(), RESOURCE)?,
+            RESOURCE,
+        )
+    }
+
+    pub(super) fn ts_js_parsed_clone_working_bytes(parsed: &ParsedTsJsFile) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "ts-js-cache-dto-clone";
+        const BTREE_LEAF_FLOOR: usize = 640;
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut total = ts_js_parsed_dto_spine_bytes(parsed)?;
+        total = add(
+            total,
+            min_string_heap_bytes(&parsed.extraction.rel_path)
+                + min_string_heap_bytes(&parsed.extraction.module_name)
+                + min_string_heap_bytes(&parsed.content_blake3)
+                + min_string_heap_bytes(&parsed.body_fp)
+                + min_string_heap_bytes(&parsed.file_resolution_fp),
+        )?;
+        for sym in &parsed.extraction.symbols {
+            for part in sym.key.canonical_parts() {
+                total = add(total, min_string_heap_bytes(part))?;
+            }
+            total = add(
+                total,
+                min_string_heap_bytes(&sym.name)
+                    + min_string_heap_bytes(&sym.qualified_name)
+                    + min_string_heap_bytes(&sym.kind)
+                    + sym.container.as_deref().map_or(0, min_string_heap_bytes)
+                    + sym.docstring.as_deref().map_or(0, min_string_heap_bytes),
+            )?;
+        }
+        for imp in &parsed.imports {
+            total = add(
+                total,
+                min_string_heap_bytes(&imp.local_name)
+                    + min_string_heap_bytes(&imp.specifier)
+                    + imp.imported_name.as_deref().map_or(0, min_string_heap_bytes),
+            )?;
+        }
+        for (spec, _) in &parsed.side_effect_imports {
+            total = add(total, min_string_heap_bytes(spec) + 32)?;
+        }
+        for re in &parsed.reexports {
+            total = add(
+                total,
+                min_string_heap_bytes(&re.specifier)
+                    + mul_work(re.items.len(), size_of::<(String, String)>(), RESOURCE)?,
+            )?;
+            for (k, v) in &re.items {
+                total = add(total, min_string_heap_bytes(k) + min_string_heap_bytes(v))?;
+            }
+        }
+        if !parsed.exported_names.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in &parsed.exported_names {
+                total = add(total, tree_row::<String, String>() + min_string_heap_bytes(k) + min_string_heap_bytes(v))?;
+            }
+        }
+        if !parsed.inferred_returns.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in &parsed.inferred_returns {
+                total = add(total, tree_row::<String, String>() + min_string_heap_bytes(k) + min_string_heap_bytes(v))?;
+            }
+        }
+        for call in &parsed.calls {
+            total = add(
+                total,
+                min_string_heap_bytes(&call.enclosing_key)
+                    + min_string_heap_bytes(&call.callee_expr),
+            )?;
+            if !call.local_types.is_empty() {
+                total = add(total, BTREE_LEAF_FLOOR)?;
+                for (k, v) in &call.local_types {
+                    total = add(
+                        total,
+                        tree_row::<String, String>() + min_string_heap_bytes(k) + min_string_heap_bytes(v),
+                    )?;
+                }
+            }
+        }
+        for d in &parsed.dynamics {
+            total = add(
+                total,
+                min_string_heap_bytes(&d.enclosing_key) + min_string_heap_bytes(&d.raw_target),
+            )?;
+        }
+        for h in &parsed.heritage {
+            total = add(
+                total,
+                min_string_heap_bytes(&h.sub_key) + min_string_heap_bytes(&h.target_name),
+            )?;
+        }
+        Ok(total)
+    }
+
+    fn ts_js_export_meta_bytes<
         E: ResolverRows<PartitionEdge>,
         U: ResolverRows<UnresolvedReference>,
         D: ResolverKeys,
@@ -5159,77 +5814,28 @@ mod compact_driver {
         parsed: &ParsedTsJsFile,
         resolved: &ResolvedTsJsFile<E, U, D>,
     ) -> Result<usize, ResourceBudgetError> {
-        use crate::partition_driver::{add_work, mul_work};
-        const RESOURCE: &str = "ts-js-cache-encode";
-        let mut parsed_bytes = add_work(
-            mul_work(parsed.extraction.symbols.len() + 1, 256, RESOURCE)?,
-            mul_work(parsed.imports.len() + parsed.reexports.len() + parsed.heritage.len(), 128, RESOURCE)?,
-            RESOURCE,
-        )?;
-        parsed_bytes = add_work(
-            parsed_bytes,
-            mul_work(parsed.calls.len() + parsed.dynamics.len(), 192, RESOURCE)?,
-            RESOURCE,
-        )?;
-        for sym in &parsed.extraction.symbols {
-            for part in sym.key.canonical_parts() {
-                parsed_bytes = add_work(parsed_bytes, min_string_heap_bytes(part), RESOURCE)?;
+        use crate::partition_driver::add_work;
+        const RESOURCE: &str = "ts-js-cache-export-meta";
+        let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
+        let mut total = min_string_heap_bytes(&parsed.extraction.rel_path)
+            + min_string_heap_bytes(&parsed.content_blake3)
+            + min_string_heap_bytes(&parsed.body_fp)
+            + min_string_heap_bytes(&parsed.file_resolution_fp)
+            + min_string_heap_bytes(&resolved.summary.resolution_fp)
+            + min_string_heap_bytes(parsed.extraction.parse_status.as_str());
+        if resolved.forward_file_deps.iter_rows().len() > 0 {
+            total = add(total, 640)?;
+            for d in resolved.forward_file_deps.iter_rows() {
+                total = add(total, tree_row::<String, ()>() + min_string_heap_bytes(d))?;
             }
-            parsed_bytes = add_work(
-                parsed_bytes,
-                min_string_heap_bytes(&sym.name)
-                    + min_string_heap_bytes(&sym.qualified_name)
-                    + sym.container.as_deref().map_or(0, min_string_heap_bytes)
-                    + sym.docstring.as_deref().map_or(0, min_string_heap_bytes)
-                    + 96,
-                RESOURCE,
-            )?;
         }
-        for imp in &parsed.imports {
-            parsed_bytes = add_work(
-                parsed_bytes,
-                min_string_heap_bytes(&imp.local_name) + min_string_heap_bytes(&imp.specifier),
-                RESOURCE,
-            )?;
+        if resolved.unresolved_waiters.iter_rows().len() > 0 {
+            total = add(total, 640)?;
+            for w in resolved.unresolved_waiters.iter_rows() {
+                total = add(total, tree_row::<String, ()>() + min_string_heap_bytes(w))?;
+            }
         }
-        for call in &parsed.calls {
-            parsed_bytes = add_work(
-                parsed_bytes,
-                min_string_heap_bytes(&call.enclosing_key)
-                    + min_string_heap_bytes(&call.callee_expr)
-                    + call.local_types.len() * 64,
-                RESOURCE,
-            )?;
-        }
-        let mut resolved_bytes = mul_work(
-            resolved.nodes.len(),
-            std::mem::size_of::<crate::ir_cache::IrNodeDto>() + 96,
-            RESOURCE,
-        )?;
-        for node in &resolved.nodes {
-            let node_str_bytes = min_string_heap_bytes(&node.canonical_key)
-                + min_string_heap_bytes(&node.file_path)
-                + min_string_heap_bytes(&node.module_name)
-                + node.container.as_deref().map_or(0, min_string_heap_bytes)
-                + min_string_heap_bytes(&node.name)
-                + min_string_heap_bytes(&node.qualified_name)
-                + min_string_heap_bytes(&node.kind)
-                + node.ast_v2_fp.as_deref().map_or(0, min_string_heap_bytes)
-                + min_string_heap_bytes(&node.resolution_fp)
-                + node.docstring.as_deref().map_or(0, min_string_heap_bytes);
-            resolved_bytes = add_work(resolved_bytes, node_str_bytes, RESOURCE)?;
-        }
-        resolved_bytes = add_work(
-            resolved_bytes,
-            mul_work(
-                resolved.edges.iter_rows().len() + resolved.unresolved_references.iter_rows().len(),
-                256,
-                RESOURCE,
-            )?,
-            RESOURCE,
-        )?;
-        let combined = add_work(parsed_bytes, resolved_bytes, RESOURCE)?;
-        add_work(mul_work(3, combined, RESOURCE)?, 4096, RESOURCE)
+        Ok(total)
     }
 
     impl TsJsPartitionDriver {
@@ -5265,8 +5871,7 @@ mod compact_driver {
         gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize, String), crate::ir_cache::CompactCacheLoadError> {
         use crate::ir_cache::CachedEditClosure;
-        use cache_codec::{decode_parsed, decode_resolved, encode_cache_row, encode_parsed,
-            read_provider_summary, validate_cached_file};
+        use cache_codec::{decode_parsed, decode_resolved, read_provider_summary, validate_cached_file};
 
         let context = catalog(batches, gov)?;
         let old_manifest_fp = compute_effective_ts_js_manifest_fp(old_manifests);
@@ -5325,9 +5930,17 @@ mod compact_driver {
             } else {
                 let batch = batches.read_batch(entry, gov)?;
                 let mut scratch = batch.rust_scratch(gov)?;
-                let parsed = driver.parse(&batch, &mut scratch, false)?;
-                let payload = encode_parsed(&parsed)?;
-                let hold = admit_working_set(gov, "ts-js-cached-edited-payload", &[(1, payload.capacity())])?;
+                let parsed = driver.parse(&batch, &mut scratch, true)?;
+                let wire_lb = ts_js_parsed_wire_lower_bound(&parsed)?;
+                let clone_bytes = ts_js_parsed_clone_working_bytes(&parsed)?;
+                let (payload, hold) = cache_codec::encode_parsed_admitted_ref(
+                    &parsed,
+                    wire_lb,
+                    clone_bytes,
+                    limits.max_blob_bytes,
+                    gov,
+                )
+                .map_err(crate::ir_cache::CompactCacheLoadError::Cache)?;
                 edits.insert(index, (payload, hold));
                 if let Some(row) = &old {
                     let surface = row.file_resolution_fp != parsed.file_resolution_fp;
@@ -5375,7 +5988,53 @@ mod compact_driver {
                 &row.rel_path, &parsed, &exports, &context.configs, &context.configs,
                 &context.fingerprint, true, Some(&mut output),
             )?;
-            Ok(encode_cache_row(&parsed, &resolved)?.into_hydrated())
+            let parsed_wire_lb = ts_js_parsed_wire_lower_bound(&parsed)?;
+            let parsed_spine = ts_js_parsed_dto_spine_bytes(&parsed)?;
+            let resolved_wire_lb = ts_js_resolved_wire_lower_bound(&resolved)?;
+            let resolved_spine = ts_js_resolved_dto_spine_bytes(&resolved)?;
+            let meta_bytes = ts_js_export_meta_bytes(&parsed, &resolved)?;
+            let _meta_guard = admit_working_set(gov, "ts-js-cache-export-meta", &[(1, meta_bytes)])?;
+            let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+            let rel_path = parsed.extraction.rel_path.clone();
+            let content_blake3 = parsed.content_blake3.clone();
+            let body_fp = parsed.body_fp.clone();
+            let file_resolution_fp = parsed.file_resolution_fp.clone();
+            let resolution_fp = resolved.summary.resolution_fp.clone();
+            let resolution_completeness =
+                crate::ir_cache::completeness_str(resolved.summary.resolution_completeness);
+            let parse_status = parsed.extraction.parse_status.as_str().to_string();
+            let parse_error_count = parsed.extraction.parse_error_count;
+            let has_wildcard_import = parsed.reexports.iter().any(|re| re.is_wildcard);
+            let forward_file_deps: BTreeSet<String> = resolved.forward_file_deps.iter_rows().cloned().collect();
+            let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
+            drop(_decode);
+            drop(_query);
+            drop(changed);
+            let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
+                parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
+            )?;
+            let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
+                resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
+            )?;
+            drop(output);
+            Ok(crate::ir_cache::ExportedPartitionFile {
+                rel_path,
+                partition: "ts_js",
+                content_blake3,
+                body_fp,
+                file_resolution_fp,
+                resolution_fp,
+                resolution_completeness,
+                parse_status,
+                parse_error_count,
+                has_wildcard_import,
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps,
+                dep_group: None,
+                unresolved_waiter_keys,
+            }
+            .into_hydrated())
         })?;
         Ok((parsed_count, resolved, context.fingerprint))
     }
@@ -5453,7 +6112,7 @@ mod compact_driver {
                     return Ok(());
                 }
                 let mut scratch = batch.rust_scratch(gov)?;
-                let parsed = self.parse(batch, &mut scratch, cache_rows.is_none())?;
+                let parsed = self.parse(batch, &mut scratch, true)?;
                 let path = parsed.extraction.rel_path.as_str();
                 let _query = admit_working_set(gov, "ts-js-resolver", &[
                     (1, lookup.bytes()), (parsed.imports.len(), tree_row::<String, String>()),
@@ -5474,16 +6133,91 @@ mod compact_driver {
                 deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
                     resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    let encode_res = match ts_js_cache_encode_working_bytes(&parsed, &resolved)
-                        .and_then(|bytes| admit_working_set(gov, "ts-js-cache-encode", &[(1, bytes)]))
-                    {
-                        Ok(_encode_guard) => cache_codec::encode_cache_row(&parsed, &resolved),
-                        Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => Err(
-                            crate::ir_cache::IrCacheError::CapExceeded(
-                                "TS/JS cache row encoding exceeds transient working budget".into(),
-                            ),
-                        ),
-                        Err(error) => return Err(PublishError::ResourceBudget(error)),
+                    let parsed_wire_lb = ts_js_parsed_wire_lower_bound(&parsed)?;
+                    let resolved_wire_lb = ts_js_resolved_wire_lower_bound(&resolved)?;
+                    let parsed_spine = ts_js_parsed_dto_spine_bytes(&parsed)?;
+                    let resolved_spine = ts_js_resolved_dto_spine_bytes(&resolved)?;
+                    let meta_bytes = ts_js_export_meta_bytes(&parsed, &resolved)?;
+                    let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+                    let encode_res = if parsed_wire_lb > max_blob || resolved_wire_lb > max_blob {
+                        Err(crate::ir_cache::IrCacheError::CapExceeded(format!(
+                            "TS/JS cache row wire lower bound ({parsed_wire_lb} / {resolved_wire_lb}) exceeds MAX_BLOB_BYTES {max_blob}"
+                        )))
+                    } else {
+                        match admit_working_set(gov, "ts-js-cache-export-meta", &[(1, meta_bytes)]) {
+                            Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => {
+                                Err(crate::ir_cache::IrCacheError::CapExceeded(
+                                    "TS/JS cache row metadata exceeds transient working budget".into(),
+                                ))
+                            }
+                            Err(error) => return Err(PublishError::ResourceBudget(error)),
+                            Ok(_meta_guard) => {
+                                let rel_path = parsed.extraction.rel_path.clone();
+                                let content_blake3 = parsed.content_blake3.clone();
+                                let body_fp = parsed.body_fp.clone();
+                                let file_resolution_fp = parsed.file_resolution_fp.clone();
+                                let resolution_fp = resolved.summary.resolution_fp.clone();
+                                let resolution_completeness = crate::ir_cache::completeness_str(
+                                    resolved.summary.resolution_completeness,
+                                );
+                                let parse_status = parsed.extraction.parse_status.as_str().to_string();
+                                let parse_error_count = parsed.extraction.parse_error_count;
+                                let has_wildcard_import =
+                                    parsed.reexports.iter().any(|re| re.is_wildcard);
+                                let forward_file_deps: BTreeSet<String> =
+                                    resolved.forward_file_deps.iter_rows().cloned().collect();
+                                let unresolved_waiter_keys: BTreeSet<String> =
+                                    resolved.unresolved_waiters.iter_rows().cloned().collect();
+                                drop(_query);
+                                match cache_codec::encode_parsed_owned(
+                                    parsed,
+                                    parsed_wire_lb,
+                                    parsed_spine,
+                                    max_blob,
+                                    gov,
+                                ) {
+                                    Err(err) => Err(err),
+                                    Ok((parsed_payload, _p_guard)) => {
+                                        drop(scratch);
+                                        match cache_codec::encode_resolved_owned(
+                                            resolved,
+                                            resolved_wire_lb,
+                                            resolved_spine,
+                                            max_blob,
+                                            gov,
+                                        ) {
+                                            Err(err) => Err(err),
+                                            Ok((resolved_payload, _r_guard)) => {
+                                                drop(output);
+                                                let keep = capture(Ok(
+                                                    crate::ir_cache::ExportedPartitionFile {
+                                                        rel_path,
+                                                        partition: "ts_js",
+                                                        content_blake3,
+                                                        body_fp,
+                                                        file_resolution_fp,
+                                                        resolution_fp,
+                                                        resolution_completeness,
+                                                        parse_status,
+                                                        parse_error_count,
+                                                        has_wildcard_import,
+                                                        parsed_payload,
+                                                        resolved_payload,
+                                                        forward_file_deps,
+                                                        dep_group: None,
+                                                        unresolved_waiter_keys,
+                                                    },
+                                                ));
+                                                if !keep {
+                                                    cache_rows = None;
+                                                }
+                                                return Ok(());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     };
                     if !capture(encode_res) {
                         cache_rows = None;
@@ -5624,5 +6358,234 @@ mod s4_ts_ownership_tests {
         drop(scratch);
         drop(batch);
         assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn s4_ts_direct_call_long_type_cache_enabled_matches_bypass() {
+        use crate::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus};
+        use crate::publish::{GraphPublisher, PublishOptions, PublishOutcome};
+        use priornoesis_storage::IrCacheLimits;
+
+        let long_ty = "T".repeat(16_384);
+        let calls = "  target();\n".repeat(4_608);
+        let src = format!(
+            "export function target(): void {{}}\nexport function driver(param: {long_ty}): void {{\n{calls}}}\n"
+        );
+        assert!(src.len() >= 71_000);
+
+        let dir = tempfile::tempdir().unwrap();
+        let graphs_b = tempfile::tempdir().unwrap();
+        let graphs_e = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("witness.ts"), src.as_bytes()).unwrap();
+        let res_b = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs_b.path(),
+            &PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Bypass,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(res_b.cache_stats.write_status, CacheWriteStatus::Bypassed);
+
+        let res_e = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs_e.path(),
+            &PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(res_e.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let layout_b = GraphPublisher::layout_for_worktree(dir.path(), graphs_b.path()).unwrap();
+        let layout_e = GraphPublisher::layout_for_worktree(dir.path(), graphs_e.path()).unwrap();
+        let mut bytes_b = std::fs::read(layout_b.snapshot_path(1)).unwrap();
+        let mut bytes_e = std::fs::read(layout_e.snapshot_path(1)).unwrap();
+        assert_eq!(bytes_b.len(), bytes_e.len());
+        let normalize = |b: &mut Vec<u8>| {
+            if b.len() >= 128 {
+                b[16..24].fill(0);
+                b[24..56].fill(0);
+                b[113..121].fill(0);
+            }
+            if b.len() >= 240 {
+                let off = b.len() - 240;
+                b[off..off + 8].fill(0);
+            }
+        };
+        normalize(&mut bytes_b);
+        normalize(&mut bytes_e);
+        assert_eq!(bytes_b, bytes_e);
+
+        // Edit and verify warm cache reuse works cleanly.
+        let edited = src.replace("target();\n", "target();\n// comment\n");
+        std::fs::write(dir.path().join("witness.ts"), edited.as_bytes()).unwrap();
+        let res_warm = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs_e.path(),
+            &PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(res_warm.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+        assert_eq!(res_warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(res_warm.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[test]
+    fn s4_ts_member_call_long_type_cache_fails_closed_before_dto_or_rkyv() {
+        use crate::ir_cache::{CachePolicy, CacheWriteStatus};
+        use crate::publish::{GraphPublisher, PublishOptions, PublishOutcome};
+        use priornoesis_storage::IrCacheLimits;
+
+        // Adversarial member-call shape: every call retains x -> long_ty (~75.5 MiB) > MAX_BLOB_BYTES (32 MiB).
+        // Must still publish valid graph and reject cache row at wire lower bound before DTO/rkyv allocation.
+        let long_ty = "M".repeat(16_384);
+        let calls = "  x.run();\n".repeat(4_608);
+        let src = format!(
+            "export function target(): void {{}}\nexport function driver(x: {long_ty}): void {{\n{calls}}}\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("member_witness.ts"), src.as_bytes()).unwrap();
+        let res = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(res.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+        assert!(matches!(
+            res.cache_stats.write_status,
+            CacheWriteStatus::QuotaExceededSkipped { .. }
+        ));
+    }
+
+    #[test]
+    fn s4_ts_cache_encode_independent_payload_dimensions() {
+        // Vary binding payload length while keeping call count small and equal -> wire_lb scales linearly with byte length, NOT fixed 64 B.
+        let build_file = |type_len: usize, call_count: usize| -> ParsedTsJsFile {
+            let ty = "A".repeat(type_len);
+            let mut src = format!("export function driver(x: {ty}): void {{\n");
+            for _ in 0..call_count {
+                src.push_str("  x.run();\n");
+            }
+            src.push_str("}\n");
+            let mut cache = crate::ts_js::TsJsParserCache::new();
+            parse_ts_js_file("dim.ts", src.as_bytes(), &mut cache)
+        };
+        let small = build_file(16, 100);
+        let long_payload = build_file(8_192, 100);
+        let lb_small = compact_driver::ts_js_parsed_wire_lower_bound(&small).unwrap();
+        let lb_long = compact_driver::ts_js_parsed_wire_lower_bound(&long_payload).unwrap();
+        assert!(lb_long > lb_small + 700_000);
+        let clone_long = compact_driver::ts_js_parsed_clone_working_bytes(&long_payload).unwrap();
+        assert!(clone_long > lb_long);
+    }
+
+    #[test]
+    fn s4_ts_cache_encode_tight_budget_denial_and_prior_generation_preserved() {
+        use crate::ir_cache::CachePolicy;
+        use crate::publish::{GraphPublisher, PublishOptions, PublishOutcome};
+        use priornoesis_storage::IrCacheLimits;
+
+        let dir = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.ts"), b"export const a = 1;\n").unwrap();
+        let p1 = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(),
+            graphs.path(),
+            &PublishOptions::default(),
+            &mut crate::publish::PublishHooks::default(),
+            crate::scanner::ScanOptions::default(),
+            CachePolicy::Enabled,
+            IrCacheLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(p1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+
+        // Test encode_parsed_owned directly against tight working budget (256 KiB < 5 MiB wire).
+        let long_ty = "B".repeat(4_096);
+        let calls = "  x.run();\n".repeat(1_200);
+        let src = format!("export function driver(x: {long_ty}): void {{\n{calls}}}\n");
+        let mut cache = crate::ts_js::TsJsParserCache::new();
+        let parsed = parse_ts_js_file("big.ts", src.as_bytes(), &mut cache);
+        let lb = compact_driver::ts_js_parsed_wire_lower_bound(&parsed).unwrap();
+        let spine = compact_driver::ts_js_parsed_dto_spine_bytes(&parsed).unwrap();
+        let mut tight_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 256 * 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let err = cache_codec::encode_parsed_owned(
+            parsed,
+            lb,
+            spine,
+            priornoesis_storage::MAX_BLOB_BYTES,
+            &mut tight_gov,
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(matches!(err, crate::ir_cache::IrCacheError::CapExceeded(_)));
+        assert_eq!(tight_gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Prior cache generation 1 remains intact on disk.
+        let layout = GraphPublisher::layout_for_worktree(dir.path(), graphs.path()).unwrap();
+        let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let compat = crate::ir_cache::IrCacheCompatKey::current_default_for_layout(&layout);
+        let (v, out, _) = crate::ir_cache::IrCache::load_verified_v2(
+            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+        )
+        .unwrap();
+        assert_eq!(out, crate::ir_cache::CacheLoadOutcome::Hit);
+        assert!(v.is_some());
+    }
+
+    #[test]
+    fn s4_ts_directive_sibling_class_and_tight_budget_denial() {
+        let dir = tempfile::tempdir().unwrap();
+        let directives = "\"use strict\";\n".repeat(256);
+        let src = format!(
+            "namespace A {{ {directives} export class C {{ m() {{ return 1; }} }} }}\n\
+             namespace B {{ export class D {{ n() {{ return 2; }} }} }}\n"
+        );
+        std::fs::write(dir.path().join("dir_class.ts"), src.as_bytes()).unwrap();
+        let opts = crate::scanner::ScanOptions::default();
+        let inventory = crate::scanner::scan_workspace_inventory_with_options(
+            dir.path(), &Default::default(), opts,
+        )
+        .unwrap();
+        let batches = SourceBatches::open(dir.path(), &inventory, opts.enabled_langs_mask).unwrap();
+        let mut ok_gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let mut driver = TsJsPartitionDriver::default();
+        let mut sink = crate::compact_ir::CompactGraphSink::new(&mut ok_gov).unwrap();
+        driver.extract_partition(&batches, &mut sink, &mut ok_gov).unwrap();
+        drop(sink);
+        drop(driver);
+        assert_eq!(ok_gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Tight budget denial leaves zero leaked governor bytes.
+        let mut tight_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let mut driver2 = TsJsPartitionDriver::default();
+        let mut sink2 = crate::compact_ir::CompactGraphSink::new(&mut tight_gov).unwrap();
+        let err = driver2.extract_partition(&batches, &mut sink2, &mut tight_gov).unwrap_err();
+        assert!(matches!(err, crate::publish::PublishError::ResourceBudget(_)));
+        drop(sink2);
+        drop(driver2);
+        assert_eq!(tight_gov.ledger_snapshot().managed_total_bytes, 0);
     }
 }
