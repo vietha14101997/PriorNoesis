@@ -285,7 +285,7 @@ impl KotlinGraphBuilder {
             let res = self.per_file.get(rel).ok_or_else(|| {
                 IrCacheError::Integrity(format!("missing resolved output for '{rel}'"))
             })?;
-            out.push(encode_cache_row(rel, ext, res, &self.inventory)?);
+            out.push(encode_cache_row(rel, ext, res, &self.inventory, None)?);
         }
         Ok(out)
     }
@@ -1103,7 +1103,7 @@ fn resolve_file_with_admission(
                 let raw = call_raw_target(&cs.form);
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: raw,
@@ -1434,7 +1434,7 @@ fn resolve_call_sites(
             } => {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: raw_target.clone(),
@@ -1508,7 +1508,7 @@ fn resolve_direct_call(
     if cs.local_shadow.is_some() {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target: callee_name.to_string(),
@@ -1521,7 +1521,7 @@ fn resolve_direct_call(
     if let Some(sc_err) = check_args_smart_cast(ext, &cs.args, ctx) {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target: callee_name.to_string(),
@@ -1533,7 +1533,7 @@ fn resolve_direct_call(
     // 3. C4a: Enclosing class/object/interface self-method lookup
     if let Some(ref cls_key) = cs.enclosing_class_key {
         let own_methods: Vec<_> = ctx
-            .members_of(cls_key)
+            .members_of(cls_key.as_ref())
             .into_iter()
             .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
             .collect();
@@ -1541,7 +1541,7 @@ fn resolve_direct_call(
             if cs.enclosing_is_interface {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1555,7 +1555,7 @@ fn resolve_direct_call(
                         || m_sym.visibility == KotlinVisibility::Private
                     {
                         emit_kt_edge_checking_ordinal(
-                            cs.enclosing_symbol.clone(),
+                            cs.enclosing_symbol.to_string(),
                             m_sym,
                             RelationKind::Calls,
                             EdgeProvenanceKind::SelfDirectMethodCall,
@@ -1569,7 +1569,7 @@ fn resolve_direct_call(
                     } else {
                         unresolved.try_push(UnresolvedReference {
                             file: ext.rel_path.clone(),
-                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                             line: cs.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: callee_name.to_string(),
@@ -1581,7 +1581,7 @@ fn resolve_direct_call(
                 Err(reason) => {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: callee_name.to_string(),
@@ -1593,7 +1593,7 @@ fn resolve_direct_call(
         }
         // Implicit companion receiver check (KT-C08c)
         if !cs.enclosing_is_companion {
-            if let Some(comp_key) = ctx.companion_by_class.get(cls_key) {
+            if let Some(comp_key) = ctx.companion_by_class.get(cls_key.as_ref()) {
                 let comp_has = ctx
                     .members_of(comp_key)
                     .into_iter()
@@ -1601,7 +1601,7 @@ fn resolve_direct_call(
                 if comp_has {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: callee_name.to_string(),
@@ -1683,7 +1683,7 @@ fn resolve_direct_call(
                 }
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1696,7 +1696,7 @@ fn resolve_direct_call(
         if !l3a_fns.is_empty() && !l3a_classes.is_empty() {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: callee_name.to_string(),
@@ -1714,7 +1714,7 @@ fn resolve_direct_call(
                         file_deps.record(&[&t_ext.rel_path])?;
                     }
                     emit_kt_edge_checking_ordinal(
-                        cs.enclosing_symbol.clone(),
+                        cs.enclosing_symbol.to_string(),
                         t_sym,
                         RelationKind::Calls,
                         EdgeProvenanceKind::ImportedDirectCall,
@@ -1736,7 +1736,7 @@ fn resolve_direct_call(
                 Err(reason) => {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: callee_name.to_string(),
@@ -1756,7 +1756,7 @@ fn resolve_direct_call(
             if ctors.is_empty() {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1770,7 +1770,7 @@ fn resolve_direct_call(
                         file_deps.record(&[&t_ext.rel_path])?;
                     }
                     emit_kt_edge_checking_ordinal(
-                        cs.enclosing_symbol.clone(),
+                        cs.enclosing_symbol.to_string(),
                         t_sym,
                         RelationKind::Calls,
                         EdgeProvenanceKind::ImportedDirectCall,
@@ -1785,7 +1785,7 @@ fn resolve_direct_call(
                 Err(reason) => {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: callee_name.to_string(),
@@ -1810,7 +1810,7 @@ fn resolve_direct_call(
                 };
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1826,7 +1826,7 @@ fn resolve_direct_call(
             }
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: callee_name.to_string(),
@@ -1860,7 +1860,7 @@ fn resolve_direct_call(
     if !l3b_fns.is_empty() && !l3b_classes.is_empty() {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target: callee_name.to_string(),
@@ -1878,7 +1878,7 @@ fn resolve_direct_call(
                     file_deps.record(&[&t_ext.rel_path])?;
                 }
                 emit_kt_edge_checking_ordinal(
-                    cs.enclosing_symbol.clone(),
+                    cs.enclosing_symbol.to_string(),
                     t_sym,
                     RelationKind::Calls,
                     EdgeProvenanceKind::LexicalDirectCall,
@@ -1904,7 +1904,7 @@ fn resolve_direct_call(
                 }
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1926,7 +1926,7 @@ fn resolve_direct_call(
         if ctors.is_empty() {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: callee_name.to_string(),
@@ -1940,7 +1940,7 @@ fn resolve_direct_call(
                     file_deps.record(&[&t_ext.rel_path])?;
                 }
                 emit_kt_edge_checking_ordinal(
-                    cs.enclosing_symbol.clone(),
+                    cs.enclosing_symbol.to_string(),
                     t_sym,
                     RelationKind::Calls,
                     EdgeProvenanceKind::LexicalDirectCall,
@@ -1965,7 +1965,7 @@ fn resolve_direct_call(
                 }
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: callee_name.to_string(),
@@ -1979,7 +1979,7 @@ fn resolve_direct_call(
     if l3b_internal_blocked {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target: callee_name.to_string(),
@@ -2027,7 +2027,7 @@ fn resolve_direct_call(
         if unknown_wildcard {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: callee_name.to_string(),
@@ -2042,7 +2042,7 @@ fn resolve_direct_call(
                         file_deps.record(&[&t_ext.rel_path])?;
                     }
                     edges.try_push(PartitionEdge::new(
-                        cs.enclosing_symbol.clone(),
+                        cs.enclosing_symbol.to_string(),
                         t_sym.key.clone(),
                         RelationKind::Calls,
                                                 EdgeProvenanceKind::WildcardImportResolution,
@@ -2063,7 +2063,7 @@ fn resolve_direct_call(
                     }
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: callee_name.to_string(),
@@ -2081,7 +2081,7 @@ fn resolve_direct_call(
     {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target: callee_name.to_string(),
@@ -2100,7 +2100,7 @@ fn resolve_direct_call(
     }
     unresolved.try_push(UnresolvedReference {
         file: ext.rel_path.clone(),
-        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
         line: cs.line,
         kind: UnresolvedRefKind::Call,
         raw_target: callee_name.to_string(),
@@ -2135,7 +2135,7 @@ fn resolve_qualified_call(
     if is_safe_call {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target,
@@ -2149,7 +2149,7 @@ fn resolve_qualified_call(
         let Some(ref cls_key) = cs.enclosing_class_key else {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2160,7 +2160,7 @@ fn resolve_qualified_call(
         if cs.enclosing_is_interface {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2169,7 +2169,7 @@ fn resolve_qualified_call(
             return Ok(());
         }
         let own: Vec<_> = ctx
-            .members_of(cls_key)
+            .members_of(cls_key.as_ref())
             .into_iter()
             .filter(|(_, s)| s.kind == "method" && s.name == callee_name)
             .collect();
@@ -2179,7 +2179,7 @@ fn resolve_qualified_call(
                     || m_sym.visibility == KotlinVisibility::Private =>
             {
                 emit_kt_edge_checking_ordinal(
-                    cs.enclosing_symbol.clone(),
+                    cs.enclosing_symbol.to_string(),
                     m_sym,
                     RelationKind::Calls,
                     EdgeProvenanceKind::SelfDirectMethodCall,
@@ -2194,7 +2194,7 @@ fn resolve_qualified_call(
             _ => {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2210,7 +2210,7 @@ fn resolve_qualified_call(
         if super_qualifier.is_some() {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2223,7 +2223,7 @@ fn resolve_qualified_call(
         let Some(ref cls_key) = cs.enclosing_class_key else {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2231,7 +2231,7 @@ fn resolve_qualified_call(
             })?;
             return Ok(());
         };
-        let bases = ctx.direct_bases(cls_key);
+        let bases = ctx.direct_bases(cls_key.as_ref());
         let multiple_bases = bases.clone().take(2).count() > 1;
         let mut super_cands = Vec::new();
         for bk in bases {
@@ -2251,7 +2251,7 @@ fn resolve_qualified_call(
             if keys.len() > 1 {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2266,7 +2266,7 @@ fn resolve_qualified_call(
                     file_deps.record(&[&m_ext.rel_path])?;
                 }
                 edges.try_push(PartitionEdge::new(
-                    cs.enclosing_symbol.clone(),
+                    cs.enclosing_symbol.to_string(),
                     m_sym.key.clone(),
                     RelationKind::Calls,
                                         EdgeProvenanceKind::SuperMethodDispatch,
@@ -2277,7 +2277,7 @@ fn resolve_qualified_call(
             Err(reason) => {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2293,7 +2293,7 @@ fn resolve_qualified_call(
         if rb.nullable {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2306,7 +2306,7 @@ fn resolve_qualified_call(
                 if ctx.has_delegated_base(&t_cls.key) {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2317,7 +2317,7 @@ fn resolve_qualified_call(
                 if t_cls.is_data && callee_name == "copy" {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2333,7 +2333,7 @@ fn resolve_qualified_call(
                 if members.is_empty() {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2361,7 +2361,7 @@ fn resolve_qualified_call(
                 if visible.is_empty() {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2374,7 +2374,7 @@ fn resolve_qualified_call(
                         if m_sym.modality != KotlinModality::Final {
                             unresolved.try_push(UnresolvedReference {
                                 file: ext.rel_path.clone(),
-                                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                                 line: cs.line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target,
@@ -2386,7 +2386,7 @@ fn resolve_qualified_call(
                             file_deps.record(&[&m_ext.rel_path])?;
                         }
                         edges.try_push(PartitionEdge::new(
-                            cs.enclosing_symbol.clone(),
+                            cs.enclosing_symbol.to_string(),
                             m_sym.key.clone(),
                             RelationKind::Calls,
                             EdgeProvenanceKind::TypeAnnotationMethodDispatch,
@@ -2398,7 +2398,7 @@ fn resolve_qualified_call(
                     Err(reason) => {
                         unresolved.try_push(UnresolvedReference {
                             file: ext.rel_path.clone(),
-                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                             line: cs.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target,
@@ -2415,7 +2415,7 @@ fn resolve_qualified_call(
             ) => {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2427,7 +2427,7 @@ fn resolve_qualified_call(
                 if cs.receiver_shadow.is_some() {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2443,7 +2443,7 @@ fn resolve_qualified_call(
     if cs.receiver_shadow.is_some() {
         unresolved.try_push(UnresolvedReference {
             file: ext.rel_path.clone(),
-            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
             line: cs.line,
             kind: UnresolvedRefKind::Call,
             raw_target,
@@ -2458,7 +2458,7 @@ fn resolve_qualified_call(
             if t_sym.is_enum && callee_name == "values" {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2469,7 +2469,7 @@ fn resolve_qualified_call(
             if t_sym.visibility == KotlinVisibility::Private && t_ext.rel_path != ext.rel_path {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2480,7 +2480,7 @@ fn resolve_qualified_call(
             if ctx.has_unresolved_base(&t_sym.key) {
                 unresolved.try_push(UnresolvedReference {
                     file: ext.rel_path.clone(),
-                    enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                    enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                     line: cs.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target,
@@ -2515,7 +2515,7 @@ fn resolve_qualified_call(
                 if visible.is_empty() {
                     unresolved.try_push(UnresolvedReference {
                         file: ext.rel_path.clone(),
-                        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                         line: cs.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target,
@@ -2529,7 +2529,7 @@ fn resolve_qualified_call(
                             file_deps.record(&[&m_ext.rel_path])?;
                         }
                         edges.try_push(PartitionEdge::new(
-                            cs.enclosing_symbol.clone(),
+                            cs.enclosing_symbol.to_string(),
                             m_sym.key.clone(),
                             RelationKind::Calls,
                             EdgeProvenanceKind::ModuleQualifiedCall,
@@ -2541,7 +2541,7 @@ fn resolve_qualified_call(
                     Err(reason) => {
                         unresolved.try_push(UnresolvedReference {
                             file: ext.rel_path.clone(),
-                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                             line: cs.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target,
@@ -2553,7 +2553,7 @@ fn resolve_qualified_call(
             }
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2568,7 +2568,7 @@ fn resolve_qualified_call(
         ) => {
             unresolved.try_push(UnresolvedReference {
                 file: ext.rel_path.clone(),
-                enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                 line: cs.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target,
@@ -2595,7 +2595,7 @@ fn resolve_qualified_call(
                             file_deps.record(&[&t_ext.rel_path])?;
                         }
                         edges.try_push(PartitionEdge::new(
-                            cs.enclosing_symbol.clone(),
+                            cs.enclosing_symbol.to_string(),
                             t_sym.key.clone(),
                             RelationKind::Calls,
                                                         EdgeProvenanceKind::ModuleQualifiedCall,
@@ -2607,7 +2607,7 @@ fn resolve_qualified_call(
                     Err(reason) => {
                         unresolved.try_push(UnresolvedReference {
                             file: ext.rel_path.clone(),
-                            enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+                            enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
                             line: cs.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target,
@@ -2623,7 +2623,7 @@ fn resolve_qualified_call(
 
     unresolved.try_push(UnresolvedReference {
         file: ext.rel_path.clone(),
-        enclosing_symbol: Some(cs.enclosing_symbol.clone()),
+        enclosing_symbol: Some(cs.enclosing_symbol.to_string()),
         line: cs.line,
         kind: UnresolvedRefKind::Call,
         raw_target,
@@ -3005,7 +3005,7 @@ fn match_arg_param(
             if *nullable && !param.nullable {
                 return None;
             }
-            if base_type == &param.base_type {
+            if base_type.as_ref() == param.base_type {
                 Some(if !*nullable && param.nullable { 1 } else { 0 })
             } else {
                 None
@@ -3723,16 +3723,18 @@ fn inspect_kt_header(bytes: &[u8]) -> Result<(u32, u32, u32, u32), IrCacheError>
 fn encode_cache_row(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory,
+    mut gov: Option<&mut ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
-    let parsed_payload = encode_kt_parsed_v1(ext)?;
-    encode_cache_row_with_parsed(rel, ext, res, inventory, parsed_payload)
+    let parsed_payload = encode_kt_parsed_v1(ext, gov.as_deref_mut())?;
+    encode_cache_row_with_parsed(rel, ext, res, inventory, parsed_payload, gov)
 }
 
 fn encode_cache_row_with_parsed(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory, parsed_payload: Vec<u8>,
+    gov: Option<&mut ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
-    let resolved_payload = encode_kt_resolved_v1(res, inventory)?;
+    let resolved_payload = encode_kt_resolved_v1(res, inventory, gov)?;
     Ok(ExportedPartitionFile {
         partition: "kotlin",
         rel_path: rel.to_owned(),
@@ -3758,11 +3760,247 @@ fn encode_cache_row_with_parsed(
     })
 }
 
-fn encode_kt_parsed_v1(ext: &KotlinFileExtraction) -> Result<Vec<u8>, IrCacheError> {
-    let dto = ext_to_dto(ext);
+fn kt_min_str_heap(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.len().max(16) }
+}
+
+fn kt_args_wire_lower_bound(args: &[KotlinCallArg], resource: &'static str) -> Result<usize, ResourceBudgetError> {
+    use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+    let mut wire = crate::partition_driver::mul_work(args.len(), 20, resource)?;
+    for arg in args {
+        match &arg.kind {
+            KotlinArgKind::IntLiteral(_) => {
+                wire = add_work(wire, 16, resource)?;
+            }
+            KotlinArgKind::TypedVar { base_type, .. } => {
+                wire = add_work(wire, rkyv_str_wire_lower_bound(base_type), resource)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(wire)
+}
+
+fn kt_parsed_wire_lower_bound(ext: &KotlinFileExtraction) -> Result<usize, ResourceBudgetError> {
+    use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+    const RES: &str = "kotlin-cache-encode";
+    let add = |acc: usize, n: usize| add_work(acc, n, RES);
+    let mut wire = add(KT_HEADER_LEN, 64)?;
+    wire = add(wire, rkyv_str_wire_lower_bound(&ext.rel_path))?;
+    wire = add(wire, rkyv_str_wire_lower_bound(&ext.body_fp))?;
+    wire = add(wire, rkyv_str_wire_lower_bound(&ext.package_name))?;
+    wire = add(wire, rkyv_str_wire_lower_bound(&ext.module_key))?;
+    match &ext.source_root {
+        KotlinSourceRoot::Clean { module_prefix, source_set }
+        | KotlinSourceRoot::Kmp { module_prefix, source_set } => {
+            wire = add(wire, rkyv_str_wire_lower_bound(module_prefix))?;
+            wire = add(wire, rkyv_str_wire_lower_bound(source_set))?;
+        }
+        KotlinSourceRoot::Unclassified => {}
+    }
+    for imp in &ext.imports {
+        wire = add(wire, 16)?;
+        match &imp.kind {
+            KotlinImportKind::Explicit { fq_path, alias } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(fq_path))?;
+                if let Some(a) = alias.as_deref() {
+                    wire = add(wire, rkyv_str_wire_lower_bound(a))?;
+                }
+            }
+            KotlinImportKind::Wildcard { package_prefix } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(package_prefix))?;
+            }
+        }
+    }
+    for sym in &ext.symbols {
+        wire = add(wire, 64)?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&sym.key))?;
+        if let Some(c) = sym.container.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+        }
+        wire = add(wire, rkyv_str_wire_lower_bound(&sym.name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&sym.qualified_name))?;
+        wire = add(wire, rkyv_str_wire_lower_bound(&sym.kind))?;
+        if let Some(fs) = sym.full_sig.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(fs))?;
+        }
+        if let Some(sh) = sym.sig_hash.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(sh))?;
+        }
+        for tp in &sym.type_params {
+            wire = add(wire, rkyv_str_wire_lower_bound(tp))?;
+        }
+        for p in &sym.params {
+            wire = add(wire, 24 + rkyv_str_wire_lower_bound(&p.name)
+                + rkyv_str_wire_lower_bound(&p.type_raw) + rkyv_str_wire_lower_bound(&p.base_type))?;
+        }
+        if let Some(rt) = sym.return_type.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(rt))?;
+        }
+        if sym.fingerprint.is_some() {
+            wire = add(wire, 48)?;
+        }
+    }
+    for sup in &ext.supertypes {
+        wire = add(wire, 32 + rkyv_str_wire_lower_bound(&sup.owner_class_key)
+            + rkyv_str_wire_lower_bound(&sup.raw_type_name)
+            + rkyv_str_wire_lower_bound(&sup.simple_name))?;
+        if let Some(ck) = sup.owner_ctor_key.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(ck))?;
+        }
+        wire = add(wire, kt_args_wire_lower_bound(&sup.ctor_args, RES)?)?;
+    }
+    for cd in &ext.ctor_delegations {
+        wire = add(wire, 24 + rkyv_str_wire_lower_bound(&cd.owner_class_key)
+            + rkyv_str_wire_lower_bound(&cd.ctor_key))?;
+        wire = add(wire, kt_args_wire_lower_bound(&cd.args, RES)?)?;
+    }
+    for cs in &ext.call_sites {
+        wire = add(wire, 48 + rkyv_str_wire_lower_bound(&cs.enclosing_symbol))?;
+        if let Some(ck) = cs.enclosing_class_key.as_deref() {
+            wire = add(wire, rkyv_str_wire_lower_bound(ck))?;
+        }
+        match &cs.form {
+            KotlinCallForm::Direct { callee_name, .. } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(callee_name))?;
+            }
+            KotlinCallForm::Qualified {
+                receiver_expr,
+                callee_name,
+                super_qualifier,
+                receiver_binding,
+                ..
+            } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(receiver_expr)
+                    + rkyv_str_wire_lower_bound(callee_name))?;
+                if let Some(sq) = super_qualifier.as_deref() {
+                    wire = add(wire, rkyv_str_wire_lower_bound(sq))?;
+                }
+                if let Some(rb) = receiver_binding {
+                    wire = add(wire, 16 + rkyv_str_wire_lower_bound(&rb.var_name)
+                        + rkyv_str_wire_lower_bound(&rb.base_type))?;
+                }
+            }
+            KotlinCallForm::Dynamic { raw_target, .. } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(raw_target))?;
+            }
+        }
+        wire = add(wire, kt_args_wire_lower_bound(&cs.args, RES)?)?;
+    }
+    Ok(wire)
+}
+
+fn kt_resolved_wire_and_working_bytes(
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    inv: &KotlinPhysicalInventory,
+) -> Result<(usize, usize), ResourceBudgetError> {
+    use crate::partition_driver::{add_work, mul_work, rkyv_str_wire_lower_bound};
+    const RES: &str = "kotlin-cache-encode";
+    let add = |acc: usize, n: usize| add_work(acc, n, RES);
+    let mut wire = add(KT_HEADER_LEN, 128)?;
+    let mut dto_bytes = std::mem::size_of::<KtResolvedDto>();
+    dto_bytes = add(dto_bytes, mul_work(res.nodes.len(), std::mem::size_of::<IrNodeDto>(), RES)?)?;
+    dto_bytes = add(dto_bytes, mul_work(res.edges.as_ref().len(), std::mem::size_of::<IrEdgeDto>(), RES)?)?;
+    dto_bytes = add(dto_bytes, mul_work(res.unresolved.as_ref().len(), std::mem::size_of::<UnresolvedDto>(), RES)?)?;
+    for n in &res.nodes {
+        wire = add(wire, 48 + rkyv_str_wire_lower_bound(&n.canonical_key)
+            + rkyv_str_wire_lower_bound(&n.file_path)
+            + rkyv_str_wire_lower_bound(&n.module_name)
+            + rkyv_str_wire_lower_bound(&n.name)
+            + rkyv_str_wire_lower_bound(&n.qualified_name)
+            + rkyv_str_wire_lower_bound(&n.kind)
+            + rkyv_str_wire_lower_bound(&n.resolution_fp))?;
+        dto_bytes = add(dto_bytes, kt_min_str_heap(&n.canonical_key) + kt_min_str_heap(&n.file_path)
+            + kt_min_str_heap(&n.module_name) + kt_min_str_heap(&n.name)
+            + kt_min_str_heap(&n.qualified_name) + kt_min_str_heap(&n.kind)
+            + kt_min_str_heap(&n.resolution_fp)
+            + n.container.as_deref().map_or(0, kt_min_str_heap)
+            + n.ast_v2_fp.as_deref().map_or(0, kt_min_str_heap))?;
+    }
+    for e in res.edges.as_ref() {
+        wire = add(wire, 32 + rkyv_str_wire_lower_bound(&e.src)
+            + rkyv_str_wire_lower_bound(&e.dst) + rkyv_str_wire_lower_bound(&e.site_file))?;
+        dto_bytes = add(dto_bytes, kt_min_str_heap(&e.src) + kt_min_str_heap(&e.dst)
+            + kt_min_str_heap(&e.site_file))?;
+    }
+    for u in res.unresolved.as_ref() {
+        wire = add(wire, 32 + rkyv_str_wire_lower_bound(&u.file) + rkyv_str_wire_lower_bound(&u.raw_target))?;
+        dto_bytes = add(dto_bytes, kt_min_str_heap(&u.file) + kt_min_str_heap(&u.raw_target)
+            + u.enclosing_symbol.as_deref().map_or(0, kt_min_str_heap))?;
+        match &u.reason {
+            UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                dto_bytes = add(dto_bytes, mul_work(candidates.len(), std::mem::size_of::<String>(), RES)?)?;
+                for c in candidates {
+                    wire = add(wire, rkyv_str_wire_lower_bound(c))?;
+                    dto_bytes = add(dto_bytes, kt_min_str_heap(c))?;
+                }
+            }
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                wire = add(wire, rkyv_str_wire_lower_bound(detail))?;
+                dto_bytes = add(dto_bytes, kt_min_str_heap(detail))?;
+            }
+            _ => {}
+        }
+    }
+    for d in res.file_deps.keys() {
+        wire = add(wire, rkyv_str_wire_lower_bound(d))?;
+        dto_bytes = add(dto_bytes, std::mem::size_of::<String>() + kt_min_str_heap(d))?;
+    }
+    for w in res.waiter_keys.keys() {
+        wire = add(wire, rkyv_str_wire_lower_bound(w))?;
+        dto_bytes = add(dto_bytes, std::mem::size_of::<String>() + kt_min_str_heap(w))?;
+    }
+    for p in inv.rejected_kt_paths.iter().chain(&inv.colocated_java_paths) {
+        wire = add(wire, rkyv_str_wire_lower_bound(p))?;
+        dto_bytes = add(dto_bytes, std::mem::size_of::<String>() + kt_min_str_heap(p))?;
+    }
+    wire = add(wire, rkyv_str_wire_lower_bound(&res.file_resolution_fp)
+        + rkyv_str_wire_lower_bound(&res.resolution_fp)
+        + rkyv_str_wire_lower_bound(&res.summary.rel_path)
+        + rkyv_str_wire_lower_bound(&res.summary.module_name))?;
+    Ok((wire, dto_bytes))
+}
+
+fn encode_kt_parsed_v1(
+    ext: &KotlinFileExtraction,
+    gov: Option<&mut ResourceGovernor>,
+) -> Result<Vec<u8>, IrCacheError> {
+    let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+    let wire_lb = kt_parsed_wire_lower_bound(ext).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    if wire_lb > max_blob {
+        return Err(IrCacheError::CapExceeded(format!(
+            "Kotlin parsed wire lower bound {wire_lb} exceeds MAX_BLOB_BYTES {max_blob}"
+        )));
+    }
     let mut prefix = Vec::with_capacity(KT_HEADER_LEN);
     write_kt_header(&mut prefix);
-    crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, priornoesis_storage::MAX_BLOB_BYTES)
+    if let Some(gov) = gov {
+        let dto_bytes = compact_driver::cache_parse_work(ext)
+            .map(|c| c.bytes())
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let _dto_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "kotlin-cache-encode",
+                "kotlin-parsed-dto",
+                dto_bytes as u64,
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = ext_to_dto(ext);
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
+        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &prefix,
+            max_blob,
+            wire_lb,
+            initial_scratch,
+            gov,
+        )?;
+        Ok(bytes)
+    } else {
+        let dto = ext_to_dto(ext);
+        crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)
+    }
 }
 
 fn decode_kt_parsed_v1(
@@ -3799,11 +4037,42 @@ fn decode_kt_parsed_v1(
 fn encode_kt_resolved_v1(
     res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inv: &KotlinPhysicalInventory,
+    gov: Option<&mut ResourceGovernor>,
 ) -> Result<Vec<u8>, IrCacheError> {
-    let dto = res_to_dto(res, inv);
+    let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+    let (wire_lb, dto_bytes) = kt_resolved_wire_and_working_bytes(res, inv)
+        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    if wire_lb > max_blob {
+        return Err(IrCacheError::CapExceeded(format!(
+            "Kotlin resolved wire lower bound {wire_lb} exceeds MAX_BLOB_BYTES {max_blob}"
+        )));
+    }
     let mut prefix = Vec::with_capacity(KT_HEADER_LEN);
     write_kt_header(&mut prefix);
-    crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, priornoesis_storage::MAX_BLOB_BYTES)
+    if let Some(gov) = gov {
+        let _dto_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "kotlin-cache-encode",
+                "kotlin-resolved-dto",
+                dto_bytes as u64,
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let dto = res_to_dto(res, inv);
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
+        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+            &dto,
+            &prefix,
+            max_blob,
+            wire_lb,
+            initial_scratch,
+            gov,
+        )?;
+        Ok(bytes)
+    } else {
+        let dto = res_to_dto(res, inv);
+        crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)
+    }
 }
 
 fn decode_kt_resolved_v1(
@@ -3855,7 +4124,7 @@ fn arg_to_dto(a: &KotlinCallArg) -> KtArgDto {
         KotlinArgKind::TypedVar {
             base_type,
             nullable,
-        } => (8, String::new(), base_type.clone(), *nullable),
+        } => (8, String::new(), base_type.to_string(), *nullable),
         KotlinArgKind::ParenthesizedLiteral => (9, String::new(), String::new(), false),
         KotlinArgKind::NamedArg => (10, String::new(), String::new(), false),
         KotlinArgKind::ComplexExpr => (11, String::new(), String::new(), false),
@@ -3881,7 +4150,7 @@ fn dto_to_arg(d: KtArgDto) -> KotlinCallArg {
         6 => KotlinArgKind::CharLiteral,
         7 => KotlinArgKind::FloatLiteral,
         8 => KotlinArgKind::TypedVar {
-            base_type: d.str_a,
+            base_type: std::sync::Arc::from(d.str_a),
             nullable: d.flag_a,
         },
         9 => KotlinArgKind::ParenthesizedLiteral,
@@ -4078,8 +4347,8 @@ fn ext_to_dto(e: &KotlinFileExtraction) -> KtParsedDto {
                             super_qualifier.clone(),
                             receiver_binding.as_ref().map(|rb| {
                                 (
-                                    rb.var_name.clone(),
-                                    rb.base_type.clone(),
+                                    rb.var_name.to_string(),
+                                    rb.base_type.to_string(),
                                     rb.nullable,
                                     rb.smart_cast_eligible,
                                 )
@@ -4105,8 +4374,8 @@ fn ext_to_dto(e: &KotlinFileExtraction) -> KtParsedDto {
                     })
                 };
                 KtCallSiteDto {
-                    enclosing_symbol: cs.enclosing_symbol.clone(),
-                    enclosing_class_key: cs.enclosing_class_key.clone(),
+                    enclosing_symbol: cs.enclosing_symbol.to_string(),
+                    enclosing_class_key: cs.enclosing_class_key.as_deref().map(str::to_owned),
                     flags,
                     form_kind,
                     str_a,
@@ -4303,8 +4572,8 @@ fn dto_to_ext(d: KtParsedDto) -> KotlinFileExtraction {
                         super_qualifier: cs.super_qualifier,
                         receiver_binding: cs.recv_binding.map(|rb| {
                             crate::kotlin_lang::KotlinReceiverBinding {
-                                var_name: rb.0,
-                                base_type: rb.1,
+                                var_name: std::sync::Arc::from(rb.0),
+                                base_type: std::sync::Arc::from(rb.1),
                                 nullable: rb.2,
                                 smart_cast_eligible: rb.3,
                             }
@@ -4316,8 +4585,8 @@ fn dto_to_ext(d: KtParsedDto) -> KotlinFileExtraction {
                     },
                 };
                 KotlinCallSite {
-                    enclosing_symbol: cs.enclosing_symbol,
-                    enclosing_class_key: cs.enclosing_class_key,
+                    enclosing_symbol: std::sync::Arc::from(cs.enclosing_symbol),
+                    enclosing_class_key: cs.enclosing_class_key.map(std::sync::Arc::from),
                     enclosing_is_companion: (cs.flags & (1 << 0)) != 0,
                     enclosing_is_interface: (cs.flags & (1 << 1)) != 0,
                     enclosing_is_inner: (cs.flags & (1 << 2)) != 0,
@@ -4938,7 +5207,11 @@ mod compact_driver {
                 // Select the existing source batch route for a large file before serializing it.
                 return Ok(None);
             }
-            let _codec = admit_working_set(gov, "kotlin-cold-cache-codec", &[(1, capacity.bytes())])?;
+            let _codec = match admit_working_set(gov, "kotlin-cold-cache-codec", &[(1, capacity.bytes())]) {
+                Ok(guard) => guard,
+                Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
             let dto = ext_to_dto(ext);
             let writer = ReplayArchiveWriter::Count { length: 0, limit };
             let counted = rkyv::api::high::to_bytes_in::<_, rancor::Failure>(&dto, writer);
@@ -4983,7 +5256,7 @@ mod compact_driver {
         replay.remaining_bytes = room;
         replay.push(&ext, &mut governor).unwrap();
         let held = replay.files.pop().unwrap().unwrap();
-        assert_eq!(held.payload, encode_kt_parsed_v1(&ext).unwrap());
+        assert_eq!(held.payload, encode_kt_parsed_v1(&ext, None).unwrap());
         assert_eq!(
             governor.ledger_snapshot().managed_total_bytes,
             before_payload + held.payload.capacity() as u64,
@@ -5031,14 +5304,14 @@ mod compact_driver {
             bytes.rows(&supertype.ctor_args)?;
             for arg in &supertype.ctor_args {
                 if let KotlinArgKind::TypedVar { base_type, .. } = &arg.kind {
-                    bytes.text(base_type)?;
+                    bytes.add(kt_min_str_heap(base_type))?;
                 }
             }
         }
         Ok(bytes)
     }
 
-    fn cache_parse_work(ext: &KotlinFileExtraction) -> Result<SummaryCapacity, ResourceBudgetError> {
+    pub(super) fn cache_parse_work(ext: &KotlinFileExtraction) -> Result<SummaryCapacity, ResourceBudgetError> {
         const RESOURCE: &str = "kotlin-cold-cache-codec";
         fn args(bytes: &mut SummaryCapacity, values: &[KotlinCallArg]) -> Result<(), ResourceBudgetError> {
             // The wire DTO stores an i128 decimal string (39 digits plus
@@ -5046,7 +5319,7 @@ mod compact_driver {
             bytes.add(crate::partition_driver::mul_work(values.len(), std::mem::size_of::<KtArgDto>() + 40, RESOURCE)?)?;
             for arg in values {
                 if let KotlinArgKind::TypedVar { base_type, .. } = &arg.kind {
-                    bytes.text(base_type)?;
+                    bytes.add(kt_min_str_heap(base_type))?;
                 }
             }
             Ok(())
@@ -5056,8 +5329,10 @@ mod compact_driver {
         bytes.add(crate::partition_driver::mul_work(ext.call_sites.len(), std::mem::size_of::<KtCallSiteDto>(), RESOURCE)?)?;
         bytes.add(crate::partition_driver::mul_work(ext.ctor_delegations.len(), std::mem::size_of::<KtCtorDelegDto>(), RESOURCE)?)?;
         for site in &ext.call_sites {
-            bytes.text(&site.enclosing_symbol)?;
-            bytes.texts(&site.enclosing_class_key)?;
+            bytes.add(kt_min_str_heap(&site.enclosing_symbol))?;
+            if let Some(ck) = site.enclosing_class_key.as_deref() {
+                bytes.add(kt_min_str_heap(ck))?;
+            }
             match &site.form {
                 KotlinCallForm::Direct { callee_name, .. } => bytes.text(callee_name)?,
                 KotlinCallForm::Dynamic { raw_target, .. } => bytes.text(raw_target)?,
@@ -5065,7 +5340,8 @@ mod compact_driver {
                     bytes.texts([callee_name, receiver_expr])?;
                     bytes.texts(super_qualifier)?;
                     if let Some(binding) = receiver_binding {
-                        bytes.texts([&binding.var_name, &binding.base_type])?;
+                        bytes.add(kt_min_str_heap(&binding.var_name))?;
+                        bytes.add(kt_min_str_heap(&binding.base_type))?;
                     }
                 }
             }
@@ -5202,7 +5478,7 @@ mod compact_driver {
         use crate::resource::AdmissionGuard;
         use std::mem::size_of;
 
-        validate_kt_cache_headers(rows.iter())?;
+        validate_kt_cache_headers_admitted(rows.iter(), limits, gov)?;
         let previous = std::mem::take(rows);
         let current_count = batches.entries(PartitionKind::Kotlin).count();
         let mut paths = SummaryCapacity::default();
@@ -5230,11 +5506,8 @@ mod compact_driver {
         let mut old_inventory = None;
         let mut decoded = 0;
         for row in &previous {
-            let _scratch = admit_working_set(gov, "kotlin-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (ext, _) = decode_verified_kt_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &mut old_inventory,
+            let ((ext, _), _file_guard) = decode_verified_kt_file_admitted(
+                row, limits, &mut decoded, &mut old_inventory, gov,
             )?;
             let unchanged = current.binary_search_by(|entry| entry.rel_path.cmp(&row.rel_path)).ok()
                 .is_some_and(|index| {
@@ -5259,7 +5532,7 @@ mod compact_driver {
             let mut scratch = batch.rust_scratch(gov)?;
             let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
             parser.reset();
-            let payload = encode_kt_parsed_v1(&ext)?;
+            let payload = encode_kt_parsed_v1(&ext, Some(gov))?;
             let held = admit_working_set(gov, "kotlin-cached-edited-payload", &[(1, payload.capacity())])?;
             edits.insert(index, (payload, held));
             changed.insert(entry.rel_path.clone());
@@ -5315,30 +5588,54 @@ mod compact_driver {
             let edit = edits.remove(&index);
             if let Some(mut old) = old.take_if(|_| !dirty.contains(&entry.rel_path)) {
                 if inventory_changed {
-                    let _scratch = admit_working_set(gov, "kotlin-cached-inventory-refresh", &[
-                        (4, old.resolved_payload.len()),
-                    ])?;
+                    let resolved_bytes = old.resolved_payload_admitted(limits, gov)?;
+                    let _scratch = crate::ir_cache::admit_cache_working_set(
+                        gov,
+                        "kotlin-cached-inventory-refresh",
+                        &[(2, resolved_bytes.len())],
+                    )?;
                     let status = exports.get(&entry.rel_path).expect("Kotlin inventory file is retained").parse_status;
-                    let (resolved, _) = decode_kt_resolved_v1(&old.resolved_payload,
+                    let (resolved, _) = decode_kt_resolved_v1(&resolved_bytes,
                         limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, status)?;
-                    old.resolved_payload = encode_kt_resolved_v1(&resolved, &next_inventory)?;
+                    drop(resolved_bytes);
+                    drop(_scratch);
+                    old.resolved_payload = encode_kt_resolved_v1(&resolved, &next_inventory, Some(gov))?;
                 }
                 rows.push(old);
                 continue;
             }
             let old = old.as_ref();
-            let payload = edit.as_ref().map(|(bytes, _)| bytes.as_slice())
-                .or_else(|| old.map(|row| row.parsed_payload.as_slice()))
-                .expect("resolution requires old or newly parsed Kotlin payload");
-            let _decode = admit_working_set(gov, "kotlin-cached-edit", &[(4, payload.len())])?;
-            let cap = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
-            let ext = decode_kt_parsed_v1(payload, cap, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+            let (ext, payload_len, _parsed_guard) = if let Some((payload, _held)) = edit.as_ref() {
+                let decode = admit_working_set(gov, "kotlin-cached-edit", &[(3, payload.len())])?;
+                let ext = decode_kt_parsed_v1(
+                    payload,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    &mut 0,
+                )?;
+                (ext, payload.len(), decode)
+            } else {
+                let row = old.expect("resolution requires old or newly parsed Kotlin payload");
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "kotlin-cached-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let ext = decode_kt_parsed_v1(
+                    &parsed_bytes,
+                    limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    &mut 0,
+                )?;
+                (ext, parsed_bytes.len(), decode)
+            };
             let _resolution = admit_working_set(gov, "kotlin-resolver-collections", &[
-                (ext.symbols.len(), RESOLVER_ROW_WIDTH), (4, payload.len()), (4, key_bytes), (4, path_bytes),
+                (ext.symbols.len(), RESOLVER_ROW_WIDTH), (4, payload_len), (4, key_bytes), (4, path_bytes),
             ])?;
 
             let resolved = resolve_file_with_admission(&ext, &ctx, true, Some(gov))?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &next_inventory)?.into_hydrated());
+            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &next_inventory, Some(gov))?.into_hydrated());
             resolved_count += 1;
         }
         Ok((parsed_count, resolved_count))
@@ -5432,10 +5729,10 @@ mod compact_driver {
                     let row = if let Some(cached) = cached.as_mut() {
                         encode_cache_row_with_parsed(
                             &ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory,
-                            std::mem::take(&mut cached.payload),
+                            std::mem::take(&mut cached.payload), Some(gov),
                         )
                     } else {
-                        encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory)
+                        encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory, Some(gov))
                     };
                     if !capture(row) {
                         cache_rows = None;
@@ -5462,33 +5759,58 @@ mod compact_driver {
 fn validate_kt_cache_headers<'a>(
     entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
 ) -> Result<(), IrCacheError> {
+    validate_kt_cache_headers_inner(entries, |entry| {
+        let p_hdr = inspect_kt_header(&entry.parsed_payload)?;
+        let r_hdr = inspect_kt_header(&entry.resolved_payload)?;
+        Ok((p_hdr, r_hdr))
+    })
+}
+
+fn validate_kt_cache_headers_admitted<'a>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    limits: priornoesis_storage::IrCacheLimits,
+    gov: &mut ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    validate_kt_cache_headers_inner(entries, |entry| {
+        let p_bytes = entry.parsed_payload_admitted(limits, gov)?;
+        let p_hdr = inspect_kt_header(&p_bytes)?;
+        drop(p_bytes);
+        let r_bytes = entry.resolved_payload_admitted(limits, gov)?;
+        let r_hdr = inspect_kt_header(&r_bytes)?;
+        Ok((p_hdr, r_hdr))
+    })
+}
+
+fn validate_kt_cache_headers_inner<'a, E: From<IrCacheError>>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    mut inspect: impl FnMut(&HydratedPartitionFile) -> Result<((u32, u32, u32, u32), (u32, u32, u32, u32)), E>,
+) -> Result<(), E> {
     let mut seen_hdr: Option<(u32, u32, u32, u32)> = None;
     for entry in entries {
         if entry.partition != "kotlin" {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "expected partition 'kotlin', got '{}'",
                 entry.partition
-            )));
+            )).into());
         }
         if !is_kotlin_candidate_path(&entry.rel_path) {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "non-Kotlin path '{}' in Kotlin cache partition",
                 entry.rel_path
-            )));
+            )).into());
         }
-        let p_hdr = inspect_kt_header(&entry.parsed_payload)?;
-        let r_hdr = inspect_kt_header(&entry.resolved_payload)?;
+        let (p_hdr, r_hdr) = inspect(entry)?;
         if p_hdr != r_hdr {
             return Err(IrCacheError::Codec(format!(
                 "mixed KTIRV framing between parsed ({p_hdr:?}) and resolved ({r_hdr:?}) for '{}'",
                 entry.rel_path
-            )));
+            )).into());
         }
         if let Some(prev) = seen_hdr {
             if prev != p_hdr {
                 return Err(IrCacheError::Codec(format!(
                     "mixed KTIRV framing across Kotlin partition entries ({prev:?} vs {p_hdr:?})"
-                )));
+                )).into());
             }
         } else {
             seen_hdr = Some(p_hdr);
@@ -5502,7 +5824,7 @@ fn validate_kt_cache_headers<'a>(
         {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "Kotlin cache header ({fmt}, {sem}, {epoch}, {adm}) != expected ({KT_IR_CACHE_FORMAT_VER}, {KOTLIN_SEMANTICS_COMPAT_VER}, {KOTLIN_GRAMMAR_EPOCH}, {KT_ADMISSION_POLICY_VER})"
-            )));
+            )).into());
         }
     }
     Ok(())
@@ -5512,8 +5834,54 @@ fn decode_verified_kt_file(
     entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize,
     decoded_acc: &mut usize, expected_inv: &mut Option<KotlinPhysicalInventory>,
 ) -> Result<(KotlinFileExtraction, FileResolutionOutput), IrCacheError> {
-    let ext = decode_kt_parsed_v1(
+    decode_verified_kt_payloads(
+        entry,
         &entry.parsed_payload,
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+        expected_inv,
+    )
+}
+
+fn decode_verified_kt_file_admitted(
+    entry: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    expected_inv: &mut Option<KotlinPhysicalInventory>,
+    gov: &mut ResourceGovernor,
+) -> Result<((KotlinFileExtraction, FileResolutionOutput), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "kotlin-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_kt_payloads(
+        entry,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+        expected_inv,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_kt_payloads(
+    entry: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    expected_inv: &mut Option<KotlinPhysicalInventory>,
+) -> Result<(KotlinFileExtraction, FileResolutionOutput), IrCacheError> {
+    let ext = decode_kt_parsed_v1(
+        parsed_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -5525,7 +5893,7 @@ fn decode_verified_kt_file(
         )));
     }
     let (res, row_inv) = decode_kt_resolved_v1(
-        &entry.resolved_payload,
+        resolved_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -5567,9 +5935,10 @@ pub(crate) fn cached_kotlin_inventory_matches(
     first: &HydratedPartitionFile, current: &KotlinPhysicalInventory,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<bool, crate::ir_cache::CompactCacheLoadError> {
-    inspect_kt_header(&first.resolved_payload)?;
+    let resolved_bytes = first.resolved_payload_admitted(priornoesis_storage::IrCacheLimits::default(), gov)?;
+    inspect_kt_header(&resolved_bytes)?;
     crate::ir_cache::with_checked_cache_archive::<KtResolvedDto, _>(
-        &first.resolved_payload[KT_HEADER_LEN..], gov, "kotlin-cached-physical-inventory", |resolved| {
+        &resolved_bytes[KT_HEADER_LEN..], gov, "kotlin-cached-physical-inventory", |resolved| {
             Ok(resolved.rejected_kt_paths.len() == current.rejected_kt_paths.len()
                 && resolved.rejected_kt_paths.iter().zip(&current.rejected_kt_paths)
                     .all(|(old, live)| old.as_str() == live)
@@ -5586,18 +5955,14 @@ pub(crate) fn emit_cached_kotlin(
     mut relationships: Option<&mut crate::partition_driver::DependencySink>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     use crate::workspace_ir::PartitionKind;
     if relationships.is_none() {
-        validate_kt_cache_headers(rows)?;
+        validate_kt_cache_headers_admitted(rows, limits, gov)?;
     }
     let mut inventory = None;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "kotlin-cached-file", &[
-            (4, row.resolved_payload.len()),
-            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
-        ])?;
         if let Some(deps) = relationships.as_deref_mut() {
             let status = match row.parse_status.as_str() {
                 "ok" => KotlinParseStatus::Ok,
@@ -5605,9 +5970,18 @@ pub(crate) fn emit_cached_kotlin(
                 "failed" => KotlinParseStatus::Failed,
                 _ => return Err(IrCacheError::Integrity("invalid Kotlin cache parse status".into()).into()),
             };
-            let (mut resolved, _) = decode_kt_resolved_v1(
-                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, status,
-            )?;
+            let (mut resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "kotlin-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let (resolved, _) = decode_kt_resolved_v1(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, status,
+                )?;
+                (resolved, scratch)
+            };
             resolved.edges.sort_unstable();
             resolved.edges.dedup();
             for edge in &resolved.edges {
@@ -5620,8 +5994,8 @@ pub(crate) fn emit_cached_kotlin(
                 resolved.file_deps.iter().map(String::as_str),
                 resolved.waiter_keys.iter().map(String::as_str), false, gov)?;
         } else {
-            let (_, resolved) = decode_verified_kt_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &mut inventory,
+            let ((_, resolved), _file_guard) = decode_verified_kt_file_admitted(
+                row, limits, &mut decoded, &mut inventory, gov,
             )?;
             let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
             visit_borrowed_declarations(
@@ -5634,3 +6008,81 @@ pub(crate) fn emit_cached_kotlin(
 }
 
 pub(crate) use compact_driver::{resolve_cached_kotlin_edits, KotlinPartitionDriver};
+
+#[cfg(all(test, feature = "lang-kotlin"))]
+mod s4_kotlin_ownership_tests {
+    use crate::csr::OwnedCsrView;
+    use crate::GraphIndexView;
+    use crate::ir_cache::{CacheLoadOutcome, CachePolicy, CacheWriteStatus};
+    use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+    use priornoesis_storage::IrCacheLimits;
+
+    #[test]
+    fn s4_fail3_kotlin_9000_qualified_calls_and_dimensional_controls() {
+        let long_ty = "K".repeat(16_384);
+        let qual_9000 = "    x0.m()\n".repeat(9_000);
+        let kt_qual = format!("package app\nclass {long_ty} {{ fun m() {{}} }}\nfun f(x0: {long_ty}) {{\n{qual_9000}}}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let g_byp = tempfile::tempdir().unwrap();
+        let g_en = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Main.kt"), kt_qual.as_bytes()).unwrap();
+
+        let byp = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(), g_byp.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Bypass, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(byp.outcome, PublishOutcome::Published { .. }));
+
+        let en = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(), g_en.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(en.outcome, PublishOutcome::Published { .. }));
+        assert!(matches!(en.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }));
+
+        // Direct 4608 long-type & warm edit parity
+        let dir_d = tempfile::tempdir().unwrap();
+        let g_d = tempfile::tempdir().unwrap();
+        let dir_4608 = "    target()\n".repeat(4_608);
+        let kt_direct = format!("package app\nclass {long_ty}\nfun target() {{}}\nfun f(x0: {long_ty}) {{\n{dir_4608}}}\n");
+        std::fs::write(dir_d.path().join("Direct.kt"), kt_direct.as_bytes()).unwrap();
+        std::fs::write(dir_d.path().join("Helper.kt"), b"package app\nfun helper() = 1\n").unwrap();
+        let c = GraphPublisher::publish_worktree_with_cache_options(
+            dir_d.path(), g_d.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(c.cache_stats.write_status, CacheWriteStatus::Written);
+
+        std::fs::write(dir_d.path().join("Helper.kt"), b"package app\nfun helper() = 2\n").unwrap();
+        let w = GraphPublisher::publish_worktree_with_cache_options(
+            dir_d.path(), g_d.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(w.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(w.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let g_d_byp = tempfile::tempdir().unwrap();
+        let fresh = GraphPublisher::publish_worktree_with_cache_options(
+            dir_d.path(), g_d_byp.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Bypass, IrCacheLimits::default(),
+        ).unwrap();
+        let (PublishOutcome::Published { manifest: wm, .. }, PublishOutcome::Published { manifest: fm, .. }) =
+            (w.outcome, fresh.outcome) else { panic!("expected published"); };
+        let wl = GraphPublisher::layout_for_worktree(dir_d.path(), g_d.path()).unwrap();
+        let fl = GraphPublisher::layout_for_worktree(dir_d.path(), g_d_byp.path()).unwrap();
+        let wv = OwnedCsrView::open_for_manifest(&wl, &wm).unwrap();
+        let fv = OwnedCsrView::open_for_manifest(&fl, &fm).unwrap();
+        assert_eq!(wv.node_count(), fv.node_count());
+        assert_eq!(wv.edge_count(), fv.edge_count());
+        for fpath in ["Direct.kt", "Helper.kt"] {
+            let ws = wv.symbols_in_file(fpath);
+            let fs = fv.symbols_in_file(fpath);
+            let wkeys: Vec<_> = ws.iter().map(|s| &s.canonical_key).collect();
+            let fkeys: Vec<_> = fs.iter().map(|s| &s.canonical_key).collect();
+            assert_eq!(wkeys, fkeys);
+            for (wn, fn_) in ws.iter().zip(fs.iter()) {
+                assert_eq!(wv.outgoing_edges(wn.id).len(), fv.outgoing_edges(fn_.id).len());
+            }
+        }
+    }
+}

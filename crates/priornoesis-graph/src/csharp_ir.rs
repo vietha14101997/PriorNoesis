@@ -7533,13 +7533,50 @@ fn decode_csharp_cached_resolution(
     dto.into_graph_rows()
 }
 
+#[allow(dead_code)]
 fn decode_verified_csharp_cache_file(
     row: &HydratedPartitionFile, limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::ir_cache::CompactCacheLoadError> {
-    let (parsed_version, _) = parse_csirv_frame(&row.parsed_payload,
+    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+    let _guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "csharp-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    decode_verified_csharp_cache_payloads(row, &parsed_bytes, &resolved_bytes, limits, decoded, gov)
+}
+
+fn decode_verified_csharp_cache_file_admitted(
+    row: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction, Vec<u8>), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "csharp-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let (ext, resolved, aux) =
+        decode_verified_csharp_cache_payloads(row, &parsed_bytes, &resolved_bytes, limits, decoded, gov)?;
+    Ok(((ext, resolved, aux, parsed_bytes.as_slice().to_vec()), guard))
+}
+
+fn decode_verified_csharp_cache_payloads(
+    row: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::ir_cache::CompactCacheLoadError> {
+    let (parsed_version, _) = parse_csirv_frame(parsed_payload,
         limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path)?;
-    let (version, bytes) = parse_csirv_frame(&row.resolved_payload,
+    let (version, bytes) = parse_csirv_frame(resolved_payload,
         limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded, &row.rel_path)?;
     if parsed_version != version {
         return Err(IrCacheError::Integrity(format!(
@@ -7551,7 +7588,7 @@ fn decode_verified_csharp_cache_file(
             "C# cache payload version {version} != expected {CSHARP_IR_CACHE_FORMAT_VER} for '{}'", row.rel_path,
         )).into());
     }
-    let (_, ext) = decode_csharp_cached_extraction(&row.parsed_payload, limits, decoded, &row.rel_path, gov)?;
+    let (_, ext) = decode_csharp_cached_extraction(parsed_payload, limits, decoded, &row.rel_path, gov)?;
     let (resolved, aux) = decode_csharp_cached_resolution(bytes, limits, decoded, &row.rel_path)?;
     if resolved.summary.rel_path != row.rel_path
         || resolved.summary.content_blake3 != row.content_blake3
@@ -7575,19 +7612,24 @@ pub(crate) fn emit_cached_csharp(
     mut relationships: Option<&mut crate::partition_driver::DependencySink>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::partition_driver::compact_error;
     use crate::workspace_ir::PartitionKind;
 
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "csharp-cached-file", &[
-            (4, row.resolved_payload.len()),
-            (if relationships.is_some() { 0 } else { 3 }, row.parsed_payload.len()),
-        ])?;
         if let Some(deps) = relationships.as_deref_mut() {
-            let (_, bytes) = parse_csirv_frame(&row.resolved_payload,
-                limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path)?;
-            let (resolved, _) = decode_csharp_cached_resolution(bytes, limits, &mut decoded, &row.rel_path)?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "csharp-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let (_, bytes) = parse_csirv_frame(&resolved_bytes,
+                    limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path)?;
+                let (resolved, _) = decode_csharp_cached_resolution(bytes, limits, &mut decoded, &row.rel_path)?;
+                (resolved, scratch)
+            };
             for edge in &resolved.edges {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
             }
@@ -7598,7 +7640,8 @@ pub(crate) fn emit_cached_csharp(
                 resolved.forward_file_deps.iter().map(String::as_str),
                 resolved.unresolved_waiters.iter().map(String::as_str), false, gov)?;
         } else {
-            let (_, resolved, _) = decode_verified_csharp_cache_file(row, limits, &mut decoded, gov)?;
+            let ((_, resolved, _, _), _file_guard) =
+                decode_verified_csharp_cache_file_admitted(row, limits, &mut decoded, gov)?;
             let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
             for (key, node) in &resolved.nodes {
                 sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error)?;
@@ -8157,10 +8200,8 @@ mod compact_driver {
         let mut staged = BTreeMap::new();
         let mut decoded = 0;
         for row in &previous {
-            let _scratch = admit_working_set(gov, "csharp-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (ext, _, aux) = decode_verified_csharp_cache_file(row, limits, &mut decoded, gov)?;
+            let ((ext, _, aux, _), _file_guard) =
+                decode_verified_csharp_cache_file_admitted(row, limits, &mut decoded, gov)?;
             if let Ok(idx) = paths.binary_search(&row.rel_path.as_str()) {
                 let mut digest = [0; 32];
                 if hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
@@ -8290,24 +8331,19 @@ mod compact_driver {
                 continue;
             }
             let edit = staged.remove(&idx);
-            let capacity = if let Some(edit) = &edit {
-                (edit.parsed.len(), edit.aux.len())
-            } else {
-                let cached = old.as_ref().expect("unchanged C# parse has a prior row");
-                (cached.parsed_payload.len(), cached.resolved_payload.len())
-            };
-            let _decode = admit_working_set(gov, "csharp-cached-edit", &[(4, capacity.0), (4, capacity.1)])?;
-            let (parsed, ext, aux) = if let Some(edit) = &edit {
+            let ((parsed, ext, aux), _parsed_guard) = if let Some(edit) = &edit {
+                let _decode = admit_working_set(gov, "csharp-cached-edit", &[(3, edit.parsed.len()), (3, edit.aux.len())])?;
                 let fresh = priornoesis_storage::IrCacheLimits {
                     max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits
                 };
                 let (_, ext) = decode_csharp_cached_extraction(&edit.parsed, fresh, &mut 0, path, gov)?;
                 let aux: CsIrAuxExtraction = decode_rkyv(&edit.aux, usize::MAX, usize::MAX, &mut 0)?;
-                (None, ext, aux)
+                ((None, ext, aux), _decode)
             } else {
                 let old = old.expect("unchanged C# parse has a prior row");
-                let (ext, _, aux) = decode_verified_csharp_cache_file(&old, limits, &mut 0, gov)?;
-                (Some(old.parsed_payload), ext, aux)
+                let ((ext, _, aux, raw_parsed), decode) =
+                    decode_verified_csharp_cache_file_admitted(&old, limits, &mut 0, gov)?;
+                ((Some(raw_parsed), ext, aux), decode)
             };
             let _query = admit_working_set(gov, "csharp-resolver", &[
                 (1, bounds.type_query.bytes()), (1, bounds.file_query), (2, bounds.overload_query),

@@ -3387,8 +3387,8 @@ pub(crate) fn emit_cached_swift_nodes(
     sink: &mut crate::compact_ir::CompactGraphSink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::with_checked_cache_archive;
-    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    use crate::ir_cache::{admit_cache_working_set, with_checked_cache_archive};
+    use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     let current_header = (SW_IR_CACHE_FORMAT_VER, SWIFT_SEMANTICS_COMPAT_VER,
         SWIFT_GRAMMAR_EPOCH, SW_ADMISSION_POLICY_VER);
     let mut seen = None;
@@ -3396,8 +3396,14 @@ pub(crate) fn emit_cached_swift_nodes(
         if row.partition != "swift" || !is_swift_candidate_path(&row.rel_path) {
             return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift cache path '{}'", row.rel_path)).into());
         }
-        let parsed = inspect_sw_header(&row.parsed_payload)?;
-        let resolved = inspect_sw_header(&row.resolved_payload)?;
+        let parsed = {
+            let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+            inspect_sw_header(&parsed_bytes)?
+        };
+        let resolved = {
+            let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+            inspect_sw_header(&resolved_bytes)?
+        };
         if parsed != resolved || seen.is_some_and(|header| header != parsed) {
             return Err(IrCacheError::Codec(format!("mixed SWIRV framing for '{}'", row.rel_path)).into());
         }
@@ -3409,28 +3415,34 @@ pub(crate) fn emit_cached_swift_nodes(
     let mut decoded = 0usize;
     let mut inventory = None;
     for row in rows {
-        let bytes = &row.parsed_payload;
-        decoded = decoded.checked_add(bytes.len()).filter(|&total| {
-            bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
-        }).ok_or_else(|| IrCacheError::CapExceeded("Swift parsed cache exceeds byte cap".into()))?;
-        let _scratch = admit_working_set(gov, "swift-cache-resolution", &[
-            (4, row.resolved_payload.len()), (1, bytes.len()),
-        ])?;
-        with_checked_cache_archive::<SwParsedDto, _>(&bytes[SW_HEADER_LEN..], gov, "swift-cache-archive", |parsed| {
-            if parsed.rel_path.as_str() != row.rel_path || !parsed.is_admitted
-                || parsed.body_fp.as_str() != row.content_blake3 || parsed.body_fp.as_str() != row.body_fp
-            {
-                return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift admission metadata for '{}'", row.rel_path)));
-            }
-            for symbol in parsed.symbols.iter() {
-                if SymbolKey::from_canonical_string(symbol.key.as_str()).is_none() {
-                    return Err(IrCacheError::Codec(format!("invalid cached Swift SymbolKey '{}'", symbol.key.as_str())));
+        {
+            let bytes = row.parsed_payload_admitted(limits, gov)?;
+            decoded = decoded.checked_add(bytes.len()).filter(|&total| {
+                bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+            }).ok_or_else(|| IrCacheError::CapExceeded("Swift parsed cache exceeds byte cap".into()))?;
+            with_checked_cache_archive::<SwParsedDto, _>(&bytes[SW_HEADER_LEN..], gov, "swift-cache-archive", |parsed| {
+                if parsed.rel_path.as_str() != row.rel_path || !parsed.is_admitted
+                    || parsed.body_fp.as_str() != row.content_blake3 || parsed.body_fp.as_str() != row.body_fp
+                {
+                    return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift admission metadata for '{}'", row.rel_path)));
                 }
-            }
-            Ok(())
-        })?;
-        let (res, row_inventory) = decode_sw_resolved_v1(&row.resolved_payload, limits.max_blob_bytes,
-            limits.max_total_hydrated_bytes, &mut decoded)?;
+                for symbol in parsed.symbols.iter() {
+                    if SymbolKey::from_canonical_string(symbol.key.as_str()).is_none() {
+                        return Err(IrCacheError::Codec(format!("invalid cached Swift SymbolKey '{}'", symbol.key.as_str())));
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let ((res, row_inventory), _resolved_guard) = {
+            let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+            let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[
+                (2, resolved_bytes.len()),
+            ])?;
+            let decoded_res = decode_sw_resolved_v1(&resolved_bytes, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            (decoded_res, scratch)
+        };
         if res.file_resolution_fp != row.file_resolution_fp || res.resolution_fp != row.resolution_fp {
             return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift resolution metadata for '{}'", row.rel_path)).into());
         }
@@ -3461,12 +3473,17 @@ pub(crate) fn emit_cached_swift_relationships(
     sink: &mut crate::compact_ir::CompactGraphSink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::ir_cache::admit_cache_working_set;
+    use crate::partition_driver::compact_error;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "swift-cache-resolution", &[(4, row.resolved_payload.len())])?;
-        let (mut res, _) = decode_sw_resolved_v1(&row.resolved_payload, limits.max_blob_bytes,
-            limits.max_total_hydrated_bytes, &mut decoded)?;
+        let (mut res, _resolved_guard) = {
+            let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+            let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[(2, resolved_bytes.len())])?;
+            let (res, _) = decode_sw_resolved_v1(&resolved_bytes, limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes, &mut decoded)?;
+            (res, scratch)
+        };
         res.edges.sort_unstable();
         res.edges.dedup();
         for edge in &res.edges {
@@ -3506,7 +3523,7 @@ pub(crate) fn resolve_cached_swift_edits(
     batches: &crate::partition_driver::SourceBatches<'_>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::admit_working_set;
+    use crate::ir_cache::admit_cache_working_set;
     use crate::workspace_ir::PartitionKind;
     let previous = std::mem::take(rows);
     let mut previous = previous.into_iter().peekable();
@@ -3523,8 +3540,12 @@ pub(crate) fn resolve_cached_swift_edits(
         });
         if unchanged {
             let mut row = old.expect("matched Swift row exists");
-            let _scratch = admit_working_set(gov, "swift-cache-resolution", &[(4, row.resolved_payload.len())])?;
-            let (res, inventory) = decode_sw_resolved_v1(&row.resolved_payload, usize::MAX, usize::MAX, &mut 0)?;
+            let (res, inventory, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(priornoesis_storage::IrCacheLimits::default(), gov)?;
+                let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[(2, resolved_bytes.len())])?;
+                let (res, inventory) = decode_sw_resolved_v1(&resolved_bytes, usize::MAX, usize::MAX, &mut 0)?;
+                (res, inventory, scratch)
+            };
             if inventory != batches.inventory.swift_inventory {
                 row.resolved_payload = encode_sw_resolved_v1(&res, &batches.inventory.swift_inventory)?;
             }

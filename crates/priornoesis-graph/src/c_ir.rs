@@ -3232,7 +3232,7 @@ mod compact_driver {
         rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
         limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
-        validate_c_cache_headers(rows.iter())?;
+        validate_c_cache_headers_admitted(rows.iter(), limits, gov)?;
         let previous = std::mem::take(rows);
         let count = batches.entries(PartitionKind::C).count();
         let _plan = admit_working_set(gov, "c-cache-edit-plan", &[
@@ -3247,12 +3247,10 @@ mod compact_driver {
         let mut full = false;
         let mut edits = 0;
         let mut validation = |row: &HydratedPartitionFile, gov: &mut ResourceGovernor| {
-            let _scratch = admit_working_set(gov, "c-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (ext, _) = decode_verified_c_file(row, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded, &mut rejected_before)?;
-            Ok::<_, crate::ir_cache::CompactCacheLoadError>((ext, _scratch))
+            let ((ext, _), guard) = decode_verified_c_file_admitted(
+                row, limits, &mut decoded, &mut rejected_before, gov,
+            )?;
+            Ok::<_, crate::ir_cache::CompactCacheLoadError>((ext, guard))
         };
         for entry in batches.entries(PartitionKind::C) {
             while old.peek().is_some_and(|row| row.rel_path < entry.rel_path) {
@@ -3300,12 +3298,33 @@ mod compact_driver {
                 rows.push(row);
                 continue;
             }
-            let bytes = edit.as_ref().map(|(payload, _)| payload.as_slice())
-                .or_else(|| old.as_ref().map(|row| row.parsed_payload.as_slice()))
-                .expect("C resolution requires a checked or freshly parsed payload");
-            let cap = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
-            let _scratch = admit_working_set(gov, "c-cached-edit", &[(4, bytes.len())])?;
-            let ext = decode_c_parsed_v2(bytes, cap, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let ((ext, _parsed_guard), held_len) = if let Some((payload, _hold)) = edit.as_ref() {
+                let decode = admit_working_set(gov, "c-cached-edit", &[(3, payload.len())])?;
+                let ext = decode_c_parsed_v2(
+                    payload,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    &mut 0,
+                )?;
+                ((ext, decode), payload.len())
+            } else {
+                let row = old.as_ref().expect("C resolution requires a checked or freshly parsed payload");
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "c-cached-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let ext = decode_c_parsed_v2(
+                    &parsed_bytes,
+                    limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    &mut 0,
+                )?;
+                let len = parsed_bytes.len();
+                ((ext, decode), len)
+            };
+            let _ = held_len;
             ctx.with_resolution(&ext, true, gov, |result, _| {
                 rows.push(encode_cache_row(&ext.rel_path, &ext, &result, rejected)?.into_hydrated());
                 Ok::<_, crate::ir_cache::CompactCacheLoadError>(())
@@ -3383,33 +3402,58 @@ mod compact_driver {
 fn validate_c_cache_headers<'a>(
     entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
 ) -> Result<(), IrCacheError> {
+    validate_c_cache_headers_inner(entries, |e| {
+        let (p_ver, _) = inspect_c_header(&e.parsed_payload)?;
+        let (r_ver, _) = inspect_c_header(&e.resolved_payload)?;
+        Ok((p_ver, r_ver))
+    })
+}
+
+fn validate_c_cache_headers_admitted<'a>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    limits: priornoesis_storage::IrCacheLimits,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    validate_c_cache_headers_inner(entries, |e| {
+        let p_bytes = e.parsed_payload_admitted(limits, gov)?;
+        let (p_ver, _) = inspect_c_header(&p_bytes)?;
+        drop(p_bytes);
+        let r_bytes = e.resolved_payload_admitted(limits, gov)?;
+        let (r_ver, _) = inspect_c_header(&r_bytes)?;
+        Ok((p_ver, r_ver))
+    })
+}
+
+fn validate_c_cache_headers_inner<'a, E: From<IrCacheError>>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    mut inspect: impl FnMut(&HydratedPartitionFile) -> Result<(u32, u32), E>,
+) -> Result<(), E> {
     let mut seen_ver: Option<u32> = None;
     for entry in entries {
         if entry.partition != "c" {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "expected partition 'c', got '{}'",
                 entry.partition
-            )));
+            )).into());
         }
         if !is_c_candidate_path(&entry.rel_path) {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "non-C path '{}' in C cache partition",
                 entry.rel_path
-            )));
+            )).into());
         }
-        let (p_ver, _) = inspect_c_header(&entry.parsed_payload)?;
-        let (r_ver, _) = inspect_c_header(&entry.resolved_payload)?;
+        let (p_ver, r_ver) = inspect(entry)?;
         if p_ver != r_ver {
             return Err(IrCacheError::Codec(format!(
                 "mixed CIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
                 entry.rel_path
-            )));
+            )).into());
         }
         if let Some(prev_ver) = seen_ver {
             if prev_ver != p_ver {
                 return Err(IrCacheError::Codec(format!(
                     "mixed CIRV framing across C partition entries ({prev_ver} vs {p_ver})"
-                )));
+                )).into());
             }
         } else {
             seen_ver = Some(p_ver);
@@ -3419,7 +3463,7 @@ fn validate_c_cache_headers<'a>(
         if ver != C_IR_CACHE_FORMAT_VER {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "C cache payload version {ver} != expected {C_IR_CACHE_FORMAT_VER}"
-            )));
+            )).into());
         }
     }
     Ok(())
@@ -3429,8 +3473,54 @@ fn decode_verified_c_file(
     entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
     expected_rejected_headers: &mut Option<BTreeSet<String>>,
 ) -> Result<(CFileExtraction, PerFileResolution), IrCacheError> {
-    let ext = decode_c_parsed_v2(
+    decode_verified_c_payloads(
+        entry,
         &entry.parsed_payload,
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+        expected_rejected_headers,
+    )
+}
+
+fn decode_verified_c_file_admitted(
+    entry: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((CFileExtraction, PerFileResolution), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "c-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_c_payloads(
+        entry,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+        expected_rejected_headers,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_c_payloads(
+    entry: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+) -> Result<(CFileExtraction, PerFileResolution), IrCacheError> {
+    let ext = decode_c_parsed_v2(
+        parsed_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -3457,7 +3547,7 @@ fn decode_verified_c_file(
     }
 
     let (res, entry_rejected) = decode_c_resolved_v2(
-        &entry.resolved_payload,
+        resolved_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -3502,7 +3592,8 @@ pub(crate) fn cached_c_inventory_matches(
     first: &HydratedPartitionFile, rejected: &BTreeSet<String>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<bool, crate::ir_cache::CompactCacheLoadError> {
-    let (_, bytes) = inspect_c_header(&first.resolved_payload)?;
+    let resolved_bytes = first.resolved_payload_admitted(priornoesis_storage::IrCacheLimits::default(), gov)?;
+    let (_, bytes) = inspect_c_header(&resolved_bytes)?;
     crate::ir_cache::with_checked_cache_archive::<CFileResolvedDto, _>(
         bytes, gov, "c-cached-header-inventory", |resolved| {
             Ok(resolved.known_rejected_headers.len() == rejected.len()
@@ -3518,23 +3609,28 @@ pub(crate) fn emit_cached_c(
     mut relationships: Option<&mut crate::partition_driver::DependencySink>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::partition_driver::compact_error;
     use crate::workspace_ir::PartitionKind;
 
     if relationships.is_none() {
-        validate_c_cache_headers(rows)?;
+        validate_c_cache_headers_admitted(rows, limits, gov)?;
     }
     let mut rejected = None;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "c-cached-file", &[
-            (4, row.resolved_payload.len()),
-            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
-        ])?;
         if let Some(deps) = relationships.as_deref_mut() {
-            let (resolved, _) = decode_c_resolved_v2(
-                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            )?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "c-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let (resolved, _) = decode_c_resolved_v2(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                )?;
+                (resolved, scratch)
+            };
             for edge in &resolved.edges {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
             }
@@ -3544,8 +3640,8 @@ pub(crate) fn emit_cached_c(
             deps.emit(sink, PartitionKind::C, &row.rel_path, resolved.deps.iter().map(String::as_str),
                 resolved.waiters.iter().map(String::as_str), false, gov)?;
         } else {
-            let (_, resolved) = decode_verified_c_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &mut rejected,
+            let ((_, resolved), _file_guard) = decode_verified_c_file_admitted(
+                row, limits, &mut decoded, &mut rejected, gov,
             )?;
             let summary = resolved.file_summary.as_ref().expect("validated C cached summary");
             let file = sink.emit_file(summary, gov).map_err(compact_error)?;

@@ -8,7 +8,7 @@ use crate::ir::{
     UnresolvedReference,
 };
 use crate::ir_cache::{
-    decode_rkyv, encode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+    decode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
 };
 use crate::java_lang::{
     extract_java_file_with_parser, new_java_parser, normalize_java_rel_path, JavaArgExpr,
@@ -4604,15 +4604,52 @@ fn decode_verified_java_file(
     h: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize,
     decoded_acc: &mut usize,
 ) -> Result<(JavaParsedFile, JavaResolvedFile), IrCacheError> {
+    decode_verified_java_payloads(
+        h, &h.parsed_payload, &h.resolved_payload, max_blob_bytes, max_total_bytes, decoded_acc,
+    )
+}
+
+fn decode_verified_java_file_admitted(
+    h: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((JavaParsedFile, JavaResolvedFile), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = h.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = h.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "java-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_java_payloads(
+        h,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_java_payloads(
+    h: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(JavaParsedFile, JavaResolvedFile), IrCacheError> {
     let parsed_inner = unframe_java_payload(
-        &h.parsed_payload,
+        parsed_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
         &h.rel_path,
     )?;
     let resolved_inner = unframe_java_payload(
-        &h.resolved_payload,
+        resolved_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -5759,6 +5796,109 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
 }
 
 
+fn java_min_str_heap(s: &str) -> usize {
+    if s.is_empty() { 0 } else { s.len().max(16) }
+}
+
+fn java_parsed_wire_and_working_bytes(parsed: &JavaParsedFile) -> Result<(usize, usize), IrCacheError> {
+    use crate::partition_driver::{add_work, mul_work, rkyv_str_wire_lower_bound};
+    const RES: &str = "java-cache-encode";
+    let add = |acc: usize, n: usize| add_work(acc, n, RES);
+    let mut wire = JAVA_IR_HEADER_LEN + 96;
+    let mut dto_bytes = std::mem::size_of::<JavaParsedFileDto>();
+    wire += rkyv_str_wire_lower_bound(&parsed.rel_path)
+        + rkyv_str_wire_lower_bound(&parsed.content_blake3)
+        + rkyv_str_wire_lower_bound(&parsed.ext.body_fp)
+        + rkyv_str_wire_lower_bound(&parsed.ext.resolution_fp)
+        + rkyv_str_wire_lower_bound(&parsed.root.root_id)
+        + rkyv_str_wire_lower_bound(&parsed.root.module_root);
+    if let Some(pkg) = parsed.ext.package_name.as_deref() {
+        wire += rkyv_str_wire_lower_bound(pkg);
+    }
+    for i in &parsed.ext.imports {
+        wire = add(wire, 16 + rkyv_str_wire_lower_bound(&i.raw_path)).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    }
+    dto_bytes = add(dto_bytes, mul_work(parsed.ext.symbols.len(), std::mem::size_of::<JavaSymbolDto>(), RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    for s in &parsed.ext.symbols {
+        let sk_len = s.key.canonical_parts().iter().map(|p| p.len()).sum::<usize>().saturating_add(8);
+        wire = add(wire, 48 + sk_len.saturating_add(4) + rkyv_str_wire_lower_bound(&s.name)
+            + rkyv_str_wire_lower_bound(&s.qualified_name) + rkyv_str_wire_lower_bound(&s.kind))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        dto_bytes = add(dto_bytes, sk_len.max(16) + java_min_str_heap(&s.name)
+            + java_min_str_heap(&s.qualified_name) + java_min_str_heap(&s.kind)
+            + s.container.as_deref().map_or(0, java_min_str_heap)
+            + s.docstring.as_deref().map_or(0, java_min_str_heap))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    }
+    dto_bytes = add(dto_bytes, mul_work(parsed.ext.heritage.len(), std::mem::size_of::<(String, u8, String, u32)>(), RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    for h in &parsed.ext.heritage {
+        wire = add(wire, 16 + rkyv_str_wire_lower_bound(&h.owner_qualified_name) + rkyv_str_wire_lower_bound(&h.target_type))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        dto_bytes = add(dto_bytes, java_min_str_heap(&h.owner_qualified_name) + java_min_str_heap(&h.target_type))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    }
+    dto_bytes = add(dto_bytes, mul_work(parsed.ext.type_refs.len(), std::mem::size_of::<(Option<String>, String, bool, u32)>(), RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    for tr in &parsed.ext.type_refs {
+        wire = add(wire, 16 + rkyv_str_wire_lower_bound(&tr.type_expr))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        dto_bytes = add(dto_bytes, java_min_str_heap(&tr.type_expr)
+            + tr.enclosing_symbol.as_deref().map_or(0, java_min_str_heap))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    }
+    dto_bytes = add(dto_bytes, mul_work(parsed.ext.body_events.len(), std::mem::size_of::<JavaCallableBodyEventsDto>(), RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    for be in &parsed.ext.body_events {
+        wire = add(wire, 24 + rkyv_str_wire_lower_bound(&be.enclosing_key))
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        wire = add(wire, mul_work(be.events.len(), 24, RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?)
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        dto_bytes = add(dto_bytes, java_min_str_heap(&be.enclosing_key)
+            + java_min_str_heap(&be.owner_type_qname)
+            + mul_work(be.events.len(), std::mem::size_of::<JavaBodyEventDto>(), RES).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?)
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+    }
+    Ok((wire, dto_bytes))
+}
+
+fn encode_java_parsed_payload(
+    parsed: &JavaParsedFile,
+    gov: Option<&mut crate::resource::ResourceGovernor>,
+) -> Result<Vec<u8>, IrCacheError> {
+    let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+    let (wire_lb, dto_bytes) = java_parsed_wire_and_working_bytes(parsed)?;
+    if wire_lb > max_blob {
+        return Err(IrCacheError::CapExceeded(format!(
+            "Java parsed wire lower bound {wire_lb} exceeds MAX_BLOB_BYTES {max_blob}"
+        )));
+    }
+    let mut java_prefix = [0u8; JAVA_IR_HEADER_LEN];
+    java_prefix[..8].copy_from_slice(JAVA_IR_BLOB_MAGIC);
+    java_prefix[8..12].copy_from_slice(&JAVA_IR_CACHE_FORMAT_VER.to_le_bytes());
+    if let Some(gov) = gov {
+        let _dto_guard = gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                "java-cache-encode",
+                "java-parsed-dto",
+                dto_bytes as u64,
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        let parsed_dto = JavaParsedFileDto::from(parsed);
+        let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
+        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+            &parsed_dto,
+            &java_prefix,
+            max_blob,
+            wire_lb,
+            initial_scratch,
+            gov,
+        )?;
+        Ok(bytes)
+    } else {
+        let parsed_dto = JavaParsedFileDto::from(parsed);
+        crate::ir_cache::encode_rkyv_with_prefix(&parsed_dto, &java_prefix, max_blob)
+    }
+}
+
 fn encode_cache_row(
     parsed: &JavaParsedFile,
     resolved: &JavaResolvedFile,
@@ -5779,18 +5919,19 @@ fn encode_cache_row(
         resolved.unresolved.iter().map(std::sync::Arc::as_ref),
         explicit_deps.iter(), resolved.unresolved_waiters.iter(),
     )?;
-    encode_cache_row_dto(parsed, &resolved.summary, explicit_deps.iter(), resolved.unresolved_waiters.iter(), dto)
+    encode_cache_row_dto(parsed, &resolved.summary, explicit_deps.iter(), resolved.unresolved_waiters.iter(), dto, None)
 }
 
 fn encode_compact_cache_row(
     parsed: &JavaParsedFile, resolved: &JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
+    mut gov: Option<&mut crate::resource::ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
     let dto = JavaResolvedFileDto::from_rows(
         &resolved.summary, resolved.nodes.values(),
         resolved.edges.iter_rows(), resolved.unresolved.iter_rows(),
         resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(),
     )?;
-    encode_cache_row_dto(parsed, &resolved.summary, resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(), dto)
+    encode_cache_row_dto(parsed, &resolved.summary, resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(), dto, gov.as_deref_mut())
 }
 
 fn encode_cache_row_dto<'a>(
@@ -5799,21 +5940,67 @@ fn encode_cache_row_dto<'a>(
     forward_file_deps: impl Iterator<Item = &'a String>,
     unresolved_waiters: impl Iterator<Item = &'a String>,
     resolved_dto: JavaResolvedFileDto,
+    mut gov: Option<&mut crate::resource::ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
-    let parsed_dto = JavaParsedFileDto::from(parsed);
+    let parsed_payload = encode_java_parsed_payload(parsed, gov.as_deref_mut())?;
     let mut java_prefix = [0u8; JAVA_IR_HEADER_LEN];
     java_prefix[..8].copy_from_slice(JAVA_IR_BLOB_MAGIC);
     java_prefix[8..12].copy_from_slice(&JAVA_IR_CACHE_FORMAT_VER.to_le_bytes());
-    let parsed_payload = crate::ir_cache::encode_rkyv_with_prefix(
-        &parsed_dto,
-        &java_prefix,
-        priornoesis_storage::MAX_BLOB_BYTES,
-    )?;
-    let resolved_payload = crate::ir_cache::encode_rkyv_with_prefix(
-        &resolved_dto,
-        &java_prefix,
-        priornoesis_storage::MAX_BLOB_BYTES,
-    )?;
+    let resolved_payload = if let Some(gov) = gov {
+        use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
+        let mut resolved_wire = JAVA_IR_HEADER_LEN + 96
+            + rkyv_str_wire_lower_bound(&summary.rel_path)
+            + rkyv_str_wire_lower_bound(&summary.resolution_fp);
+        for n in &resolved_dto.nodes {
+            resolved_wire = add_work(
+                resolved_wire,
+                40 + rkyv_str_wire_lower_bound(&n.canonical_key)
+                    + rkyv_str_wire_lower_bound(&n.file_path)
+                    + rkyv_str_wire_lower_bound(&n.name)
+                    + rkyv_str_wire_lower_bound(&n.qualified_name),
+                "java-cache-encode",
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        }
+        for e in &resolved_dto.edges {
+            resolved_wire = add_work(
+                resolved_wire,
+                32 + rkyv_str_wire_lower_bound(&e.0) + rkyv_str_wire_lower_bound(&e.1),
+                "java-cache-encode",
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        }
+        for u in &resolved_dto.unresolved {
+            resolved_wire = add_work(
+                resolved_wire,
+                32 + rkyv_str_wire_lower_bound(&u.0) + rkyv_str_wire_lower_bound(&u.4),
+                "java-cache-encode",
+            )
+            .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+        }
+        let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
+        if resolved_wire > max_blob {
+            return Err(IrCacheError::CapExceeded(format!(
+                "Java resolved wire lower bound {resolved_wire} exceeds MAX_BLOB_BYTES {max_blob}"
+            )));
+        }
+        let initial_scratch = (resolved_wire / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
+        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+            &resolved_dto,
+            &java_prefix,
+            max_blob,
+            resolved_wire,
+            initial_scratch,
+            gov,
+        )?;
+        bytes
+    } else {
+        crate::ir_cache::encode_rkyv_with_prefix(
+            &resolved_dto,
+            &java_prefix,
+            priornoesis_storage::MAX_BLOB_BYTES,
+        )?
+    };
     let ps_str = summary.capability.parse_status.clone();
     let comp_str = match summary.resolution_completeness {
         IrResolutionCompleteness::Complete => "complete",
@@ -6187,11 +6374,8 @@ mod compact_driver {
         let mut module_info_changed = false;
         let mut decoded = 0;
         for row in &previous {
-            let _scratch = admit_working_set(gov, "java-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (parsed, _) = decode_verified_java_file(row, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let ((parsed, _), _file_guard) =
+                decode_verified_java_file_admitted(row, limits, &mut decoded, gov)?;
             let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
             member_text.absorb(admit_working_set(gov, "java-cached-group-text", &[
                 (1, parsed.root.module_root.len()), (1, pkg.len()),
@@ -6227,7 +6411,7 @@ mod compact_driver {
                 changed.insert(entry.rel_path.clone());
             }
             module_info_changed |= entry.rel_path.ends_with("module-info.java");
-            let payload = frame_java_payload(encode_rkyv(&JavaParsedFileDto::from(&parsed))?);
+            let payload = encode_java_parsed_payload(&parsed, Some(gov))?;
             let hold = admit_working_set(gov, "java-cached-edited-payload", &[(1, payload.capacity())])?;
             edits.insert(idx, (payload, hold));
             dirty.insert(idx);
@@ -6309,22 +6493,50 @@ mod compact_driver {
                 continue;
             }
             let edit = edits.remove(&idx);
-            let payload = edit.as_ref().map(|(bytes, _)| bytes.as_slice())
-                .or_else(|| old.as_ref().map(|row| row.parsed_payload.as_slice()))
-                .expect("dirty Java path has a parsed V2 payload");
-            let _decode = admit_working_set(gov, "java-cached-edit", &[(4, payload.len())])?;
-            let max_blob = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
-            let max_total = limits.max_total_hydrated_bytes.max(payload.len());
-            let mut decoded = 0;
-            let bytes = unframe_java_payload(payload, max_blob, max_total, &mut decoded, path)?;
-            let dto: JavaParsedFileDto = decode_rkyv(bytes, max_blob, max_total, &mut decoded)?;
-            let parsed = dto.into();
-            let _query = driver.admit_resolution(&parsed, payload.len(), gov)?;
+            let (parsed, payload_len, _parsed_guard) = if let Some((payload, _hold)) = edit.as_ref() {
+                let decode = admit_working_set(gov, "java-cached-edit", &[(3, payload.len())])?;
+                let mut decoded = 0;
+                let bytes = unframe_java_payload(
+                    payload,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    &mut decoded,
+                    path,
+                )?;
+                let dto: JavaParsedFileDto = decode_rkyv(
+                    bytes,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    &mut decoded,
+                )?;
+                (dto.into(), payload.len(), decode)
+            } else {
+                let row = old.as_ref().expect("dirty Java path has a parsed V2 payload");
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "java-cached-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let max_total = limits.max_total_hydrated_bytes.max(parsed_bytes.len());
+                let mut decoded = 0;
+                let bytes = unframe_java_payload(
+                    &parsed_bytes,
+                    limits.max_blob_bytes,
+                    max_total,
+                    &mut decoded,
+                    path,
+                )?;
+                let dto: JavaParsedFileDto =
+                    decode_rkyv(bytes, limits.max_blob_bytes, max_total, &mut decoded)?;
+                (dto.into(), parsed_bytes.len(), decode)
+            };
+            let _query = driver.admit_resolution(&parsed, payload_len, gov)?;
             let mut output = ResolverOutputAdmission::new(gov)?;
             let result = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
                 &driver.model, &parsed, true, true, Some(&mut output),
             )?;
-            rows.push(encode_compact_cache_row(&parsed, &result)?.into_hydrated());
+            rows.push(encode_compact_cache_row(&parsed, &result, Some(gov))?.into_hydrated());
         }
 
         if !approximate.is_empty() {
@@ -6424,7 +6636,7 @@ mod compact_driver {
                     resolved.unresolved_waiters.keys().map(String::as_str), false, gov,
                 )?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(encode_compact_cache_row(&parsed, &resolved)) {
+                    if !capture(encode_compact_cache_row(&parsed, &resolved, Some(gov))) {
                         cache_rows = None;
                     }
                 }
@@ -6454,7 +6666,7 @@ pub(crate) fn emit_cached_java_nodes(
     rows: &[HydratedPartitionFile], limits: priornoesis_storage::IrCacheLimits,
     sink: &mut crate::compact_ir::CompactGraphSink, gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<CachedJavaGroups, crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{add_work, admit_working_set, compact_error};
+    use crate::partition_driver::{add_work, compact_error};
     use crate::resource::CapacityClass::TransientWorking;
     const PHASE: &str = "java-cached-groups";
     const PAYLOAD: &str = "group-metadata";
@@ -6462,12 +6674,8 @@ pub(crate) fn emit_cached_java_nodes(
     let mut text = gov.try_admit_guard(TransientWorking, PHASE, PAYLOAD, 0)?;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "java-cached-file", &[
-            (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-        ])?;
-        let (parsed, resolved) = decode_verified_java_file(
-            row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-        )?;
+        let ((parsed, resolved), _file_guard) =
+            decode_verified_java_file_admitted(row, limits, &mut decoded, gov)?;
         let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
         for (key, node) in &resolved.nodes {
             sink.emit_node_fields(file, key, node.compact_fields(), gov).map_err(compact_error)?;
@@ -6562,19 +6770,26 @@ pub(crate) fn emit_cached_java_relationships(
     sink: &mut crate::compact_ir::CompactGraphSink, deps: &mut crate::partition_driver::DependencySink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::partition_driver::compact_error;
     use crate::workspace_ir::PartitionKind;
 
     let files = groups.files.as_slice();
     let membership = install_cached_java_groups(rows, files, sink, gov)?;
     let mut decoded = 0;
     for (index, row) in rows.iter().enumerate() {
-        let _scratch = admit_working_set(gov, "java-cached-file", &[(4, row.resolved_payload.len())])?;
-        let bytes = unframe_java_payload(
-            &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path,
-        )?;
-        let archive: JavaResolvedFileDto = decode_rkyv(bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-        let resolved = JavaResolvedFile::try_from(archive)?;
+        let (resolved, _resolved_guard) = {
+            let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+            let scratch = crate::ir_cache::admit_cache_working_set(
+                gov,
+                "java-cached-file",
+                &[(2, resolved_bytes.len())],
+            )?;
+            let bytes = unframe_java_payload(
+                &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path,
+            )?;
+            let archive: JavaResolvedFileDto = decode_rkyv(bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+            (JavaResolvedFile::try_from(archive)?, scratch)
+        };
         for edge in &resolved.edges {
             sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
         }

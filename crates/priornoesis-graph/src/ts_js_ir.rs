@@ -4848,9 +4848,22 @@ mod cache_codec {
         Ok(())
     }
 
+    fn ts_js_provider_summary_bytes(p: &ParsedTsJsFile) -> usize {
+        p.extraction
+            .symbols
+            .len()
+            .saturating_mul(std::mem::size_of::<crate::ts_js::TsJsSymbol>())
+            .saturating_add(p.imports.len().saturating_mul(64))
+            .saturating_add(p.reexports.len().saturating_mul(64))
+            .saturating_add(p.exported_names.len().saturating_mul(64))
+            .saturating_add(p.heritage.len().saturating_mul(64))
+            .saturating_add(p.inferred_returns.len().saturating_mul(64))
+            .saturating_add(512)
+    }
+
     pub(super) fn read_provider_summary(
         bytes: &[u8], gov: &mut crate::resource::ResourceGovernor,
-    ) -> Result<ParsedTsJsFile, crate::ir_cache::CompactCacheLoadError> {
+    ) -> Result<(ParsedTsJsFile, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
         fn field<T>(
             archived: &impl rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
         ) -> Result<T, IrCacheError> {
@@ -4859,7 +4872,7 @@ mod cache_codec {
 
         // File fingerprints and cache compatibility depend on declarations and
         // configuration. Caller-local body sites can stay in the V2 archive.
-        crate::ir_cache::with_checked_cache_archive::<ParsedTsJsFileDto, _>(
+        let parsed = crate::ir_cache::with_checked_cache_archive::<ParsedTsJsFileDto, _>(
             bytes, gov, "ts-js-parsed-cache", |archive| parsed_from_dto(ParsedTsJsFileDto {
                 extraction: field(&archive.extraction)?,
                 imports: field(&archive.imports)?,
@@ -4876,7 +4889,13 @@ mod cache_codec {
                 body_fp: field(&archive.body_fp)?,
                 file_resolution_fp: field(&archive.file_resolution_fp)?,
             }),
-        )
+        )?;
+        let summary_guard = crate::ir_cache::admit_cache_working_set(
+            gov,
+            "ts-js-provider-summary",
+            &[(1, ts_js_provider_summary_bytes(&parsed))],
+        )?;
+        Ok((parsed, summary_guard))
     }
 
     pub(crate) fn emit_cached_ts_js(
@@ -4887,16 +4906,23 @@ mod cache_codec {
         mut relationships: Option<&mut crate::partition_driver::DependencySink>,
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-        use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+        use crate::ir_cache::admit_cache_working_set;
+        use crate::partition_driver::{compact_error, visit_borrowed_declarations};
         use crate::workspace_ir::PartitionKind;
 
         let mut decoded = 0usize;
         for row in rows {
-            let _scratch = admit_working_set(gov, "ts-js-cached-file", &[
-                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
-            ])?;
-            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = admit_cache_working_set(
+                    gov,
+                    "ts-js-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                (resolved, scratch)
+            };
             if let Some(deps) = relationships.as_deref_mut() {
                 for edge in &resolved.edges {
                     sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -4908,11 +4934,14 @@ mod cache_codec {
                     resolved.forward_file_deps.iter().map(String::as_str),
                     resolved.unresolved_waiters.iter().map(String::as_str), true, gov)?;
             } else {
-                decoded = decoded.checked_add(row.parsed_payload.len()).filter(|&total| {
-                    row.parsed_payload.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
-                }).ok_or_else(|| IrCacheError::CapExceeded("ts-js parsed cache exceeds byte cap".into()))?;
-                let parsed = read_provider_summary(&row.parsed_payload, gov)?;
-                validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    decoded = decoded.checked_add(parsed_bytes.len()).filter(|&total| {
+                        parsed_bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+                    }).ok_or_else(|| IrCacheError::CapExceeded("ts-js parsed cache exceeds byte cap".into()))?;
+                    let (parsed, _parsed_guard) = read_provider_summary(&parsed_bytes, gov)?;
+                    validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                }
                 let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
                 visit_borrowed_declarations(
                     &resolved.nodes, |node| node.canonical_key.as_str(), gov,
@@ -5892,13 +5921,22 @@ mod compact_driver {
         let mut edits = BTreeMap::new();
         let mut decoded = 0;
         for (index, row) in previous.iter().enumerate() {
-            let _scratch = admit_working_set(gov, "ts-js-cached-file", &[
-                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
-            ])?;
-            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
-            let parsed = read_provider_summary(&row.parsed_payload, gov)?;
-            validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "ts-js-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                (resolved, scratch)
+            };
+            {
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let (parsed, _parsed_guard) = read_provider_summary(&parsed_bytes, gov)?;
+                validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
+            }
             force_resolve |= resolved.has_unsupported_config;
             let probe_changed = resolved.probed_targets.iter().any(|probe| {
                 let path = probe.probed_rel_path.as_str();
@@ -5921,12 +5959,12 @@ mod compact_driver {
                 hex::decode_to_slice(&row.content_blake3, &mut digest).is_ok()
                     && digest == entry.content_blake3
             });
-            let mut provider = if unchanged {
+            let (mut provider, _provider_guard) = if unchanged {
                 let row = old.expect("matching digest has a cached row");
-                let _scratch = admit_working_set(gov, "ts-js-cached-provider", &[(4, row.parsed_payload.len())])?;
-                let provider = read_provider_summary(&row.parsed_payload, gov)?;
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let (provider, summary_guard) = read_provider_summary(&parsed_bytes, gov)?;
                 rows.push(row);
-                provider
+                (provider, Some(summary_guard))
             } else {
                 let batch = batches.read_batch(entry, gov)?;
                 let mut scratch = batch.rust_scratch(gov)?;
@@ -5955,11 +5993,12 @@ mod compact_driver {
                 rows.push(old.unwrap_or_else(|| crate::ir_cache::HydratedPartitionFile::pending(
                     entry.rel_path.clone(), PartitionKind::TsJs,
                 )));
-                parsed
+                (parsed, None)
             };
             retain_provider_summary(&mut provider);
             let capacity = retained_capacity(&provider)?;
             exports.insert(provider, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+            drop(_provider_guard);
         }
         drop(previous);
 
@@ -5975,11 +6014,20 @@ mod compact_driver {
         let parsed_count = edits.len();
         let resolved = closure.resolve(&new_paths, rows, force_resolve, gov, |index, row, gov| {
             let changed = edits.remove(&index);
-            let bytes = changed.as_ref().map_or(row.parsed_payload.as_slice(), |(payload, _)| payload.as_slice());
-            let _decode = admit_working_set(gov, "ts-js-cache-resolve-edit", &[(4, bytes.len())])?;
-            let parsed = decode_parsed(bytes,
-                if changed.is_some() { usize::MAX } else { limits.max_blob_bytes },
-                limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let (parsed, _parsed_guard) = if let Some((payload, _hold)) = changed.as_ref() {
+                let decode = admit_working_set(gov, "ts-js-cache-resolve-edit", &[(3, payload.len())])?;
+                let parsed = decode_parsed(payload, usize::MAX, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+                (parsed, decode)
+            } else {
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "ts-js-cache-resolve-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let parsed = decode_parsed(&parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes.max(parsed_bytes.len()), &mut 0)?;
+                (parsed, decode)
+            };
             let _query = admit_working_set(gov, "ts-js-resolver", &[
                 (1, lookup.bytes()), (parsed.imports.len(), tree_row::<String, String>()),
             ])?;
@@ -6007,12 +6055,12 @@ mod compact_driver {
             let has_wildcard_import = parsed.reexports.iter().any(|re| re.is_wildcard);
             let forward_file_deps: BTreeSet<String> = resolved.forward_file_deps.iter_rows().cloned().collect();
             let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
-            drop(_decode);
             drop(_query);
             drop(changed);
             let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
                 parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
             )?;
+            drop(_parsed_guard);
             let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
@@ -6545,7 +6593,7 @@ mod s4_ts_ownership_tests {
         let guard = lock.acquire().unwrap();
         let compat = crate::ir_cache::IrCacheCompatKey::current_default_for_layout(&layout);
         let (v, out, _) = crate::ir_cache::IrCache::load_verified_v2(
-            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled,
+            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled, None,
         )
         .unwrap();
         assert_eq!(out, crate::ir_cache::CacheLoadOutcome::Hit);

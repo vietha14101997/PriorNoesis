@@ -175,7 +175,8 @@ impl StagedV2Rows {
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), CacheStagingSkip> {
         use crate::ir_cache::{
-            maybe_compress_cache_blob, IrCacheError, IR_CACHE_LZ4_FILE_MIN_BYTES,
+            maybe_compress_cache_blob, stored_uncompressed_len, IrCacheError,
+            IR_CACHE_LZ4_FILE_MIN_BYTES,
         };
         use crate::partition_driver::{add_work, mul_work};
         use crate::resource::CapacityClass::PersistentGraph;
@@ -185,13 +186,15 @@ impl StagedV2Rows {
             IrCacheError::CapExceeded(reason) => CacheStagingSkip::QuotaExceeded(reason),
             other => CacheStagingSkip::Failed(other.to_string()),
         };
-        let raw_blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
+        let raw_parsed_len = stored_uncompressed_len(&row.parsed_payload);
+        let raw_resolved_len = stored_uncompressed_len(&row.resolved_payload);
+        let raw_blobs = add(raw_parsed_len, raw_resolved_len)?;
         let raw_blob_bytes = add(self.raw_blob_bytes, raw_blobs)?;
         let file_deps = add(self.file_deps, row.forward_file_deps.len())?;
         let waiters = add(self.waiters, row.unresolved_waiter_keys.len())?;
         if limits.max_db_bytes < 4096
             || self.files.len() >= limits.max_cached_files
-            || row.parsed_payload.len().max(row.resolved_payload.len()) > limits.max_blob_bytes
+            || raw_parsed_len.max(raw_resolved_len) > limits.max_blob_bytes
             || raw_blob_bytes > Self::MAX_STAGED_PAYLOAD_BYTES
             || file_deps > limits.max_file_deps
             || waiters > limits.max_unresolved_waiters
@@ -645,11 +648,10 @@ fn compile_compact_warm_v2(
     limits: IrCacheLimits,
     meta: CsrHeaderMetadata,
     community_policy: CommunityPolicy,
+    mut governor: crate::resource::ResourceGovernor,
     cache_stats: &mut PublishCacheStats,
 ) -> Result<Option<(PublicationSnapshot, Option<PublicationCacheSource>)>, PublishError> {
     use crate::ir_cache::CompactCacheLoadError;
-    use crate::resource::ResourceGovernor;
-    let mut governor = ResourceGovernor::new(publication_budget_config()).for_dirty_overlay();
     sample_compact_publication(&mut governor, "compact-publication-start")?;
     let manifests_changed = verified.manifests_changed(inventory, |_| true);
     let bind_legacy_community = verified.has_legacy_community_state(limits);
@@ -728,11 +730,11 @@ fn compile_compact_warm_v2(
                     other => crate::ir_cache::IrCacheError::Integrity(other.to_string()).into(),
                 }
             })?;
-            verified.community_state(limits, |keys| {
+            verified.community_state(limits, Some(&mut governor), |keys| {
                 projection.matches_node_keys(&previous, keys).then(|| projection.struct_edges_blake3())
             })
         } else {
-            verified.community_state(limits, |_| None)
+            verified.community_state(limits, Some(&mut governor), |_| None)
         };
         #[cfg(feature = "lang-python")]
         let python_rows = &mut partitions[PartitionKind::Python.slot_idx()];
@@ -878,7 +880,29 @@ fn compile_compact_warm_v2(
     let (store, parsed, resolved, cached) = match build {
         Ok(result) => result,
         Err(CompactCacheLoadError::Scan(error)) => return Err(error.into()),
-        Err(CompactCacheLoadError::Resource(error)) => return Err(error.into()),
+        Err(CompactCacheLoadError::Resource(error)) => {
+            let single_admissible = matches!(
+                &error,
+                crate::resource::ResourceBudgetError::WorkingBudgetExceeded {
+                    requested_bytes,
+                    limit_bytes,
+                    ..
+                } if *requested_bytes <= *limit_bytes
+            );
+            if single_admissible {
+                let (outcome, resets) = IrCache::reject_verified_compact_cache(
+                    verified,
+                    layout,
+                    guard,
+                    limits,
+                    crate::ir_cache::IrCacheError::CapExceeded(error.to_string()),
+                )?;
+                cache_stats.load_outcome = outcome;
+                cache_stats.reset_count = resets;
+                return Ok(None);
+            }
+            return Err(error.into());
+        }
         Err(CompactCacheLoadError::Cache(error)) => {
             let (outcome, resets) = IrCache::reject_verified_compact_cache(verified, layout, guard, limits, error)?;
             cache_stats.load_outcome = outcome;
@@ -886,7 +910,7 @@ fn compile_compact_warm_v2(
             return Ok(None);
         }
     };
-    let (manifests, files) = verified.into_exported_rows();
+    let (manifests, files, verified_guard) = verified.into_exported_rows();
     let staged = match StagedV2Rows::new(&mut governor) {
         Ok(mut rows) => match files.into_iter().try_for_each(|file| rows.push(file, limits, &mut governor)) {
             Ok(()) if manifests_changed => {
@@ -899,6 +923,7 @@ fn compile_compact_warm_v2(
         },
         Err(skip) => Err(skip),
     };
+    drop(verified_guard);
     sample_compact_publication(&mut governor, "compact-publication-built")?;
     cache_stats.cache_hits = store.files.len().saturating_sub(parsed) as u64;
     cache_stats.cache_misses = parsed as u64;
@@ -1112,9 +1137,13 @@ impl GraphPublisher {
                     built_at_unix: 0,
                 };
                 let mut cache_stats = PublishCacheStats::default();
+                let mut warm_governor =
+                    crate::resource::ResourceGovernor::new(publication_budget_config()).for_dirty_overlay();
                 let (verified, load_outcome, reset_count) =
                     if attempts == 1 && cache_policy == CachePolicy::Enabled {
-                        IrCache::load_verified_v2(&layout, &_guard, &compat_key, cache_limits, cache_policy)?
+                        IrCache::load_verified_v2(
+                            &layout, &_guard, &compat_key, cache_limits, cache_policy, Some(&mut warm_governor),
+                        )?
                     } else {
                         (None, CacheLoadOutcome::Bypassed, 0)
                     };
@@ -1124,9 +1153,12 @@ impl GraphPublisher {
                 let compact_warm = match verified {
                     Some(cache) => compile_compact_warm_v2(
                         cache, &inventory, worktree_root, scan_opts.enabled_langs_mask, &layout, &_guard,
-                        cache_limits, meta, community_policy, &mut cache_stats,
+                        cache_limits, meta, community_policy, warm_governor, &mut cache_stats,
                     ),
-                    None => Ok(None),
+                    None => {
+                        drop(warm_governor);
+                        Ok(None)
+                    }
                 };
                 let compiled = match compact_warm {
                     Ok(Some(compiled)) => Ok(compiled),
@@ -1332,18 +1364,23 @@ impl GraphPublisher {
                         };
                     } else if let Some(cache_source) = cache_source {
                         match cache_source {
-                            Ok(mut source) => match IrCache::persist_v2_rows_with_stats(
-                                &layout,
-                                &_guard,
-                                &compat_key,
-                                std::iter::from_fn(|| source.rows.files.pop()),
-                                &source.manifests,
-                                next_gen,
-                                &manifest.dirty_sig_hex,
-                                Some(&source.communities),
-                                cache_limits,
-                                cache_stats.reset_count > 0,
-                            ) {
+                            Ok(mut source) => {
+                                let mut persist_gov =
+                                    crate::resource::ResourceGovernor::new(publication_budget_config())
+                                        .for_dirty_overlay();
+                                match IrCache::persist_v2_rows_with_stats(
+                                    &layout,
+                                    &_guard,
+                                    &compat_key,
+                                    std::iter::from_fn(|| source.rows.files.pop()),
+                                    &source.manifests,
+                                    next_gen,
+                                    &manifest.dirty_sig_hex,
+                                    Some(&source.communities),
+                                    cache_limits,
+                                    cache_stats.reset_count > 0,
+                                    Some(&mut persist_gov),
+                                ) {
                                 Ok((write_status, delta_stats)) => {
                                     cache_stats.write_status = write_status;
                                     if let Some(st) = delta_stats {
@@ -1359,7 +1396,8 @@ impl GraphPublisher {
                                         reason: error.to_string(),
                                     };
                                 }
-                            },
+                            }
+                            }
                             Err(skip) => {
                                 cache_stats.write_status = skip.into_write_status();
                             }

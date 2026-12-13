@@ -6551,7 +6551,7 @@ mod compact_driver {
         rows: &mut Vec<HydratedPartitionFile>, batches: &SourceBatches<'_>,
         limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
-        validate_cpp_cache_headers(rows.iter())?;
+        validate_cpp_cache_headers_admitted(rows.iter(), limits, gov)?;
         let previous = std::mem::take(rows);
         let count = batches.entries(PartitionKind::Cpp).count();
         let _plan = admit_working_set(gov, "cpp-cache-edit-plan", &[
@@ -6564,12 +6564,10 @@ mod compact_driver {
         let mut old = previous.into_iter().peekable();
         let mut parsed = Vec::with_capacity(count);
         let mut validation = |row: &HydratedPartitionFile, gov: &mut ResourceGovernor| {
-            let _scratch = admit_working_set(gov, "cpp-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (ext, _) = decode_verified_cpp_file(row, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded, &mut rejected_before)?;
-            Ok::<_, crate::ir_cache::CompactCacheLoadError>((ext, _scratch))
+            let ((ext, _), guard) = decode_verified_cpp_file_admitted(
+                row, limits, &mut decoded, &mut rejected_before, gov,
+            )?;
+            Ok::<_, crate::ir_cache::CompactCacheLoadError>((ext, guard))
         };
         let mut edits = 0;
         for entry in batches.entries(PartitionKind::Cpp) {
@@ -6607,13 +6605,33 @@ mod compact_driver {
         // The original C++ incremental path re-resolves every translation
         // unit when an admitted source or the rejected-header set changes.
         for (row, edit) in parsed {
-            let bytes = edit.as_ref().map(|(payload, _)| payload.as_slice())
-                .or_else(|| row.as_ref().map(|row| row.parsed_payload.as_slice()))
-                .expect("C++ resolution requires a checked or freshly parsed payload");
-            let cap = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
-            let _scratch = admit_working_set(gov, "cpp-cached-edit", &[(4, bytes.len())])?;
-            let ext = decode_cpp_parsed_v1(bytes, cap, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let (ext, payload_len, _parsed_guard) = if let Some((payload, _hold)) = edit.as_ref() {
+                let scratch = admit_working_set(gov, "cpp-cached-edit", &[(3, payload.len())])?;
+                let ext = decode_cpp_parsed_v1(
+                    payload,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    &mut 0,
+                )?;
+                (ext, payload.len(), scratch)
+            } else {
+                let row = row.as_ref().expect("C++ resolution requires a checked or freshly parsed payload");
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "cpp-cached-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let ext = decode_cpp_parsed_v1(
+                    &parsed_bytes,
+                    limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    &mut 0,
+                )?;
+                (ext, parsed_bytes.len(), scratch)
+            };
             let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
+            let _ = payload_len;
             let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, true, gov)?;
             rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)?.into_hydrated());
         }
@@ -6689,33 +6707,58 @@ mod compact_driver {
 fn validate_cpp_cache_headers<'a>(
     entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
 ) -> Result<(), IrCacheError> {
+    validate_cpp_cache_headers_inner(entries, |e| {
+        let (p_ver, _) = inspect_cpp_header(&e.parsed_payload)?;
+        let (r_ver, _) = inspect_cpp_header(&e.resolved_payload)?;
+        Ok((p_ver, r_ver))
+    })
+}
+
+fn validate_cpp_cache_headers_admitted<'a>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    limits: priornoesis_storage::IrCacheLimits,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    validate_cpp_cache_headers_inner(entries, |e| {
+        let p_bytes = e.parsed_payload_admitted(limits, gov)?;
+        let (p_ver, _) = inspect_cpp_header(&p_bytes)?;
+        drop(p_bytes);
+        let r_bytes = e.resolved_payload_admitted(limits, gov)?;
+        let (r_ver, _) = inspect_cpp_header(&r_bytes)?;
+        Ok((p_ver, r_ver))
+    })
+}
+
+fn validate_cpp_cache_headers_inner<'a, E: From<IrCacheError>>(
+    entries: impl IntoIterator<Item = &'a HydratedPartitionFile>,
+    mut inspect: impl FnMut(&HydratedPartitionFile) -> Result<(u32, u32), E>,
+) -> Result<(), E> {
     let mut seen_ver: Option<u32> = None;
     for entry in entries {
         if entry.partition != "cpp" {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "expected partition 'cpp', got '{}'",
                 entry.partition
-            )));
+            )).into());
         }
         if !is_cpp_candidate_path(&entry.rel_path) {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "non-C++ path '{}' in C++ cache partition",
                 entry.rel_path
-            )));
+            )).into());
         }
-        let (p_ver, _) = inspect_cpp_header(&entry.parsed_payload)?;
-        let (r_ver, _) = inspect_cpp_header(&entry.resolved_payload)?;
+        let (p_ver, r_ver) = inspect(entry)?;
         if p_ver != r_ver {
             return Err(IrCacheError::Codec(format!(
                 "mixed CPPIRV framing between parsed ({p_ver}) and resolved ({r_ver}) for '{}'",
                 entry.rel_path
-            )));
+            )).into());
         }
         if let Some(prev_ver) = seen_ver {
             if prev_ver != p_ver {
                 return Err(IrCacheError::Codec(format!(
                     "mixed CPPIRV framing across C++ partition entries ({prev_ver} vs {p_ver})"
-                )));
+                )).into());
             }
         } else {
             seen_ver = Some(p_ver);
@@ -6725,7 +6768,7 @@ fn validate_cpp_cache_headers<'a>(
         if ver != CPP_IR_CACHE_FORMAT_VER {
             return Err(IrCacheError::IncompatiblePartition(format!(
                 "C++ cache payload version {ver} != expected {CPP_IR_CACHE_FORMAT_VER}"
-            )));
+            )).into());
         }
     }
     Ok(())
@@ -6735,8 +6778,54 @@ fn decode_verified_cpp_file(
     entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
     expected_rejected_headers: &mut Option<BTreeSet<String>>,
 ) -> Result<(CppFileExtraction, PerFileResolution), IrCacheError> {
-    let ext = decode_cpp_parsed_v1(
+    decode_verified_cpp_payloads(
+        entry,
         &entry.parsed_payload,
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+        expected_rejected_headers,
+    )
+}
+
+fn decode_verified_cpp_file_admitted(
+    entry: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((CppFileExtraction, PerFileResolution), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "cpp-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_cpp_payloads(
+        entry,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+        expected_rejected_headers,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_cpp_payloads(
+    entry: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+) -> Result<(CppFileExtraction, PerFileResolution), IrCacheError> {
+    let ext = decode_cpp_parsed_v1(
+        parsed_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -6763,7 +6852,7 @@ fn decode_verified_cpp_file(
     }
 
     let (res, entry_rejected) = decode_cpp_resolved_v1(
-        &entry.resolved_payload,
+        resolved_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -6809,7 +6898,8 @@ pub(crate) fn cached_cpp_inventory_matches(
     first: &HydratedPartitionFile, rejected: &BTreeSet<String>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<bool, crate::ir_cache::CompactCacheLoadError> {
-    let (_, bytes) = inspect_cpp_header(&first.resolved_payload)?;
+    let resolved_bytes = first.resolved_payload_admitted(priornoesis_storage::IrCacheLimits::default(), gov)?;
+    let (_, bytes) = inspect_cpp_header(&resolved_bytes)?;
     crate::ir_cache::with_checked_cache_archive::<CppResolvedDto, _>(
         bytes, gov, "cpp-cached-header-inventory", |resolved| {
             Ok(resolved.known_rejected_headers.len() == rejected.len()
@@ -6825,23 +6915,28 @@ pub(crate) fn emit_cached_cpp(
     mut relationships: Option<&mut crate::partition_driver::DependencySink>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     use crate::workspace_ir::PartitionKind;
 
     if relationships.is_none() {
-        validate_cpp_cache_headers(rows)?;
+        validate_cpp_cache_headers_admitted(rows, limits, gov)?;
     }
     let mut rejected = None;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "cpp-cached-file", &[
-            (4, row.resolved_payload.len()),
-            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
-        ])?;
         if let Some(deps) = relationships.as_deref_mut() {
-            let (resolved, _) = decode_cpp_resolved_v1(
-                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            )?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "cpp-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let (resolved, _) = decode_cpp_resolved_v1(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                )?;
+                (resolved, scratch)
+            };
             for edge in &resolved.edges {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
             }
@@ -6851,8 +6946,8 @@ pub(crate) fn emit_cached_cpp(
             deps.emit(sink, PartitionKind::Cpp, &row.rel_path, resolved.deps.iter().map(String::as_str),
                 resolved.waiters.iter().map(String::as_str), false, gov)?;
         } else {
-            let (_, resolved) = decode_verified_cpp_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &mut rejected,
+            let ((_, resolved), _file_guard) = decode_verified_cpp_file_admitted(
+                row, limits, &mut decoded, &mut rejected, gov,
             )?;
             let summary = resolved.file_summary.as_ref().expect("validated C++ cached summary");
             let file = sink.emit_file(summary, gov).map_err(compact_error)?;

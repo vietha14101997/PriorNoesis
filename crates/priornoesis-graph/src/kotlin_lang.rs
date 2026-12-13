@@ -8,6 +8,7 @@ use crate::{ast_v2::{compute_kotlin_ast_v2_reusing, BOUNDED_HASH_BUF_CAP}, ir::I
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use tree_sitter::{Node, Parser};
 
 thread_local! {
@@ -211,7 +212,7 @@ pub enum KotlinArgKind {
     CharLiteral,
     FloatLiteral,
     TypedVar {
-        base_type: String,
+        base_type: Arc<str>,
         nullable: bool,
     },
     ParenthesizedLiteral,
@@ -249,8 +250,8 @@ pub enum KotlinCallForm {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KotlinReceiverBinding {
-    pub var_name: String,
-    pub base_type: String,
+    pub var_name: Arc<str>,
+    pub base_type: Arc<str>,
     pub nullable: bool,
     pub smart_cast_eligible: bool,
 }
@@ -265,8 +266,8 @@ pub enum KotlinLocalShadow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KotlinCallSite {
-    pub enclosing_symbol: String,
-    pub enclosing_class_key: Option<String>,
+    pub enclosing_symbol: Arc<str>,
+    pub enclosing_class_key: Option<Arc<str>>,
     pub enclosing_is_companion: bool,
     pub enclosing_is_interface: bool,
     pub enclosing_is_inner: bool,
@@ -304,20 +305,20 @@ pub fn normalize_kotlin_sig_hash(full_sig: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct LocalVarState {
-    base_type: Option<String>,
+    base_type: Option<Arc<str>>,
     nullable: bool,
     smart_cast_eligible: bool,
     shadow_kind: KotlinLocalShadow,
 }
 
 struct ScopeBinding {
-    name: String,
+    name: Arc<str>,
     variable: Option<LocalVarState>,
     _admission: AdmissionGuard,
 }
 
 enum ScopeTable {
-    Ordinary(BTreeMap<String, Option<LocalVarState>>),
+    Ordinary(BTreeMap<Arc<str>, Option<LocalVarState>>),
     Governed(BudgetedVec<ScopeBinding>),
 }
 
@@ -330,11 +331,18 @@ impl ScopeTable {
     }
 
     fn get(&self, name: &str) -> Option<&Option<LocalVarState>> {
+        self.get_entry(name).map(|(_, value)| value)
+    }
+
+    fn get_entry(&self, name: &str) -> Option<(&Arc<str>, &Option<LocalVarState>)> {
         match self {
-            Self::Ordinary(rows) => rows.get(name),
+            Self::Ordinary(rows) => rows.get_key_value(name),
             Self::Governed(rows) => rows.as_slice()
-                .binary_search_by(|row| row.name.as_str().cmp(name)).ok()
-                .map(|index| &rows.as_slice()[index].variable),
+                .binary_search_by(|row| row.name.as_ref().cmp(name)).ok()
+                .map(|index| {
+                    let row = &rows.as_slice()[index];
+                    (&row.name, &row.variable)
+                }),
         }
     }
 
@@ -345,10 +353,13 @@ impl ScopeTable {
         match self {
             Self::Ordinary(rows) => {
                 let value = variable.map(|mut value| {
-                    value.base_type = base_type.map(|base| base.chars().filter(|ch| !ch.is_whitespace()).collect());
+                    value.base_type = base_type.map(|base| {
+                        let s: String = base.chars().filter(|ch| !ch.is_whitespace()).collect();
+                        Arc::from(s)
+                    });
                     value
                 });
-                rows.insert(name.to_owned(), value);
+                rows.insert(Arc::from(name), value);
             }
             Self::Governed(rows) => {
                 const RESOURCE: &str = "kotlin-lexical-binding-text";
@@ -367,14 +378,14 @@ impl ScopeTable {
                     for character in base.chars().filter(|ch| !ch.is_whitespace()) {
                         text.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
                     }
-                    value.base_type = Some(String::from_utf8(text).expect("copied UTF-8 Kotlin type"));
+                    value.base_type = Some(Arc::from(String::from_utf8(text).expect("copied UTF-8 Kotlin type")));
                 }
                 let row = ScopeBinding {
-                    name: String::from_utf8(key).expect("copied UTF-8 Kotlin binding"),
+                    name: Arc::from(String::from_utf8(key).expect("copied UTF-8 Kotlin binding")),
                     variable,
                     _admission: admission,
                 };
-                match rows.as_slice().binary_search_by(|old| old.name.as_str().cmp(name)) {
+                match rows.as_slice().binary_search_by(|old| old.name.as_ref().cmp(name)) {
                     Ok(index) => rows.as_mut_slice()[index] = row,
                     Err(index) => rows.try_insert(index, row)?,
                 }
@@ -429,6 +440,13 @@ impl ScopeEnv<'_> {
     fn var(&self, name: &str) -> Option<&LocalVarState> {
         self.vars.get(name).and_then(Option::as_ref)
             .or_else(|| self.parent.and_then(|parent| parent.var(name)))
+    }
+
+    fn var_binding(&self, name: &str) -> Option<(&Arc<str>, &LocalVarState)> {
+        self.vars
+            .get_entry(name)
+            .and_then(|(k, v)| v.as_ref().map(|state| (k, state)))
+            .or_else(|| self.parent.and_then(|parent| parent.var_binding(name)))
     }
 
     fn has_local_function(&self, name: &str) -> bool {
@@ -859,30 +877,43 @@ fn extract_with_parser(
     }
 
     if !remaps.is_empty() {
-        let mut remap_key = |key: &mut String, line: u32| -> Result<(), ResourceBudgetError> {
+        let mut resolve_remap = |key: &str, line: u32| -> Result<Option<String>, ResourceBudgetError> {
             if let Ok(group) = remaps.binary_search_by(|(old, _)| old.as_str().cmp(key)) {
                 let indices = &order[remaps[group].1.clone()];
                 let chosen = indices.iter().map(|&index| &symbols[index]).find(|symbol| {
                     symbol.start_line <= line && line <= symbol.end_line
                 }).unwrap_or(&symbols[indices[0]]);
-                *key = copy_kotlin_fragments(&[chosen.key.as_str()], scratch.as_deref_mut(), TEXT)?;
+                let remapped = copy_kotlin_fragments(&[chosen.key.as_str()], scratch.as_deref_mut(), TEXT)?;
+                return Ok(Some(remapped));
             }
-            Ok(())
+            Ok(None)
         };
         for sup in &mut supertypes {
-            remap_key(&mut sup.owner_class_key, sup.line)?;
+            if let Some(mapped) = resolve_remap(&sup.owner_class_key, sup.line)? {
+                sup.owner_class_key = mapped;
+            }
             if let Some(ref mut ctor_k) = sup.owner_ctor_key {
-                remap_key(ctor_k, sup.line)?;
+                if let Some(mapped) = resolve_remap(ctor_k, sup.line)? {
+                    *ctor_k = mapped;
+                }
             }
         }
         for delegation in &mut ctor_delegations {
-            remap_key(&mut delegation.ctor_key, delegation.line)?;
-            remap_key(&mut delegation.owner_class_key, delegation.line)?;
+            if let Some(mapped) = resolve_remap(&delegation.ctor_key, delegation.line)? {
+                delegation.ctor_key = mapped;
+            }
+            if let Some(mapped) = resolve_remap(&delegation.owner_class_key, delegation.line)? {
+                delegation.owner_class_key = mapped;
+            }
         }
         for site in &mut call_sites {
-            remap_key(&mut site.enclosing_symbol, site.line)?;
+            if let Some(mapped) = resolve_remap(&site.enclosing_symbol, site.line)? {
+                site.enclosing_symbol = Arc::from(mapped);
+            }
             if let Some(ref mut class_key) = site.enclosing_class_key {
-                remap_key(class_key, site.line)?;
+                if let Some(mapped) = resolve_remap(class_key, site.line)? {
+                    *class_key = Arc::from(mapped);
+                }
             }
         }
     }
@@ -1605,13 +1636,15 @@ impl<'a> ExtractCtx<'a, '_> {
         }
 
         if let Some(body) = find_first_kind(node, "function_body") {
+            let fn_key_arc: Arc<str> = Arc::from(fn_key.as_str());
+            let cls_key_arc: Option<Arc<str>> = enclosing_class.map(|x| Arc::from(x.0));
             let mut bcur = body.walk();
             for child in body.children(&mut bcur) {
                 if matches!(child.kind(), "block" | "statements") {
                     self.walk_block(
                         child,
-                        &fn_key,
-                        enclosing_class.map(|x| x.0),
+                        &fn_key_arc,
+                        cls_key_arc.as_ref(),
                         enclosing_class.is_some_and(|x| x.1),
                         enclosing_is_interface,
                         enclosing_is_inner,
@@ -1621,8 +1654,8 @@ impl<'a> ExtractCtx<'a, '_> {
                 } else {
                     self.walk_expr(
                         child,
-                        &fn_key,
-                        enclosing_class.map(|x| x.0),
+                        &fn_key_arc,
+                        cls_key_arc.as_ref(),
                         enclosing_class.is_some_and(|x| x.1),
                         enclosing_is_interface,
                         enclosing_is_inner,
@@ -1639,8 +1672,8 @@ impl<'a> ExtractCtx<'a, '_> {
     fn walk_block(
         &mut self,
         block: Node<'a>,
-        enclosing_symbol: &str,
-        enclosing_class_key: Option<&str>,
+        enclosing_symbol: &Arc<str>,
+        enclosing_class_key: Option<&Arc<str>>,
         enclosing_is_companion: bool,
         enclosing_is_interface: bool,
         enclosing_is_inner: bool,
@@ -1757,8 +1790,8 @@ impl<'a> ExtractCtx<'a, '_> {
     fn walk_expr(
         &mut self,
         node: Node<'a>,
-        enclosing_symbol: &str,
-        enclosing_class_key: Option<&str>,
+        enclosing_symbol: &Arc<str>,
+        enclosing_class_key: Option<&Arc<str>>,
         enclosing_is_companion: bool,
         enclosing_is_interface: bool,
         enclosing_is_inner: bool,
@@ -1878,8 +1911,8 @@ impl<'a> ExtractCtx<'a, '_> {
     fn record_call_expression(
         &mut self,
         node: Node<'a>,
-        enclosing_symbol: &str,
-        enclosing_class_key: Option<&str>,
+        enclosing_symbol: &Arc<str>,
+        enclosing_class_key: Option<&Arc<str>>,
         enclosing_is_companion: bool,
         enclosing_is_interface: bool,
         enclosing_is_inner: bool,
@@ -1909,8 +1942,8 @@ impl<'a> ExtractCtx<'a, '_> {
                     env.var(&cname).map(|v| v.shadow_kind.clone())
                 };
                 self.call_sites.push(KotlinCallSite {
-                    enclosing_symbol: enclosing_symbol.to_string(),
-                    enclosing_class_key: enclosing_class_key.map(|s| s.to_string()),
+                    enclosing_symbol: Arc::clone(enclosing_symbol),
+                    enclosing_class_key: enclosing_class_key.map(Arc::clone),
                     enclosing_is_companion,
                     enclosing_is_interface,
                     enclosing_is_inner,
@@ -1941,10 +1974,10 @@ impl<'a> ExtractCtx<'a, '_> {
                         None
                     };
                     let receiver_binding = if recv.kind() == "identifier" {
-                        env.var(&receiver_expr).and_then(|v| {
+                        env.var_binding(&receiver_expr).and_then(|(vname, v)| {
                             v.base_type.as_ref().map(|bt| KotlinReceiverBinding {
-                                var_name: receiver_expr.clone(),
-                                base_type: bt.clone(),
+                                var_name: Arc::clone(vname),
+                                base_type: Arc::clone(bt),
                                 nullable: v.nullable,
                                 smart_cast_eligible: v.smart_cast_eligible && p1_p4_eligible,
                             })
@@ -1958,8 +1991,8 @@ impl<'a> ExtractCtx<'a, '_> {
                         None
                     };
                     self.call_sites.push(KotlinCallSite {
-                        enclosing_symbol: enclosing_symbol.to_string(),
-                        enclosing_class_key: enclosing_class_key.map(|s| s.to_string()),
+                        enclosing_symbol: Arc::clone(enclosing_symbol),
+                        enclosing_class_key: enclosing_class_key.map(Arc::clone),
                         enclosing_is_companion,
                         enclosing_is_interface,
                         enclosing_is_inner,
@@ -1991,8 +2024,8 @@ impl<'a> ExtractCtx<'a, '_> {
         };
 
         self.call_sites.push(KotlinCallSite {
-            enclosing_symbol: enclosing_symbol.to_string(),
-            enclosing_class_key: enclosing_class_key.map(|s| s.to_string()),
+            enclosing_symbol: Arc::clone(enclosing_symbol),
+            enclosing_class_key: enclosing_class_key.map(Arc::clone),
             enclosing_is_companion,
             enclosing_is_interface,
             enclosing_is_inner,
@@ -2540,7 +2573,7 @@ fn classify_arg_expr(
             if let Some(st) = env.var(name) {
                 if let Some(ref bt) = st.base_type {
                     return Ok(KotlinArgKind::TypedVar {
-                        base_type: copy_kotlin_fragments(&[bt], scratch, "kotlin-extraction-argument-text")?,
+                        base_type: Arc::clone(bt),
                         nullable: st.nullable,
                     });
                 }

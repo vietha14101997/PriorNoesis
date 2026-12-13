@@ -7661,16 +7661,6 @@ mod cache_codec {
         max_total: usize,
         decoded_acc: &mut usize,
     ) -> Result<ResolvedFileIr, IrCacheError> {
-        let wire = decode_verified_resolution_wire(row, max_blob, max_total, decoded_acc)?;
-        Ok(resolved_from_wire(wire))
-    }
-
-    fn decode_verified_resolution_wire(
-        row: &HydratedPartitionFile,
-        max_blob: usize,
-        max_total: usize,
-        decoded_acc: &mut usize,
-    ) -> Result<ResolvedPythonFileDto, IrCacheError> {
         let mut resolved: ResolvedPythonFileDto = decode_rkyv(
             &row.resolved_payload, max_blob, max_total, decoded_acc,
         )?;
@@ -7691,7 +7681,42 @@ mod cache_codec {
                 "hydrated python metadata mismatch for '{}'", row.rel_path,
             )));
         }
-        Ok(resolved)
+        Ok(resolved_from_wire(resolved))
+    }
+
+    fn decode_verified_resolution_wire(
+        row: &HydratedPartitionFile,
+        limits: priornoesis_storage::IrCacheLimits,
+        gov: &mut ResourceGovernor,
+        decoded_acc: &mut usize,
+    ) -> Result<(ResolvedPythonFileDto, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+        let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+        let scratch = crate::ir_cache::admit_cache_working_set(
+            gov,
+            "python-cache-resolved",
+            &[(2, resolved_bytes.len())],
+        )?;
+        let mut resolved: ResolvedPythonFileDto = decode_rkyv(
+            &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded_acc,
+        )?;
+        resolved.forward_file_deps.sort_unstable();
+        resolved.forward_file_deps.dedup();
+        resolved.unresolved_module_deps.sort_unstable();
+        resolved.unresolved_module_deps.dedup();
+        let summary = &resolved.summary;
+        if summary.rel_path != row.rel_path
+            || summary.content_blake3 != row.content_blake3
+            || summary.body_fp != row.body_fp
+            || summary.resolution_fp != row.resolution_fp
+            || completeness_str(summary.resolution_completeness.into()) != row.resolution_completeness
+            || !resolved.forward_file_deps.iter().eq(&row.expected_file_deps)
+            || !resolved.unresolved_module_deps.iter().eq(&row.expected_waiter_keys)
+        {
+            return Err(IrCacheError::Integrity(format!(
+                "hydrated python metadata mismatch for '{}'", row.rel_path,
+            )).into());
+        }
+        Ok((resolved, scratch))
     }
 
     fn with_verified_parsed_archive<T>(
@@ -7701,14 +7726,14 @@ mod cache_codec {
         decoded: &mut usize,
         use_archive: impl FnOnce(&ArchivedParsedPythonFileDto) -> Result<T, IrCacheError>,
     ) -> Result<T, crate::ir_cache::CompactCacheLoadError> {
-        let bytes = &row.parsed_payload;
+        let bytes = row.parsed_payload_admitted(limits, gov)?;
         if bytes.len() > limits.max_blob_bytes {
             return Err(IrCacheError::CapExceeded("Python parsed payload exceeds the cache cap".into()).into());
         }
         let total = decoded.checked_add(bytes.len()).filter(|&n| n <= limits.max_total_hydrated_bytes)
             .ok_or_else(|| IrCacheError::CapExceeded("Python cache exceeds the hydrated byte cap".into()))?;
         let result = crate::ir_cache::with_checked_cache_archive::<ParsedPythonFileDto, _>(
-            bytes, gov, "python-cache-archive", |parsed| {
+            &bytes, gov, "python-cache-archive", |parsed| {
                 let status = match parsed.extraction.parse_status {
                     ArchivedParseStatusDto::Ok => ParseStatus::Ok,
                     ArchivedParseStatusDto::PartialError => ParseStatus::PartialError,
@@ -7779,12 +7804,11 @@ mod cache_codec {
         sink: &mut crate::compact_ir::CompactGraphSink,
         gov: &mut ResourceGovernor,
     ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-        use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+        use crate::partition_driver::{compact_error, visit_borrowed_declarations};
         let mut decoded = 0;
         for row in rows {
             with_verified_parsed_archive(row, gov, limits, &mut decoded, |_| Ok(()))?;
-            let _scratch = admit_working_set(gov, "python-cache-resolved", &[(4, row.resolved_payload.len())])?;
-            let records = decode_verified_resolution_wire(row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+            let (records, _resolved_guard) = decode_verified_resolution_wire(row, limits, gov, &mut decoded)?;
             let summary: FileIrSummary = records.summary.into();
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
             visit_borrowed_declarations(
@@ -7802,12 +7826,11 @@ mod cache_codec {
         deps: &mut crate::partition_driver::DependencySink,
         gov: &mut ResourceGovernor,
     ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-        use crate::partition_driver::{admit_working_set, compact_error};
+        use crate::partition_driver::compact_error;
         use crate::workspace_ir::PartitionKind;
         let mut decoded = 0;
         for row in rows {
-            let _scratch = admit_working_set(gov, "python-cache-resolved", &[(4, row.resolved_payload.len())])?;
-            let records = decode_verified_resolution_wire(row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+            let (records, _resolved_guard) = decode_verified_resolution_wire(row, limits, gov, &mut decoded)?;
             for edge in &records.edges {
                 sink.emit_edge_fields(edge.compact_fields(), gov).map_err(compact_error)?;
             }
@@ -7954,9 +7977,8 @@ mod cache_codec {
                 let probed_change = if waiter {
                     false
                 } else {
-                    let _collection = admit_working_set(gov, "python-cache-probed-targets", &[(4, row.resolved_payload.len())])?;
-                    let validation = decode_verified_resolution_wire(
-                        row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                    let (validation, _val_guard) = decode_verified_resolution_wire(
+                        row, limits, gov, &mut decoded,
                     )?;
                     validation.probed_targets.iter().any(|probe| changed_paths.contains(probe.probed_rel_path.as_str()))
                 };
@@ -7982,7 +8004,6 @@ mod cache_codec {
             });
             if unchanged {
                 let row = old_row.expect("content match implies a row");
-                let _metadata = admit_working_set(gov, "python-cache-exports", &[(4, row.parsed_payload.len())])?;
                 let provider = with_verified_parsed_archive(&row, gov, limits, &mut decoded, read_provider_summary)?;
                 exports.try_push(provider, gov)?;
                 rows.push(row);
@@ -7993,9 +8014,8 @@ mod cache_codec {
             let mut scratch = batch.rust_scratch(gov)?;
             let mut parsed = driver.parse(&batch, &mut scratch)?;
             if let Some(row) = &old_row {
-                let _cached = admit_working_set(gov, "python-cache-summary", &[(4, row.resolved_payload.len())])?;
-                let previous = decode_verified_resolution_wire(
-                    row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                let (previous, _prev_guard) = decode_verified_resolution_wire(
+                    row, limits, gov, &mut decoded,
                 )?;
                 let summary: FileIrSummary = previous.summary.into();
                 let reasons = evaluate_reverse_invalidation(&summary, &parsed);
@@ -8061,10 +8081,20 @@ mod cache_codec {
             for &index in &wave {
                 let row = &mut rows[index];
                 let current_bytes = staged_parsed.remove(&index);
-                let bytes = current_bytes.as_ref().map_or(row.parsed_payload.as_slice(), |(bytes, _)| bytes.as_slice());
-                let _resolution = admit_working_set(gov, "python-cache-resolve-edit", &[(4, bytes.len())])?;
-                let cap = if current_bytes.is_some() { usize::MAX } else { limits.max_blob_bytes };
-                let parsed = decode_parsed(bytes, cap, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+                let (parsed, _parsed_guard) = if let Some((bytes, _hold)) = current_bytes.as_ref() {
+                    let resolution = admit_working_set(gov, "python-cache-resolve-edit", &[(3, bytes.len())])?;
+                    let parsed = decode_parsed(bytes, usize::MAX, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+                    (parsed, resolution)
+                } else {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    let resolution = crate::ir_cache::admit_cache_working_set(
+                        gov,
+                        "python-cache-resolve-edit",
+                        &[(2, parsed_bytes.len())],
+                    )?;
+                    let parsed = decode_parsed(&parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes.max(parsed_bytes.len()), &mut 0)?;
+                    (parsed, resolution)
+                };
                 drop(current_bytes);
                 modules.output_admission = Some(PythonOutputAdmission::new(gov));
                 let edges = gov.budgeted_vec(CapacityClass::TransientWorking, "python-overlay-output", "resolved-edge-rows")?;
@@ -8074,6 +8104,7 @@ mod cache_codec {
                     resolved.unresolved_references.as_slice().iter())?;
                 *row = exported.into_hydrated();
                 drop(resolved);
+                drop(_parsed_guard);
                 modules.output_admission = None;
             }
             resolved_indices.extend(&wave);

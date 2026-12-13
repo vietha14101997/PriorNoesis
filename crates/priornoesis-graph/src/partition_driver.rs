@@ -277,7 +277,7 @@ pub(crate) fn try_collect_vec<T, U>(
     Ok(out)
 }
 
-#[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust"))]
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn rkyv_str_wire_lower_bound(s: &str) -> usize {
     if s.len() <= 8 {

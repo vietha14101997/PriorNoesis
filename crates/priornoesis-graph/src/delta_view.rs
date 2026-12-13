@@ -4288,7 +4288,7 @@ platform = "1.0"
             resources.extend([
                 "kotlin-extraction-imports", "kotlin-extraction-symbols", "kotlin-extraction-hash",
                 "kotlin-extraction-supertypes", "kotlin-extraction-constructors", "kotlin-extraction-calls",
-                "kotlin-extraction-argument-rows", "kotlin-extraction-argument-text", "kotlin-extraction-integer-text",
+                "kotlin-extraction-argument-rows", "kotlin-extraction-integer-text",
                 "kotlin-index-symbols", "kotlin-index-members",
                 "kotlin-index-top-level-package", "kotlin-index-top-level-qualified",
                 "kotlin-index-type-package", "kotlin-index-type-qualified",

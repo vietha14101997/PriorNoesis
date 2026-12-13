@@ -23,6 +23,7 @@ use crate::{IrIdentityStability, RelationKind};
 use blake3::Hasher;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tree_sitter::{Node, Parser, Tree};
 
 const MAX_EXPORT_DEPTH: usize = 16;
@@ -828,12 +829,12 @@ struct ImplDecl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RustCallSite {
-    enclosing_key: String,
+    enclosing_key: Arc<str>,
     expr_kind: RustCallKind,
     cfg: CfgStatus,
     in_test_ctx: bool,
     line: u32,
-    local_types: BTreeMap<String, (String, bool)>, // var -> (TypeName, is_dyn_or_bound)
+    local_types: BTreeMap<Arc<str>, (Arc<str>, bool)>, // var -> (TypeName, is_dyn_or_bound)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1047,10 +1048,10 @@ fn strip_ty_base(raw: &str) -> Option<(String, bool)> {
 fn collect_rust_calls_in_body_cursor(
     cursor: &mut tree_sitter::TreeCursor<'_>,
     src: &[u8],
-    enclosing_key: &str,
+    enclosing_key: &Arc<str>,
     cfg: &CfgStatus,
     in_test_ctx: bool,
-    local_types: &mut BTreeMap<String, (String, bool)>,
+    local_types: &mut BTreeMap<Arc<str>, (Arc<str>, bool)>,
     calls: &mut Vec<RustCallSite>,
     has_macro_or_cfg_unknown: &mut bool,
     macro_parser: &mut Parser,
@@ -1062,19 +1063,19 @@ fn collect_rust_calls_in_body_cursor(
     match node.kind() {
         "let_declaration" => {
             if let Some(pat) = node.child_by_field_name("pattern") {
-                let var = node_str(pat, src).trim().to_string();
+                let var: Arc<str> = Arc::from(node_str(pat, src).trim());
                 if let Some(ty) = node.child_by_field_name("type") {
                     if let Some((tname, is_dyn)) = strip_ty_base(node_str(ty, src)) {
-                        local_types.insert(var.clone(), (tname, is_dyn));
+                        local_types.insert(var, (Arc::from(tname), is_dyn));
                     }
                 } else if let Some(val) = node.child_by_field_name("value") {
                     if val.kind() == "identifier" {
                         // `let v = StrictVerifier;`
-                        local_types.insert(var, (node_str(val, src).trim().to_string(), false));
+                        local_types.insert(var, (Arc::from(node_str(val, src).trim()), false));
                     } else if val.kind() == "struct_expression" {
                         if let Some(sn) = val.child_by_field_name("name") {
                             if let Some((tname, _)) = strip_ty_base(node_str(sn, src)) {
-                                local_types.insert(var, (tname, false));
+                                local_types.insert(var, (Arc::from(tname), false));
                             }
                         }
                     } else if val.kind() == "call_expression" {
@@ -1082,7 +1083,7 @@ fn collect_rust_calls_in_body_cursor(
                             let ft = node_str(func, src).trim();
                             if let Some((ty_part, _)) = ft.rsplit_once("::") {
                                 if let Some((tname, _)) = strip_ty_base(ty_part) {
-                                    local_types.insert(var, (tname, false));
+                                    local_types.insert(var, (Arc::from(tname), false));
                                 }
                             }
                         }
@@ -1099,13 +1100,16 @@ fn collect_rust_calls_in_body_cursor(
                     ) {
                         let receiver = node_str(val, src).trim();
                         let receiver_types = if project_receiver {
-                            local_types.get_key_value(receiver).map(|(name, ty)| (name.clone(), ty.clone()))
-                                .into_iter().collect()
+                            local_types
+                                .get_key_value(receiver)
+                                .map(|(name, ty)| (Arc::clone(name), (Arc::clone(&ty.0), ty.1)))
+                                .into_iter()
+                                .collect()
                         } else {
                             local_types.clone()
                         };
                         calls.push(RustCallSite {
-                            enclosing_key: enclosing_key.to_string(),
+                            enclosing_key: Arc::clone(enclosing_key),
                             expr_kind: RustCallKind::Method {
                                 receiver: receiver.to_owned(),
                                 method: node_str(fld, src).trim().to_string(),
@@ -1118,7 +1122,7 @@ fn collect_rust_calls_in_body_cursor(
                     }
                 } else {
                     calls.push(RustCallSite {
-                        enclosing_key: enclosing_key.to_string(),
+                        enclosing_key: Arc::clone(enclosing_key),
                         expr_kind: RustCallKind::Path(node_str(func, src).trim().to_string()),
                         cfg: cfg.clone(),
                         in_test_ctx,
@@ -1160,10 +1164,10 @@ fn collect_rust_calls_in_body_cursor(
                         fn scan_macro_calls_cursor(
                             mcur: &mut tree_sitter::TreeCursor<'_>,
                             wsrc: &[u8],
-                            enc: &str,
+                            enc: &Arc<str>,
                             cfg: &CfgStatus,
                             in_test: bool,
-                            ltypes: &BTreeMap<String, (String, bool)>,
+                            ltypes: &BTreeMap<Arc<str>, (Arc<str>, bool)>,
                             line: u32,
                             out: &mut Vec<RustCallSite>,
                             project_receiver: bool,
@@ -1175,7 +1179,7 @@ fn collect_rust_calls_in_body_cursor(
                                     if let Some(f) = n.child_by_field_name("function") {
                                         let ft = node_str(f, wsrc).trim().to_string();
                                         out.push(RustCallSite {
-                                            enclosing_key: enc.to_string(),
+                                            enclosing_key: Arc::clone(enc),
                                             expr_kind: RustCallKind::MacroArgPath(ft),
                                             cfg: cfg.clone(),
                                             in_test_ctx: in_test,
@@ -1217,7 +1221,7 @@ fn collect_rust_calls_in_body_cursor(
             } else {
                 *has_macro_or_cfg_unknown = true;
                 calls.push(RustCallSite {
-                    enclosing_key: enclosing_key.to_string(),
+                    enclosing_key: Arc::clone(enclosing_key),
                     expr_kind: RustCallKind::UnsupportedMacro(format!("{macro_name}!")),
                     cfg: cfg.clone(),
                     in_test_ctx,
@@ -1652,15 +1656,16 @@ where
                                                         && s.kind == "method"
                                                         && s.decl_start_byte == mch.start_byte()
                                                 }) {
-                                                    let mut ltypes = BTreeMap::new();
+                                                    let mut ltypes: BTreeMap<Arc<str>, (Arc<str>, bool)> = BTreeMap::new();
+                                                    let tn_arc: Arc<str> = Arc::from(tn.as_str());
                                                     if let Some(params) = mch.child_by_field_name("parameters") {
                                                         let mut pc = params.walk();
                                                         for p in params.named_children(&mut pc) {
                                                             if p.kind() == "self_parameter" {
                                                                 if is_concrete_nominal {
                                                                     ltypes.insert(
-                                                                        "self".to_string(),
-                                                                        (tn.clone(), false),
+                                                                        Arc::from("self"),
+                                                                        (Arc::clone(&tn_arc), false),
                                                                     );
                                                                 }
                                                             } else if let (Some(pn), Some(pt)) = (
@@ -1668,17 +1673,18 @@ where
                                                                 p.child_by_field_name("type"),
                                                             ) {
                                                                 if let Some((t, is_dyn)) = strip_ty_base(node_str(pt, bytes)) {
-                                                                    ltypes.insert(node_str(pn, bytes).trim().to_string(), (t, is_dyn));
+                                                                    ltypes.insert(Arc::from(node_str(pn, bytes).trim()), (Arc::from(t), is_dyn));
                                                                 }
                                                             }
                                                         }
                                                     }
                                                     if let Some(fbody) = mch.child_by_field_name("body") {
                                                         let mut bcur = fbody.walk();
+                                                        let enc_key: Arc<str> = Arc::from(msym.key.to_canonical_string());
                                                         collect_rust_calls_in_body_cursor(
                                                             &mut bcur,
                                                             bytes,
-                                                            &msym.key.to_canonical_string(),
+                                                            &enc_key,
                                                             &item_cfg,
                                                             item_in_test,
                                                             &mut ltypes,
@@ -1704,7 +1710,7 @@ where
                                         && s.name == fname
                                         && s.kind == "function"
                                 }) {
-                                    let mut ltypes = BTreeMap::new();
+                                    let mut ltypes: BTreeMap<Arc<str>, (Arc<str>, bool)> = BTreeMap::new();
                                     if let Some(tp) = ch.child_by_field_name("type_parameters") {
                                         let mut tc = tp.walk();
                                         for tparam in tp.named_children(&mut tc) {
@@ -1715,8 +1721,8 @@ where
                                                 ) {
                                                     if let Some((tr, _)) = strip_ty_base(node_str(bounds, bytes)) {
                                                         ltypes.insert(
-                                                            format!("@tp:{}", node_str(tname, bytes).trim()),
-                                                            (tr, true),
+                                                            Arc::from(format!("@tp:{}", node_str(tname, bytes).trim())),
+                                                            (Arc::from(tr), true),
                                                         );
                                                     }
                                                 }
@@ -1732,15 +1738,15 @@ where
                                             ) {
                                                 let pt_raw = node_str(pt, bytes);
                                                 if let Some((t, is_dyn)) = strip_ty_base(pt_raw) {
-                                                    if let Some((bound_tr, _)) = ltypes.get(&format!("@tp:{t}")).cloned() {
+                                                    if let Some((bound_tr, _)) = ltypes.get(format!("@tp:{t}").as_str()).cloned() {
                                                         ltypes.insert(
-                                                            node_str(pn, bytes).trim().to_string(),
+                                                            Arc::from(node_str(pn, bytes).trim()),
                                                             (bound_tr, true),
                                                         );
                                                     } else {
                                                         ltypes.insert(
-                                                            node_str(pn, bytes).trim().to_string(),
-                                                            (t, is_dyn),
+                                                            Arc::from(node_str(pn, bytes).trim()),
+                                                            (Arc::from(t), is_dyn),
                                                         );
                                                     }
                                                 }
@@ -1749,10 +1755,11 @@ where
                                     }
                                     if let Some(fbody) = ch.child_by_field_name("body") {
                                         let mut bcur = fbody.walk();
+                                        let enc_key: Arc<str> = Arc::from(fsym.key.to_canonical_string());
                                         collect_rust_calls_in_body_cursor(
                                             &mut bcur,
                                             bytes,
-                                            &fsym.key.to_canonical_string(),
+                                            &enc_key,
                                             &item_cfg,
                                             item_in_test,
                                             &mut ltypes,
@@ -1773,7 +1780,7 @@ where
                                 .map(|m| node_str(m, bytes).trim().to_string())
                                 .unwrap_or_default();
                             calls.push(RustCallSite {
-                                enclosing_key: format!("{}::<module>#module", extraction.rel_path),
+                                enclosing_key: Arc::from(format!("{}::<module>#module", extraction.rel_path)),
                                 expr_kind: RustCallKind::UnsupportedMacro(format!("{mname}!")),
                                 cfg: item_cfg,
                                 in_test_ctx: item_in_test,
@@ -4004,7 +4011,7 @@ where
         if matches!(call.cfg, CfgStatus::CfgUnknown(_)) {
             ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                 file: rel.to_string(),
-                enclosing_symbol: Some(call.enclosing_key.clone()),
+                enclosing_symbol: Some(call.enclosing_key.to_string()),
                 line: call.line,
                 kind: UnresolvedRefKind::Call,
                 raw_target: "cfg_unknown_call_site".to_string(),
@@ -4016,7 +4023,7 @@ where
             RustCallKind::UnsupportedMacro(mname) => {
                 ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                     file: rel.to_string(),
-                    enclosing_symbol: Some(call.enclosing_key.clone()),
+                    enclosing_symbol: Some(call.enclosing_key.to_string()),
                     line: call.line,
                     kind: UnresolvedRefKind::Call,
                     raw_target: mname.clone(),
@@ -4176,7 +4183,7 @@ where
                         let candidates = buffers.topology_candidates(paths)?;
                         ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
-                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            enclosing_symbol: Some(call.enclosing_key.to_string()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
@@ -4244,7 +4251,7 @@ where
                     let candidates = scratch.candidate_keys(target_syms.iter().copied())?;
                     ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
-                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        enclosing_symbol: Some(call.enclosing_key.to_string()),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: path_expr.clone(),
@@ -4264,7 +4271,7 @@ where
                     if !allowed {
                         ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
-                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            enclosing_symbol: Some(call.enclosing_key.to_string()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
@@ -4277,7 +4284,7 @@ where
                     {
                         ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
-                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            enclosing_symbol: Some(call.enclosing_key.to_string()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: path_expr.clone(),
@@ -4297,7 +4304,7 @@ where
                         EdgeProvenanceKind::ImportedDirectCall
                     };
                     ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
-                        call.enclosing_key.clone(),
+                        call.enclosing_key.as_ref(),
                         tsym.key.to_canonical_string(),
                         RelationKind::Calls,
                         prov,
@@ -4308,7 +4315,7 @@ where
                 }
             }
             RustCallKind::Method { receiver, method } => {
-                let Some((ty_name, is_dyn)) = call.local_types.get(receiver) else {
+                let Some((ty_name, is_dyn)) = call.local_types.get(receiver.as_str()) else {
                     continue;
                 };
                 let mut scratch = RustScratchBuffers::new(query_governor);
@@ -4316,7 +4323,7 @@ where
                 let capacity = crate::partition_driver::add_work(glob_sources.len(), 2, resource)?;
                 let mut search_files = scratch.rows(capacity, resource)?;
                 search_files.push(rel);
-                if let Some((ck, req_t)) = imported_symbols.get(ty_name) {
+                if let Some((ck, req_t)) = imported_symbols.get(ty_name.as_ref()) {
                     if !*req_t || call_in_test {
                         if let Some((file, _)) = ck.split_once("::") {
                             if !search_files.contains(&file) {
@@ -4333,7 +4340,7 @@ where
                 let matching = search_files.iter()
                     .filter_map(|file| parsed_by_file.get(file))
                     .flat_map(|parsed| parsed.extraction.symbols.iter())
-                    .filter(|symbol| symbol.container.as_deref() == Some(ty_name.as_str()) && symbol.name == *method);
+                    .filter(|symbol| symbol.container.as_deref() == Some(ty_name.as_ref()) && symbol.name == *method);
 
                 if *is_dyn {
                     let mut trait_methods = matching.filter(|symbol| symbol.kind == "trait_method");
@@ -4347,7 +4354,7 @@ where
                         {
                             ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                                 file: rel.to_string(),
-                                enclosing_symbol: Some(call.enclosing_key.clone()),
+                                enclosing_symbol: Some(call.enclosing_key.to_string()),
                                 line: call.line,
                                 kind: UnresolvedRefKind::Call,
                                 raw_target: format!("{ty_name}::{method}"),
@@ -4355,7 +4362,7 @@ where
                             })?;
                         } else {
                             ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
-                                call.enclosing_key.clone(),
+                                call.enclosing_key.as_ref(),
                                 s.key.to_canonical_string(),
                                 RelationKind::Calls,
                                 EdgeProvenanceKind::RustTraitInterfaceDispatch,
@@ -4381,7 +4388,7 @@ where
                     {
                         ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                             file: rel.to_string(),
-                            enclosing_symbol: Some(call.enclosing_key.clone()),
+                            enclosing_symbol: Some(call.enclosing_key.to_string()),
                             line: call.line,
                             kind: UnresolvedRefKind::Call,
                             raw_target: format!("{ty_name}::{method}"),
@@ -4389,7 +4396,7 @@ where
                         })?;
                     } else {
                         ResolverOutputAdmission::insert(&mut output, &mut edges, PartitionEdge::new(
-                            call.enclosing_key.clone(),
+                            call.enclosing_key.as_ref(),
                             s.key.to_canonical_string(),
                             RelationKind::Calls,
                             if prefer_inherent {
@@ -4406,7 +4413,7 @@ where
                     let candidates = scratch.candidate_keys([first].into_iter().chain(chosen))?;
                     ResolverOutputAdmission::insert(&mut output, &mut unresolved_references, UnresolvedReference {
                         file: rel.to_string(),
-                        enclosing_symbol: Some(call.enclosing_key.clone()),
+                        enclosing_symbol: Some(call.enclosing_key.to_string()),
                         line: call.line,
                         kind: UnresolvedRefKind::Call,
                         raw_target: format!("{ty_name}::{method}"),
@@ -4732,7 +4739,7 @@ mod cache_codec {
         })
         .map_err(map_err)?;
         let calls = try_collect_vec(RES, p.calls.into_iter(), |c| RustCallSiteDto {
-            enclosing_key: c.enclosing_key,
+            enclosing_key: c.enclosing_key.to_string(),
             expr_kind: match c.expr_kind {
                 RustCallKind::Path(s) => RustCallKindDto::Path(s),
                 RustCallKind::Method { receiver, method } => {
@@ -4744,7 +4751,11 @@ mod cache_codec {
             cfg: c.cfg.into(),
             in_test_ctx: c.in_test_ctx,
             line: c.line,
-            local_types: c.local_types,
+            local_types: c
+                .local_types
+                .into_iter()
+                .map(|(k, (v, d))| (k.to_string(), (v.to_string(), d)))
+                .collect(),
         })
         .map_err(map_err)?;
         Ok(ParsedRustFileDto {
@@ -4849,7 +4860,7 @@ mod cache_codec {
                 .calls
                 .iter()
                 .map(|c| RustCallSiteDto {
-                    enclosing_key: c.enclosing_key.clone(),
+                    enclosing_key: c.enclosing_key.to_string(),
                     expr_kind: match &c.expr_kind {
                         RustCallKind::Path(s) => RustCallKindDto::Path(s.clone()),
                         RustCallKind::Method { receiver, method } => RustCallKindDto::Method {
@@ -4864,7 +4875,11 @@ mod cache_codec {
                     cfg: (&c.cfg).into(),
                     in_test_ctx: c.in_test_ctx,
                     line: c.line,
-                    local_types: c.local_types.clone(),
+                    local_types: c
+                        .local_types
+                        .iter()
+                        .map(|(k, (v, d))| (k.to_string(), (v.to_string(), *d)))
+                        .collect(),
                 })
                 .collect(),
             has_macro_or_cfg_unknown: p.has_macro_or_cfg_unknown,
@@ -4962,7 +4977,7 @@ mod cache_codec {
                 .calls
                 .into_iter()
                 .map(|c| RustCallSite {
-                    enclosing_key: c.enclosing_key,
+                    enclosing_key: Arc::from(c.enclosing_key),
                     expr_kind: match c.expr_kind {
                         RustCallKindDto::Path(s) => RustCallKind::Path(s),
                         RustCallKindDto::Method { receiver, method } => {
@@ -4974,7 +4989,11 @@ mod cache_codec {
                     cfg: c.cfg.into(),
                     in_test_ctx: c.in_test_ctx,
                     line: c.line,
-                    local_types: c.local_types,
+                    local_types: c
+                        .local_types
+                        .into_iter()
+                        .map(|(k, (v, d))| (Arc::from(k), (Arc::from(v), d)))
+                        .collect(),
                 })
                 .collect(),
             has_macro_or_cfg_unknown: d.has_macro_or_cfg_unknown,
@@ -5112,7 +5131,7 @@ mod cache_codec {
                 .calls
                 .iter()
                 .map(|c| RustCallSiteDto {
-                    enclosing_key: c.enclosing_key.clone(),
+                    enclosing_key: c.enclosing_key.to_string(),
                     expr_kind: match &c.expr_kind {
                         RustCallKind::Path(s) => RustCallKindDto::Path(s.clone()),
                         RustCallKind::Method { receiver, method } => RustCallKindDto::Method {
@@ -5127,7 +5146,11 @@ mod cache_codec {
                     cfg: (&c.cfg).into(),
                     in_test_ctx: c.in_test_ctx,
                     line: c.line,
-                    local_types: c.local_types.clone(),
+                    local_types: c
+                        .local_types
+                        .iter()
+                        .map(|(k, (v, d))| (k.to_string(), (v.to_string(), *d)))
+                        .collect(),
                 })
                 .collect(),
             has_macro_or_cfg_unknown: p.has_macro_or_cfg_unknown,
@@ -5419,9 +5442,20 @@ mod cache_codec {
         Ok(())
     }
 
+    fn rust_provider_summary_bytes(p: &ParsedRustFile) -> usize {
+        p.extraction
+            .symbols
+            .len()
+            .saturating_mul(std::mem::size_of::<crate::rust_lang::RustSymbol>())
+            .saturating_add(p.mod_decls.len().saturating_mul(96))
+            .saturating_add(p.uses.len().saturating_mul(128))
+            .saturating_add(p.impls.len().saturating_mul(96))
+            .saturating_add(512)
+    }
+
     pub(super) fn read_provider_summary(
         bytes: &[u8], gov: &mut crate::resource::ResourceGovernor,
-    ) -> Result<ParsedRustFile, crate::ir_cache::CompactCacheLoadError> {
+    ) -> Result<(ParsedRustFile, AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
         fn field<T>(
             archived: &impl rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rkyv::rancor::Error>>,
         ) -> Result<T, IrCacheError> {
@@ -5430,7 +5464,7 @@ mod cache_codec {
 
         // File fingerprints and cache compatibility depend on declarations and
         // configuration. Caller-local body sites can stay in the V2 archive.
-        crate::ir_cache::with_checked_cache_archive::<ParsedRustFileDto, _>(
+        let parsed = crate::ir_cache::with_checked_cache_archive::<ParsedRustFileDto, _>(
             bytes, gov, "rust-parsed-cache", |archive| parsed_from_dto(ParsedRustFileDto {
                 extraction: field(&archive.extraction)?,
                 mod_decls: field(&archive.mod_decls)?,
@@ -5443,7 +5477,13 @@ mod cache_codec {
                 body_fp: field(&archive.body_fp)?,
                 file_resolution_fp: field(&archive.file_resolution_fp)?,
             }),
-        )
+        )?;
+        let summary_guard = crate::ir_cache::admit_cache_working_set(
+            gov,
+            "rust-provider-summary",
+            &[(1, rust_provider_summary_bytes(&parsed))],
+        )?;
+        Ok((parsed, summary_guard))
     }
 
     pub(crate) fn emit_cached_rust(
@@ -5454,16 +5494,23 @@ mod cache_codec {
         mut relationships: Option<&mut crate::partition_driver::DependencySink>,
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-        use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+        use crate::ir_cache::admit_cache_working_set;
+        use crate::partition_driver::{compact_error, visit_borrowed_declarations};
         use crate::workspace_ir::PartitionKind;
 
         let mut decoded = 0usize;
         for row in rows {
-            let _scratch = admit_working_set(gov, "rust-cached-file", &[
-                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
-            ])?;
-            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = admit_cache_working_set(
+                    gov,
+                    "rust-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                (resolved, scratch)
+            };
             if let Some(deps) = relationships.as_deref_mut() {
                 for edge in &resolved.edges {
                     sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -5475,11 +5522,14 @@ mod cache_codec {
                     resolved.forward_file_deps.iter().map(String::as_str),
                     resolved.unresolved_waiters.iter().map(String::as_str), true, gov)?;
             } else {
-                decoded = decoded.checked_add(row.parsed_payload.len()).filter(|&total| {
-                    row.parsed_payload.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
-                }).ok_or_else(|| IrCacheError::CapExceeded("rust parsed cache exceeds byte cap".into()))?;
-                let parsed = read_provider_summary(&row.parsed_payload, gov)?;
-                validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    decoded = decoded.checked_add(parsed_bytes.len()).filter(|&total| {
+                        parsed_bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
+                    }).ok_or_else(|| IrCacheError::CapExceeded("rust parsed cache exceeds byte cap".into()))?;
+                    let (parsed, _parsed_guard) = read_provider_summary(&parsed_bytes, gov)?;
+                    validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                }
                 let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
                 visit_borrowed_declarations(
                     &resolved.nodes, |node| node.canonical_key.as_str(), gov,
@@ -5577,10 +5627,10 @@ mod tests {
     fn ref_collect_rust_calls_in_body(
         node: Node<'_>,
         src: &[u8],
-        enclosing_key: &str,
+        enclosing_key: &Arc<str>,
         cfg: &CfgStatus,
         in_test_ctx: bool,
-        local_types: &mut BTreeMap<String, (String, bool)>,
+        local_types: &mut BTreeMap<Arc<str>, (Arc<str>, bool)>,
         calls: &mut Vec<RustCallSite>,
         has_macro_or_cfg_unknown: &mut bool,
         macro_parser: &mut Parser,
@@ -5590,18 +5640,18 @@ mod tests {
         match node.kind() {
             "let_declaration" => {
                 if let Some(pat) = node.child_by_field_name("pattern") {
-                    let var = node_str(pat, src).trim().to_string();
+                    let var: Arc<str> = Arc::from(node_str(pat, src).trim());
                     if let Some(ty) = node.child_by_field_name("type") {
                         if let Some((tname, is_dyn)) = strip_ty_base(node_str(ty, src)) {
-                            local_types.insert(var.clone(), (tname, is_dyn));
+                            local_types.insert(var, (Arc::from(tname), is_dyn));
                         }
                     } else if let Some(val) = node.child_by_field_name("value") {
                         if val.kind() == "identifier" {
-                            local_types.insert(var, (node_str(val, src).trim().to_string(), false));
+                            local_types.insert(var, (Arc::from(node_str(val, src).trim()), false));
                         } else if val.kind() == "struct_expression" {
                             if let Some(sn) = val.child_by_field_name("name") {
                                 if let Some((tname, _)) = strip_ty_base(node_str(sn, src)) {
-                                    local_types.insert(var, (tname, false));
+                                    local_types.insert(var, (Arc::from(tname), false));
                                 }
                             }
                         } else if val.kind() == "call_expression" {
@@ -5609,7 +5659,7 @@ mod tests {
                                 let ft = node_str(func, src).trim();
                                 if let Some((ty_part, _)) = ft.rsplit_once("::") {
                                     if let Some((tname, _)) = strip_ty_base(ty_part) {
-                                        local_types.insert(var, (tname, false));
+                                        local_types.insert(var, (Arc::from(tname), false));
                                     }
                                 }
                             }
@@ -5625,7 +5675,7 @@ mod tests {
                             func.child_by_field_name("field"),
                         ) {
                             calls.push(RustCallSite {
-                                enclosing_key: enclosing_key.to_string(),
+                                enclosing_key: Arc::clone(enclosing_key),
                                 expr_kind: RustCallKind::Method {
                                     receiver: node_str(val, src).trim().to_string(),
                                     method: node_str(fld, src).trim().to_string(),
@@ -5638,7 +5688,7 @@ mod tests {
                         }
                     } else {
                         calls.push(RustCallSite {
-                            enclosing_key: enclosing_key.to_string(),
+                            enclosing_key: Arc::clone(enclosing_key),
                             expr_kind: RustCallKind::Path(node_str(func, src).trim().to_string()),
                             cfg: cfg.clone(),
                             in_test_ctx,
@@ -5677,10 +5727,10 @@ mod tests {
                             fn scan_macro_calls(
                                 n: Node<'_>,
                                 wsrc: &[u8],
-                                enc: &str,
+                                enc: &Arc<str>,
                                 cfg: &CfgStatus,
                                 in_test: bool,
-                                ltypes: &BTreeMap<String, (String, bool)>,
+                                ltypes: &BTreeMap<Arc<str>, (Arc<str>, bool)>,
                                 line: u32,
                                 out: &mut Vec<RustCallSite>,
                             ) {
@@ -5688,7 +5738,7 @@ mod tests {
                                     if let Some(f) = n.child_by_field_name("function") {
                                         let ft = node_str(f, wsrc).trim().to_string();
                                         out.push(RustCallSite {
-                                            enclosing_key: enc.to_string(),
+                                            enclosing_key: Arc::clone(enc),
                                             expr_kind: RustCallKind::MacroArgPath(ft),
                                             cfg: cfg.clone(),
                                             in_test_ctx: in_test,
@@ -5717,7 +5767,7 @@ mod tests {
                 } else {
                     *has_macro_or_cfg_unknown = true;
                     calls.push(RustCallSite {
-                        enclosing_key: enclosing_key.to_string(),
+                        enclosing_key: Arc::clone(enclosing_key),
                         expr_kind: RustCallKind::UnsupportedMacro(format!("{macro_name}!")),
                         cfg: cfg.clone(),
                         in_test_ctx,
@@ -5804,10 +5854,11 @@ mod tests {
         let mut calls_ref = Vec::new();
         let mut mac_ref = false;
         let mut cnt_ref = 0u64;
+        let enc_test: Arc<str> = Arc::from("src/lib.rs::outer#function");
         ref_collect_rust_calls_in_body(
             body,
             bytes,
-            "src/lib.rs::outer#function",
+            &enc_test,
             &CfgStatus::Unconditional,
             false,
             &mut lt_ref,
@@ -5826,7 +5877,7 @@ mod tests {
         collect_rust_calls_in_body_cursor(
             &mut bcur,
             bytes,
-            "src/lib.rs::outer#function",
+            &enc_test,
             &CfgStatus::Unconditional,
             false,
             &mut lt_opt,
@@ -6801,9 +6852,9 @@ mod compact_driver {
                     "use_list" => site.named_child_count() * size_of::<UseDecl>(),
                     "impl_item" => size_of::<ImplDecl>(),
                     "call_expression" | "macro_invocation" =>
-                        size_of::<RustCallSite>() + tree_row::<String, (String, bool)>(),
+                        size_of::<RustCallSite>() + tree_row::<Arc<str>, (Arc<str>, bool)>(),
                     "let_declaration" | "parameter" | "constrained_type_parameter" =>
-                        size_of::<(String, (String, bool))>(),
+                        size_of::<(Arc<str>, (Arc<str>, bool))>(),
                     "attribute_item" => size_of::<Node<'_>>(),
                     _ => 0,
                 }, |kind| matches!(kind, "scoped_identifier" | "field_expression" | "token_tree"
@@ -6970,11 +7021,26 @@ mod compact_driver {
     fn rust_parsed_dto_spine_bytes(parsed: &ParsedRustFile) -> Result<usize, ResourceBudgetError> {
         use crate::partition_driver::{add_work, mul_work};
         const RESOURCE: &str = "rust-cache-dto-spine";
+        const BTREE_LEAF_FLOOR: usize = 640;
         let mut total = mul_work(parsed.extraction.symbols.len(), 320, RESOURCE)?;
         total = add_work(total, mul_work(parsed.mod_decls.len(), 96, RESOURCE)?, RESOURCE)?;
         total = add_work(total, mul_work(parsed.uses.len(), 128, RESOURCE)?, RESOURCE)?;
         total = add_work(total, mul_work(parsed.impls.len(), 96, RESOURCE)?, RESOURCE)?;
-        add_work(total, mul_work(parsed.calls.len(), 128, RESOURCE)?, RESOURCE)
+        total = add_work(total, mul_work(parsed.calls.len(), 128, RESOURCE)?, RESOURCE)?;
+        for c in &parsed.calls {
+            total = add_work(total, rust_min_str_heap(&c.enclosing_key), RESOURCE)?;
+            if !c.local_types.is_empty() {
+                total = add_work(total, BTREE_LEAF_FLOOR, RESOURCE)?;
+                for (k, (v, _)) in &c.local_types {
+                    total = add_work(
+                        total,
+                        tree_row::<String, (String, bool)>() + rust_min_str_heap(k) + rust_min_str_heap(v),
+                        RESOURCE,
+                    )?;
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn rust_resolved_dto_spine_bytes<
@@ -7024,7 +7090,6 @@ mod compact_driver {
     fn rust_parsed_clone_working_bytes(parsed: &ParsedRustFile) -> Result<usize, ResourceBudgetError> {
         use crate::partition_driver::{add_work, mul_work};
         const RESOURCE: &str = "rust-cache-dto-clone";
-        const BTREE_LEAF_FLOOR: usize = 640;
         let add = |acc: usize, n: usize| add_work(acc, n, RESOURCE);
         let mut total = rust_parsed_dto_spine_bytes(parsed)?;
         total = add(
@@ -7062,22 +7127,12 @@ mod compact_driver {
             }
         }
         for c in &parsed.calls {
-            total = add(total, rust_min_str_heap(&c.enclosing_key))?;
             match &c.expr_kind {
                 RustCallKind::Path(s) | RustCallKind::MacroArgPath(s) | RustCallKind::UnsupportedMacro(s) => {
                     total = add(total, rust_min_str_heap(s))?;
                 }
                 RustCallKind::Method { receiver, method } => {
                     total = add(total, rust_min_str_heap(receiver) + rust_min_str_heap(method))?;
-                }
-            }
-            if !c.local_types.is_empty() {
-                total = add(total, BTREE_LEAF_FLOOR)?;
-                for (k, (v, _)) in &c.local_types {
-                    total = add(
-                        total,
-                        tree_row::<String, (String, bool)>() + rust_min_str_heap(k) + rust_min_str_heap(v),
-                    )?;
                 }
             }
         }
@@ -7171,17 +7226,27 @@ mod compact_driver {
         let mut old_exports = FileExportSummaries::default();
         let mut decoded = 0;
         for row in &previous {
-            let _scratch = admit_working_set(gov, "rust-cached-file", &[
-                (4, row.resolved_payload.len()), (4, row.parsed_payload.len()),
-            ])?;
-            let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
-            let mut parsed = read_provider_summary(&row.parsed_payload, gov)?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "rust-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                (resolved, scratch)
+            };
+            let (mut parsed, _parsed_guard) = {
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                read_provider_summary(&parsed_bytes, gov)?
+            };
             validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
             retain_provider_summary(&mut parsed);
             parsed.extraction.symbols = Vec::new();
             let capacity = summary_capacity(&parsed)?;
             old_exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+            drop(_parsed_guard);
         }
         let old_topology_bytes = topology_bytes(&old_exports)?.bytes();
         let manifest_units = old_manifests.iter().filter(|(path, _)| is_rust_manifest(path))
@@ -7219,11 +7284,14 @@ mod compact_driver {
                     && digest == entry.content_blake3
             });
             if let Some(row) = old.filter(|_| unchanged) {
-                let _scratch = admit_working_set(gov, "rust-cached-provider", &[(4, row.parsed_payload.len())])?;
-                let mut parsed = read_provider_summary(&row.parsed_payload, gov)?;
+                let (mut parsed, _provider_guard) = {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    read_provider_summary(&parsed_bytes, gov)?
+                };
                 retain_provider_summary(&mut parsed);
                 let capacity = summary_capacity(&parsed)?;
                 exports.insert(parsed, |row| std::borrow::Cow::Borrowed(row.extraction.rel_path.as_str()), capacity, gov)?;
+                drop(_provider_guard);
             } else {
                 let batch = batches.read_batch(entry, gov)?;
                 let mut scratch = batch.rust_scratch(gov)?;
@@ -7272,9 +7340,17 @@ mod compact_driver {
         let mut decoded = 0;
         for (index, row) in previous.iter().enumerate() {
             let probe_changed = if !force && inputs.paths.contains(&row.rel_path) {
-                let _scratch = admit_working_set(gov, "rust-cached-probes", &[(4, row.resolved_payload.len())])?;
-                let resolved = decode_resolved(&row.resolved_payload, limits.max_blob_bytes,
-                    limits.max_total_hydrated_bytes, &mut decoded)?;
+                let (resolved, _resolved_guard) = {
+                    let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                    let scratch = crate::ir_cache::admit_cache_working_set(
+                        gov,
+                        "rust-cached-probes",
+                        &[(2, resolved_bytes.len())],
+                    )?;
+                    let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
+                        limits.max_total_hydrated_bytes, &mut decoded)?;
+                    (resolved, scratch)
+                };
                 resolved.probed_targets.iter().any(|probe| {
                     let path = probe.probed_rel_path.as_str();
                     old_paths.binary_search(&path).is_ok() != new_paths.binary_search(&path).is_ok()
@@ -7304,11 +7380,21 @@ mod compact_driver {
         let lookup = rust_lookup_capacity(&exports)?;
         let resolved = closure.resolve(&new_paths, rows, force, gov, |index, row, gov| {
             let changed = edits.remove(&index);
-            let bytes = changed.as_ref().map_or(row.parsed_payload.as_slice(), |(payload, _)| payload.as_slice());
-            let _decode = admit_working_set(gov, "rust-cache-resolve-edit", &[(4, bytes.len())])?;
-            let parsed = decode_parsed(bytes,
-                if changed.is_some() { usize::MAX } else { limits.max_blob_bytes },
-                limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+            let (parsed, _parsed_guard) = if let Some((payload, _hold)) = changed.as_ref() {
+                let decode = admit_working_set(gov, "rust-cache-resolve-edit", &[(3, payload.len())])?;
+                let parsed = decode_parsed(payload, usize::MAX, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+                (parsed, decode)
+            } else {
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "rust-cache-resolve-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let parsed = decode_parsed(&parsed_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()), &mut 0)?;
+                (parsed, decode)
+            };
             let _query = admit_working_set(gov, "rust-resolver", &[
                 (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
             ])?;
@@ -7335,12 +7421,12 @@ mod compact_driver {
             let has_wildcard_import = parsed.uses.iter().any(|u| u.is_glob);
             let forward_file_deps: BTreeSet<String> = resolved.forward_file_deps.iter_rows().cloned().collect();
             let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
-            drop(_decode);
             drop(_query);
             drop(changed);
             let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
                 parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
             )?;
+            drop(_parsed_guard);
             let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
@@ -7666,5 +7752,61 @@ mod s4_rust_ownership_tests {
             res_member.cache_stats.write_status,
             CacheWriteStatus::QuotaExceededSkipped { .. }
         ));
+    }
+
+    #[test]
+    fn s4_fail2_rust_9000_member_calls_16kib_type_and_warm_hit() {
+        let long_ty = "T".repeat(16_384);
+        let calls_9000 = "    x0.m();\n".repeat(9_000);
+        let src_9000 = format!("pub struct {long_ty};\npub fn f(x0: {long_ty}) {{\n{calls_9000}}}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let graphs_byp = tempfile::tempdir().unwrap();
+        let graphs_en = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), b"[package]\nname = \"f2\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), src_9000.as_bytes()).unwrap();
+        std::fs::write(dir.path().join("src/aux.rs"), b"pub fn a() -> u32 { 1 }\n").unwrap();
+
+        let byp = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(), graphs_byp.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Bypass, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(byp.outcome, PublishOutcome::Published { .. }));
+
+        let en = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(), graphs_en.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(en.outcome, PublishOutcome::Published { .. }));
+        assert!(matches!(en.cache_stats.write_status, CacheWriteStatus::QuotaExceededSkipped { .. }));
+
+        // N=6 x 2000 calls warm hit control
+        let d2 = tempfile::tempdir().unwrap();
+        let g2 = tempfile::tempdir().unwrap();
+        std::fs::write(d2.path().join("Cargo.toml"), b"[package]\nname = \"f2w\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir_all(d2.path().join("src")).unwrap();
+        let calls_2000 = "    x0.m();\n".repeat(2_000);
+        let mut mod_list = String::new();
+        for i in 0..6 {
+            let file = format!("pub struct {long_ty};\npub fn f{i}(x0: {long_ty}) {{\n{calls_2000}}}\n");
+            std::fs::write(d2.path().join(format!("src/m{i}.rs")), file.as_bytes()).unwrap();
+            mod_list.push_str(&format!("pub mod m{i};\n"));
+        }
+        mod_list.push_str("pub fn s() -> u32 { 1 }\n");
+        std::fs::write(d2.path().join("src/lib.rs"), mod_list.as_bytes()).unwrap();
+
+        let cold = GraphPublisher::publish_worktree_with_cache_options(
+            d2.path(), g2.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+
+        std::fs::write(d2.path().join("src/lib.rs"), mod_list.replace("{ 1 }", "{ 2 }").as_bytes()).unwrap();
+        let warm = GraphPublisher::publish_worktree_with_cache_options(
+            d2.path(), g2.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
     }
 }

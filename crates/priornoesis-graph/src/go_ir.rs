@@ -5439,23 +5439,65 @@ fn go_dep_group(parsed: &GoParsedFile) -> Option<priornoesis_storage::CachedDepG
 fn decode_verified_go_file(
     h: &HydratedPartitionFile, max_blob: usize, max_total: usize, decoded_acc: &mut usize,
 ) -> Result<(GoParsedFile, GoResolvedFile), IrCacheError> {
-    let p_has_magic = h.parsed_payload.starts_with(GO_IR_BLOB_MAGIC);
-    let r_has_magic = h.resolved_payload.starts_with(GO_IR_BLOB_MAGIC);
+    decode_verified_go_payloads(
+        h,
+        &h.parsed_payload,
+        &h.resolved_payload,
+        max_blob,
+        max_total,
+        decoded_acc,
+    )
+}
+
+fn decode_verified_go_file_admitted(
+    h: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((GoParsedFile, GoResolvedFile), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = h.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = h.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "go-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_go_payloads(
+        h,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_go_payloads(
+    h: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob: usize,
+    max_total: usize,
+    decoded_acc: &mut usize,
+) -> Result<(GoParsedFile, GoResolvedFile), IrCacheError> {
+    let p_has_magic = parsed_payload.starts_with(GO_IR_BLOB_MAGIC);
+    let r_has_magic = resolved_payload.starts_with(GO_IR_BLOB_MAGIC);
     if p_has_magic || r_has_magic {
         if !(p_has_magic
             && r_has_magic
-            && h.parsed_payload.len() >= GO_IR_HEADER_LEN
-            && h.resolved_payload.len() >= GO_IR_HEADER_LEN)
+            && parsed_payload.len() >= GO_IR_HEADER_LEN
+            && resolved_payload.len() >= GO_IR_HEADER_LEN)
         {
             return Err(IrCacheError::Codec(format!(
                 "malformed framed Go cache header for '{}'",
                 h.rel_path
             )));
         }
-        check_framed_budget(h.parsed_payload.len(), max_blob, max_total, decoded_acc)?;
-        check_framed_budget(h.resolved_payload.len(), max_blob, max_total, decoded_acc)?;
-        let p_ver = u32::from_le_bytes(h.parsed_payload[8..12].try_into().unwrap());
-        let r_ver = u32::from_le_bytes(h.resolved_payload[8..12].try_into().unwrap());
+        check_framed_budget(parsed_payload.len(), max_blob, max_total, decoded_acc)?;
+        check_framed_budget(resolved_payload.len(), max_blob, max_total, decoded_acc)?;
+        let p_ver = u32::from_le_bytes(parsed_payload[8..12].try_into().unwrap());
+        let r_ver = u32::from_le_bytes(resolved_payload[8..12].try_into().unwrap());
         if p_ver != r_ver || p_ver == 0 {
             return Err(IrCacheError::Integrity(format!(
                 "mismatched or invalid Go cache payload version ({p_ver}, {r_ver}) for '{}'",
@@ -5466,13 +5508,13 @@ fn decode_verified_go_file(
             // Checked legacy Go v2 payload recognition: only classify as IncompatiblePartition
             // if BOTH checked rkyv decoding under exact v2 DTOs AND all 8 metadata checks succeed.
             let legacy_parsed: GoParsedFileV2LegacyDto = decode_rkyv(
-                &h.parsed_payload[GO_IR_HEADER_LEN..],
+                &parsed_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
             )?;
             let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
-                &h.resolved_payload[GO_IR_HEADER_LEN..],
+                &resolved_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
@@ -5501,13 +5543,13 @@ fn decode_verified_go_file(
             // Checked legacy Go v3 payload recognition: only classify as IncompatiblePartition
             // if checked rkyv decoding under exact v3 DTOs, marker validation, and all 8 metadata checks succeed.
             let legacy_parsed: GoParsedFileV3LegacyDto = decode_rkyv(
-                &h.parsed_payload[GO_IR_HEADER_LEN..],
+                &parsed_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
             )?;
             let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
-                &h.resolved_payload[GO_IR_HEADER_LEN..],
+                &resolved_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
@@ -5539,13 +5581,13 @@ fn decode_verified_go_file(
             // Checked legacy Go v4 payload recognition: v4 and v5 share identical inner DTO
             // layouts, so reuse GoParsedFileDto + GoResolvedFileDto for strict validation.
             let legacy_parsed_dto: GoParsedFileDto = decode_rkyv(
-                &h.parsed_payload[GO_IR_HEADER_LEN..],
+                &parsed_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
             )?;
             let legacy_resolved_dto: GoResolvedFileDto = decode_rkyv(
-                &h.resolved_payload[GO_IR_HEADER_LEN..],
+                &resolved_payload[GO_IR_HEADER_LEN..],
                 max_blob,
                 max_total,
                 decoded_acc,
@@ -5578,13 +5620,13 @@ fn decode_verified_go_file(
             )));
         }
         let parsed_dto: GoParsedFileDto = decode_rkyv(
-            &h.parsed_payload[GO_IR_HEADER_LEN..],
+            &parsed_payload[GO_IR_HEADER_LEN..],
             max_blob,
             max_total,
             decoded_acc,
         )?;
         let resolved_dto: GoResolvedFileDto = decode_rkyv(
-            &h.resolved_payload[GO_IR_HEADER_LEN..],
+            &resolved_payload[GO_IR_HEADER_LEN..],
             max_blob,
             max_total,
             decoded_acc,
@@ -5612,9 +5654,9 @@ fn decode_verified_go_file(
         // Legacy unframed Go v1 payload recognition: only classify as IncompatiblePartition
         // if BOTH checked rkyv decoding under exact v1 DTOs AND metadata checks succeed.
         let legacy_parsed: GoParsedFileV1LegacyDto =
-            decode_rkyv(&h.parsed_payload, max_blob, max_total, decoded_acc)?;
+            decode_rkyv(parsed_payload, max_blob, max_total, decoded_acc)?;
         let legacy_resolved_dto: GoResolvedFileDto =
-            decode_rkyv(&h.resolved_payload, max_blob, max_total, decoded_acc)?;
+            decode_rkyv(resolved_payload, max_blob, max_total, decoded_acc)?;
         let legacy_resolved: GoResolvedFile = legacy_resolved_dto.into();
         if legacy_parsed.rel_path != h.rel_path
             || legacy_resolved.summary.rel_path != h.rel_path
@@ -7795,11 +7837,8 @@ mod compact_driver {
         let mut dirty = BTreeSet::new();
         let mut decoded = 0;
         for (idx, row) in previous.iter().enumerate() {
-            let _scratch = admit_working_set(gov, "go-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (parsed, _) = decode_verified_go_file(row, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
+            let ((parsed, _), _file_guard) =
+                decode_verified_go_file_admitted(row, limits, &mut decoded, gov)?;
             let pkg = &parsed.extraction.package_name;
             group_text.absorb(admit_working_set(gov, "go-cache-group-metadata", &[(1, pkg.len())])?);
             old_members.try_push((pkg.clone(), CachedGoRole::from_metadata(&parsed.extraction.build_meta)))?;
@@ -7953,19 +7992,36 @@ mod compact_driver {
             for &idx in &wave {
                 let row = &mut rows[idx];
                 let edit = edits.remove(&idx);
-                let payload = edit.as_ref().map_or(row.parsed_payload.as_slice(), |(bytes, _)| bytes.as_slice());
-                let _decode = admit_working_set(gov, "go-cached-edit", &[(4, payload.len())])?;
-                let cap = if edit.is_some() { usize::MAX } else { limits.max_blob_bytes };
-                let total = limits.max_total_hydrated_bytes.max(payload.len());
-                let mut decoded = 0;
-                check_framed_budget(payload.len(), cap, total, &mut decoded)?;
-                let dto: GoParsedFileDto = decode_rkyv(&payload[GO_IR_HEADER_LEN..], cap, total, &mut decoded)?;
-                let mut parsed = dto.try_into_parsed()?;
+                let (mut parsed, payload_len, _parsed_guard) = if let Some((payload, _hold)) = edit.as_ref() {
+                    let decode = admit_working_set(gov, "go-cached-edit", &[(3, payload.len())])?;
+                    let total = limits.max_total_hydrated_bytes.max(payload.len());
+                    let mut decoded = 0;
+                    check_framed_budget(payload.len(), usize::MAX, total, &mut decoded)?;
+                    let dto: GoParsedFileDto = decode_rkyv(&payload[GO_IR_HEADER_LEN..], usize::MAX, total, &mut decoded)?;
+                    (dto.try_into_parsed()?, payload.len(), decode)
+                } else {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    let decode = crate::ir_cache::admit_cache_working_set(
+                        gov,
+                        "go-cached-edit",
+                        &[(2, parsed_bytes.len())],
+                    )?;
+                    let total = limits.max_total_hydrated_bytes.max(parsed_bytes.len());
+                    let mut decoded = 0;
+                    check_framed_budget(parsed_bytes.len(), limits.max_blob_bytes, total, &mut decoded)?;
+                    let dto: GoParsedFileDto = decode_rkyv(
+                        &parsed_bytes[GO_IR_HEADER_LEN..],
+                        limits.max_blob_bytes,
+                        total,
+                        &mut decoded,
+                    )?;
+                    (dto.try_into_parsed()?, parsed_bytes.len(), decode)
+                };
                 if manifest_changed {
                     parsed.effective_manifest_fp.clone_from(&model.global_manifest_fp);
                     parsed.file_resolution_fp = compute_go_resolution_fp(&parsed.extraction, &model.global_manifest_fp);
                 }
-                let _resolution = driver.admit_resolver(&parsed, payload.len(), cohort, gov)?;
+                let _resolution = driver.admit_resolver(&parsed, payload_len, cohort, gov)?;
 
                 let mut resolver = CompactGoResolver {
                     waiters: BudgetedWaiterSink::new(&waiter_governor, "go:")?,
@@ -8185,7 +8241,7 @@ pub(crate) fn emit_cached_go_nodes(
     rows: &[HydratedPartitionFile], limits: priornoesis_storage::IrCacheLimits,
     sink: &mut crate::compact_ir::CompactGraphSink, gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<CachedGoGroups, crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error, visit_borrowed_declarations};
+    use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     use crate::resource::CapacityClass::TransientWorking;
     const PHASE: &str = "go-cached-groups";
     const PAYLOAD: &str = "group-metadata";
@@ -8193,12 +8249,8 @@ pub(crate) fn emit_cached_go_nodes(
     let mut text = gov.try_admit_guard(TransientWorking, PHASE, PAYLOAD, 0)?;
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "go-cached-file", &[
-            (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-        ])?;
-        let (parsed, resolved) = decode_verified_go_file(
-            row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-        )?;
+        let ((parsed, resolved), _file_guard) =
+            decode_verified_go_file_admitted(row, limits, &mut decoded, gov)?;
         let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
         let ext = parsed.extraction;
         let role = CachedGoRole::from_metadata(&ext.build_meta);
@@ -8299,17 +8351,24 @@ pub(crate) fn emit_cached_go_relationships(
     sink: &mut crate::compact_ir::CompactGraphSink, deps: &mut crate::partition_driver::DependencySink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::partition_driver::compact_error;
     use crate::workspace_ir::PartitionKind;
     let members = groups.members.as_slice();
     let membership = install_cached_go_groups(rows, members, sink, gov)?;
     let mut decoded = 0;
     for (index, row) in rows.iter().enumerate() {
-        let _scratch = admit_working_set(gov, "go-cached-file", &[(4, row.resolved_payload.len())])?;
-        check_framed_budget(row.resolved_payload.len(), limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-        let archived: GoResolvedFileDto = decode_rkyv(&row.resolved_payload[GO_IR_HEADER_LEN..],
-            limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-        let resolved: GoResolvedFile = archived.into();
+        let (resolved, _resolved_guard) = {
+            let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+            let scratch = crate::ir_cache::admit_cache_working_set(
+                gov,
+                "go-cached-file",
+                &[(2, resolved_bytes.len())],
+            )?;
+            check_framed_budget(resolved_bytes.len(), limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+            let archived: GoResolvedFileDto = decode_rkyv(&resolved_bytes[GO_IR_HEADER_LEN..],
+                limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
+            (GoResolvedFile::from(archived), scratch)
+        };
         for edge in &resolved.edges {
             sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
         }

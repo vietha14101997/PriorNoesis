@@ -563,6 +563,48 @@ fn decode_verified_cache_file(
     max_total_bytes: usize,
     decoded_acc: &mut usize,
 ) -> Result<(BashFileExtraction, PerFileResolution), IrCacheError> {
+    decode_verified_bash_payloads(
+        entry,
+        &entry.parsed_payload,
+        &entry.resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )
+}
+
+fn decode_verified_bash_file_admitted(
+    entry: &HydratedPartitionFile,
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((BashFileExtraction, PerFileResolution), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
+    let guard = crate::ir_cache::admit_cache_working_set(
+        gov,
+        "bash-cached-file",
+        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    )?;
+    let decoded = decode_verified_bash_payloads(
+        entry,
+        &parsed_bytes,
+        &resolved_bytes,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        decoded_acc,
+    )?;
+    Ok((decoded, guard))
+}
+
+fn decode_verified_bash_payloads(
+    entry: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+) -> Result<(BashFileExtraction, PerFileResolution), IrCacheError> {
     if entry.partition != "bash" {
         return Err(IrCacheError::IncompatiblePartition(format!(
             "hydrated Bash entry '{}' has partition '{}'",
@@ -570,13 +612,13 @@ fn decode_verified_cache_file(
         )));
     }
     let ext = decode_bash_parsed_v1(
-        &entry.parsed_payload,
+        parsed_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
     )?;
     let res = decode_bash_resolved_v1(
-        &entry.resolved_payload,
+        resolved_payload,
         max_blob_bytes,
         max_total_bytes,
         decoded_acc,
@@ -2208,12 +2250,8 @@ mod compact_driver {
         let mut old_exports = FileExportSummaries::default();
         let mut decoded = 0;
         for row in &previous {
-            let _scratch = admit_working_set(gov, "bash-cached-file", &[
-                (4, row.parsed_payload.len()), (4, row.resolved_payload.len()),
-            ])?;
-            let (ext, resolved) = decode_verified_cache_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            )?;
+            let ((ext, resolved), _file_guard) =
+                decode_verified_bash_file_admitted(row, limits, &mut decoded, gov)?;
             old_approximate.push(is_file_approx_or_tainted(&ext, resolved.file_summary.as_ref()));
             insert_bash_export(&mut old_exports, ext, gov)?;
         }
@@ -2244,9 +2282,9 @@ mod compact_driver {
                     && digest == entry.content_blake3
             });
             if let Some(row) = cached.filter(|_| unchanged) {
-                let _scratch = admit_working_set(gov, "bash-cached-provider", &[(4, row.parsed_payload.len())])?;
+                let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
                 let ext = decode_bash_parsed_v1(
-                    &row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0,
+                    &parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0,
                 )?;
                 insert_bash_export(&mut exports, ext, gov)?;
             } else {
@@ -2303,11 +2341,26 @@ mod compact_driver {
             for &index in &wave {
                 let row = &mut rows[index];
                 let parsed = edits.remove(&index);
-                let payload = parsed.as_ref().map_or(row.parsed_payload.as_slice(), |(bytes, _)| bytes.as_slice());
-                let _decode = admit_working_set(gov, "bash-cached-edit", &[(4, payload.len())])?;
-                let cap = if parsed.is_some() { usize::MAX } else { limits.max_blob_bytes };
-                let ext = decode_bash_parsed_v1(payload, cap, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
-                let _query = admit_bash_resolution(&ext, &exports, payload.len(), gov)?;
+                let (ext, payload_len, _parsed_guard) = if let Some((bytes, _hold)) = parsed.as_ref() {
+                    let decode = admit_working_set(gov, "bash-cached-edit", &[(3, bytes.len())])?;
+                    let ext = decode_bash_parsed_v1(bytes, usize::MAX, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+                    (ext, bytes.len(), decode)
+                } else {
+                    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
+                    let decode = crate::ir_cache::admit_cache_working_set(
+                        gov,
+                        "bash-cached-edit",
+                        &[(2, parsed_bytes.len())],
+                    )?;
+                    let ext = decode_bash_parsed_v1(
+                        &parsed_bytes,
+                        limits.max_blob_bytes,
+                        limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                        &mut 0,
+                    )?;
+                    (ext, parsed_bytes.len(), decode)
+                };
+                let _query = admit_bash_resolution(&ext, &exports, payload_len, gov)?;
 
                 let mut result = resolve_bash_file(
                     &ext, |path| exports.get(path).map(BashExport::view), &cycles, Some(gov),
@@ -2416,19 +2469,24 @@ pub(crate) fn emit_cached_bash(
     mut relationships: Option<&mut crate::partition_driver::DependencySink>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::partition_driver::{admit_working_set, compact_error};
+    use crate::partition_driver::compact_error;
     use crate::workspace_ir::PartitionKind;
 
     let mut decoded = 0;
     for row in rows {
-        let _scratch = admit_working_set(gov, "bash-cached-file", &[
-            (4, row.resolved_payload.len()),
-            (if relationships.is_some() { 0 } else { 4 }, row.parsed_payload.len()),
-        ])?;
         if let Some(deps) = relationships.as_deref_mut() {
-            let resolved = decode_bash_resolved_v1(
-                &row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            )?;
+            let (resolved, _resolved_guard) = {
+                let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
+                let scratch = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "bash-cached-file",
+                    &[(2, resolved_bytes.len())],
+                )?;
+                let resolved = decode_bash_resolved_v1(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                )?;
+                (resolved, scratch)
+            };
             for edge in resolved.edges.iter() {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
             }
@@ -2439,9 +2497,8 @@ pub(crate) fn emit_cached_bash(
                 resolved.deps.iter().map(String::as_str),
                 resolved.waiters.iter().map(String::as_str), false, gov)?;
         } else {
-            let (_, resolved) = decode_verified_cache_file(
-                row, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            )?;
+            let ((_, resolved), _file_guard) =
+                decode_verified_bash_file_admitted(row, limits, &mut decoded, gov)?;
             let summary = resolved.file_summary.as_ref().expect("validated Bash summary");
             let file = sink.emit_file(summary, gov).map_err(compact_error)?;
             for (key, node) in &resolved.nodes {

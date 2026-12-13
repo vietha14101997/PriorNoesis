@@ -23,13 +23,13 @@ use crate::{Confidence, FileCapability, RelationKind};
     feature = "lang-swift"
 ))]
 use priornoesis_storage::{
-    ir_cache_exists_nofollow, CachedDepGroupRow, CachedFileRow, CachedManifestRow, IrCacheDb,
-    IrCacheDbError, IrCacheLimits, IrCacheResetOutcome, IrCacheSnapshotV3, IrCacheSnapshotV3Row,
-    StorageError, WorktreeCacheBuildGuard,
+    ir_cache_exists_nofollow, CachedFileRow, CachedManifestRow, IrCacheDb, IrCacheDbError,
+    IrCacheLimits, IrCacheResetOutcome, IrCacheSnapshotV3, IrCacheSnapshotV3Row, StorageError,
+    WorktreeCacheBuildGuard,
 };
 use priornoesis_storage::{
-    compute_grammar_epochs_blake3, encode_canonical_grammar_epochs, GraphWorktreeLayout,
-    IrCacheMetaRow, IrCacheMetaV2,
+    compute_grammar_epochs_blake3, encode_canonical_grammar_epochs, CachedDepGroupRow,
+    GraphWorktreeLayout, IrCacheMetaRow, IrCacheMetaV2,
 };
 use priornoesis_symbol::{Fingerprint, SymbolKey};
 use rkyv::rancor::{self, Source};
@@ -262,6 +262,102 @@ impl From<crate::publish::PublishError> for CompactCacheLoadError {
     feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
+pub(crate) fn admit_cache_working_set(
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    items: &[(usize, usize)],
+) -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError> {
+    crate::partition_driver::admit_working_set(governor, resource, items).map_err(|err| match err {
+        crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+            CompactCacheLoadError::Cache(IrCacheError::CapExceeded(err.to_string()))
+        }
+        other => CompactCacheLoadError::Resource(other),
+    })
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) struct AdmittedPayload<'a> {
+    bytes: Cow<'a, [u8]>,
+    _guard: Option<crate::resource::AdmissionGuard>,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl std::fmt::Debug for AdmittedPayload<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedPayload")
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<'a> std::ops::Deref for AdmittedPayload<'a> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<'a> AdmittedPayload<'a> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) fn admit_stored_payload<'a>(
+    stored: &'a [u8],
+    limits: IrCacheLimits,
+    governor: &mut crate::resource::ResourceGovernor,
+) -> Result<AdmittedPayload<'a>, CompactCacheLoadError> {
+    let mut single_acc = 0usize;
+    let expected_len = validate_stored_cache_blob_bounds(
+        stored,
+        limits.max_blob_bytes,
+        limits.max_total_hydrated_bytes,
+        &mut single_acc,
+    )?;
+    if !stored.starts_with(IR_CACHE_LZ4_MAGIC) {
+        return Ok(AdmittedPayload {
+            bytes: Cow::Borrowed(stored),
+            _guard: None,
+        });
+    }
+    let guard = admit_cache_working_set(governor, "lz4-decompress", &[(1, expected_len)])?;
+    let raw = lz4_block_decompress_exact(&stored[IR_CACHE_LZ4_HEADER_LEN..], expected_len)?;
+    Ok(AdmittedPayload {
+        bytes: Cow::Owned(raw),
+        _guard: Some(guard),
+    })
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
 pub(crate) fn with_checked_cache_archive<T, O>(
     bytes: &[u8],
     governor: &mut crate::resource::ResourceGovernor,
@@ -277,7 +373,7 @@ where
     struct AlignedBlock([u8; 16]);
 
     let blocks = bytes.len().div_ceil(16);
-    let _scratch = crate::partition_driver::admit_working_set(governor, resource, &[(blocks, 16)])?;
+    let _scratch = admit_cache_working_set(governor, resource, &[(blocks, 16)])?;
     let mut buf = crate::resource::allocate_admitted_vec(blocks, "compact-builder", resource)?;
     buf.resize(blocks, AlignedBlock([0; 16]));
     for (block, source) in buf.iter_mut().zip(bytes.chunks(16)) {
@@ -1166,12 +1262,20 @@ pub(crate) fn maybe_compress_cache_blob(
 }
 
 #[allow(dead_code)]
-pub(crate) fn maybe_decompress_cache_slice<'a>(
-    stored: &'a [u8],
+pub(crate) fn stored_uncompressed_len(stored: &[u8]) -> usize {
+    if stored.starts_with(IR_CACHE_LZ4_MAGIC) && stored.len() >= IR_CACHE_LZ4_HEADER_LEN {
+        u32::from_le_bytes(stored[8..12].try_into().expect("4 bytes")) as usize
+    } else {
+        stored.len()
+    }
+}
+
+pub(crate) fn validate_stored_cache_blob_bounds(
+    stored: &[u8],
     max_blob_bytes: usize,
     max_total_hydrated_bytes: usize,
     hydrated_acc: &mut usize,
-) -> Result<Cow<'a, [u8]>, IrCacheError> {
+) -> Result<usize, IrCacheError> {
     if !stored.starts_with(IR_CACHE_LZ4_MAGIC) {
         if stored.len() > max_blob_bytes {
             return Err(IrCacheError::CapExceeded(format!(
@@ -1189,7 +1293,7 @@ pub(crate) fn maybe_decompress_cache_slice<'a>(
             )));
         }
         *hydrated_acc = next;
-        return Ok(Cow::Borrowed(stored));
+        return Ok(stored.len());
     }
 
     if stored.len() < IR_CACHE_LZ4_HEADER_LEN {
@@ -1221,9 +1325,28 @@ pub(crate) fn maybe_decompress_cache_slice<'a>(
             "total hydrated bytes {next} exceeds max_total_hydrated_bytes {max_total_hydrated_bytes}"
         )));
     }
-    let decompressed =
-        lz4_block_decompress_exact(&stored[IR_CACHE_LZ4_HEADER_LEN..], uncompressed_len)?;
     *hydrated_acc = next;
+    Ok(uncompressed_len)
+}
+
+#[allow(dead_code)]
+pub(crate) fn maybe_decompress_cache_slice<'a>(
+    stored: &'a [u8],
+    max_blob_bytes: usize,
+    max_total_hydrated_bytes: usize,
+    hydrated_acc: &mut usize,
+) -> Result<Cow<'a, [u8]>, IrCacheError> {
+    let expected_len = validate_stored_cache_blob_bounds(
+        stored,
+        max_blob_bytes,
+        max_total_hydrated_bytes,
+        hydrated_acc,
+    )?;
+    if !stored.starts_with(IR_CACHE_LZ4_MAGIC) {
+        return Ok(Cow::Borrowed(stored));
+    }
+    let decompressed =
+        lz4_block_decompress_exact(&stored[IR_CACHE_LZ4_HEADER_LEN..], expected_len)?;
     Ok(Cow::Owned(decompressed))
 }
 
@@ -2370,10 +2493,35 @@ impl ExportedPartitionFile {
     feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
     feature = "lang-swift"
 ))]
+#[cfg(any(
+    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
+    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+impl HydratedPartitionFile {
+    pub(crate) fn parsed_payload_admitted(
+        &self,
+        limits: IrCacheLimits,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<AdmittedPayload<'_>, CompactCacheLoadError> {
+        admit_stored_payload(&self.parsed_payload, limits, gov)
+    }
+
+    pub(crate) fn resolved_payload_admitted(
+        &self,
+        limits: IrCacheLimits,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<AdmittedPayload<'_>, CompactCacheLoadError> {
+        admit_stored_payload(&self.resolved_payload, limits, gov)
+    }
+}
+
 struct ValidatedCacheRows {
     manifests: BTreeMap<String, Vec<u8>>,
     files: Vec<HydratedPartitionFile>,
     orphan_membership: bool,
+    retained_guard: Option<crate::resource::AdmissionGuard>,
 }
 
 #[cfg(any(
@@ -2441,6 +2589,7 @@ impl VerifiedV2Cache {
     pub(crate) fn has_legacy_community_state(&self, limits: IrCacheLimits) -> bool {
         self.metadata.community_state_blob.as_deref().is_some_and(|blob| {
             !blob.starts_with(COMM_STATE_BLOB_MAGIC)
+                && !blob.starts_with(IR_CACHE_LZ4_MAGIC)
                 && blob.len() <= limits.max_blob_bytes.min(limits.max_total_hydrated_bytes)
                 && compute_community_state_blake3(&self.metadata.worktree_id, blob)
                     == self.metadata.community_state_blake3
@@ -2448,18 +2597,26 @@ impl VerifiedV2Cache {
     }
 
     pub(crate) fn community_state(
-        &self, limits: IrCacheLimits, bind_legacy: impl FnOnce(&[String]) -> Option<[u8; 32]>,
+        &self,
+        limits: IrCacheLimits,
+        gov: Option<&mut crate::resource::ResourceGovernor>,
+        bind_legacy: impl FnOnce(&[String]) -> Option<[u8; 32]>,
     ) -> Option<crate::leiden::CommunityCacheState> {
         IrCache::decode_cached_communities(
             &self.metadata.worktree_id, &self.metadata.community_state_blake3,
-            self.metadata.community_state_blob.as_deref(), limits,
+            self.metadata.community_state_blob.as_deref(), limits, gov,
             |blob| IrCache::decode_legacy_communities(blob, limits, bind_legacy),
         )
     }
 
     pub(crate) fn into_exported_rows(
         self,
-    ) -> (BTreeMap<String, Vec<u8>>, impl Iterator<Item = ExportedPartitionFile>) {
+    ) -> (
+        BTreeMap<String, Vec<u8>>,
+        impl Iterator<Item = ExportedPartitionFile>,
+        Option<crate::resource::AdmissionGuard>,
+    ) {
+        let retained_guard = self.rows.retained_guard;
         let rows = self.rows.files.into_iter().map(|row| ExportedPartitionFile {
             rel_path: row.rel_path,
             partition: crate::workspace_ir::PartitionKind::from_cache_name(&row.partition)
@@ -2482,7 +2639,7 @@ impl VerifiedV2Cache {
             dep_group: row.expected_dep_group,
             unresolved_waiter_keys: row.expected_waiter_keys,
         });
-        (self.rows.manifests, rows)
+        (self.rows.manifests, rows, retained_guard)
     }
 }
 
@@ -2532,7 +2689,7 @@ impl IrCache {
         ),
         StorageError,
     > {
-        let (verified, outcome, resets) = Self::load_verified_v2(layout, guard, compat_key, limits, policy)?;
+        let (verified, outcome, resets) = Self::load_verified_v2(layout, guard, compat_key, limits, policy, None)?;
         match verified {
             Some(verified) => Self::hydrate_v2_legacy(verified, layout, guard, limits),
             None => Ok((None, None, outcome, resets)),
@@ -2545,6 +2702,7 @@ impl IrCache {
         compat_key: &IrCacheCompatKey,
         limits: IrCacheLimits,
         policy: CachePolicy,
+        gov: Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<(Option<VerifiedV2Cache>, CacheLoadOutcome, u64), StorageError> {
         if policy == CachePolicy::Bypass {
             return Ok((None, CacheLoadOutcome::Bypassed, 0));
@@ -2583,7 +2741,7 @@ impl IrCache {
         };
 
         let db_dev_ino = db.db_dev_ino();
-        let snap_res = Self::read_verified_cache_rows(&db, compat_key, limits);
+        let snap_res = Self::read_verified_cache_rows(&db, compat_key, limits, gov);
         // Close IrCacheDb BEFORE any potential reset (so lifecycle active_handles == 0).
         drop(db);
 
@@ -2657,12 +2815,30 @@ impl IrCache {
         CacheLoadOutcome,
         u64,
     ), StorageError> {
-        let VerifiedV2Cache { rows, metadata: community, dev_ino: db_dev_ino } = verified;
-        match Self::hydrate_verified_cache_rows(rows, limits) {
+        let VerifiedV2Cache { mut rows, metadata: community, dev_ino: db_dev_ino } = verified;
+        let mut decomp_acc = 0usize;
+        let decomp_res = (|| -> Result<(), IrCacheError> {
+            for f in &mut rows.files {
+                f.parsed_payload = maybe_decompress_cache_blob(
+                    std::mem::take(&mut f.parsed_payload),
+                    limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes,
+                    &mut decomp_acc,
+                )?;
+                f.resolved_payload = maybe_decompress_cache_blob(
+                    std::mem::take(&mut f.resolved_payload),
+                    limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes,
+                    &mut decomp_acc,
+                )?;
+            }
+            Ok(())
+        })();
+        match decomp_res.and_then(|()| Self::hydrate_verified_cache_rows(rows, limits)) {
             Ok(builder) => {
                 let cached_comm = Self::decode_cached_communities(
                     &community.worktree_id, &community.community_state_blake3,
-                    community.community_state_blob.as_deref(), limits, |blob| {
+                    community.community_state_blob.as_deref(), limits, None, |blob| {
                         // Historical V1 has no structural fingerprint and
                         // never reuses community state on a Go worktree.
                         let graph = builder.graph();
@@ -2704,6 +2880,7 @@ impl IrCache {
         digest: &str,
         blob: Option<&[u8]>,
         limits: IrCacheLimits,
+        mut gov: Option<&mut crate::resource::ResourceGovernor>,
         legacy_state: impl FnOnce(&[u8]) -> Option<crate::leiden::CommunityCacheState>,
     ) -> Option<crate::leiden::CommunityCacheState> {
         let blob = blob?;
@@ -2711,11 +2888,36 @@ impl IrCache {
             return None;
         }
         let mut comm_acc = 0usize;
-        let unwrapped = maybe_decompress_cache_slice(
+        let expected_len = validate_stored_cache_blob_bounds(
             blob,
             limits.max_blob_bytes,
             limits.max_total_hydrated_bytes,
             &mut comm_acc,
+        )
+        .ok()?;
+        let _comm_guard = if blob.starts_with(IR_CACHE_LZ4_MAGIC) {
+            if let Some(g) = gov.as_deref_mut() {
+                Some(
+                    g.try_admit_guard(
+                        crate::resource::CapacityClass::TransientWorking,
+                        "ir-cache-hydrate",
+                        "community-state-lz4",
+                        expected_len as u64,
+                    )
+                    .ok()?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut slice_acc = 0usize;
+        let unwrapped = maybe_decompress_cache_slice(
+            blob,
+            limits.max_blob_bytes,
+            limits.max_total_hydrated_bytes,
+            &mut slice_acc,
         )
         .ok()?;
         if unwrapped.starts_with(COMM_STATE_BLOB_MAGIC) {
@@ -2814,9 +3016,36 @@ impl IrCache {
         }
     }
 
+    fn admit_stored_chunk(
+        retained: &mut Option<crate::resource::AdmissionGuard>,
+        gov: &mut Option<&mut crate::resource::ResourceGovernor>,
+        resource: &'static str,
+        bytes: usize,
+    ) -> Result<(), IrCacheError> {
+        if let Some(g) = gov.as_deref_mut() {
+            let guard = g
+                .try_admit_guard(
+                    crate::resource::CapacityClass::TransientWorking,
+                    "ir-cache-verify",
+                    resource,
+                    bytes as u64,
+                )
+                .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+            if let Some(existing) = retained.as_mut() {
+                existing.absorb(guard);
+            } else {
+                *retained = Some(guard);
+            }
+        }
+        Ok(())
+    }
+
     #[allow(clippy::type_complexity)]
     fn read_verified_cache_rows(
-        db: &IrCacheDb, compat_key: &IrCacheCompatKey, limits: IrCacheLimits,
+        db: &IrCacheDb,
+        compat_key: &IrCacheCompatKey,
+        limits: IrCacheLimits,
+        mut gov: Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>, IrCacheDbError> {
         let mut staged = None;
         let mut hydrated_acc = 0usize;
@@ -2824,14 +3053,42 @@ impl IrCache {
             if let IrCacheSnapshotV3Row::Metadata(meta, counts) = event {
                 // An incompatible cache still completes the checked read so
                 // storage errors keep their existing precedence over graph checks.
-                let rows = compat_key.matches_meta_v2(&meta).then(|| Ok(ValidatedCacheRows {
-                    manifests: BTreeMap::new(),
-                    files: Vec::with_capacity(counts.files),
-                    orphan_membership: false,
-                }));
+                let rows = compat_key.matches_meta_v2(&meta).then(|| {
+                    let mut retained_guard = None;
+                    let init_bytes = counts
+                        .files
+                        .saturating_mul(std::mem::size_of::<HydratedPartitionFile>())
+                        .saturating_add(
+                            meta.legacy
+                                .community_state_blob
+                                .as_ref()
+                                .map_or(0, Vec::capacity),
+                        );
+                    if let Err(err) = Self::admit_stored_chunk(
+                        &mut retained_guard,
+                        &mut gov,
+                        "verified-cache-spine",
+                        init_bytes,
+                    ) {
+                        return Err(err);
+                    }
+                    let mut files = Vec::new();
+                    if files.try_reserve_exact(counts.files).is_err() {
+                        return Err(IrCacheError::CapExceeded(format!(
+                            "verified cache file spine reservation failed ({} rows)",
+                            counts.files
+                        )));
+                    }
+                    Ok(ValidatedCacheRows {
+                        manifests: BTreeMap::new(),
+                        files,
+                        orphan_membership: false,
+                        retained_guard,
+                    })
+                });
                 staged = Some((meta, rows));
             } else if let Some((_, Some(Ok(rows)))) = &mut staged {
-                if let Err(error) = Self::accept_cache_row(rows, event, limits, &mut hydrated_acc) {
+                if let Err(error) = Self::accept_cache_row(rows, event, limits, &mut hydrated_acc, &mut gov) {
                     staged.as_mut().expect("metadata precedes rows").1 = Some(Err(error));
                 }
             }
@@ -2849,10 +3106,13 @@ impl IrCache {
         limits: IrCacheLimits,
     ) -> Result<crate::workspace_ir::WorkspaceGraphBuilder, IrCacheError> {
         let mut rows = ValidatedCacheRows {
-            manifests: BTreeMap::new(), files: Vec::with_capacity(snap.files.len()),
+            manifests: BTreeMap::new(),
+            files: Vec::with_capacity(snap.files.len()),
             orphan_membership: false,
+            retained_guard: None,
         };
         let mut hydrated_acc = 0usize;
+        let mut no_gov = None;
         snap.files.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
         for event in snap.manifests.into_iter().map(IrCacheSnapshotV3Row::Manifest)
             .chain(snap.files.into_iter().map(IrCacheSnapshotV3Row::File))
@@ -2860,7 +3120,22 @@ impl IrCache {
             .chain(snap.dep_groups.into_iter().map(IrCacheSnapshotV3Row::DepGroup))
             .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV3Row::Waiter(k, f)))
         {
-            Self::accept_cache_row(&mut rows, event, limits, &mut hydrated_acc)?;
+            Self::accept_cache_row(&mut rows, event, limits, &mut hydrated_acc, &mut no_gov)?;
+        }
+        let mut decomp_acc = 0usize;
+        for f in &mut rows.files {
+            f.parsed_payload = maybe_decompress_cache_blob(
+                std::mem::take(&mut f.parsed_payload),
+                limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes,
+                &mut decomp_acc,
+            )?;
+            f.resolved_payload = maybe_decompress_cache_blob(
+                std::mem::take(&mut f.resolved_payload),
+                limits.max_blob_bytes,
+                limits.max_total_hydrated_bytes,
+                &mut decomp_acc,
+            )?;
         }
         Self::hydrate_verified_cache_rows(Self::finish_cache_rows(rows)?, limits)
     }
@@ -2882,6 +3157,7 @@ impl IrCache {
         event: IrCacheSnapshotV3Row,
         limits: IrCacheLimits,
         hydrated_acc: &mut usize,
+        gov: &mut Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<(), IrCacheError> {
         match event {
             IrCacheSnapshotV3Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
@@ -2892,13 +3168,35 @@ impl IrCache {
                         "manifest '{}' content_blake3 mismatch", m.rel_path,
                     )));
                 }
+                let bytes = m
+                    .raw_bytes
+                    .capacity()
+                    .saturating_add(m.rel_path.capacity())
+                    .saturating_add(64);
+                Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-manifest", bytes)?;
                 rows.manifests.insert(m.rel_path, m.raw_bytes);
             }
             IrCacheSnapshotV3Row::File(file) => {
-                rows.files.push(Self::verify_file_row(file, limits, hydrated_acc)?);
+                let verified = Self::verify_file_row(file, limits, hydrated_acc)?;
+                let row_bytes = verified
+                    .parsed_payload
+                    .capacity()
+                    .saturating_add(verified.resolved_payload.capacity())
+                    .saturating_add(verified.rel_path.capacity())
+                    .saturating_add(verified.partition.capacity())
+                    .saturating_add(verified.content_blake3.capacity())
+                    .saturating_add(verified.body_fp.capacity())
+                    .saturating_add(verified.file_resolution_fp.capacity())
+                    .saturating_add(verified.resolution_fp.capacity())
+                    .saturating_add(verified.resolution_completeness.capacity())
+                    .saturating_add(verified.parse_status.capacity());
+                Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-row", row_bytes)?;
+                rows.files.push(verified);
             }
             IrCacheSnapshotV3Row::Dependency(src, dst) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &src) {
+                    let bytes = dst.capacity().saturating_add(48);
+                    Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-dep", bytes)?;
                     rows.files[file].expected_file_deps.insert(dst);
                 } else {
                     rows.orphan_membership = true;
@@ -2909,6 +3207,12 @@ impl IrCache {
                     if rows.files[file].expected_dep_group.is_some() {
                         rows.orphan_membership = true;
                     } else {
+                        let bytes = std::mem::size_of::<CachedDepGroupRow>()
+                            .saturating_add(grp.rel_path.capacity())
+                            .saturating_add(grp.group_kind.capacity())
+                            .saturating_add(grp.group_key.capacity())
+                            .saturating_add(grp.role.capacity());
+                        Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-dep-group", bytes)?;
                         rows.files[file].expected_dep_group = Some(grp);
                     }
                 } else {
@@ -2917,6 +3221,8 @@ impl IrCache {
             }
             IrCacheSnapshotV3Row::Waiter(key, path) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &path) {
+                    let bytes = key.capacity().saturating_add(48);
+                    Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-waiter", bytes)?;
                     rows.files[file].expected_waiter_keys.insert(key);
                 } else {
                     rows.orphan_membership = true;
@@ -2971,14 +3277,14 @@ impl IrCache {
                 f.rel_path
             )));
         }
-        let parsed_payload = maybe_decompress_cache_blob(
-            f.parsed_payload,
+        validate_stored_cache_blob_bounds(
+            &f.parsed_payload,
             limits.max_blob_bytes,
             limits.max_total_hydrated_bytes,
             hydrated_acc,
         )?;
-        let resolved_payload = maybe_decompress_cache_blob(
-            f.resolved_payload,
+        validate_stored_cache_blob_bounds(
+            &f.resolved_payload,
             limits.max_blob_bytes,
             limits.max_total_hydrated_bytes,
             hydrated_acc,
@@ -2995,8 +3301,8 @@ impl IrCache {
             parse_status: f.parse_status,
             parse_error_count: f.parse_error_count,
             has_wildcard_import: f.has_wildcard_import,
-            parsed_payload,
-            resolved_payload,
+            parsed_payload: f.parsed_payload,
+            resolved_payload: f.resolved_payload,
             expected_file_deps: BTreeSet::new(),
             expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
@@ -3051,7 +3357,7 @@ impl IrCache {
 
         Self::persist_v2_rows(
             layout, guard, compat_key, exported, builder.cached_manifests(), generation_id,
-            dirty_sig_hex, community_state, limits, already_reset,
+            dirty_sig_hex, community_state, limits, already_reset, None,
         )
     }
 
@@ -3067,6 +3373,7 @@ impl IrCache {
         community_state: Option<&crate::leiden::CommunityCacheState>,
         limits: IrCacheLimits,
         already_reset: bool,
+        gov: Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<CacheWriteStatus, StorageError> {
         Self::persist_v2_rows_with_stats(
             layout,
@@ -3079,6 +3386,7 @@ impl IrCache {
             community_state,
             limits,
             already_reset,
+            gov,
         )
         .map(|(status, _)| status)
     }
@@ -3095,6 +3403,7 @@ impl IrCache {
         community_state: Option<&crate::leiden::CommunityCacheState>,
         limits: IrCacheLimits,
         already_reset: bool,
+        mut gov: Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<(CacheWriteStatus, Option<priornoesis_storage::IrCacheDeltaWriteStats>), StorageError> {
         if limits.max_db_bytes < 4096 {
             return Ok((
@@ -3140,9 +3449,12 @@ impl IrCache {
             let parsed_payload = match maybe_compress_cache_blob(
                 ef.parsed_payload,
                 IR_CACHE_LZ4_FILE_MIN_BYTES,
-                None,
+                gov.as_deref_mut(),
             ) {
                 Ok(v) => v,
+                Err(IrCacheError::CapExceeded(reason)) => {
+                    return Ok((CacheWriteStatus::QuotaExceededSkipped { reason }, None));
+                }
                 Err(e) => {
                     return Ok((
                         CacheWriteStatus::FailedSkipped {
@@ -3155,9 +3467,12 @@ impl IrCache {
             let resolved_payload = match maybe_compress_cache_blob(
                 ef.resolved_payload,
                 IR_CACHE_LZ4_FILE_MIN_BYTES,
-                None,
+                gov.as_deref_mut(),
             ) {
                 Ok(v) => v,
+                Err(IrCacheError::CapExceeded(reason)) => {
+                    return Ok((CacheWriteStatus::QuotaExceededSkipped { reason }, None));
+                }
                 Err(e) => {
                     return Ok((
                         CacheWriteStatus::FailedSkipped {
@@ -3214,9 +3529,33 @@ impl IrCache {
             let mut comm_prefix = [0u8; COMM_STATE_BLOB_HEADER_LEN];
             comm_prefix[..8].copy_from_slice(COMM_STATE_BLOB_MAGIC);
             comm_prefix[8..12].copy_from_slice(&COMM_STATE_FORMAT_VER_V2.to_le_bytes());
-            match encode_rkyv_with_prefix(cs, &comm_prefix, limits.max_blob_bytes)
-                .and_then(|bytes| maybe_compress_cache_blob(bytes, IR_CACHE_LZ4_COMMUNITY_MIN_BYTES, None))
-            {
+            let comm_wire_lb = COMM_STATE_BLOB_HEADER_LEN
+                .saturating_add(
+                    cs.baseline_node_keys
+                        .iter()
+                        .map(|k| k.len().saturating_add(8))
+                        .sum::<usize>(),
+                )
+                .saturating_add(cs.baseline_semantic_edges.len().saturating_mul(16))
+                .saturating_add(cs.baseline_node_communities.len().saturating_mul(4));
+            let encoded = if let Some(g) = gov.as_deref_mut() {
+                encode_rkyv_admitted_with_prefix_guarded(
+                    cs,
+                    &comm_prefix,
+                    limits.max_blob_bytes,
+                    comm_wire_lb,
+                    (comm_wire_lb / 4).clamp(64 * 1024, limits.max_blob_bytes.max(64 * 1024)),
+                    g,
+                )
+                .and_then(|(bytes, _comm_guard)| {
+                    maybe_compress_cache_blob(bytes, IR_CACHE_LZ4_COMMUNITY_MIN_BYTES, Some(g))
+                })
+            } else {
+                encode_rkyv_with_prefix(cs, &comm_prefix, limits.max_blob_bytes).and_then(|bytes| {
+                    maybe_compress_cache_blob(bytes, IR_CACHE_LZ4_COMMUNITY_MIN_BYTES, None)
+                })
+            };
+            match encoded {
                 Ok(bytes) => {
                     let b3 = compute_community_state_blake3(&compat_key.worktree_id, &bytes);
                     (b3, Some(bytes))
@@ -10368,6 +10707,7 @@ mod s4_cache_pipeline_unit_tests {
                     ..IrCacheLimits::default()
                 },
                 CachePolicy::Enabled,
+                None,
             )
             .unwrap();
             assert!(loaded.is_none());
@@ -10376,7 +10716,7 @@ mod s4_cache_pipeline_unit_tests {
             assert!(layout.ir_cache_file.exists());
         }
 
-        // Case B: Declared compressed blob has corrupt LZ4 stream (even with valid BLAKE3) -> CorruptReset.
+        // Case B: Declared compressed blob has corrupt LZ4 stream (even with valid BLAKE3) -> Codec on read & CorruptReset on hydrate.
         {
             let mut bad_lz4 = comp.clone();
             let last = bad_lz4.len() - 1;
@@ -10386,13 +10726,19 @@ mod s4_cache_pipeline_unit_tests {
             truncated_token.extend_from_slice(&4096u32.to_le_bytes());
             truncated_token.extend_from_slice(&3u32.to_le_bytes());
             truncated_token.extend_from_slice(&[0x0f, 0x00, 0x00]); // literal=0, offset=0 -> Codec error
+            let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
             let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
             let guard = lock.acquire().unwrap();
             let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
-            db.write_snapshot_v3_with_stats(&build_row(truncated_token), &guard).unwrap();
+            db.write_snapshot_v3_with_stats(&build_row(truncated_token.clone()), &guard).unwrap();
             drop(db);
 
-            let (loaded, outcome, resets) = IrCache::load_verified_v2(
+            // Header-valid corrupt stream defers decompression until row read (governor-admitted).
+            let err = admit_stored_payload(&truncated_token, IrCacheLimits::default(), &mut gov).unwrap_err();
+            assert!(matches!(err, CompactCacheLoadError::Cache(IrCacheError::Codec(_))));
+
+            // Corrupt Reset occurs on full hydrate (and rejects cleanly).
+            let (_, _, outcome, resets) = IrCache::load_and_hydrate(
                 &layout,
                 &guard,
                 &compat,
@@ -10400,9 +10746,31 @@ mod s4_cache_pipeline_unit_tests {
                 CachePolicy::Enabled,
             )
             .unwrap();
-            assert!(loaded.is_none());
             assert_eq!(outcome, CacheLoadOutcome::CorruptReset);
             assert_eq!(resets, 1);
+            assert!(!layout.ir_cache_file.exists());
+
+            // Declared compressed_len mismatch in header is rejected immediately at load_verified_v2.
+            let mut bad_len = Vec::from(&IR_CACHE_LZ4_MAGIC[..]);
+            bad_len.extend_from_slice(&4096u32.to_le_bytes());
+            bad_len.extend_from_slice(&99u32.to_le_bytes());
+            bad_len.extend_from_slice(&[0x00, 0x00]);
+            let mut db2 = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+            db2.write_snapshot_v3_with_stats(&build_row(bad_len), &guard).unwrap();
+            drop(db2);
+
+            let (loaded2, outcome2, resets2) = IrCache::load_verified_v2(
+                &layout,
+                &guard,
+                &compat,
+                IrCacheLimits::default(),
+                CachePolicy::Enabled,
+                None,
+            )
+            .unwrap();
+            assert!(loaded2.is_none());
+            assert_eq!(outcome2, CacheLoadOutcome::CorruptReset);
+            assert_eq!(resets2, 1);
             assert!(!layout.ir_cache_file.exists());
         }
     }
@@ -10435,6 +10803,114 @@ mod s4_cache_pipeline_unit_tests {
         assert_eq!(&prefixed[prefix.len()..], unprefixed.as_slice());
         drop(guard);
         assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn s4_fail1_ts_warm_n1_n6_hit_tight_hydration_bypass_and_recovery() {
+        use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+        let long_ty = "C".repeat(16_384);
+        let calls_2000 = "  x0.m();\n".repeat(2_000);
+        let mk_ts = |i: usize| {
+            format!("export interface Base {{ m(): void; }}\nexport type {long_ty} = Base;\nexport function f{i}(x0: {long_ty}) {{\n{calls_2000}}}\n")
+        };
+
+        // N=1 compressed cold -> warm hit (previously failed at ~166 MiB via phantom 4x charge).
+        {
+            let src = tempfile::tempdir().unwrap();
+            let graphs = tempfile::tempdir().unwrap();
+            std::fs::write(src.path().join("f0.ts"), mk_ts(0).as_bytes()).unwrap();
+            std::fs::write(src.path().join("small.ts"), b"export const v = 1;\n").unwrap();
+            let c = GraphPublisher::publish_worktree_with_cache_options(
+                src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+                crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+            ).unwrap();
+            assert_eq!(c.cache_stats.write_status, CacheWriteStatus::Written);
+
+            std::fs::write(src.path().join("small.ts"), b"export const v = 2;\n").unwrap();
+            let w = GraphPublisher::publish_worktree_with_cache_options(
+                src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+                crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+            ).unwrap();
+            assert_eq!(w.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+            assert_eq!(w.cache_stats.write_status, CacheWriteStatus::Written);
+            assert!(w.cache_stats.cache_hits >= 1);
+            assert_eq!(w.cache_stats.files_reparsed, 1);
+        }
+
+        // N=6 compressed warm hit + 64 MiB CapExceededBypass + repeat default recovery.
+        let src = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        for i in 0..6 {
+            std::fs::write(src.path().join(format!("f{i}.ts")), mk_ts(i).as_bytes()).unwrap();
+        }
+        std::fs::write(src.path().join("small.ts"), b"export const v = 1;\n").unwrap();
+        let cold = GraphPublisher::publish_worktree_with_cache_options(
+            src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+
+        std::fs::write(src.path().join("small.ts"), b"export const v = 2;\n").unwrap();
+        let warm = GraphPublisher::publish_worktree_with_cache_options(
+            src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(warm.cache_stats.files_reparsed, 1);
+
+        // Tight 64 MiB hydration limit triggers CapExceededBypass rather than failing publish.
+        std::fs::write(src.path().join("small.ts"), b"export const v = 3;\n").unwrap();
+        let tight = IrCacheLimits {
+            max_total_hydrated_bytes: 64 * 1024 * 1024,
+            ..IrCacheLimits::default()
+        };
+        let bypass = GraphPublisher::publish_worktree_with_cache_options(
+            src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, tight,
+        ).unwrap();
+        assert!(matches!(bypass.outcome, PublishOutcome::Published { .. }));
+        assert_eq!(bypass.cache_stats.load_outcome, CacheLoadOutcome::CapExceededBypass);
+
+        // Repeat default Enabled edit recovers cleanly to Hit without a persistent warm loop.
+        std::fs::write(src.path().join("small.ts"), b"export const v = 4;\n").unwrap();
+        let recovered = GraphPublisher::publish_worktree_with_cache_options(
+            src.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(recovered.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(recovered.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+
+    #[test]
+    fn s4_fail1_raw_and_compressed_roundtrip_and_admit_bounds() {
+        let mut payload = Vec::with_capacity(32_768);
+        for i in 0..8192u32 {
+            payload.extend_from_slice(&(i % 64).to_le_bytes());
+        }
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let comp = maybe_compress_cache_blob(payload.clone(), 4096, Some(&mut gov)).unwrap();
+        assert!(comp.starts_with(IR_CACHE_LZ4_MAGIC));
+        assert_eq!(stored_uncompressed_len(&payload), payload.len());
+        assert_eq!(stored_uncompressed_len(&comp), payload.len());
+
+        let admitted_raw = admit_stored_payload(&payload, IrCacheLimits::default(), &mut gov).unwrap();
+        assert_eq!(admitted_raw.as_slice(), payload.as_slice());
+        drop(admitted_raw);
+        let admitted_comp = admit_stored_payload(&comp, IrCacheLimits::default(), &mut gov).unwrap();
+        assert_eq!(admitted_comp.as_slice(), payload.as_slice());
+        drop(admitted_comp);
+        assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Tight working budget denies decompression before allocation.
+        let mut tight = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let err = admit_stored_payload(&comp, IrCacheLimits::default(), &mut tight).err().unwrap();
+        assert!(matches!(err, CompactCacheLoadError::Cache(IrCacheError::CapExceeded(_))));
+        assert_eq!(tight.ledger_snapshot().managed_total_bytes, 0);
     }
 }
 
