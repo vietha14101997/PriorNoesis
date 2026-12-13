@@ -388,7 +388,12 @@ fn compile_bounded_publication(
         let mut accept_row = |file: Result<crate::ir_cache::ExportedPartitionFile, crate::ir_cache::IrCacheError>| {
             if let Some(Ok(ref mut rows)) = staged {
                 let added = file
-                    .map_err(|error| CacheStagingSkip::Failed(error.to_string()))
+                    .map_err(|error| match error {
+                        crate::ir_cache::IrCacheError::CapExceeded(reason) => {
+                            CacheStagingSkip::QuotaExceeded(reason)
+                        }
+                        other => CacheStagingSkip::Failed(other.to_string()),
+                    })
                     .and_then(|file| rows.push(file, limits, &mut staging_governor));
                 if let Err(skip) = added {
                     staged = Some(Err(skip));

@@ -116,7 +116,7 @@ where
 pub(crate) fn assign_sig_hashes_admitted(
     items: &[SigCandidate], scratch: Option<&mut crate::partition_driver::RustBatchScratch>,
 ) -> Result<Vec<(Option<String>, bool)>, crate::resource::ResourceBudgetError> {
-    let Some(scratch) = scratch.filter(|scratch| scratch.uses_exact_extraction_layouts()) else {
+    let Some(scratch) = scratch else {
         return Ok(assign_sig_hashes(items));
     };
     assign_packed_sig_hashes(items, scratch, |signature| {
@@ -137,7 +137,12 @@ fn assign_packed_sig_hashes(
 ) -> Result<Vec<(Option<String>, bool)>, crate::resource::ResourceBudgetError> {
     use std::io::Write;
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = scratch.preallocate_extraction(items.len(), "signature-assignment-output")?;
+    let exact = scratch.uses_exact_extraction_layouts();
+    let mut out = if exact {
+        scratch.preallocate_extraction(items.len(), "signature-assignment-output")?
+    } else {
+        Vec::with_capacity(items.len())
+    };
     out.resize_with(items.len(), || (None, false));
     let mut order = scratch.extraction_order(items.len(), "signature-assignment-order")?;
     for index in 0..items.len() {
@@ -173,7 +178,12 @@ fn assign_packed_sig_hashes(
                     } else {
                         0
                     };
-                    let mut text = scratch.preallocate_extraction(2 * hash_len + suffix_len, "signature-assignment-text")?;
+                    let text_cap = 2 * hash_len + suffix_len;
+                    let mut text = if exact {
+                        scratch.preallocate_extraction(text_cap, "signature-assignment-text")?
+                    } else {
+                        Vec::with_capacity(text_cap)
+                    };
                     for &byte in &hash[..hash_len] {
                         text.push(HEX[(byte >> 4) as usize]);
                         text.push(HEX[(byte & 0xf) as usize]);
@@ -625,6 +635,26 @@ pub fn ast_v2_metadata_compatible(
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum TsJsDirective {
+    UseStrict = 0,
+    UseClient = 1,
+    UseServer = 2,
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+impl TsJsDirective {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::UseStrict => "use strict",
+            Self::UseClient => "use client",
+            Self::UseServer => "use server",
+        }
+    }
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
 #[derive(Debug, Default)]
 pub struct TsJsAstContext<'a> {
     pub directives: &'a [String],
@@ -635,7 +665,7 @@ pub struct TsJsAstContext<'a> {
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
-pub fn is_allowlisted_ts_js_pragma(comment_text: &str) -> Option<String> {
+fn allowlisted_ts_js_pragma_inner(comment_text: &str) -> Option<&str> {
     let trimmed = comment_text.trim();
     let inner = if let Some(rest) = trimmed.strip_prefix("//") {
         rest.trim()
@@ -643,16 +673,46 @@ pub fn is_allowlisted_ts_js_pragma(comment_text: &str) -> Option<String> {
         let rest = trimmed.strip_prefix("/*").and_then(|s| s.strip_suffix("*/"))?;
         rest.trim().trim_start_matches('*').trim()
     };
-    let low = inner.to_ascii_lowercase();
-    if low.starts_with("@ts-ignore")
-        || low.starts_with("@ts-expect-error")
-        || low.starts_with("@ts-nocheck")
-        || low.starts_with("@ts-check")
-    {
-        let normalized = inner.split_whitespace().collect::<Vec<_>>().join(" ");
-        Some(normalized)
-    } else {
-        None
+    let bytes = inner.as_bytes();
+    let matches_prefix = [
+        b"@ts-ignore".as_slice(),
+        b"@ts-expect-error".as_slice(),
+        b"@ts-nocheck".as_slice(),
+        b"@ts-check".as_slice(),
+    ]
+    .into_iter()
+    .any(|pfx| bytes.len() >= pfx.len() && bytes[..pfx.len()].eq_ignore_ascii_case(pfx));
+    matches_prefix.then_some(inner)
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub fn is_allowlisted_ts_js_pragma(comment_text: &str) -> Option<String> {
+    let inner = allowlisted_ts_js_pragma_inner(comment_text)?;
+    let normalized = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(normalized)
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) fn write_allowlisted_ts_js_pragma_frame(comment_text: &str, hasher: &mut Hasher) {
+    let Some(inner) = allowlisted_ts_js_pragma_inner(comment_text) else {
+        return;
+    };
+    let mut norm_len = 0usize;
+    let mut count = 0usize;
+    for word in inner.split_whitespace() {
+        norm_len += word.len();
+        if count > 0 {
+            norm_len += 1;
+        }
+        count += 1;
+    }
+    hasher.update(b"P");
+    hasher.update(&(norm_len as u32).to_le_bytes());
+    for (idx, word) in inner.split_whitespace().enumerate() {
+        if idx > 0 {
+            hasher.update(b" ");
+        }
+        hasher.update(word.as_bytes());
     }
 }
 
@@ -742,9 +802,7 @@ fn serialize_ts_js_node(
 ) {
     if node.kind() == "comment" {
         if let Ok(txt) = std::str::from_utf8(&source[node.start_byte()..node.end_byte()]) {
-            if let Some(pragma) = is_allowlisted_ts_js_pragma(txt) {
-                write_frame(hasher, b"P", pragma.as_bytes());
-            }
+            write_allowlisted_ts_js_pragma_frame(txt, hasher);
         }
         return;
     }
@@ -792,7 +850,80 @@ pub fn compute_ts_js_ast_v2(
     source: &[u8],
     ctx: &TsJsAstContext<'_>,
 ) -> Result<Fingerprint, AstV2Error> {
-    if has_ts_js_parse_error_in_subtree_or_scope(walk_root, ctx.decorators) {
+    compute_ts_js_ast_v2_inner(
+        lang,
+        epoch,
+        walk_root,
+        source,
+        ctx.decorators,
+        |hasher| {
+            write_frame(hasher, b"CTX_DIRECTIVES", &(ctx.directives.len() as u32).to_le_bytes());
+            for d in ctx.directives {
+                write_frame(hasher, b"DIR", d.as_bytes());
+            }
+        },
+        ctx.export_kind,
+        ctx.decl_kind,
+        |hasher| {
+            for pragma in ctx.pragmas {
+                write_frame(hasher, b"P", pragma.as_bytes());
+            }
+        },
+    )
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_ts_js_ast_v2_compact(
+    lang: &str,
+    epoch: u32,
+    walk_root: Node<'_>,
+    source: &[u8],
+    directives: &[TsJsDirective],
+    export_kind: &str,
+    decl_kind: &str,
+    decorators: &[Node<'_>],
+    comment_nodes: &[Node<'_>],
+) -> Result<Fingerprint, AstV2Error> {
+    compute_ts_js_ast_v2_inner(
+        lang,
+        epoch,
+        walk_root,
+        source,
+        decorators,
+        |hasher| {
+            write_frame(hasher, b"CTX_DIRECTIVES", &(directives.len() as u32).to_le_bytes());
+            for &d in directives {
+                write_frame(hasher, b"DIR", d.as_str().as_bytes());
+            }
+        },
+        export_kind,
+        decl_kind,
+        |hasher| {
+            for c in comment_nodes {
+                if let Ok(txt) = std::str::from_utf8(&source[c.start_byte()..c.end_byte()]) {
+                    write_allowlisted_ts_js_pragma_frame(txt, hasher);
+                }
+            }
+        },
+    )
+}
+
+#[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+#[allow(clippy::too_many_arguments)]
+fn compute_ts_js_ast_v2_inner(
+    lang: &str,
+    epoch: u32,
+    walk_root: Node<'_>,
+    source: &[u8],
+    decorators: &[Node<'_>],
+    hash_directives: impl FnOnce(&mut Hasher),
+    export_kind: &str,
+    decl_kind: &str,
+    hash_pragmas: impl FnOnce(&mut Hasher),
+) -> Result<Fingerprint, AstV2Error> {
+    use std::io::Write;
+    if has_ts_js_parse_error_in_subtree_or_scope(walk_root, decorators) {
         return Err(AstV2Error::ParseError(format!(
             "syntax error or missing token in '{}' at L{}",
             walk_root.kind(),
@@ -801,26 +932,28 @@ pub fn compute_ts_js_ast_v2(
     }
 
     let mut hasher = Hasher::new();
-    let hdr = format!("{lang}:v{AST_V2_NORMALIZER_VER}:e{epoch}");
-    write_frame(&mut hasher, b"HDR", hdr.as_bytes());
-
-    write_frame(&mut hasher, b"CTX_DIRECTIVES", &(ctx.directives.len() as u32).to_le_bytes());
-    for d in ctx.directives {
-        write_frame(&mut hasher, b"DIR", d.as_bytes());
+    let mut hdr_buf = [0u8; 64];
+    let mut hdr_cur = std::io::Cursor::new(hdr_buf.as_mut_slice());
+    if write!(hdr_cur, "{lang}:v{AST_V2_NORMALIZER_VER}:e{epoch}").is_ok() {
+        let len = hdr_cur.position() as usize;
+        write_frame(&mut hasher, b"HDR", &hdr_buf[..len]);
+    } else {
+        let hdr = format!("{lang}:v{AST_V2_NORMALIZER_VER}:e{epoch}");
+        write_frame(&mut hasher, b"HDR", hdr.as_bytes());
     }
-    write_frame(&mut hasher, b"CTX_EXPORT", ctx.export_kind.as_bytes());
-    write_frame(&mut hasher, b"CTX_DECL", ctx.decl_kind.as_bytes());
+
+    hash_directives(&mut hasher);
+    write_frame(&mut hasher, b"CTX_EXPORT", export_kind.as_bytes());
+    write_frame(&mut hasher, b"CTX_DECL", decl_kind.as_bytes());
     write_frame(
         &mut hasher,
         b"CTX_DECORATORS",
-        &(ctx.decorators.len() as u32).to_le_bytes(),
+        &(decorators.len() as u32).to_le_bytes(),
     );
-    for dec in ctx.decorators {
+    for dec in decorators {
         serialize_ts_js_node(*dec, Some("decorator"), source, &mut hasher);
     }
-    for pragma in ctx.pragmas {
-        write_frame(&mut hasher, b"P", pragma.as_bytes());
-    }
+    hash_pragmas(&mut hasher);
 
     serialize_ts_js_node(walk_root, None, source, &mut hasher);
 

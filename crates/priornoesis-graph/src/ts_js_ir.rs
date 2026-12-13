@@ -1109,6 +1109,14 @@ fn checked_vec_growth_plan<T>(vec: &Vec<T>) -> Result<(usize, usize), ResourceBu
     Ok((old_cap, next_cap - old_cap))
 }
 
+fn min_string_heap_bytes(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.len().max(16)
+    }
+}
+
 fn push_call_site(
     calls: &mut Vec<CallSite>,
     scratch: &mut Option<&mut crate::partition_driver::RustBatchScratch>,
@@ -1118,38 +1126,43 @@ fn push_call_site(
     local_types: &BTreeMap<String, String>,
     project_receiver: bool,
 ) -> Result<(), ResourceBudgetError> {
+    use crate::partition_driver::add_work;
+    const RESOURCE: &str = "parser-collections";
+    // Non-empty `BTreeMap<String, String>` allocates at least one heap `LeafNode` (~544B + malloc quantum).
+    const BTREE_LEAF_FLOOR_BYTES: usize = 640;
+
     let mut receiver_map_bytes = 0usize;
     let projected_entry = if project_receiver {
         callee_expr.rsplit_once('.').and_then(|(receiver, _)| {
-            local_types.get_key_value(receiver).map(|(name, hint)| {
-                receiver_map_bytes = 2 * std::mem::size_of::<(String, String)>()
-                    + 256
-                    + name.len()
-                    + hint.len();
-                (name, hint)
-            })
+            local_types.get_key_value(receiver)
         })
     } else {
-        for (name, hint) in local_types {
-            receiver_map_bytes = receiver_map_bytes.saturating_add(
-                2 * std::mem::size_of::<(String, String)>() + 64 + name.len() + hint.len(),
-            );
-        }
-        if !local_types.is_empty() {
-            receiver_map_bytes = receiver_map_bytes.saturating_add(128);
-        }
         None
     };
+    if project_receiver {
+        if let Some((name, hint)) = projected_entry {
+            let text_bytes = add_work(min_string_heap_bytes(name), min_string_heap_bytes(hint), RESOURCE)?;
+            receiver_map_bytes = add_work(BTREE_LEAF_FLOOR_BYTES, text_bytes, RESOURCE)?;
+        }
+    } else if !local_types.is_empty() {
+        receiver_map_bytes = BTREE_LEAF_FLOOR_BYTES;
+        for (name, hint) in local_types {
+            let text_bytes = add_work(min_string_heap_bytes(name), min_string_heap_bytes(hint), RESOURCE)?;
+            let row_bytes = add_work(2 * std::mem::size_of::<(String, String)>() + 64, text_bytes, RESOURCE)?;
+            receiver_map_bytes = add_work(receiver_map_bytes, row_bytes, RESOURCE)?;
+        }
+    }
 
     let (old_cap, cap_delta_elems) = checked_vec_growth_plan(calls)?;
-    let owned_strings = enclosing_key.len().saturating_add(callee_expr.len());
+    let owned_strings = add_work(min_string_heap_bytes(enclosing_key), min_string_heap_bytes(callee_expr), RESOURCE)?;
+    let payload_bytes = add_work(owned_strings, receiver_map_bytes, RESOURCE)?;
     let mut _overlap_guard = None;
     if let Some(scratch) = scratch.as_deref_mut() {
         scratch.admit_extraction_payload(
             "parser-collections",
             &[
                 (cap_delta_elems, std::mem::size_of::<CallSite>()),
-                (1, owned_strings.saturating_add(receiver_map_bytes)),
+                (1, payload_bytes),
             ],
         )?;
         if old_cap > 0 && cap_delta_elems > 0 {
@@ -1164,7 +1177,7 @@ fn push_call_site(
             ResourceBudgetError::AllocatorReserveFailed {
                 phase: "compact-builder",
                 resource: "parser-collections",
-                requested_bytes: cap_delta_elems.saturating_mul(std::mem::size_of::<CallSite>()) as u64,
+                requested_bytes: (cap_delta_elems as u64).saturating_mul(std::mem::size_of::<CallSite>() as u64),
             }
         })?;
     }
@@ -1197,8 +1210,10 @@ fn push_dynamic_site(
     raw_target: &str,
     line: u32,
 ) -> Result<(), ResourceBudgetError> {
+    use crate::partition_driver::add_work;
+    const RESOURCE: &str = "parser-collections";
     let (old_cap, cap_delta_elems) = checked_vec_growth_plan(dynamics)?;
-    let owned_strings = enclosing_key.len().saturating_add(raw_target.len());
+    let owned_strings = add_work(min_string_heap_bytes(enclosing_key), min_string_heap_bytes(raw_target), RESOURCE)?;
     let mut _overlap_guard = None;
     if let Some(scratch) = scratch.as_deref_mut() {
         scratch.admit_extraction_payload(
@@ -1220,7 +1235,7 @@ fn push_dynamic_site(
             ResourceBudgetError::AllocatorReserveFailed {
                 phase: "compact-builder",
                 resource: "parser-collections",
-                requested_bytes: cap_delta_elems.saturating_mul(std::mem::size_of::<DynamicSite>()) as u64,
+                requested_bytes: (cap_delta_elems as u64).saturating_mul(std::mem::size_of::<DynamicSite>() as u64),
             }
         })?;
     }
@@ -1260,9 +1275,11 @@ fn collect_calls_in_subtree(
                 let mut is_static = false;
                 if let Some(args) = node.child_by_field_name("arguments") {
                     let mut ac = args.walk();
-                    let named: Vec<Node<'_>> = args.named_children(&mut ac).collect();
-                    if named.len() == 1 && named[0].kind() == "string" {
-                        is_static = true;
+                    let mut named_it = args.named_children(&mut ac);
+                    if let Some(first) = named_it.next() {
+                        if first.kind() == "string" && named_it.next().is_none() {
+                            is_static = true;
+                        }
                     }
                 }
                 if !is_static {
@@ -1706,10 +1723,10 @@ fn parse_ts_js_file_with_syntax(
                                     {
                                         if let Some(args) = val.child_by_field_name("arguments") {
                                             let mut ac = args.walk();
-                                            let named: Vec<Node<'_>> =
-                                                args.named_children(&mut ac).collect();
-                                            if named.len() == 1 && named[0].kind() == "string" {
-                                                let spec = unquote_str(node_str(named[0], bytes));
+                                            let mut named_it = args.named_children(&mut ac);
+                                            let first = named_it.next();
+                                            if let (Some(arg0), true) = (first, named_it.next().is_none() && first.is_some_and(|n| n.kind() == "string")) {
+                                                let spec = unquote_str(node_str(arg0, bytes));
                                                 if nn.kind() == "identifier" {
                                                     imports.push(ImportBinding {
                                                         local_name: node_str(nn, bytes).trim().to_string(),
@@ -3046,6 +3063,49 @@ impl<'a> ResolvedImports<'a> {
     }
 }
 
+fn ts_js_cache_nodes_working_bytes(
+    rel: &str,
+    pf: &ParsedTsJsFile,
+    resolution_fp: &str,
+) -> Result<usize, ResourceBudgetError> {
+    use crate::partition_driver::{add_work, mul_work};
+    const RESOURCE: &str = "ts-js-cache-nodes";
+    let count = add_work(pf.extraction.symbols.len(), 1, RESOURCE)?;
+    let mut bytes = mul_work(count, std::mem::size_of::<crate::ir_cache::IrNodeDto>(), RESOURCE)?;
+    let mod_bytes = rel.len()
+        + "::<module>#module".len()
+        + rel.len()
+        + pf.extraction.module_name.len()
+        + "<module>".len()
+        + pf.extraction.module_name.len()
+        + "module".len()
+        + resolution_fp.len();
+    bytes = add_work(bytes, mod_bytes, RESOURCE)?;
+    for sym in &pf.extraction.symbols {
+        let mut sym_bytes = 0usize;
+        for part in sym.key.canonical_parts() {
+            sym_bytes = add_work(sym_bytes, part.len(), RESOURCE)?;
+        }
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(rel), RESOURCE)?;
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(&pf.extraction.module_name), RESOURCE)?;
+        if let Some(c) = sym.container.as_deref() {
+            sym_bytes = add_work(sym_bytes, min_string_heap_bytes(c), RESOURCE)?;
+        }
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(&sym.name), RESOURCE)?;
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(&sym.qualified_name), RESOURCE)?;
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(&sym.kind), RESOURCE)?;
+        if sym.fingerprint.is_some() {
+            sym_bytes = add_work(sym_bytes, 48, RESOURCE)?;
+        }
+        sym_bytes = add_work(sym_bytes, min_string_heap_bytes(resolution_fp), RESOURCE)?;
+        if let Some(doc) = sym.docstring.as_deref() {
+            sym_bytes = add_work(sym_bytes, min_string_heap_bytes(doc), RESOURCE)?;
+        }
+        bytes = add_work(bytes, sym_bytes, RESOURCE)?;
+    }
+    Ok(bytes)
+}
+
 fn resolve_ts_js_file_with_output<E, U, D>(
     rel: &str,
     pf: &ParsedTsJsFile,
@@ -3064,6 +3124,10 @@ where
     let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
     let mod_ck = format!("{rel}::<module>#module");
     let nodes = if emit_cache_rows {
+        if let Some(owner) = output.as_deref_mut() {
+            let bytes = ts_js_cache_nodes_working_bytes(rel, pf, &resolution_fp)?;
+            owner.admit_bytes("ts-js-cache-nodes", bytes)?;
+        }
         ts_js_cache_declarations(rel, pf, &resolution_fp).collect()
     } else {
         Vec::new()
@@ -4657,9 +4721,10 @@ mod compact_driver {
             configs })
     }
 
-    fn admit_ts_js_syntax(
+    pub(super) fn admit_ts_js_syntax(
         root: Node<'_>,
         path_bytes: usize,
+        source_len: usize,
         scratch: &mut RustBatchScratch,
     ) -> Result<(), ResourceBudgetError> {
         use crate::partition_driver::{add_work, mul_work};
@@ -4671,6 +4736,10 @@ mod compact_driver {
             comments_and_decos: usize,
             imports: usize,
             reexports: usize,
+            reexport_items: usize,
+            exported_name_clauses: usize,
+            default_exports: usize,
+            top_level_callables: usize,
             heritage: usize,
             locals_and_params: usize,
             decl_text_bytes: usize,
@@ -4680,6 +4749,89 @@ mod compact_driver {
 
         fn node_len(n: Node<'_>) -> usize {
             n.end_byte().saturating_sub(n.start_byte())
+        }
+
+        fn count_import_bindings_and_text(
+            import_stmt: Node<'_>,
+            out: &mut ScopeCensus,
+        ) -> Result<(), ResourceBudgetError> {
+            let mut bindings = 0usize;
+            let mut ic = import_stmt.walk();
+            for ich in import_stmt.named_children(&mut ic) {
+                if ich.kind() == "import_clause" {
+                    let mut cc = ich.walk();
+                    for cch in ich.named_children(&mut cc) {
+                        match cch.kind() {
+                            "identifier" | "namespace_import" => {
+                                bindings = add_work(bindings, 1, RESOURCE)?;
+                            }
+                            "named_imports" => {
+                                let mut nc = cch.walk();
+                                for sp in cch.named_children(&mut nc) {
+                                    if sp.kind() == "import_specifier" {
+                                        bindings = add_work(bindings, 1, RESOURCE)?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            let n = bindings.max(1);
+            let spec_len = import_stmt.child_by_field_name("source").map_or(0, node_len);
+            let cloned_spec_bytes = mul_work(n, spec_len.max(16), RESOURCE)?;
+            out.imports = add_work(out.imports, n, RESOURCE)?;
+            out.header_text_bytes = add_work(out.header_text_bytes, add_work(node_len(import_stmt), cloned_spec_bytes, RESOURCE)?, RESOURCE)?;
+            Ok(())
+        }
+
+        fn count_export_specifiers(export_stmt: Node<'_>) -> usize {
+            let mut count = 0usize;
+            let mut ec = export_stmt.walk();
+            for ech in export_stmt.named_children(&mut ec) {
+                if ech.kind() == "export_clause" {
+                    let mut cc = ech.walk();
+                    for sp in ech.named_children(&mut cc) {
+                        if sp.kind() == "export_specifier" {
+                            count = count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+            count
+        }
+
+        fn count_class_heritage(
+            class_node: Node<'_>,
+            owner_name_len: usize,
+            path_bytes: usize,
+            out: &mut ScopeCensus,
+        ) -> Result<(), ResourceBudgetError> {
+            let owner_key_upper = add_work(path_bytes, add_work(owner_name_len, 64, RESOURCE)?, RESOURCE)?;
+            let mut hc = class_node.walk();
+            for hch in class_node.named_children(&mut hc) {
+                if hch.kind() == "class_heritage" {
+                    let mut n_her = 0usize;
+                    let mut h2 = hch.walk();
+                    for clause in hch.named_children(&mut h2) {
+                        match clause.kind() {
+                            "extends_clause" | "implements_clause" => {
+                                n_her = add_work(n_her, clause.named_child_count().max(1), RESOURCE)?;
+                            }
+                            "identifier" | "type_identifier" | "member_expression" => {
+                                n_her = add_work(n_her, 1, RESOURCE)?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let n_her = n_her.max(1);
+                    let sub_keys = mul_work(n_her, owner_key_upper, RESOURCE)?;
+                    out.heritage = add_work(out.heritage, n_her, RESOURCE)?;
+                    out.header_text_bytes = add_work(out.header_text_bytes, add_work(node_len(hch), sub_keys, RESOURCE)?, RESOURCE)?;
+                }
+            }
+            Ok(())
         }
 
         fn count_block_locals(block: Node<'_>, out: &mut ScopeCensus) -> Result<(), ResourceBudgetError> {
@@ -4728,6 +4880,13 @@ mod compact_driver {
                         out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(ch), RESOURCE)?;
                     }
                     "method_definition" | "method_signature" | "abstract_method_signature" => {
+                        let mut mc = ch.walk();
+                        for mch in ch.children(&mut mc) {
+                            if mch.kind() == "decorator" {
+                                out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                                out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(mch), RESOURCE)?;
+                            }
+                        }
                         out.decls = add_work(out.decls, 1, RESOURCE)?;
                         out.qualified_prefixes = add_work(out.qualified_prefixes, container_bytes, RESOURCE)?;
                         if let Some(nn) = ch.child_by_field_name("name") {
@@ -4746,6 +4905,7 @@ mod compact_driver {
         fn walk_statement_list(
             container_node: Node<'_>,
             ancestor_bytes: usize,
+            path_bytes: usize,
             is_root: bool,
             out: &mut ScopeCensus,
         ) -> Result<(), ResourceBudgetError> {
@@ -4758,24 +4918,22 @@ mod compact_driver {
                         continue;
                     }
                     "import_statement" if is_root => {
-                        out.imports = add_work(out.imports, ch.named_child_count().max(1), RESOURCE)?;
-                        out.header_text_bytes = add_work(out.header_text_bytes, node_len(ch), RESOURCE)?;
+                        count_import_bindings_and_text(ch, out)?;
                         continue;
                     }
                     _ => {}
                 }
                 let mut stmt_node = ch;
                 if ch.kind() == "export_statement" {
-                    if is_root {
-                        out.reexports = add_work(out.reexports, ch.named_child_count().max(1), RESOURCE)?;
-                        out.header_text_bytes = add_work(out.header_text_bytes, node_len(ch), RESOURCE)?;
-                    }
                     let mut ec = ch.walk();
+                    let mut has_default = false;
                     let mut decl_child = None;
                     for ech in ch.children(&mut ec) {
                         match ech.kind() {
+                            "default" => has_default = true,
                             "decorator" => {
                                 out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                                out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(ech), RESOURCE)?;
                             }
                             "class_declaration"
                             | "abstract_class_declaration"
@@ -4795,6 +4953,26 @@ mod compact_driver {
                             _ => {}
                         }
                     }
+                    if is_root {
+                        let n_specs = count_export_specifiers(ch);
+                        if ch.child_by_field_name("source").is_some() {
+                            out.reexports = add_work(out.reexports, 1, RESOURCE)?;
+                            out.reexport_items = add_work(out.reexport_items, n_specs, RESOURCE)?;
+                            out.header_text_bytes = add_work(out.header_text_bytes, node_len(ch), RESOURCE)?;
+                        } else {
+                            if n_specs > 0 {
+                                let key_upper = add_work(path_bytes, 64, RESOURCE)?;
+                                let extra_keys = mul_work(n_specs, key_upper, RESOURCE)?;
+                                out.exported_name_clauses = add_work(out.exported_name_clauses, n_specs, RESOURCE)?;
+                                out.header_text_bytes = add_work(out.header_text_bytes, add_work(node_len(ch), extra_keys, RESOURCE)?, RESOURCE)?;
+                            }
+                            if has_default {
+                                out.default_exports = add_work(out.default_exports, 1, RESOURCE)?;
+                                out.exported_name_clauses = add_work(out.exported_name_clauses, 1, RESOURCE)?;
+                                out.header_text_bytes = add_work(out.header_text_bytes, add_work(path_bytes, 64, RESOURCE)?, RESOURCE)?;
+                            }
+                        }
+                    }
                     let Some(dc) = decl_child else {
                         continue;
                     };
@@ -4812,18 +4990,19 @@ mod compact_driver {
                 }
                 match stmt_node.kind() {
                     "class_declaration" | "abstract_class_declaration" | "class" => {
+                        let mut cc = stmt_node.walk();
+                        for cch in stmt_node.children(&mut cc) {
+                            if cch.kind() == "decorator" {
+                                out.comments_and_decos = add_work(out.comments_and_decos, 1, RESOURCE)?;
+                                out.decl_text_bytes = add_work(out.decl_text_bytes, node_len(cch), RESOURCE)?;
+                            }
+                        }
                         out.decls = add_work(out.decls, 1, RESOURCE)?;
                         out.qualified_prefixes = add_work(out.qualified_prefixes, ancestor_bytes, RESOURCE)?;
                         let name_len = stmt_node.child_by_field_name("name").map_or(10, node_len);
                         out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
                         if is_root {
-                            let mut hc = stmt_node.walk();
-                            for hch in stmt_node.named_children(&mut hc) {
-                                if hch.kind() == "class_heritage" {
-                                    out.heritage = add_work(out.heritage, hch.named_child_count().max(1), RESOURCE)?;
-                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(hch), RESOURCE)?;
-                                }
-                            }
+                            count_class_heritage(stmt_node, name_len, path_bytes, out)?;
                         }
                         if let Some(body) = stmt_node.child_by_field_name("body") {
                             let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
@@ -4836,11 +5015,14 @@ mod compact_driver {
                         let name_len = stmt_node.child_by_field_name("name").map_or(0, node_len);
                         out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
                         if is_root {
+                            let owner_key_upper = add_work(path_bytes, add_work(name_len, 64, RESOURCE)?, RESOURCE)?;
                             let mut ic = stmt_node.walk();
                             for ich in stmt_node.named_children(&mut ic) {
                                 if ich.kind() == "extends_type_clause" {
-                                    out.heritage = add_work(out.heritage, ich.named_child_count().max(1), RESOURCE)?;
-                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(ich), RESOURCE)?;
+                                    let n_her = ich.named_child_count().max(1);
+                                    let sub_keys = mul_work(n_her, owner_key_upper, RESOURCE)?;
+                                    out.heritage = add_work(out.heritage, n_her, RESOURCE)?;
+                                    out.header_text_bytes = add_work(out.header_text_bytes, add_work(node_len(ich), sub_keys, RESOURCE)?, RESOURCE)?;
                                 }
                             }
                         }
@@ -4864,6 +5046,9 @@ mod compact_driver {
                         let name_len = stmt_node.child_by_field_name("name").map_or(10, node_len);
                         out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
                         if is_root {
+                            if stmt_node.kind() != "function_signature" {
+                                out.top_level_callables = add_work(out.top_level_callables, 1, RESOURCE)?;
+                            }
                             count_params(stmt_node, out)?;
                         }
                     }
@@ -4883,8 +5068,12 @@ mod compact_driver {
                             }
                             if let Some(val) = vd.child_by_field_name("value") {
                                 if is_root && matches!(val.kind(), "arrow_function" | "function_expression" | "generator_function") {
+                                    out.top_level_callables = add_work(out.top_level_callables, 1, RESOURCE)?;
                                     count_params(val, out)?;
                                 } else if val.kind() == "class" {
+                                    if is_root {
+                                        count_class_heritage(val, name_len, path_bytes, out)?;
+                                    }
                                     if let Some(body) = val.child_by_field_name("body") {
                                         let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
                                         count_class_members(body, next_c, is_root, out)?;
@@ -4893,8 +5082,12 @@ mod compact_driver {
                                     let import_count = vd
                                         .child_by_field_name("name")
                                         .map_or(1, |n| n.named_child_count().max(1));
+                                    let spec_len = val
+                                        .child_by_field_name("arguments")
+                                        .map_or(0, node_len);
+                                    let cloned_spec_bytes = mul_work(import_count, spec_len.max(16), RESOURCE)?;
                                     out.imports = add_work(out.imports, import_count, RESOURCE)?;
-                                    out.header_text_bytes = add_work(out.header_text_bytes, node_len(vd), RESOURCE)?;
+                                    out.header_text_bytes = add_work(out.header_text_bytes, add_work(node_len(vd), cloned_spec_bytes, RESOURCE)?, RESOURCE)?;
                                 }
                             }
                         }
@@ -4906,7 +5099,7 @@ mod compact_driver {
                         out.decl_text_bytes = add_work(out.decl_text_bytes, name_len, RESOURCE)?;
                         if let Some(body) = stmt_node.child_by_field_name("body") {
                             let next_c = add_work(ancestor_bytes, name_len.saturating_add(1), RESOURCE)?;
-                            walk_statement_list(body, next_c, false, out)?;
+                            walk_statement_list(body, next_c, path_bytes, false, out)?;
                         }
                     }
                     _ => {}
@@ -4925,8 +5118,9 @@ mod compact_driver {
             while !cursor.goto_next_sibling() {
                 if !cursor.goto_parent() {
                     let mut census = ScopeCensus::default();
-                    walk_statement_list(root, 0, true, &mut census)?;
+                    walk_statement_list(root, 0, path_bytes, true, &mut census)?;
                     let decl_row_bytes = crate::ts_js::TS_JS_PENDING_DECL_UPPER_BYTES
+                        + crate::ts_js::TS_JS_DECL_FIXED_HEAP_BYTES
                         + size_of::<crate::ts_js::TsJsSymbol>()
                         + size_of::<crate::compact_ir::CompactNodeFields<'_>>()
                         + size_of::<crate::ts_js::UnrepresentableTsJsSymbol>()
@@ -4939,10 +5133,15 @@ mod compact_driver {
                         (census.decls, mul_work(2, decl_row_bytes, RESOURCE)?),
                         (census.decls, mul_work(4, path_bytes, RESOURCE)?),
                         (4, decl_text),
+                        (1, source_len),
                         (census.imports, 2 * size_of::<ImportBinding>()),
-                        (census.reexports, 2 * size_of::<ReExportDecl>() + 2 * size_of::<(String, String)>()),
+                        (census.reexports, 2 * size_of::<ReExportDecl>()),
+                        (census.reexport_items, 2 * size_of::<(String, String)>()),
+                        (census.exported_name_clauses, tree_row::<String, String>()),
+                        (census.default_exports, tree_row::<usize, ()>()),
+                        (census.top_level_callables, tree_row::<String, String>()),
                         (census.heritage, 2 * size_of::<HeritageSite>()),
-                        (census.locals_and_params, tree_row::<String, String>()),
+                        (census.locals_and_params, mul_work(2, tree_row::<String, String>(), RESOURCE)?),
                         (4, census.header_text_bytes),
                         (1, 4096),
                     ];
@@ -4952,14 +5151,96 @@ mod compact_driver {
         }
     }
 
+    fn ts_js_cache_encode_working_bytes<
+        E: ResolverRows<PartitionEdge>,
+        U: ResolverRows<UnresolvedReference>,
+        D: ResolverKeys,
+    >(
+        parsed: &ParsedTsJsFile,
+        resolved: &ResolvedTsJsFile<E, U, D>,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::{add_work, mul_work};
+        const RESOURCE: &str = "ts-js-cache-encode";
+        let mut parsed_bytes = add_work(
+            mul_work(parsed.extraction.symbols.len() + 1, 256, RESOURCE)?,
+            mul_work(parsed.imports.len() + parsed.reexports.len() + parsed.heritage.len(), 128, RESOURCE)?,
+            RESOURCE,
+        )?;
+        parsed_bytes = add_work(
+            parsed_bytes,
+            mul_work(parsed.calls.len() + parsed.dynamics.len(), 192, RESOURCE)?,
+            RESOURCE,
+        )?;
+        for sym in &parsed.extraction.symbols {
+            for part in sym.key.canonical_parts() {
+                parsed_bytes = add_work(parsed_bytes, min_string_heap_bytes(part), RESOURCE)?;
+            }
+            parsed_bytes = add_work(
+                parsed_bytes,
+                min_string_heap_bytes(&sym.name)
+                    + min_string_heap_bytes(&sym.qualified_name)
+                    + sym.container.as_deref().map_or(0, min_string_heap_bytes)
+                    + sym.docstring.as_deref().map_or(0, min_string_heap_bytes)
+                    + 96,
+                RESOURCE,
+            )?;
+        }
+        for imp in &parsed.imports {
+            parsed_bytes = add_work(
+                parsed_bytes,
+                min_string_heap_bytes(&imp.local_name) + min_string_heap_bytes(&imp.specifier),
+                RESOURCE,
+            )?;
+        }
+        for call in &parsed.calls {
+            parsed_bytes = add_work(
+                parsed_bytes,
+                min_string_heap_bytes(&call.enclosing_key)
+                    + min_string_heap_bytes(&call.callee_expr)
+                    + call.local_types.len() * 64,
+                RESOURCE,
+            )?;
+        }
+        let mut resolved_bytes = mul_work(
+            resolved.nodes.len(),
+            std::mem::size_of::<crate::ir_cache::IrNodeDto>() + 96,
+            RESOURCE,
+        )?;
+        for node in &resolved.nodes {
+            let node_str_bytes = min_string_heap_bytes(&node.canonical_key)
+                + min_string_heap_bytes(&node.file_path)
+                + min_string_heap_bytes(&node.module_name)
+                + node.container.as_deref().map_or(0, min_string_heap_bytes)
+                + min_string_heap_bytes(&node.name)
+                + min_string_heap_bytes(&node.qualified_name)
+                + min_string_heap_bytes(&node.kind)
+                + node.ast_v2_fp.as_deref().map_or(0, min_string_heap_bytes)
+                + min_string_heap_bytes(&node.resolution_fp)
+                + node.docstring.as_deref().map_or(0, min_string_heap_bytes);
+            resolved_bytes = add_work(resolved_bytes, node_str_bytes, RESOURCE)?;
+        }
+        resolved_bytes = add_work(
+            resolved_bytes,
+            mul_work(
+                resolved.edges.iter_rows().len() + resolved.unresolved_references.iter_rows().len(),
+                256,
+                RESOURCE,
+            )?,
+            RESOURCE,
+        )?;
+        let combined = add_work(parsed_bytes, resolved_bytes, RESOURCE)?;
+        add_work(mul_work(3, combined, RESOURCE)?, 4096, RESOURCE)
+    }
+
     impl TsJsPartitionDriver {
         fn parse(
             &mut self, batch: &SourceBatch<'_>, scratch: &mut RustBatchScratch, compact_receiver_types: bool,
         ) -> Result<ParsedTsJsFile, ResourceBudgetError> {
             let path_bytes = batch.entry.rel_path.len();
             let bytes = batch.bytes();
+            let source_len = bytes.len();
             parse_ts_js_file_with_syntax(&batch.entry.rel_path, bytes, &mut self.parser, compact_receiver_types, Some(scratch), |tree, scratch| {
-                admit_ts_js_syntax(tree.root_node(), path_bytes, scratch)
+                admit_ts_js_syntax(tree.root_node(), path_bytes, source_len, scratch)
             })
         }
     }
@@ -5193,7 +5474,18 @@ mod compact_driver {
                 deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
                     resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(cache_codec::encode_cache_row(&parsed, &resolved)) {
+                    let encode_res = match ts_js_cache_encode_working_bytes(&parsed, &resolved)
+                        .and_then(|bytes| admit_working_set(gov, "ts-js-cache-encode", &[(1, bytes)]))
+                    {
+                        Ok(_encode_guard) => cache_codec::encode_cache_row(&parsed, &resolved),
+                        Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => Err(
+                            crate::ir_cache::IrCacheError::CapExceeded(
+                                "TS/JS cache row encoding exceeds transient working budget".into(),
+                            ),
+                        ),
+                        Err(error) => return Err(PublishError::ResourceBudget(error)),
+                    };
+                    if !capture(encode_res) {
                         cache_rows = None;
                     }
                 }
@@ -5253,4 +5545,84 @@ fn s3d_ts_js_streaming_projection() {
     assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+mod s4_ts_ownership_tests {
+    use super::*;
+    use crate::partition_driver::{LanguagePartitionDriver, SourceBatches};
+    use crate::resource::{ResourceBudgetConfig, ResourceBudgetError, ResourceGovernor};
+    use crate::workspace_ir::PartitionKind;
+
+    #[test]
+    fn s4_ts_import_reexport_heritage_fanout_fails_closed_before_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let long_spec = "x".repeat(4096);
+        let specifiers: String = (0..12_000)
+            .map(|i| format!("s{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let src = format!("import {{{specifiers}}} from './{long_spec}';\nexport const x = 1;\n");
+        std::fs::write(dir.path().join("fanout.ts"), src.as_bytes()).unwrap();
+
+        let opts = crate::scanner::ScanOptions::default();
+        let inventory = crate::scanner::scan_workspace_inventory_with_options(
+            dir.path(), &Default::default(), opts,
+        ).unwrap();
+        // Projected cloned specifier bytes exceed 4 * 12_000 * 4096 (~196 MB) > 128 MiB limit.
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let batches = SourceBatches::open(dir.path(), &inventory, opts.enabled_langs_mask).unwrap();
+        let mut driver = TsJsPartitionDriver::default();
+        let mut sink = crate::compact_ir::CompactGraphSink::new(&mut governor).unwrap();
+        let err = driver.extract_partition(&batches, &mut sink, &mut governor).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::publish::PublishError::ResourceBudget(ResourceBudgetError::WorkingBudgetExceeded {
+                resource: "parser-collections", ..
+            })
+        ));
+        drop(sink);
+        drop(driver);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[test]
+    fn s4_ts_dense_btreemap_call_sites_leaf_floor_admitted() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = String::from("class Foo { bar(): number { return 1; } }\nexport function go() {\n  const x = new Foo();\n");
+        for _ in 0..300 {
+            src.push_str("  x.bar();\n");
+        }
+        src.push_str("}\n");
+        std::fs::write(dir.path().join("calls.ts"), src.as_bytes()).unwrap();
+
+        let opts = crate::scanner::ScanOptions::default();
+        let inventory = crate::scanner::scan_workspace_inventory_with_options(
+            dir.path(), &Default::default(), opts,
+        ).unwrap();
+        // 300 CallSites each retaining a non-empty BTreeMap LeafNode (~640B) must exceed a 128 KiB budget cleanly.
+        let mut governor = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 128 * 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let batches = SourceBatches::open(dir.path(), &inventory, opts.enabled_langs_mask).unwrap();
+        let batch_entry = batches.entries(PartitionKind::TsJs).next().unwrap();
+        let batch = batches.read_batch(batch_entry, &governor).unwrap();
+        let mut scratch = batch.rust_scratch(&mut governor).unwrap();
+        let mut cache = crate::ts_js::TsJsParserCache::new();
+        let path_bytes = batch.entry.rel_path.len();
+        let source_len = batch.bytes().len();
+        let err = parse_ts_js_file_with_syntax(
+            &batch.entry.rel_path,
+            batch.bytes(),
+            &mut cache,
+            true,
+            Some(&mut scratch),
+            |tree, scratch| compact_driver::admit_ts_js_syntax(tree.root_node(), path_bytes, source_len, scratch),
+        ).unwrap_err();
+        assert!(matches!(err, ResourceBudgetError::WorkingBudgetExceeded { resource: "parser-collections", .. }));
+        drop(scratch);
+        drop(batch);
+        assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+    }
 }

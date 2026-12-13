@@ -488,14 +488,23 @@ fn build_inverted_index_compact(
                     vocab_bytes,
                 )?;
                 let res = (|| -> Result<(), ResourceBudgetError> {
-                    let entry_idx = doc_terms.len() as u32;
-                    let off = doc_arena.len() as u32;
-                    let len = tok_bytes.len() as u8;
+                    let entry_idx = checked_u32(doc_terms.len(), "doc_terms")
+                        .map_err(|_| ResourceBudgetError::CapacityExhausted { kind: "doc-terms", actual: doc_terms.len() as u64, max: u64::from(u32::MAX) })?;
+                    let off = checked_u32(doc_arena.len(), "doc_arena")
+                        .map_err(|_| ResourceBudgetError::CapacityExhausted { kind: "doc-arena", actual: doc_arena.len() as u64, max: u64::from(u32::MAX) })?;
+                    let len = u8::try_from(tok_bytes.len())
+                        .map_err(|_| ResourceBudgetError::CapacityExhausted { kind: "doc-term-bytes", actual: tok_bytes.len() as u64, max: u64::from(u8::MAX) })?;
                     try_extend_amortized(&mut doc_arena, tok_bytes, "index-doc-arena")?;
                     doc_terms.try_push(DocTermEntry { off, len, tf: 1 })?;
                     doc_slots.as_mut_slice()[slot] = entry_idx + 1;
                     doc_touched.try_push(slot as u32)?;
-                    if doc_terms.len() * 2 > doc_slots.len() {
+                    let doubled_terms = doc_terms.len().checked_mul(2).ok_or(
+                        ResourceBudgetError::CapacityArithmeticOverflow {
+                            phase: PHASE,
+                            resource: "index-doc-slots",
+                        },
+                    )?;
+                    if doubled_terms > doc_slots.len() {
                         let new_cap = doc_slots.len().checked_mul(2).ok_or(
                             ResourceBudgetError::CapacityArithmeticOverflow {
                                 phase: PHASE,
@@ -671,7 +680,17 @@ fn build_inverted_index_compact(
                     .try_push(VocabSpan { off: voff, len: vlen })
                     .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
                 vocab_slots.as_mut_slice()[vslot] = new_tid + 1;
-                if vocab_spans.len() * 2 > vocab_slots.len() {
+                let doubled_vocab = vocab_spans.len().checked_mul(2).ok_or_else(|| {
+                    map_resource_failure(
+                        ResourceBudgetError::CapacityArithmeticOverflow {
+                            phase: PHASE,
+                            resource: "index-vocab-slots",
+                        },
+                        typed_admission,
+                        "scratch",
+                    )
+                })?;
+                if doubled_vocab > vocab_slots.len() {
                     let new_cap = vocab_slots.len().checked_mul(2).ok_or_else(|| {
                         map_resource_failure(
                             ResourceBudgetError::CapacityArithmeticOverflow {
@@ -686,6 +705,7 @@ fn build_inverted_index_compact(
                     vocab_slots
                         .try_resize(new_cap, 0)
                         .map_err(|e| map_resource_failure(e, typed_admission, "scratch"))?;
+                    update_transient_peak(peak_scratch_upper_bytes, gov, baseline_transient);
                     let mask = new_cap - 1;
                     for (idx, span) in vocab_spans.as_slice().iter().enumerate() {
                         let bytes = &vocab_arena.as_slice()
@@ -1416,7 +1436,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         Ok(())
     };
 
-    // Disjoint Stage 1: canonical node remap, vote scratch, and emitted node/file tables.
+    // Disjoint Stage 1: canonical node remap, vote tally scratch, and emitted node/file tables.
     let inverse_bytes = mul_u64(node_count, std::mem::size_of::<u32>())?;
     let lowered_cids_bytes = if node_count != 0 && !zero_community_mode {
         mul_u64(node_count, std::mem::size_of::<u32>())?
@@ -1424,8 +1444,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         0
     };
     let mut stage1_bytes = 0u64;
-    add_u64(&mut stage1_bytes, mul_u64(file_count, std::mem::size_of::<Vec<(u32, u32)>>())?)?;
-    add_u64(&mut stage1_bytes, mul_u64(node_count, std::mem::size_of::<(u32, u32)>())?)?;
+    add_u64(&mut stage1_bytes, mul_u64(file_count, std::mem::size_of::<(u32, u32)>())?)?;
     add_u64(&mut stage1_bytes, mul_u64(expected_comm_count as usize, std::mem::size_of::<usize>())?)?;
     add_u64(&mut stage1_bytes, mul_u64(expected_comm_count as usize, std::mem::size_of::<usize>())?)?;
     add_u64(&mut stage1_bytes, mul_u64(node_count, std::mem::size_of::<u32>())?)?;
@@ -1486,12 +1505,9 @@ fn compile_compact_store_to_csr_with_handoff_impl(
 
     let mut inverse = controlled_vec_with_capacity(node_count, "canonical_inverse")?;
     inverse.resize(node_count, u32::MAX);
-    let mut positions_by_file: Vec<Vec<(u32, u32)>> =
-        controlled_vec_with_capacity(file_count, "positions_by_file")?;
-    for file in store.files.as_slice() {
-        let len = file.node_range.1.saturating_sub(file.node_range.0) as usize;
-        positions_by_file.push(controlled_vec_with_capacity(len, "positions_by_file_rows")?);
-    }
+    let mut file_node_ranges: Vec<(u32, u32)> =
+        controlled_vec_with_capacity(file_count, "file_node_ranges")?;
+    file_node_ranges.resize(file_count, (u32::MAX, 0));
     let mut previous_file: Option<u32> = None;
     let mut previous_node_in_file: Option<u32> = None;
     for (pos, &store_idx) in handoff.canonical_order().iter().enumerate() {
@@ -1526,7 +1542,11 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         }
         previous_file = Some(rec.file_id);
         previous_node_in_file = Some(store_idx);
-        positions_by_file[rec.file_id as usize].push((pos as u32, store_idx));
+        let entry = &mut file_node_ranges[rec.file_id as usize];
+        if entry.0 == u32::MAX {
+            entry.0 = pos as u32;
+        }
+        entry.1 = pos as u32 + 1;
     }
     if inverse.iter().any(|&v| v == u32::MAX) {
         return Err(invalid_input("handoff canonical order omits a store node").into());
@@ -1578,7 +1598,14 @@ fn compile_compact_store_to_csr_with_handoff_impl(
             vote_tally[(touched - 1) as usize] = 0;
         }
 
-        for &(canonical_pos, store_idx) in &positions_by_file[file_idx] {
+        let (range_start, range_end) = file_node_ranges[file_idx];
+        let canonical_range = if range_start == u32::MAX {
+            0..0
+        } else {
+            range_start..range_end
+        };
+        for canonical_pos in canonical_range {
+            let store_idx = handoff.canonical_order()[canonical_pos as usize];
             if canonical_pos as usize != nodes.len() {
                 return Err(invalid_input(
                     "handoff canonical positions are not contiguous CSR order",
@@ -1759,7 +1786,7 @@ fn compile_compact_store_to_csr_with_handoff_impl(
     drop(vote_touched);
     drop(vote_tally);
     drop(comm_member_counts);
-    drop(positions_by_file);
+    drop(file_node_ranges);
     drop(stage1_guard);
 
     // Disjoint Stage 2: edge lowering + in-place forward/reverse adjacency build.
@@ -1835,15 +1862,21 @@ fn compile_compact_store_to_csr_with_handoff_impl(
         let pair_doubled = pair_upper
             .checked_mul(2)
             .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
-        let retained_adj_bytes = mul_u64(node_count + 1, std::mem::size_of::<u32>())?
+        let node_offsets_len = node_count
+            .checked_add(1)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let comm_offsets_len = (expected_comm_count as usize)
+            .checked_add(1)
+            .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
+        let retained_adj_bytes = mul_u64(node_offsets_len, std::mem::size_of::<u32>())?
             .checked_add(mul_u64(pair_doubled, std::mem::size_of::<u32>())?)
             .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
         let part_a_extra = mul_u64(node_count, std::mem::size_of::<u32>())?
-            .checked_add(mul_u64(node_count + 1, std::mem::size_of::<u32>())?)
+            .checked_add(mul_u64(node_offsets_len, std::mem::size_of::<u32>())?)
             .ok_or_else(|| limit_err("csr_construction_envelope", u64::MAX, u64::MAX))?;
         let part_b_extra = [
-            mul_u64(expected_comm_count as usize + 1, std::mem::size_of::<u32>())?,
-            mul_u64(expected_comm_count as usize + 1, std::mem::size_of::<u32>())?,
+            mul_u64(comm_offsets_len, std::mem::size_of::<u32>())?,
+            mul_u64(comm_offsets_len, std::mem::size_of::<u32>())?,
             mul_u64(node_count, std::mem::size_of::<u32>())?,
             mul_u64(node_count, 1)?,
             mul_u64(node_count, std::mem::size_of::<u32>())?,
@@ -2093,4 +2126,52 @@ pub fn compile_compact_store_to_csr_with_handoff_and_index_limits_for_test(
         limits,
         CommunityCompilationMode::Production,
     ).map_err(CompactCsrFailure::into_public_error)
+}
+
+#[cfg(all(test, feature = "lang-python"))]
+mod s4_csr_ownership_tests {
+    use super::*;
+    use crate::resource::{ResourceBudgetConfig, ResourceBudgetError, ResourceGovernor};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn s4_csr_stage1_flat_ranges_handles_unpopulated_node_range_and_denies_tight_budget() {
+        let sources = BTreeMap::from([
+            ("a.py".to_string(), b"def alpha():\n    return beta()\n".to_vec()),
+            ("b.py".to_string(), b"def beta():\n    return 1\n".to_vec()),
+        ]);
+        let ir = crate::PythonGraphBuilder::build_full_from_map(&sources).unwrap().into_graph();
+        let mut conv_gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let mut store = CompactGraphStore::from_legacy_graph_ir(&ir, &mut conv_gov).unwrap();
+        // Reset file node_range metadata to exercise Stage 1's canonical_order-derived flat ranges.
+        for file in store.files.as_mut_slice() {
+            file.node_range = (0, 0);
+        }
+        let meta = CsrHeaderMetadata {
+            generation_id: 1,
+            git_oid_len: 0,
+            git_head_oid: [0; 32],
+            dirty_sig: [0; 16],
+            built_at_unix: 1_700_000_000,
+        };
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let proj = crate::leiden::project_compact_graph(&store, &mut gov).unwrap();
+        let ca = crate::leiden::detect_communities_compact_with_projection(
+            &store, &mut gov, &crate::LeidenConfig::default(), &proj,
+        ).unwrap();
+        let handoff = proj.into_handoff(&store);
+        let ok_csr = compile_compact_store_for_publication(&store, meta, &ca, &handoff, &mut gov).unwrap();
+        assert_eq!(ok_csr.snapshot().nodes.len(), ir.nodes.len());
+        drop(ok_csr);
+
+        let mut tight_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 16,
+            ..ResourceBudgetConfig::default()
+        });
+        let err = compile_compact_store_for_publication(&store, meta, &ca, &handoff, &mut tight_gov)
+            .unwrap_err();
+        assert!(matches!(err, CompactCsrFailure::Resource(ResourceBudgetError::WorkingBudgetExceeded { .. })));
+        assert_eq!(tight_gov.ledger_snapshot().transient_working_bytes, 0);
+        assert_eq!(tight_gov.ledger_snapshot().persistent_graph_bytes, 0);
+    }
 }

@@ -1,9 +1,8 @@
 use crate::partition_driver::{count_extraction_sites, reserve_extraction_rows, RustBatchScratch};
 use crate::resource::ResourceBudgetError;
 use crate::ast_v2::{
-    assign_sig_hashes_admitted, compute_ts_js_ast_v2, hash_canonical_ts_js_tokens,
-    is_allowlisted_ts_js_pragma, AstV2Error, SigCandidate, TsJsAstContext,
-    JAVASCRIPT_GRAMMAR_EPOCH, TYPESCRIPT_GRAMMAR_EPOCH,
+    assign_sig_hashes_admitted, compute_ts_js_ast_v2_compact, hash_canonical_ts_js_tokens,
+    AstV2Error, SigCandidate, TsJsDirective, JAVASCRIPT_GRAMMAR_EPOCH, TYPESCRIPT_GRAMMAR_EPOCH,
 };
 use crate::ir::IrIdentityStability;
 use crate::FileCapability;
@@ -245,8 +244,96 @@ fn node_text<'a>(node: Node<'_>, source: &'a [u8]) -> &'a str {
     std::str::from_utf8(&source[node.start_byte()..node.end_byte()]).unwrap_or("")
 }
 
-fn collect_directives(block_or_program: Node<'_>, source: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
+enum DirectiveStack {
+    Ordinary(Vec<TsJsDirective>),
+    Budgeted(crate::resource::BudgetedVec<TsJsDirective>),
+}
+
+impl DirectiveStack {
+    fn new(scratch: Option<&RustBatchScratch>) -> Result<Self, ResourceBudgetError> {
+        match scratch {
+            Some(scratch) => Ok(Self::Budgeted(scratch.extraction_order(0, "parser-collections")?)),
+            None => Ok(Self::Ordinary(Vec::new())),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Ordinary(items) => items.len(),
+            Self::Budgeted(items) => items.len(),
+        }
+    }
+
+    fn as_slice(&self) -> &[TsJsDirective] {
+        match self {
+            Self::Ordinary(items) => items.as_slice(),
+            Self::Budgeted(items) => items.as_slice(),
+        }
+    }
+
+    fn try_push(&mut self, value: TsJsDirective) -> Result<(), ResourceBudgetError> {
+        match self {
+            Self::Ordinary(items) => {
+                items.push(value);
+                Ok(())
+            }
+            Self::Budgeted(items) => items.try_push(value),
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Ordinary(items) => items.truncate(len),
+            Self::Budgeted(items) => items.truncate(len),
+        }
+    }
+}
+
+struct DirectiveScope<'a> {
+    stack: &'a mut DirectiveStack,
+    saved_len: usize,
+}
+
+impl<'a> DirectiveScope<'a> {
+    fn enter(stack: &'a mut DirectiveStack) -> Self {
+        let saved_len = stack.len();
+        Self { stack, saved_len }
+    }
+}
+
+impl Drop for DirectiveScope<'_> {
+    fn drop(&mut self) {
+        self.stack.truncate(self.saved_len);
+    }
+}
+
+struct StringScope<'a> {
+    buf: &'a mut String,
+    saved_len: usize,
+}
+
+impl<'a> StringScope<'a> {
+    fn push_container(buf: &'a mut String, segment: &str) -> Self {
+        let saved_len = buf.len();
+        if !buf.is_empty() {
+            buf.push('.');
+        }
+        buf.push_str(segment);
+        Self { buf, saved_len }
+    }
+}
+
+impl Drop for StringScope<'_> {
+    fn drop(&mut self) {
+        self.buf.truncate(self.saved_len);
+    }
+}
+
+fn collect_directives_into(
+    block_or_program: Node<'_>,
+    source: &[u8],
+    out: &mut DirectiveStack,
+) -> Result<(), ResourceBudgetError> {
     let mut cursor = block_or_program.walk();
     for ch in block_or_program.children(&mut cursor) {
         if ch.kind() == "comment" {
@@ -271,20 +358,15 @@ fn collect_directives(block_or_program: Node<'_>, source: &[u8]) -> Vec<String> 
             .and_then(|s| s.strip_suffix('"'))
             .or_else(|| raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
             .unwrap_or("");
-        if matches!(unquoted, "use strict" | "use client" | "use server") {
-            out.push(unquoted.to_string());
-        } else {
-            break;
-        }
+        let directive = match unquoted {
+            "use strict" => TsJsDirective::UseStrict,
+            "use client" => TsJsDirective::UseClient,
+            "use server" => TsJsDirective::UseServer,
+            _ => break,
+        };
+        out.try_push(directive)?;
     }
-    out
-}
-
-fn collect_pragmas_from_comments(comments: &[Node<'_>], source: &[u8]) -> Vec<String> {
-    comments
-        .iter()
-        .filter_map(|c| is_allowlisted_ts_js_pragma(node_text(*c, source)))
-        .collect()
+    Ok(())
 }
 
 fn extract_jsdoc_from_comments(comments: &[Node<'_>], source: &[u8]) -> Option<String> {
@@ -297,16 +379,18 @@ fn extract_jsdoc_from_comments(comments: &[Node<'_>], source: &[u8]) -> Option<S
         .strip_prefix("/**")
         .and_then(|s| s.strip_suffix("*/"))
         .unwrap_or(raw);
-    let cleaned_lines: Vec<String> = body
-        .lines()
-        .map(|l| l.trim().trim_start_matches('*').trim().to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
-    if cleaned_lines.is_empty() {
-        None
-    } else {
-        Some(cleaned_lines.join("\n"))
+    let mut out = String::new();
+    for line in body.lines() {
+        let cleaned = line.trim().trim_start_matches('*').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(cleaned);
     }
+    (!out.is_empty()).then_some(out)
 }
 
 fn full_sig_for_ts_js(
@@ -358,8 +442,21 @@ pub(crate) const TS_JS_PENDING_DECL_UPPER_BYTES: usize = std::mem::size_of::<Pen
     + std::mem::size_of::<SigCandidate>()
     + std::mem::size_of::<(Option<String>, bool)>();
 
+/// Bounded fixed-size heap strings owned per declaration outside symbol names/containers:
+/// `full_sig` (64B hex in `PendingDecl` + cloned into `SigCandidate`), `kind` strings (<=16B each),
+/// `sig_hash` (<=56B), and `Fingerprint::AstV2.lang` (<=16B).
+pub(crate) const TS_JS_DECL_FIXED_HEAP_BYTES: usize = 256;
+
+struct SymbolAstContext<'a> {
+    directives: &'a [TsJsDirective],
+    export_kind: &'a str,
+    decl_kind: &'a str,
+    decorators: &'a [Node<'a>],
+    comment_nodes: &'a [Node<'a>],
+}
+
 #[allow(clippy::too_many_arguments)]
-fn push_symbol_with_context<'a, 'b>(
+fn push_symbol_with_context<'a>(
     out: &mut Vec<PendingDecl>,
     unrep: &mut Vec<UnrepresentableTsJsSymbol>,
     dialect: TsJsDialect,
@@ -371,7 +468,7 @@ fn push_symbol_with_context<'a, 'b>(
     name_span: (usize, usize),
     header_start_byte: usize,
     stmt_end_byte: usize,
-    ctx: &TsJsAstContext<'b>,
+    ctx: &SymbolAstContext<'a>,
     docstring: Option<String>,
     is_exported: bool,
     sig_node: Node<'a>,
@@ -395,12 +492,16 @@ fn push_symbol_with_context<'a, 'b>(
         return;
     }
 
-    let fp_res = compute_ts_js_ast_v2(
+    let fp_res = compute_ts_js_ast_v2_compact(
         dialect.language_name(),
         dialect.grammar_epoch(),
         walk_root,
         source,
-        ctx,
+        ctx.directives,
+        ctx.export_kind,
+        ctx.decl_kind,
+        ctx.decorators,
+        ctx.comment_nodes,
     );
     let (fingerprint, has_parse_error) = match fp_res {
         Ok(fp) => (Some(fp), false),
@@ -445,7 +546,7 @@ fn collect_class_members<'a>(
     dialect: TsJsDialect,
     source: &[u8],
     container: &str,
-    directives: &[String],
+    directives: &[TsJsDirective],
     out: &mut Vec<PendingDecl>,
     unrep: &mut Vec<UnrepresentableTsJsSymbol>,
 ) {
@@ -520,7 +621,7 @@ fn collect_class_members<'a>(
                     continue;
                 }
 
-                let mut decs = pending_decorators.clone();
+                let mut decs = std::mem::take(&mut pending_decorators);
                 let mut mc = ch.walk();
                 for mch in ch.children(&mut mc) {
                     if mch.kind() == "decorator" {
@@ -531,13 +632,12 @@ fn collect_class_members<'a>(
                     .first()
                     .map_or(ch.start_byte(), |d| d.start_byte().min(ch.start_byte()));
                 let docstring = extract_jsdoc_from_comments(&pending_comments, source);
-                let pragmas = collect_pragmas_from_comments(&pending_comments, source);
-                let ctx = TsJsAstContext {
+                let ctx = SymbolAstContext {
                     directives,
                     export_kind: "none",
                     decl_kind: "none",
                     decorators: &decs,
-                    pragmas: &pragmas,
+                    comment_nodes: &pending_comments,
                 };
                 push_symbol_with_context(
                     out,
@@ -564,18 +664,19 @@ fn collect_class_members<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_statement_list<'a>(
     container_node: Node<'a>,
     dialect: TsJsDialect,
     source: &[u8],
-    container: Option<&str>,
-    parent_directives: &[String],
+    container_buf: &mut String,
+    directives: &mut DirectiveStack,
     out: &mut Vec<PendingDecl>,
     unrep: &mut Vec<UnrepresentableTsJsSymbol>,
     mut scratch: Option<&mut RustBatchScratch>,
 ) -> Result<(), ResourceBudgetError> {
-    let mut directives = parent_directives.to_vec();
-    directives.extend(collect_directives(container_node, source));
+    let dir_scope = DirectiveScope::enter(directives);
+    collect_directives_into(container_node, source, dir_scope.stack)?;
 
     let mut cursor = container_node.walk();
     let mut pending_comments: Vec<Node<'a>> = Vec::new();
@@ -592,11 +693,10 @@ fn collect_statement_list<'a>(
         }
 
         let docstring = extract_jsdoc_from_comments(&pending_comments, source);
-        let pragmas = collect_pragmas_from_comments(&pending_comments, source);
         let mut export_kind = "none";
         let mut is_exported = false;
         let mut stmt_node = ch;
-        let mut decs = pending_decorators.clone();
+        let mut decs = std::mem::take(&mut pending_decorators);
         let mut header_start = decs
             .first()
             .map_or(ch.start_byte(), |d| d.start_byte().min(ch.start_byte()));
@@ -645,7 +745,6 @@ fn collect_statement_list<'a>(
                 stmt_node = dc;
             } else {
                 pending_comments.clear();
-                pending_decorators.clear();
                 continue;
             }
         }
@@ -666,6 +765,8 @@ fn collect_statement_list<'a>(
             }
         }
 
+        let cur_container = (!container_buf.is_empty()).then_some(container_buf.as_str());
+
         match stmt_node.kind() {
             "class_declaration" | "abstract_class_declaration" | "class" => {
                 let mut cc = stmt_node.walk();
@@ -685,23 +786,22 @@ fn collect_statement_list<'a>(
                     ),
                     None => {
                         pending_comments.clear();
-                        pending_decorators.clear();
                         continue;
                     }
                 };
-                let ctx = TsJsAstContext {
-                    directives: &directives,
+                let ctx = SymbolAstContext {
+                    directives: dir_scope.stack.as_slice(),
                     export_kind,
                     decl_kind: "none",
                     decorators: &decs,
-                    pragmas: &pragmas,
+                    comment_nodes: &pending_comments,
                 };
                 push_symbol_with_context(
                     out,
                     unrep,
                     dialect,
                     source,
-                    container,
+                    cur_container,
                     name.clone(),
                     "class",
                     stmt_node,
@@ -713,30 +813,37 @@ fn collect_statement_list<'a>(
                     is_exported,
                     stmt_node,
                 );
-                let next_c = match container {
-                    Some(c) => format!("{c}.{name}"),
-                    None => name,
-                };
+                pending_comments.clear();
+                drop(decs);
                 if let Some(body) = stmt_node.child_by_field_name("body") {
-                    collect_class_members(body, dialect, source, &next_c, &directives, out, unrep);
+                    let c_scope = StringScope::push_container(container_buf, &name);
+                    collect_class_members(
+                        body,
+                        dialect,
+                        source,
+                        c_scope.buf.as_str(),
+                        dir_scope.stack.as_slice(),
+                        out,
+                        unrep,
+                    );
                 }
             }
             "interface_declaration" => {
                 if let Some(nn) = stmt_node.child_by_field_name("name") {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = TsJsAstContext {
-                        directives: &directives,
+                    let ctx = SymbolAstContext {
+                        directives: dir_scope.stack.as_slice(),
                         export_kind,
                         decl_kind: "none",
                         decorators: &decs,
-                        pragmas: &pragmas,
+                        comment_nodes: &pending_comments,
                     };
                     push_symbol_with_context(
                         out,
                         unrep,
                         dialect,
                         source,
-                        container,
+                        cur_container,
                         name.clone(),
                         "interface",
                         stmt_node,
@@ -748,17 +855,16 @@ fn collect_statement_list<'a>(
                         is_exported,
                         stmt_node,
                     );
-                    let next_c = match container {
-                        Some(c) => format!("{c}.{name}"),
-                        None => name,
-                    };
+                    pending_comments.clear();
+                    drop(decs);
                     if let Some(body) = stmt_node.child_by_field_name("body") {
+                        let c_scope = StringScope::push_container(container_buf, &name);
                         collect_class_members(
                             body,
                             dialect,
                             source,
-                            &next_c,
-                            &directives,
+                            c_scope.buf.as_str(),
+                            dir_scope.stack.as_slice(),
                             out,
                             unrep,
                         );
@@ -773,19 +879,19 @@ fn collect_statement_list<'a>(
                 };
                 if let Some(nn) = stmt_node.child_by_field_name("name") {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = TsJsAstContext {
-                        directives: &directives,
+                    let ctx = SymbolAstContext {
+                        directives: dir_scope.stack.as_slice(),
                         export_kind,
                         decl_kind: "none",
                         decorators: &decs,
-                        pragmas: &pragmas,
+                        comment_nodes: &pending_comments,
                     };
                     push_symbol_with_context(
                         out,
                         unrep,
                         dialect,
                         source,
-                        container,
+                        cur_container,
                         name,
                         kind,
                         stmt_node,
@@ -819,27 +925,26 @@ fn collect_statement_list<'a>(
                     ),
                     None => {
                         pending_comments.clear();
-                        pending_decorators.clear();
                         continue;
                     }
                 };
-                let mut fn_directives = directives.clone();
+                let fn_scope = DirectiveScope::enter(dir_scope.stack);
                 if let Some(body) = stmt_node.child_by_field_name("body") {
-                    fn_directives.extend(collect_directives(body, source));
+                    collect_directives_into(body, source, fn_scope.stack)?;
                 }
-                let ctx = TsJsAstContext {
-                    directives: &fn_directives,
+                let ctx = SymbolAstContext {
+                    directives: fn_scope.stack.as_slice(),
                     export_kind,
                     decl_kind: "none",
                     decorators: &decs,
-                    pragmas: &pragmas,
+                    comment_nodes: &pending_comments,
                 };
                 push_symbol_with_context(
                     out,
                     unrep,
                     dialect,
                     source,
-                    container,
+                    cur_container,
                     name,
                     kind,
                     stmt_node,
@@ -886,51 +991,51 @@ fn collect_statement_list<'a>(
                         Some(v) if v.kind() == "class" => ("class", v, v),
                         _ => ("variable", vch, vch),
                     };
-                    let mut fn_directives = directives.clone();
-                    if let Some(body) = walk_node.child_by_field_name("body") {
-                        if body.kind() == "statement_block" {
-                            fn_directives.extend(collect_directives(body, source));
-                        }
-                    }
-                    let ctx = TsJsAstContext {
-                        directives: &fn_directives,
-                        export_kind,
-                        decl_kind,
-                        decorators: &decs,
-                        pragmas: &pragmas,
-                    };
                     if let (Some(scratch), Some(doc)) = (scratch.as_deref_mut(), docstring.as_ref()) {
                         scratch.admit_extraction_payload("ts_js-extraction-shared-doc-comment", &[(1, doc.len())])?;
                     }
-                    push_symbol_with_context(
-                        out,
-                        unrep,
-                        dialect,
-                        source,
-                        container,
-                        name.clone(),
-                        kind,
-                        walk_node,
-                        (nn.start_byte(), nn.end_byte()),
-                        header_start,
-                        stmt_end,
-                        &ctx,
-                        docstring.clone(),
-                        is_exported,
-                        sig_node,
-                    );
-                    if kind == "class" {
-                        let next_c = match container {
-                            Some(c) => format!("{c}.{name}"),
-                            None => name,
-                        };
+                    {
+                        let fn_scope = DirectiveScope::enter(dir_scope.stack);
                         if let Some(body) = walk_node.child_by_field_name("body") {
+                            if body.kind() == "statement_block" {
+                                collect_directives_into(body, source, fn_scope.stack)?;
+                            }
+                        }
+                        let ctx = SymbolAstContext {
+                            directives: fn_scope.stack.as_slice(),
+                            export_kind,
+                            decl_kind,
+                            decorators: &decs,
+                            comment_nodes: &pending_comments,
+                        };
+                        push_symbol_with_context(
+                            out,
+                            unrep,
+                            dialect,
+                            source,
+                            (!container_buf.is_empty()).then_some(container_buf.as_str()),
+                            name.clone(),
+                            kind,
+                            walk_node,
+                            (nn.start_byte(), nn.end_byte()),
+                            header_start,
+                            stmt_end,
+                            &ctx,
+                            docstring.clone(),
+                            is_exported,
+                            sig_node,
+                        );
+                    }
+                    // Restore outer scope directives BEFORE class members so class methods do not inherit function-body directives.
+                    if kind == "class" {
+                        if let Some(body) = walk_node.child_by_field_name("body") {
+                            let c_scope = StringScope::push_container(container_buf, &name);
                             collect_class_members(
                                 body,
                                 dialect,
                                 source,
-                                &next_c,
-                                &directives,
+                                c_scope.buf.as_str(),
+                                dir_scope.stack.as_slice(),
                                 out,
                                 unrep,
                             );
@@ -941,19 +1046,19 @@ fn collect_statement_list<'a>(
             "internal_module" | "module" => {
                 if let Some(nn) = stmt_node.child_by_field_name("name") {
                     let name = node_text(nn, source).trim().to_string();
-                    let ctx = TsJsAstContext {
-                        directives: &directives,
+                    let ctx = SymbolAstContext {
+                        directives: dir_scope.stack.as_slice(),
                         export_kind,
                         decl_kind: "none",
                         decorators: &decs,
-                        pragmas: &pragmas,
+                        comment_nodes: &pending_comments,
                     };
                     push_symbol_with_context(
                         out,
                         unrep,
                         dialect,
                         source,
-                        container,
+                        cur_container,
                         name.clone(),
                         "namespace",
                         stmt_node,
@@ -965,17 +1070,16 @@ fn collect_statement_list<'a>(
                         is_exported,
                         stmt_node,
                     );
-                    let next_c = match container {
-                        Some(c) => format!("{c}.{name}"),
-                        None => name,
-                    };
+                    pending_comments.clear();
+                    drop(decs);
                     if let Some(body) = stmt_node.child_by_field_name("body") {
+                        let c_scope = StringScope::push_container(container_buf, &name);
                         collect_statement_list(
                             body,
                             dialect,
                             source,
-                            Some(&next_c),
-                            &directives,
+                            c_scope.buf,
+                            dir_scope.stack,
                             out,
                             unrep,
                             scratch.as_deref_mut(),
@@ -986,7 +1090,6 @@ fn collect_statement_list<'a>(
             _ => {}
         }
         pending_comments.clear();
-        pending_decorators.clear();
     }
     Ok(())
 }
@@ -1057,7 +1160,20 @@ fn extract_ts_js_file_in_batch(
         ), "ts_js-extraction-census")).transpose()?.unwrap_or(0);
     let mut pending = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "ts_js-extraction-pending")?;
     let mut unrep = reserve_extraction_rows(scratch.as_deref_mut(), declarations, "ts_js-extraction-unrepresentable")?;
-    collect_statement_list(root, dialect, source_bytes, None, &[], &mut pending, &mut unrep, scratch.as_deref_mut())?;
+    let mut directive_stack = DirectiveStack::new(scratch.as_deref())?;
+    let mut container_buf = String::new();
+    collect_statement_list(
+        root,
+        dialect,
+        source_bytes,
+        &mut container_buf,
+        &mut directive_stack,
+        &mut pending,
+        &mut unrep,
+        scratch.as_deref_mut(),
+    )?;
+    drop(directive_stack);
+    drop(container_buf);
 
     let parse_status = if parse_error_count == 0 {
         TsJsParseStatus::Ok
@@ -1076,6 +1192,7 @@ fn extract_ts_js_file_in_batch(
             full_sig: p.full_sig.clone(),
         }));
     let assigned = assign_sig_hashes_admitted(&sig_inputs, scratch.as_deref_mut())?;
+    drop(sig_inputs);
 
     let mut symbols = reserve_extraction_rows(scratch, pending.len(), "ts_js-extraction-symbols")?;
     for (p, (sig_hash, is_ord)) in pending.into_iter().zip(assigned) {
@@ -1200,4 +1317,232 @@ pub fn extract_ts_js_file_with_tree(
 
 pub fn extract_ts_js_file(rel_path: &str, source_bytes: &[u8]) -> TsJsFileExtraction {
     extract_ts_js_file_with_tree(rel_path, source_bytes).0
+}
+
+#[cfg(all(test, feature = "lang-typescript"))]
+mod s4_ts_directive_tests {
+    use super::*;
+    use crate::ast_v2::{compute_ts_js_ast_v2, write_frame, TsJsAstContext};
+
+    #[test]
+    fn s4_ts_directive_stack_matches_ast_v2_reference_across_depth_multiplicity_and_scopes() {
+        let cases: &[(usize, usize)] = &[(0, 1), (1, 1), (100, 10), (1000, 50)];
+        for &(dir_count, depth) in cases {
+            let mut src = String::new();
+            for i in 0..dir_count {
+                match i % 3 {
+                    0 => src.push_str("\"use strict\";\n"),
+                    1 => src.push_str("\"use client\";\n"),
+                    _ => src.push_str("\"use server\";\n"),
+                }
+            }
+            for d in 0..depth {
+                src.push_str(&format!("export namespace N{d} {{\n"));
+            }
+            src.push_str("export function innerFn(): number { return 1; }\n");
+            src.push_str("export const InnerCls = class {\nm(): number { return 2; }\n};\n");
+            for _ in 0..depth {
+                src.push_str("}\n");
+            }
+            src.push_str("export function siblingFn(): number { return 3; }\n");
+
+            let (ext, tree_opt) = extract_ts_js_file_with_tree("multi.ts", src.as_bytes());
+            let tree = tree_opt.expect("parsed tree");
+            assert_eq!(ext.parse_status, TsJsParseStatus::Ok);
+            assert_eq!(ext.symbols.len(), depth + 4);
+
+            let expected_root_dirs: Vec<String> = (0..dir_count)
+                .map(|i| match i % 3 {
+                    0 => "use strict".to_string(),
+                    1 => "use client".to_string(),
+                    _ => "use server".to_string(),
+                })
+                .collect();
+            let sibling_sym = ext.symbols.iter().find(|s| s.name == "siblingFn").unwrap();
+            let ref_sibling_fp = compute_ts_js_ast_v2(
+                "typescript",
+                TYPESCRIPT_GRAMMAR_EPOCH,
+                tree.root_node().named_child(dir_count + 1).unwrap().named_child(0).unwrap(),
+                src.as_bytes(),
+                &TsJsAstContext {
+                    directives: &expected_root_dirs,
+                    export_kind: "export",
+                    decl_kind: "none",
+                    decorators: &[],
+                    pragmas: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(sibling_sym.fingerprint.as_ref(), Some(&ref_sibling_fp));
+
+            let mut cursor_node = tree.root_node();
+            let mut last_ns_node = cursor_node;
+            for _ in 0..depth {
+                let ns_mod = cursor_node
+                    .named_children(&mut cursor_node.walk())
+                    .filter(|n| n.kind() == "export_statement")
+                    .find_map(|exp| {
+                        let mut ec = exp.walk();
+                        let found = exp
+                            .named_children(&mut ec)
+                            .find(|n| matches!(n.kind(), "internal_module" | "module"));
+                        found
+                    })
+                    .unwrap();
+                last_ns_node = ns_mod;
+                cursor_node = ns_mod.child_by_field_name("body").unwrap();
+            }
+
+            let ns_name = format!("N{}", depth - 1);
+            let ns_sym = ext.symbols.iter().find(|s| s.name == ns_name).unwrap();
+            let ref_ns_fp = compute_ts_js_ast_v2(
+                "typescript",
+                TYPESCRIPT_GRAMMAR_EPOCH,
+                last_ns_node,
+                src.as_bytes(),
+                &TsJsAstContext {
+                    directives: &expected_root_dirs,
+                    export_kind: "export",
+                    decl_kind: "none",
+                    decorators: &[],
+                    pragmas: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(ns_sym.fingerprint.as_ref(), Some(&ref_ns_fp));
+
+            let inner_fn_node = cursor_node
+                .named_children(&mut cursor_node.walk())
+                .find(|n| n.kind() == "export_statement")
+                .unwrap()
+                .named_children(&mut cursor_node.walk())
+                .find(|n| n.kind() == "function_declaration")
+                .unwrap();
+            let inner_sym = ext.symbols.iter().find(|s| s.name == "innerFn").unwrap();
+            let ref_inner_fp = compute_ts_js_ast_v2(
+                "typescript",
+                TYPESCRIPT_GRAMMAR_EPOCH,
+                inner_fn_node,
+                src.as_bytes(),
+                &TsJsAstContext {
+                    directives: &expected_root_dirs,
+                    export_kind: "export",
+                    decl_kind: "none",
+                    decorators: &[],
+                    pragmas: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(inner_sym.fingerprint.as_ref(), Some(&ref_inner_fp));
+
+            let method_sym = ext.symbols.iter().find(|s| s.name == "m").unwrap();
+            let cls_export = cursor_node
+                .named_children(&mut cursor_node.walk())
+                .filter(|n| n.kind() == "export_statement")
+                .nth(1)
+                .unwrap();
+            let lex_decl = cls_export
+                .named_children(&mut cls_export.walk())
+                .find(|n| n.kind() == "lexical_declaration")
+                .unwrap();
+            let var_decl = lex_decl
+                .named_children(&mut lex_decl.walk())
+                .find(|n| n.kind() == "variable_declarator")
+                .unwrap();
+            let cls_val = var_decl.child_by_field_name("value").unwrap();
+            let cls_body = cls_val.child_by_field_name("body").unwrap();
+            let method_node = cls_body
+                .named_children(&mut cls_body.walk())
+                .find(|n| n.kind() == "method_definition")
+                .unwrap();
+            let ref_method_fp = compute_ts_js_ast_v2(
+                "typescript",
+                TYPESCRIPT_GRAMMAR_EPOCH,
+                method_node,
+                src.as_bytes(),
+                &TsJsAstContext {
+                    directives: &expected_root_dirs,
+                    export_kind: "none",
+                    decl_kind: "none",
+                    decorators: &[],
+                    pragmas: &[],
+                },
+            )
+            .unwrap();
+            assert_eq!(method_sym.fingerprint.as_ref(), Some(&ref_method_fp));
+        }
+    }
+
+    #[test]
+    fn s4_ts_directive_stack_scope_push_pop_preserves_order_multiplicity_and_isolation() {
+        let mut stack = DirectiveStack::new(None).unwrap();
+        stack.try_push(TsJsDirective::UseStrict).unwrap();
+        stack.try_push(TsJsDirective::UseStrict).unwrap();
+        assert_eq!(
+            stack.as_slice(),
+            &[TsJsDirective::UseStrict, TsJsDirective::UseStrict]
+        );
+
+        {
+            let fn_scope = DirectiveScope::enter(&mut stack);
+            fn_scope.stack.try_push(TsJsDirective::UseClient).unwrap();
+            fn_scope.stack.try_push(TsJsDirective::UseServer).unwrap();
+            assert_eq!(
+                fn_scope.stack.as_slice(),
+                &[
+                    TsJsDirective::UseStrict,
+                    TsJsDirective::UseStrict,
+                    TsJsDirective::UseClient,
+                    TsJsDirective::UseServer,
+                ]
+            );
+            {
+                let nested_scope = DirectiveScope::enter(fn_scope.stack);
+                nested_scope.stack.try_push(TsJsDirective::UseStrict).unwrap();
+                assert_eq!(nested_scope.stack.len(), 5);
+            }
+            assert_eq!(fn_scope.stack.len(), 4);
+        }
+
+        // Sibling scope (e.g., class members after function decl) sees only root directives.
+        assert_eq!(
+            stack.as_slice(),
+            &[TsJsDirective::UseStrict, TsJsDirective::UseStrict]
+        );
+    }
+
+    #[test]
+    fn s4_ts_jsdoc_and_pragma_zero_alloc_parity() {
+        let src = b"//   @TS-Expect-Error   extra   spaces\n/* @ts-ignore  check */\n/**\n * First line.\n *   Second line.\n *\n * Third line.\n */\nexport function f(): number { return 1; }\n";
+        let src_no_pragma = b"/**\n * First line.\n *   Second line.\n *\n * Third line.\n */\nexport function f(): number { return 1; }\n";
+        let ext = extract_ts_js_file("doc.ts", src);
+        let ext_no_pragma = extract_ts_js_file("doc.ts", src_no_pragma);
+        assert_eq!(ext.symbols.len(), 1);
+        assert_eq!(
+            ext.symbols[0].docstring.as_deref(),
+            Some("First line.\nSecond line.\nThird line.")
+        );
+        assert_ne!(
+            ext.symbols[0].fingerprint,
+            ext_no_pragma.symbols[0].fingerprint
+        );
+
+        let samples = [
+            "// @TS-Expect-Error   extra   spaces",
+            "/* @ts-ignore   keep   me */",
+            "/*   @TS-NOCHECK\t\thello   world  */",
+            "// @ts-check",
+            "// regular comment",
+            "/* block */",
+        ];
+        for s in samples {
+            let mut h_stream = blake3::Hasher::new();
+            crate::ast_v2::write_allowlisted_ts_js_pragma_frame(s, &mut h_stream);
+            let mut h_ref = blake3::Hasher::new();
+            if let Some(p) = crate::ast_v2::is_allowlisted_ts_js_pragma(s) {
+                write_frame(&mut h_ref, b"P", p.as_bytes());
+            }
+            assert_eq!(h_stream.finalize(), h_ref.finalize());
+        }
+    }
 }

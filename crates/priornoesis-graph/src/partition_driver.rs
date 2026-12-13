@@ -330,6 +330,16 @@ impl ResolverOutputAdmission {
         admit_working_set(&mut self.governor, "java-enclosing-context", terms)
     }
 
+    #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
+    pub(crate) fn admit_bytes(
+        &mut self, resource: &'static str, bytes: usize,
+    ) -> Result<(), ResourceBudgetError> {
+        if bytes != 0 {
+            self.retained.absorb(admit_working_set(&mut self.governor, resource, &[(1, bytes)])?);
+        }
+        Ok(())
+    }
+
     fn retain(&mut self, bytes: usize) -> Result<(), ResourceBudgetError> {
         if bytes != 0 {
             self.retained.absorb(admit_working_set(&mut self.governor, "resolver-output", &[(1, bytes)])?);
