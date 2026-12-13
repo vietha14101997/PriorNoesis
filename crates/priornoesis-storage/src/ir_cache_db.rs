@@ -4,9 +4,9 @@ use crate::StorageError;
 use priornoesis_core::now_unix_secs;
 use rusqlite::{params, Connection, OpenFlags};
 use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -609,12 +609,12 @@ fn validate_entry_fstatat(
 #[cfg(unix)]
 mod quota_vfs {
     use super::*;
-    use std::ffi::{c_char, c_int, c_void, CStr};
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    use std::ffi::CStr;
+    use std::ffi::{c_char, c_int, c_void, CString};
     use std::ptr;
 
-    pub(super) const QUOTA_VFS_NAME: &str = "priornoesis_ir_cache_quota_vfs";
-    const QUOTA_VFS_NAME_C: &CStr = c"priornoesis_ir_cache_quota_vfs";
+    const QUOTA_VFS_PREFIX: &str = "priornoesis_ir_cache_quota_vfs_";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum QuotaFileKind {
@@ -745,60 +745,43 @@ mod quota_vfs {
         }
     }
 
-    static NEXT_QUOTA_ID: AtomicU64 = AtomicU64::new(1);
-    static QUOTA_REGISTRY: LazyLock<Mutex<HashMap<PathBuf, Vec<(u64, Arc<QuotaCap>)>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static NEXT_QUOTA_VFS_ID: AtomicU64 = AtomicU64::new(1);
+    static PARENT_DEFAULT_VFS: OnceLock<Result<usize, String>> = OnceLock::new();
 
-    pub(super) struct QuotaRegistryGuard {
-        path: PathBuf,
-        id: u64,
+    struct QuotaVfsContext {
+        parent: *mut rusqlite::ffi::sqlite3_vfs,
+        cap: Arc<QuotaCap>,
+        open_files: AtomicUsize,
     }
 
-    impl QuotaRegistryGuard {
-        pub(super) fn register(path: PathBuf, cap: Arc<QuotaCap>) -> Self {
-            let id = NEXT_QUOTA_ID.fetch_add(1, Ordering::SeqCst);
-            let mut reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            reg.entry(path.clone()).or_default().push((id, cap));
-            Self { path, id }
-        }
-    }
+    // Parent default sqlite3_vfs is a process-static SQLite singleton; QuotaCap is Arc/atomic.
+    unsafe impl Send for QuotaVfsContext {}
+    unsafe impl Sync for QuotaVfsContext {}
 
-    impl Drop for QuotaRegistryGuard {
-        fn drop(&mut self) {
-            let mut reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entries) = reg.get_mut(&self.path) {
-                entries.retain(|(entry_id, _)| *entry_id != self.id);
-                if entries.is_empty() {
-                    reg.remove(&self.path);
-                }
+    fn parent_default_vfs() -> Result<*mut rusqlite::ffi::sqlite3_vfs, IrCacheDbError> {
+        let res = PARENT_DEFAULT_VFS.get_or_init(|| unsafe {
+            let init_rc = rusqlite::ffi::sqlite3_initialize();
+            if init_rc != rusqlite::ffi::SQLITE_OK {
+                return Err(format!("sqlite3_initialize failed with rc={init_rc}"));
             }
+            let parent = rusqlite::ffi::sqlite3_vfs_find(ptr::null());
+            if parent.is_null() {
+                return Err("sqlite3_vfs_find(NULL) returned null".to_string());
+            }
+            if (*parent).szOsFile < 0 {
+                return Err(format!("invalid parent sqlite3_vfs szOsFile={}", (*parent).szOsFile));
+            }
+            Ok(parent as usize)
+        });
+        match res {
+            Ok(addr) => Ok((*addr) as *mut rusqlite::ffi::sqlite3_vfs),
+            Err(msg) => Err(IrCacheDbError::TransientIo(msg.clone())),
         }
     }
 
-    fn lookup_quota_cap(z_name: *const c_char, is_wal: bool) -> Option<Arc<QuotaCap>> {
-        if z_name.is_null() {
-            return None;
-        }
-        let raw_bytes = unsafe { CStr::from_ptr(z_name) }.to_bytes();
-        let db_bytes = if is_wal {
-            raw_bytes.strip_suffix(b"-wal")?
-        } else {
-            raw_bytes
-        };
-        let db_path = Path::new(std::ffi::OsStr::from_bytes(db_bytes));
-        let reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cap) = reg.get(db_path).and_then(|v| v.last()).map(|(_, c)| Arc::clone(c)) {
-            return Some(cap);
-        }
-        drop(reg);
-        let parent = db_path.parent()?;
-        let file_name = db_path.file_name()?;
-        let canon_parent = std::fs::canonicalize(parent).ok()?;
-        let canon_db = canon_parent.join(file_name);
-        let reg = QUOTA_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        reg.get(&canon_db)
-            .and_then(|v| v.last())
-            .map(|(_, c)| Arc::clone(c))
+    #[inline]
+    unsafe fn vfs_ctx<'a>(p_vfs: *mut rusqlite::ffi::sqlite3_vfs) -> &'a QuotaVfsContext {
+        &*((*p_vfs).pAppData.cast::<QuotaVfsContext>())
     }
 
     #[repr(C)]
@@ -806,11 +789,15 @@ mod quota_vfs {
         base: rusqlite::ffi::sqlite3_file,
         inner_methods: *const rusqlite::ffi::sqlite3_io_methods,
         cap: Option<Arc<QuotaCap>>,
+        vfs_ctx: Option<Arc<QuotaVfsContext>>,
         kind: QuotaFileKind,
     }
 
     const QUOTA_FILE_INNER_OFFSET: usize =
         std::mem::size_of::<QuotaFileHead>().div_ceil(16) * 16;
+
+    const _: () = assert!(std::mem::align_of::<QuotaFileHead>() <= 8);
+    const _: () = assert!(QUOTA_FILE_INNER_OFFSET % 8 == 0);
 
     #[inline]
     unsafe fn quota_parts(
@@ -839,7 +826,13 @@ mod quota_vfs {
         } else {
             rusqlite::ffi::SQLITE_OK
         };
-        ptr::drop_in_place(&mut (*head).cap);
+        drop((*head).cap.take());
+        if let Some(ctx_arc) = (*head).vfs_ctx.take() {
+            ctx_arc.open_files.fetch_sub(1, Ordering::SeqCst);
+            drop(ctx_arc);
+        }
+        (*head).base.pMethods = ptr::null();
+        (*head).inner_methods = ptr::null();
         rc
     }
 
@@ -1048,7 +1041,9 @@ mod quota_vfs {
         flags: c_int,
         p_out_flags: *mut c_int,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let ctx_ptr = (*p_vfs).pAppData.cast::<QuotaVfsContext>();
+        let ctx = &*ctx_ptr;
+        let parent = ctx.parent;
         (*p_file).pMethods = ptr::null();
         let inner = p_file
             .cast::<u8>()
@@ -1079,26 +1074,12 @@ mod quota_vfs {
             QuotaFileKind::Other
         };
         let cap = match kind {
-            QuotaFileKind::MainDb => match lookup_quota_cap(z_name, false) {
-                Some(c) => Some(c),
-                None => {
-                    if let Some(close_fn) = (*inner_methods).xClose {
-                        let _ = close_fn(inner);
-                    }
-                    return rusqlite::ffi::SQLITE_CANTOPEN;
-                }
-            },
-            QuotaFileKind::Wal => match lookup_quota_cap(z_name, true) {
-                Some(c) => Some(c),
-                None => {
-                    if let Some(close_fn) = (*inner_methods).xClose {
-                        let _ = close_fn(inner);
-                    }
-                    return rusqlite::ffi::SQLITE_CANTOPEN;
-                }
-            },
+            QuotaFileKind::MainDb | QuotaFileKind::Wal => Some(Arc::clone(&ctx.cap)),
             QuotaFileKind::Other => None,
         };
+        Arc::increment_strong_count(ctx_ptr);
+        let vfs_ctx_arc = Arc::from_raw(ctx_ptr);
+        ctx.open_files.fetch_add(1, Ordering::SeqCst);
 
         let vtable = match (*inner_methods).iVersion {
             v if v >= 3 => &QUOTA_IO_METHODS_V3.0,
@@ -1111,6 +1092,7 @@ mod quota_vfs {
                 base: rusqlite::ffi::sqlite3_file { pMethods: vtable },
                 inner_methods,
                 cap,
+                vfs_ctx: Some(vfs_ctx_arc),
                 kind,
             },
         );
@@ -1122,7 +1104,7 @@ mod quota_vfs {
         z_name: *const c_char,
         sync_dir: c_int,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xDelete.expect("parent xDelete"))(parent, z_name, sync_dir)
     }
 
@@ -1132,7 +1114,7 @@ mod quota_vfs {
         flags: c_int,
         p_res_out: *mut c_int,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xAccess.expect("parent xAccess"))(parent, z_name, flags, p_res_out)
     }
 
@@ -1142,7 +1124,7 @@ mod quota_vfs {
         n_out: c_int,
         z_out: *mut c_char,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xFullPathname.expect("parent xFullPathname"))(parent, z_name, n_out, z_out)
     }
 
@@ -1150,7 +1132,7 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         z_filename: *const c_char,
     ) -> *mut c_void {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         match (*parent).xDlOpen {
             Some(f) => f(parent, z_filename),
             None => ptr::null_mut(),
@@ -1162,7 +1144,7 @@ mod quota_vfs {
         n_byte: c_int,
         z_err_msg: *mut c_char,
     ) {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         if let Some(f) = (*parent).xDlError {
             f(parent, n_byte, z_err_msg);
         }
@@ -1173,7 +1155,7 @@ mod quota_vfs {
         handle: *mut c_void,
         z_symbol: *const c_char,
     ) -> Option<unsafe extern "C" fn(*mut rusqlite::ffi::sqlite3_vfs, *mut c_void, *const c_char)> {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         match (*parent).xDlSym {
             Some(f) => f(parent, handle, z_symbol),
             None => None,
@@ -1181,7 +1163,7 @@ mod quota_vfs {
     }
 
     unsafe extern "C" fn quota_x_dl_close(p_vfs: *mut rusqlite::ffi::sqlite3_vfs, handle: *mut c_void) {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         if let Some(f) = (*parent).xDlClose {
             f(parent, handle);
         }
@@ -1192,7 +1174,7 @@ mod quota_vfs {
         n_byte: c_int,
         z_out: *mut c_char,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xRandomness.expect("parent xRandomness"))(parent, n_byte, z_out)
     }
 
@@ -1200,7 +1182,7 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         microseconds: c_int,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xSleep.expect("parent xSleep"))(parent, microseconds)
     }
 
@@ -1208,7 +1190,7 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         pr_now: *mut f64,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xCurrentTime.expect("parent xCurrentTime"))(parent, pr_now)
     }
 
@@ -1217,7 +1199,7 @@ mod quota_vfs {
         n_buf: c_int,
         z_buf: *mut c_char,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xGetLastError.expect("parent xGetLastError"))(parent, n_buf, z_buf)
     }
 
@@ -1225,7 +1207,7 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         pi_now: *mut rusqlite::ffi::sqlite3_int64,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         ((*parent).xCurrentTimeInt64.expect("parent xCurrentTimeInt64"))(parent, pi_now)
     }
 
@@ -1234,7 +1216,7 @@ mod quota_vfs {
         z_name: *const c_char,
         p_new_func: rusqlite::ffi::sqlite3_syscall_ptr,
     ) -> c_int {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         match (*parent).xSetSystemCall {
             Some(f) => f(parent, z_name, p_new_func),
             None => rusqlite::ffi::SQLITE_ERROR,
@@ -1245,7 +1227,7 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         z_name: *const c_char,
     ) -> rusqlite::ffi::sqlite3_syscall_ptr {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         match (*parent).xGetSystemCall {
             Some(f) => f(parent, z_name),
             None => None,
@@ -1256,66 +1238,161 @@ mod quota_vfs {
         p_vfs: *mut rusqlite::ffi::sqlite3_vfs,
         z_name: *const c_char,
     ) -> *const c_char {
-        let parent = (*p_vfs).pAppData.cast::<rusqlite::ffi::sqlite3_vfs>();
+        let parent = vfs_ctx(p_vfs).parent;
         match (*parent).xNextSystemCall {
             Some(f) => f(parent, z_name),
             None => ptr::null(),
         }
     }
 
-    static QUOTA_VFS_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+    pub(super) struct QuotaVfsRegistration {
+        vfs_ptr: *mut rusqlite::ffi::sqlite3_vfs,
+        app_data_ptr: *const QuotaVfsContext,
+        ctx: Arc<QuotaVfsContext>,
+        name: Option<CString>,
+        name_str: String,
+        released: bool,
+    }
 
-    pub(super) fn ensure_quota_vfs_registered() -> Result<(), IrCacheDbError> {
-        let res = QUOTA_VFS_INIT.get_or_init(|| unsafe {
-            let init_rc = rusqlite::ffi::sqlite3_initialize();
-            if init_rc != rusqlite::ffi::SQLITE_OK {
-                return Err(format!("sqlite3_initialize failed with rc={init_rc}"));
-            }
-            let parent = rusqlite::ffi::sqlite3_vfs_find(ptr::null());
-            if parent.is_null() {
-                return Err("sqlite3_vfs_find(NULL) returned null".to_string());
-            }
-            let parent_sz = (*parent).szOsFile;
-            if parent_sz < 0 {
-                return Err(format!("invalid parent sqlite3_vfs szOsFile={parent_sz}"));
-            }
+    unsafe impl Send for QuotaVfsRegistration {}
+
+    impl QuotaVfsRegistration {
+        pub(super) fn register(cap: Arc<QuotaCap>) -> Result<Self, IrCacheDbError> {
+            let parent = parent_default_vfs()?;
+            let parent_sz = unsafe { (*parent).szOsFile };
             let sz_os_file = i32::try_from(QUOTA_FILE_INNER_OFFSET)
                 .ok()
                 .and_then(|hdr| hdr.checked_add(parent_sz))
-                .ok_or_else(|| "quota VFS szOsFile overflow".to_string())?;
-            let wrapped = Box::new(rusqlite::ffi::sqlite3_vfs {
-                iVersion: (*parent).iVersion.clamp(1, 3),
-                szOsFile: sz_os_file,
-                mxPathname: (*parent).mxPathname,
-                pNext: ptr::null_mut(),
-                zName: QUOTA_VFS_NAME_C.as_ptr(),
-                pAppData: parent.cast::<c_void>(),
-                xOpen: Some(quota_x_open),
-                xDelete: (*parent).xDelete.map(|_| quota_x_delete as _),
-                xAccess: (*parent).xAccess.map(|_| quota_x_access as _),
-                xFullPathname: (*parent).xFullPathname.map(|_| quota_x_full_pathname as _),
-                xDlOpen: (*parent).xDlOpen.map(|_| quota_x_dl_open as _),
-                xDlError: (*parent).xDlError.map(|_| quota_x_dl_error as _),
-                xDlSym: (*parent).xDlSym.map(|_| quota_x_dl_sym as _),
-                xDlClose: (*parent).xDlClose.map(|_| quota_x_dl_close as _),
-                xRandomness: (*parent).xRandomness.map(|_| quota_x_randomness as _),
-                xSleep: (*parent).xSleep.map(|_| quota_x_sleep as _),
-                xCurrentTime: (*parent).xCurrentTime.map(|_| quota_x_current_time as _),
-                xGetLastError: (*parent).xGetLastError.map(|_| quota_x_get_last_error as _),
-                xCurrentTimeInt64: (*parent).xCurrentTimeInt64.map(|_| quota_x_current_time_int64 as _),
-                xSetSystemCall: (*parent).xSetSystemCall.map(|_| quota_x_set_system_call as _),
-                xGetSystemCall: (*parent).xGetSystemCall.map(|_| quota_x_get_system_call as _),
-                xNextSystemCall: (*parent).xNextSystemCall.map(|_| quota_x_next_system_call as _),
+                .ok_or_else(|| IrCacheDbError::TransientIo("quota VFS szOsFile overflow".to_string()))?;
+            let id = NEXT_QUOTA_VFS_ID.fetch_add(1, Ordering::SeqCst);
+            let name_str = format!("{QUOTA_VFS_PREFIX}{id}");
+            let name = CString::new(name_str.as_str())
+                .map_err(|_| IrCacheDbError::TransientIo("invalid quota VFS name".to_string()))?;
+            let name_ptr = name.as_ptr();
+            let ctx = Arc::new(QuotaVfsContext {
+                parent,
+                cap,
+                open_files: AtomicUsize::new(0),
             });
+            let app_data_ptr = Arc::into_raw(Arc::clone(&ctx));
+            let wrapped = unsafe {
+                Box::new(rusqlite::ffi::sqlite3_vfs {
+                    iVersion: (*parent).iVersion.clamp(1, 3),
+                    szOsFile: sz_os_file,
+                    mxPathname: (*parent).mxPathname,
+                    pNext: ptr::null_mut(),
+                    zName: name_ptr,
+                    pAppData: app_data_ptr as *mut c_void,
+                    xOpen: Some(quota_x_open),
+                    xDelete: (*parent).xDelete.map(|_| quota_x_delete as _),
+                    xAccess: (*parent).xAccess.map(|_| quota_x_access as _),
+                    xFullPathname: (*parent).xFullPathname.map(|_| quota_x_full_pathname as _),
+                    xDlOpen: (*parent).xDlOpen.map(|_| quota_x_dl_open as _),
+                    xDlError: (*parent).xDlError.map(|_| quota_x_dl_error as _),
+                    xDlSym: (*parent).xDlSym.map(|_| quota_x_dl_sym as _),
+                    xDlClose: (*parent).xDlClose.map(|_| quota_x_dl_close as _),
+                    xRandomness: (*parent).xRandomness.map(|_| quota_x_randomness as _),
+                    xSleep: (*parent).xSleep.map(|_| quota_x_sleep as _),
+                    xCurrentTime: (*parent).xCurrentTime.map(|_| quota_x_current_time as _),
+                    xGetLastError: (*parent).xGetLastError.map(|_| quota_x_get_last_error as _),
+                    xCurrentTimeInt64: (*parent)
+                        .xCurrentTimeInt64
+                        .map(|_| quota_x_current_time_int64 as _),
+                    xSetSystemCall: (*parent).xSetSystemCall.map(|_| quota_x_set_system_call as _),
+                    xGetSystemCall: (*parent).xGetSystemCall.map(|_| quota_x_get_system_call as _),
+                    xNextSystemCall: (*parent).xNextSystemCall.map(|_| quota_x_next_system_call as _),
+                })
+            };
             let vfs_ptr = Box::into_raw(wrapped);
-            let reg_rc = rusqlite::ffi::sqlite3_vfs_register(vfs_ptr, 0);
+            let reg_rc = unsafe { rusqlite::ffi::sqlite3_vfs_register(vfs_ptr, 0) };
             if reg_rc != rusqlite::ffi::SQLITE_OK {
-                drop(Box::from_raw(vfs_ptr));
-                return Err(format!("sqlite3_vfs_register failed with rc={reg_rc}"));
+                unsafe {
+                    drop(Box::from_raw(vfs_ptr));
+                    drop(Arc::from_raw(app_data_ptr));
+                }
+                return Err(IrCacheDbError::TransientIo(format!(
+                    "sqlite3_vfs_register failed with rc={reg_rc}"
+                )));
             }
-            Ok(())
-        });
-        res.clone().map_err(IrCacheDbError::TransientIo)
+            Ok(Self {
+                vfs_ptr,
+                app_data_ptr,
+                ctx,
+                name: Some(name),
+                name_str,
+                released: false,
+            })
+        }
+
+        pub(super) fn name(&self) -> &str {
+            &self.name_str
+        }
+
+        pub(super) fn unregister_and_release(&mut self, conn_closed_cleanly: bool) {
+            if self.released {
+                return;
+            }
+            self.released = true;
+            if !self.vfs_ptr.is_null() {
+                unsafe {
+                    let _ = rusqlite::ffi::sqlite3_vfs_unregister(self.vfs_ptr);
+                }
+            }
+            let open_files = self.ctx.open_files.load(Ordering::SeqCst);
+            if conn_closed_cleanly && open_files == 0 {
+                if !self.vfs_ptr.is_null() {
+                    unsafe {
+                        drop(Box::from_raw(self.vfs_ptr));
+                    }
+                    self.vfs_ptr = ptr::null_mut();
+                }
+                if !self.app_data_ptr.is_null() {
+                    unsafe {
+                        drop(Arc::from_raw(self.app_data_ptr));
+                    }
+                    self.app_data_ptr = ptr::null();
+                }
+            } else {
+                // Keep unregistered sqlite3_vfs, pAppData Arc, and CString alive rather than risking UAF.
+                if let Some(c_name) = self.name.take() {
+                    std::mem::forget(c_name);
+                }
+                self.vfs_ptr = ptr::null_mut();
+                self.app_data_ptr = ptr::null();
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn vfs_name_cstring(&self) -> CString {
+            CString::new(self.name_str.as_str()).expect("VFS name has no interior NUL")
+        }
+
+        #[cfg(test)]
+        pub(super) fn open_files(&self) -> usize {
+            self.ctx.open_files.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for QuotaVfsRegistration {
+        fn drop(&mut self) {
+            self.unregister_and_release(false);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_vfs_registered(name: &CStr) -> bool {
+        unsafe { !rusqlite::ffi::sqlite3_vfs_find(name.as_ptr()).is_null() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn default_vfs_name() -> String {
+        unsafe {
+            let vfs = rusqlite::ffi::sqlite3_vfs_find(ptr::null());
+            if vfs.is_null() || (*vfs).zName.is_null() {
+                return String::new();
+            }
+            CStr::from_ptr((*vfs).zName).to_string_lossy().into_owned()
+        }
     }
 }
 
@@ -1721,6 +1798,17 @@ fn checked_bool_01(val: i64, field: &str) -> Result<bool, IrCacheDbError> {
 ///   auxiliary descriptors on existing SQLite or `-shm` inodes (preserving POSIX `fcntl(F_SETLK)` locks).
 /// - `SQLITE_FCNTL_HAS_MOVED == 0` is a best-effort public-API check and does not prove complete
 ///   pre-open inode identity or eliminate hostile same-UID double-swap TOCTOU inside `$JEV_CACHE_DIR`.
+#[cfg(unix)]
+fn close_connection_strict(conn: Connection) -> bool {
+    match conn.close() {
+        Ok(()) => true,
+        Err((c, _)) => {
+            drop(c);
+            false
+        }
+    }
+}
+
 pub struct IrCacheDb<'g> {
     #[cfg(unix)]
     conn: Option<Connection>,
@@ -1733,7 +1821,7 @@ pub struct IrCacheDb<'g> {
     #[cfg(unix)]
     quota_cap: Arc<quota_vfs::QuotaCap>,
     #[cfg(unix)]
-    _quota_guard: Option<quota_vfs::QuotaRegistryGuard>,
+    quota_vfs: Option<quota_vfs::QuotaVfsRegistration>,
     #[cfg(unix)]
     _open_token: Option<OpenLifecycleToken>,
     _guard_borrow: std::marker::PhantomData<&'g ()>,
@@ -1743,10 +1831,15 @@ impl Drop for IrCacheDb<'_> {
     fn drop(&mut self) {
         #[cfg(unix)]
         {
-            // Explicitly close SQLite connection BEFORE releasing the quota registry entry
+            // Explicitly close SQLite connection BEFORE unregistering and releasing its VFS
             // and open lifecycle token.
-            let _ = self.conn.take();
-            let _ = self._quota_guard.take();
+            let closed = match self.conn.take() {
+                Some(conn) => close_connection_strict(conn),
+                None => true,
+            };
+            if let Some(mut vfs) = self.quota_vfs.take() {
+                vfs.unregister_and_release(closed);
+            }
             let _ = self._open_token.take();
         }
     }
@@ -1862,20 +1955,44 @@ impl<'g> IrCacheDb<'g> {
                 }
             };
 
-            quota_vfs::ensure_quota_vfs_registered()?;
             let quota_cap =
                 Arc::new(quota_vfs::QuotaCap::new(limits.max_db_bytes, limits.max_wal_bytes));
-            let quota_guard =
-                quota_vfs::QuotaRegistryGuard::register(db_path.clone(), Arc::clone(&quota_cap));
+            let mut quota_vfs = quota_vfs::QuotaVfsRegistration::register(Arc::clone(&quota_cap))?;
 
-            let init_res = (|| -> Result<Connection, IrCacheDbError> {
-                let conn = Connection::open_with_flags_and_vfs(
-                    &db_path,
-                    OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-                    quota_vfs::QUOTA_VFS_NAME,
-                )
-                .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
+            let cleanup_fresh_on_cap = |err: &IrCacheDbError| {
+                if created_fresh && matches!(err, IrCacheDbError::CapExceeded(_)) {
+                    for name in [
+                        "ir_cache.sqlite-journal",
+                        WAL_FILE_NAME,
+                        SHM_FILE_NAME,
+                        DB_FILE_NAME,
+                    ] {
+                        if let Ok(name_c) = std::ffi::CString::new(name) {
+                            let _ = unsafe { libc::unlinkat(wt_fd, name_c.as_ptr(), 0) };
+                        }
+                    }
+                }
+            };
 
+            let conn = match Connection::open_with_flags_and_vfs(
+                &db_path,
+                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+                quota_vfs.name(),
+            )
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))
+            {
+                Ok(c) => c,
+                Err(mut e) => {
+                    if let Some(cap_err) = quota_cap.take_cap_error() {
+                        e = cap_err;
+                    }
+                    quota_vfs.unregister_and_release(true);
+                    cleanup_fresh_on_cap(&e);
+                    return Err(e);
+                }
+            };
+
+            let init_res = (|| -> Result<(), IrCacheDbError> {
                 conn.busy_timeout(Duration::from_millis(IR_CACHE_BUSY_TIMEOUT_MS))
                     .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
 
@@ -1964,31 +2081,18 @@ impl<'g> IrCacheDb<'g> {
                 if !created_fresh {
                     Self::validate_or_init_schema(&conn, false)?;
                 }
-                Ok(conn)
+                Ok(())
             })();
 
-            let conn = match init_res {
-                Ok(conn) => conn,
-                Err(mut e) => {
-                    if let Some(cap_err) = quota_cap.take_cap_error() {
-                        e = cap_err;
-                    }
-                    drop(quota_guard);
-                    if created_fresh && matches!(e, IrCacheDbError::CapExceeded(_)) {
-                        for name in [
-                            "ir_cache.sqlite-journal",
-                            WAL_FILE_NAME,
-                            SHM_FILE_NAME,
-                            DB_FILE_NAME,
-                        ] {
-                            if let Ok(name_c) = std::ffi::CString::new(name) {
-                                let _ = unsafe { libc::unlinkat(wt_fd, name_c.as_ptr(), 0) };
-                            }
-                        }
-                    }
-                    return Err(e);
+            if let Err(mut e) = init_res {
+                if let Some(cap_err) = quota_cap.take_cap_error() {
+                    e = cap_err;
                 }
-            };
+                let closed = close_connection_strict(conn);
+                quota_vfs.unregister_and_release(closed);
+                cleanup_fresh_on_cap(&e);
+                return Err(e);
+            }
 
             Ok(Some(Self {
                 conn: Some(conn),
@@ -1996,7 +2100,7 @@ impl<'g> IrCacheDb<'g> {
                 db_dev_ino: (pre_stat.dev, pre_stat.ino),
                 limits,
                 quota_cap,
-                _quota_guard: Some(quota_guard),
+                quota_vfs: Some(quota_vfs),
                 _open_token: Some(open_token),
                 _guard_borrow: std::marker::PhantomData,
             }))
@@ -5106,5 +5210,339 @@ mod reset_probe_classification_tests {
                 .unwrap();
             assert_eq!((gen, ic.as_str()), (3, "ok"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_quota_binding_low_cap_alone_vs_same_path_idle_peer_java800_shape() {
+        use super::*;
+
+        let build_java800_snap = |wt_id: &str, gen: u64| {
+            let mut base = make_valid_v2_snapshot(wt_id, gen);
+            base.meta.legacy.last_generation_id = gen;
+            base.meta.legacy.community_state_blake3 = "ee".repeat(32);
+            base.meta.legacy.community_state_blob = Some(vec![0x33u8; 214_572]);
+            let files: Vec<CachedFileRow> = (0..800usize)
+                .map(|i| CachedFileRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    partition: "java".to_string(),
+                    content_blake3: format!("{gen:02x}").repeat(32),
+                    body_fp: format!("{gen:02x}").repeat(32),
+                    file_resolution_fp: format!("{gen:02x}").repeat(32),
+                    resolution_fp: format!("{gen:02x}").repeat(32),
+                    resolution_completeness: "complete".to_string(),
+                    parse_status: "ok".to_string(),
+                    parse_error_count: 0,
+                    has_wildcard_import: false,
+                    parsed_payload_blake3: format!("{gen:02x}").repeat(32),
+                    parsed_payload: vec![(i & 0xff) as u8; 2424],
+                    resolved_payload_blake3: format!("{gen:02x}").repeat(32),
+                    resolved_payload: vec![((i + 1) & 0xff) as u8; 2424],
+                    updated_at_unix: 1_700_000_000 + gen,
+                })
+                .collect();
+            let dep_groups: Vec<CachedDepGroupRow> = (0..800usize)
+                .map(|i| CachedDepGroupRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    group_kind: "java_pkg".to_string(),
+                    group_key: "\0fixture.p0".to_string(),
+                    role: "provider".to_string(),
+                })
+                .collect();
+            IrCacheSnapshotV3 {
+                meta: base.meta,
+                manifests: vec![],
+                files,
+                file_deps: vec![],
+                dep_groups,
+                unresolved_waiters: vec![],
+            }
+        };
+
+        let verify_closed_empty = |db_path: &Path| -> (i64, i64, String, u64) {
+            let reader =
+                Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let files_cnt: i64 = reader
+                .query_row("SELECT COUNT(*) FROM cached_files", [], |r| r.get(0))
+                .unwrap();
+            let meta_cnt: i64 = reader
+                .query_row("SELECT COUNT(*) FROM cache_meta", [], |r| r.get(0))
+                .unwrap();
+            let ic: String = reader
+                .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                .unwrap();
+            let phys = std::fs::metadata(db_path).unwrap().len();
+            (files_cnt, meta_cnt, ic, phys)
+        };
+
+        let low_limits = IrCacheLimits {
+            max_wal_bytes: 16_384,
+            ..IrCacheLimits::default()
+        };
+        let high_limits = IrCacheLimits {
+            max_wal_bytes: 16_777_216,
+            ..IrCacheLimits::default()
+        };
+
+        // Case A: Low-cap writer alone (16,384-byte WAL cap).
+        let tmp_a = tempfile::tempdir().unwrap();
+        let layout_a = GraphWorktreeLayout::new(tmp_a.path(), "wt_quota_case_a").unwrap();
+        layout_a.ensure_dirs().unwrap();
+        let snap_a = build_java800_snap("wt_quota_case_a", 5);
+        let wal_a_path = layout_a.worktree_dir.join(WAL_FILE_NAME);
+        {
+            let mut lock_a = WorktreeCacheBuildLock::open(&layout_a).unwrap();
+            let guard_a = lock_a.acquire().unwrap();
+            let mut writer_a = IrCacheDb::open_or_create(&layout_a, low_limits, &guard_a).unwrap();
+            let err_a = writer_a
+                .write_snapshot_v3_with_stats(&snap_a, &guard_a)
+                .expect_err("Case A low-cap writer must reject at 16384B WAL cap");
+            assert!(
+                matches!(
+                    err_a,
+                    IrCacheDbError::CapExceeded(ref msg)
+                        if msg.contains("IR cache WAL quota exceeded during transaction: attempted end 16512 exceeds max_wal_bytes 16384")
+                ),
+                "unexpected Case A error: {err_a:?}"
+            );
+            let wal_before_close_a = std::fs::metadata(&wal_a_path).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(wal_before_close_a, 12_392);
+            eprintln!("[S4_QUOTA_BIND] CaseA wal_before_close={wal_before_close_a}");
+        }
+        let closed_a = verify_closed_empty(&layout_a.ir_cache_file);
+        eprintln!("[S4_QUOTA_BIND] CaseA closed={closed_a:?}");
+        assert_eq!(closed_a.0, 0);
+        assert_eq!(closed_a.1, 0);
+        assert_eq!(closed_a.2, "ok");
+        assert!(closed_a.3 <= 65_536);
+
+        // Case B: Low-cap writer (16,384 B) + same-path idle peer (16,777,216 B) opened BEFORE writer WAL exists.
+        let tmp_b = tempfile::tempdir().unwrap();
+        let layout_b = GraphWorktreeLayout::new(tmp_b.path(), "wt_quota_case_b").unwrap();
+        layout_b.ensure_dirs().unwrap();
+        let snap_b = build_java800_snap("wt_quota_case_b", 5);
+        let wal_b_path = layout_b.worktree_dir.join(WAL_FILE_NAME);
+        {
+            let mut lock_b = WorktreeCacheBuildLock::open(&layout_b).unwrap();
+            let guard_b = lock_b.acquire().unwrap();
+            let mut writer_b = IrCacheDb::open_or_create(&layout_b, low_limits, &guard_b).unwrap();
+            assert!(!wal_b_path.exists(), "writer WAL must not exist yet when idle peer opens");
+            let idle_peer = IrCacheDb::open_existing(&layout_b, high_limits, &guard_b)
+                .unwrap()
+                .expect("existing empty DB must open for idle peer");
+
+            let err_b = writer_b
+                .write_snapshot_v3_with_stats(&snap_b, &guard_b)
+                .expect_err("Case B low-cap writer must enforce its own 16384B quota despite idle 16MiB peer");
+            assert!(
+                matches!(
+                    err_b,
+                    IrCacheDbError::CapExceeded(ref msg)
+                        if msg.contains("IR cache WAL quota exceeded during transaction: attempted end 16512 exceeds max_wal_bytes 16384")
+                ),
+                "unexpected Case B error: {err_b:?}"
+            );
+            let wal_before_close_b = std::fs::metadata(&wal_b_path).map(|m| m.len()).unwrap_or(0);
+            assert_eq!(wal_before_close_b, 12_392);
+            assert!(idle_peer.load_snapshot_v3().unwrap().is_none());
+            eprintln!("[S4_QUOTA_BIND] CaseB wal_before_close={wal_before_close_b}");
+        }
+        let closed_b = verify_closed_empty(&layout_b.ir_cache_file);
+        eprintln!("[S4_QUOTA_BIND] CaseB closed={closed_b:?}");
+        assert_eq!(closed_b.0, 0);
+        assert_eq!(closed_b.1, 0);
+        assert_eq!(closed_b.2, "ok");
+        assert!(closed_b.3 <= 65_536);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s4_quota_binding_ownership_permutations_positive_control_and_vfs_cleanup() {
+        use super::*;
+
+        let default_vfs = quota_vfs::default_vfs_name();
+        assert!(
+            !default_vfs.starts_with("priornoesis_ir_cache_quota_vfs_"),
+            "default SQLite VFS must remain intact, got {default_vfs}"
+        );
+
+        let build_java800_snap = |wt_id: &str, gen: u64, rev_offset: usize| {
+            let mut base = make_valid_v2_snapshot(wt_id, gen);
+            base.meta.legacy.last_generation_id = gen;
+            base.meta.legacy.community_state_blake3 = "ff".repeat(32);
+            base.meta.legacy.community_state_blob = Some(vec![0x44u8; 214_572]);
+            let files: Vec<CachedFileRow> = (0..800usize)
+                .map(|i| CachedFileRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    partition: "java".to_string(),
+                    content_blake3: format!("{gen:02x}").repeat(32),
+                    body_fp: format!("{gen:02x}").repeat(32),
+                    file_resolution_fp: format!("{gen:02x}").repeat(32),
+                    resolution_fp: format!("{gen:02x}").repeat(32),
+                    resolution_completeness: "complete".to_string(),
+                    parse_status: "ok".to_string(),
+                    parse_error_count: 0,
+                    has_wildcard_import: false,
+                    parsed_payload_blake3: format!("{gen:02x}").repeat(32),
+                    parsed_payload: vec![((i + rev_offset) & 0xff) as u8; 2424],
+                    resolved_payload_blake3: format!("{gen:02x}").repeat(32),
+                    resolved_payload: vec![((i + rev_offset + 1) & 0xff) as u8; 2424],
+                    updated_at_unix: 1_700_000_000 + gen,
+                })
+                .collect();
+            let dep_groups: Vec<CachedDepGroupRow> = (0..800usize)
+                .map(|i| CachedDepGroupRow {
+                    rel_path: format!("app/src/main/java/fixture/p0/C{i:04}.java"),
+                    group_kind: "java_pkg".to_string(),
+                    group_key: "\0fixture.p0".to_string(),
+                    role: "provider".to_string(),
+                })
+                .collect();
+            IrCacheSnapshotV3 {
+                meta: base.meta,
+                manifests: vec![],
+                files,
+                file_deps: vec![],
+                dep_groups,
+                unresolved_waiters: vec![],
+            }
+        };
+
+        let low_limits = IrCacheLimits {
+            max_wal_bytes: 16_384,
+            ..IrCacheLimits::default()
+        };
+        let high_limits = IrCacheLimits {
+            max_wal_bytes: 16_777_216,
+            ..IrCacheLimits::default()
+        };
+
+        // 1. Reverse open order (high-cap first -> low-cap second -> close high-cap BEFORE low-cap writes).
+        let tmp_rev = tempfile::tempdir().unwrap();
+        let layout_rev = GraphWorktreeLayout::new(tmp_rev.path(), "wt_rev_order").unwrap();
+        layout_rev.ensure_dirs().unwrap();
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout_rev).unwrap();
+            let guard = lock.acquire().unwrap();
+            let high_first = IrCacheDb::open_or_create(&layout_rev, high_limits, &guard).unwrap();
+            let mut low_second = IrCacheDb::open_existing(&layout_rev, low_limits, &guard)
+                .unwrap()
+                .unwrap();
+            let vfs_high = high_first.quota_vfs.as_ref().unwrap().vfs_name_cstring();
+            let vfs_low = low_second.quota_vfs.as_ref().unwrap().vfs_name_cstring();
+            assert_ne!(vfs_high, vfs_low);
+            assert!(quota_vfs::is_vfs_registered(&vfs_high));
+            assert!(quota_vfs::is_vfs_registered(&vfs_low));
+            assert_eq!(high_first.quota_vfs.as_ref().unwrap().open_files(), 1);
+            assert_eq!(low_second.quota_vfs.as_ref().unwrap().open_files(), 2);
+
+            drop(high_first);
+            assert!(!quota_vfs::is_vfs_registered(&vfs_high));
+            assert!(quota_vfs::is_vfs_registered(&vfs_low));
+
+            let snap5 = build_java800_snap("wt_rev_order", 5, 0);
+            let err = low_second
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect_err("low-cap writer must still enforce 16384B after peer closes");
+            assert!(matches!(
+                err,
+                IrCacheDbError::CapExceeded(ref msg)
+                    if msg.contains("attempted end 16512 exceeds max_wal_bytes 16384")
+            ));
+            // MainDb + lazy Wal both opened on low_second's own VFS registration.
+            assert_eq!(low_second.quota_vfs.as_ref().unwrap().open_files(), 2);
+            drop(low_second);
+            assert!(!quota_vfs::is_vfs_registered(&vfs_low));
+        }
+        assert_eq!(quota_vfs::default_vfs_name(), default_vfs);
+
+        // 2. Sufficient-quota positive control: high-cap writer FIRST alongside low-cap idle peer SECOND!
+        let tmp_pos = tempfile::tempdir().unwrap();
+        let layout_pos = GraphWorktreeLayout::new(tmp_pos.path(), "wt_pos_pair").unwrap();
+        layout_pos.ensure_dirs().unwrap();
+        let vfs_hi_c;
+        let vfs_lo_c;
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout_pos).unwrap();
+            let guard = lock.acquire().unwrap();
+            let mut high_writer = IrCacheDb::open_or_create(&layout_pos, high_limits, &guard).unwrap();
+            let mut low_peer = IrCacheDb::open_existing(&layout_pos, low_limits, &guard)
+                .unwrap()
+                .unwrap();
+            vfs_hi_c = high_writer.quota_vfs.as_ref().unwrap().vfs_name_cstring();
+            vfs_lo_c = low_peer.quota_vfs.as_ref().unwrap().vfs_name_cstring();
+
+            // Negative-check proof: low-cap peer must NOT poison high_writer.
+            let snap5 = build_java800_snap("wt_pos_pair", 5, 0);
+            let st5 = high_writer
+                .write_snapshot_v3_with_stats(&snap5, &guard)
+                .expect("16MiB writer must succeed even while 16KiB peer is open on same path");
+            assert_eq!(st5.files_inserted, 800);
+            assert_eq!(st5.wal_checkpoint_busy, 0);
+            assert!(st5.wal_checkpoint_completed());
+            assert_eq!(
+                std::fs::metadata(layout_pos.worktree_dir.join(WAL_FILE_NAME))
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+                0
+            );
+            assert_eq!(high_writer.quota_vfs.as_ref().unwrap().open_files(), 2);
+
+            let snap5_seen = low_peer.load_snapshot_v3().unwrap().unwrap();
+            assert_eq!(snap5_seen.meta.legacy.last_generation_id, 5);
+            assert_eq!(snap5_seen.files.len(), 800);
+
+            // Now low_peer attempts a large write while high_writer is still open -> must enforce 16,384!
+            let snap6_large = build_java800_snap("wt_pos_pair", 6, 1);
+            let err_lo = low_peer
+                .write_snapshot_v3_with_stats(&snap6_large, &guard)
+                .expect_err("low_peer write must still enforce its own 16384B cap");
+            assert!(matches!(err_lo, IrCacheDbError::CapExceeded(_)));
+
+            // High writer must still be able to commit gen 6 cleanly after low_peer's rollback!
+            let st6 = high_writer.write_snapshot_v3_with_stats(&snap6_large, &guard).unwrap();
+            assert_eq!(st6.files_updated, 800);
+            assert_eq!(st6.wal_checkpoint_busy, 0);
+            assert!(st6.wal_checkpoint_completed());
+        }
+        assert!(!quota_vfs::is_vfs_registered(&vfs_hi_c));
+        assert!(!quota_vfs::is_vfs_registered(&vfs_lo_c));
+
+        // 3. Open-failure cleanup + subsequent reopen/delta checkpoint recovery.
+        {
+            let mut lock = WorktreeCacheBuildLock::open(&layout_pos).unwrap();
+            let guard = lock.acquire().unwrap();
+            let tiny_db_err = IrCacheDb::open_or_create(
+                &layout_pos,
+                IrCacheLimits {
+                    max_db_bytes: 65_536,
+                    ..IrCacheLimits::default()
+                },
+                &guard,
+            )
+            .err()
+            .expect("64KiB DB cap must fail closed on ~4.8MB populated cache");
+            assert!(matches!(tiny_db_err, IrCacheDbError::CapExceeded(_)));
+
+            let mut reopened =
+                IrCacheDb::open_or_create(&layout_pos, IrCacheLimits::default(), &guard).unwrap();
+            let loaded = reopened.load_snapshot_v3().unwrap().unwrap();
+            assert_eq!(loaded.meta.legacy.last_generation_id, 6);
+            assert_eq!(loaded.files.len(), 800);
+
+            let mut delta7 = loaded;
+            delta7.meta.legacy.last_generation_id = 7;
+            delta7.files[400].parsed_payload = vec![0x99u8; 2424];
+            let st7 = reopened.write_snapshot_v3_with_stats(&delta7, &guard).unwrap();
+            assert_eq!(st7.files_updated, 1);
+            assert_eq!(st7.files_unchanged, 799);
+            assert!(st7.wal_checkpoint_completed());
+        }
+        assert_eq!(
+            std::fs::metadata(layout_pos.worktree_dir.join(WAL_FILE_NAME))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            0
+        );
     }
 }
