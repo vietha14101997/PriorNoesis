@@ -73,6 +73,8 @@ fn mixed_workspace_fixture() -> GraphIr {
         .into_graph()
 }
 
+// Asserts every production partition, so it needs every language feature.
+#[cfg(all(feature = "tier1a-langs", feature = "tier1b-langs", feature = "tier2-langs"))]
 #[test]
 fn s1b_multi_language_production_roundtrip() {
     let ir = mixed_workspace_fixture();
@@ -2007,6 +2009,7 @@ fn s2a_direct_validation_go_permutation_parity() {
     }
 }
 
+#[cfg(feature = "lang-go")]
 #[test]
 fn s2a_direct_validation_valid_permuted_records_ok() {
     // Combined workspace: Python sources give edges + unresolved records; the
