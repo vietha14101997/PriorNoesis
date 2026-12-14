@@ -1,8 +1,9 @@
 # Contract: Unified runtime, runtime mode and offline fallback (2.0.0-alpha.2)
 
 ## 1. Builds
-- `priornoesis` (standard, network-capable): one executable for online and offline operation. Switching modes never replaces the executable, re-runs the installer, or touches host assets, Memory, Anchor or Graph state.
-- `priornoesis-offline` (zero-network build, `--no-default-features --features tier1a-langs,tier1b-langs`): no network client is compiled in. `mode online` is refused (exit 14).
+- `priornoesis` (standard, network-capable): one executable for online and offline operation. Switching modes never replaces the executable, re-runs the installer, or touches host assets, Memory, Anchor or Graph state. Release artifacts (from 2.0.0-alpha.3) are built with the default features plus `tier2-langs`, so all eleven language extractors, including Kotlin and Swift, are included.
+- `priornoesis-offline` (zero-network build; release artifacts from 2.0.0-alpha.3 use `--no-default-features --features tier1a-langs,tier1b-langs,tier2-langs`): no network client is compiled in. `mode online` is refused (exit 14).
+- The crate's developer default features are unchanged (`online`, `tier1a-langs`, `tier1b-langs`); `tier2-langs` is selected explicitly for release builds.
 
 ## 2. Configured mode, effective mode, fallback reason
 - **Configured mode** is a persistent preference in `<config_dir>/runtime_mode.json` (`{"version":1,"mode":"online|offline"}`, private atomic write; `config_dir` is the existing config directory, by default `~/.config/jev`). The value `unset` means the file is absent (installations made before alpha.2); policy alone then decides, as before. A malformed file counts as offline (fail closed).

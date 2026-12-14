@@ -32,6 +32,15 @@ shasum -a 256 -c BINARY_SHA256.txt
 ./bin/priornoesis install --global --dry-run --json && ./bin/priornoesis install --global
 ```
 
+## Release builds
+
+Release archives contain all eleven language extractors (Python, JavaScript, TypeScript, Rust, Go, Java, C#, C, C++, Bash, Kotlin and Swift):
+
+- `priornoesis-<version>-macos-arm64.tar.gz`: `cargo build --locked --release -p priornoesis-cli --features tier2-langs` (default features plus `tier2-langs`);
+- `priornoesis-<version>-macos-arm64-offline.tar.gz` (zero-network build, executable `bin/priornoesis-offline`): `cargo build --locked --release -p priornoesis-cli --no-default-features --features tier1a-langs,tier1b-langs,tier2-langs`.
+
+A plain `cargo build` keeps the developer default features, which do not include Kotlin and Swift.
+
 ## Security notes
 
 - **Signing:** binaries are ad-hoc signed only; they are not Developer ID signed and not notarized. Files downloaded with `curl` normally carry no quarantine attribute. If a browser download is blocked by Gatekeeper, verify the checksums first and then remove the attribute yourself (`xattr -d com.apple.quarantine <file>`). The installer never disables Gatekeeper or removes quarantine silently.
