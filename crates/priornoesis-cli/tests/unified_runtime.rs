@@ -259,9 +259,9 @@ fn ur_update_check_resolves_prerelease_channel_without_writes() {
     let e = Env::new();
     let snapshot = |p: &Path| -> Vec<String> { fs::read_dir(p).map(|d| d.flatten().map(|x| x.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default() };
     let before = (snapshot(&e.cfg), snapshot(&e.data), snapshot(&e.bin));
-    let (c, v) = check(&e, &json!([release("v2.0.0-alpha.1", false), release("v2.0.0-alpha.3", false), release("v2.0.0-alpha.4", true), release("v2.0-memory-accepted", false), release("v2.0.0-alpha.02", false)]));
-    assert_eq!((c, v["availability"].as_str(), v["available_version"].as_str()), (Some(0), Some("update_available"), Some("2.0.0-alpha.3")));
-    for meta in [json!([release("v2.0.0-alpha.2", false)]), json!([release("v2.0.0-alpha.1", false)]), json!([])] {
+    let (c, v) = check(&e, &json!([release("v2.0.0-alpha.1", false), release("v2.0.0-alpha.4", false), release("v2.0.0-alpha.5", true), release("v2.0-memory-accepted", false), release("v2.0.0-alpha.02", false)]));
+    assert_eq!((c, v["availability"].as_str(), v["available_version"].as_str()), (Some(0), Some("update_available"), Some("2.0.0-alpha.4")));
+    for meta in [json!([release("v2.0.0-alpha.3", false)]), json!([release("v2.0.0-alpha.1", false)]), json!([])] {
         let (c, v) = check(&e, &meta);
         assert_eq!((c, v["availability"].as_str()), (Some(0), Some("up_to_date")));
     }
@@ -283,12 +283,12 @@ fn ur_update_rejects_checksum_mismatch_without_changes() {
     let b = e.bin.to_str().unwrap();
     assert!(e.run(&["install", "--global", "--bin-dir", b, "--json"]).status.success());
     let installed = fs::read(e.bin.join("priornoesis")).unwrap();
-    let rel = e.root.join("rel/v2.0.0-alpha.3");
+    let rel = e.root.join("rel/v2.0.0-alpha.4");
     fs::create_dir_all(&rel).unwrap();
-    fs::write(rel.join("priornoesis-2.0.0-alpha.3-macos-arm64.tar.gz"), b"not the published archive").unwrap();
-    fs::write(rel.join("SHA256SUMS.txt"), format!("{}  priornoesis-2.0.0-alpha.3-macos-arm64.tar.gz\n", "0".repeat(64))).unwrap();
+    fs::write(rel.join("priornoesis-2.0.0-alpha.4-macos-arm64.tar.gz"), b"not the published archive").unwrap();
+    fs::write(rel.join("SHA256SUMS.txt"), format!("{}  priornoesis-2.0.0-alpha.4-macos-arm64.tar.gz\n", "0".repeat(64))).unwrap();
     let meta = e.root.join("releases.json");
-    fs::write(&meta, json!([release("v2.0.0-alpha.3", false)]).to_string()).unwrap();
+    fs::write(&meta, json!([release("v2.0.0-alpha.4", false)]).to_string()).unwrap();
     let o = e.cmd(&["update", "--yes", "--json"]).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).env("PRIORNOESIS_RELEASE_BASE_URL", format!("file://{}", e.root.join("rel").display())).env("PRIORNOESIS_BIN_DIR", &e.bin).output().unwrap();
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!((o.status.code(), v["error_code"].as_str(), v["installation_changed"].as_bool()), (Some(12), Some("CHECKSUM_MISMATCH"), Some(false)));
@@ -328,7 +328,7 @@ fn ur_c1_dry_run_never_looks_up_releases_or_writes() {
     // Positive control: the same interactive path without --dry-run does look up and notify.
     let full = ["-q", "/dev/null", env!("CARGO_BIN_EXE_priornoesis"), "install", "--global", "--bin-dir", b];
     let out = Command::new("script").args(full).envs(e.cmd(&[]).get_envs().filter_map(|(k, v)| v.map(|v| (k.to_owned(), v.to_owned())))).env("PRIORNOESIS_UPDATE_METADATA_URL", format!("file://{}", meta.display())).stdin(Stdio::null()).output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stdout).contains("2.0.0-alpha.2 -> 2.0.0-alpha.9"), "positive control: {}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("2.0.0-alpha.3 -> 2.0.0-alpha.9"), "positive control: {}", String::from_utf8_lossy(&out.stdout));
     let c: Value = serde_json::from_slice(&fs::read(&cache).unwrap()).unwrap();
     assert!(c["last_checked"].as_f64().unwrap_or(0.0) > 0.0);
 }
@@ -558,7 +558,7 @@ fn ur_p3_notice_suppressed_by_policy_adjacent_offline() {
     }
     fs::write(alt.join("runtime_mode.json"), json!({"version": 1, "mode": "online"}).to_string()).unwrap();
     let t = run_tty("PRIORNOESIS_POLICY_FILE");
-    assert!(t.contains("2.0.0-alpha.2 -> 2.0.0-alpha.9"), "positive control: {t}");
+    assert!(t.contains("2.0.0-alpha.3 -> 2.0.0-alpha.9"), "positive control: {t}");
 }
 
 fn breaker_count(e: &Env) -> i64 {
