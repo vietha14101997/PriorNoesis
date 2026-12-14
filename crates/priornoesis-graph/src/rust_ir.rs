@@ -4568,11 +4568,13 @@ fn assemble_rust_graph(files: &BTreeMap<String, RustFileCacheEntry>) -> GraphIr 
 mod cache_codec {
     use super::*;
     use crate::ir_cache::{
-        completeness_str, decode_rkyv, encode_rkyv, encode_rkyv_admitted_with_prefix_guarded,
+        completeness_str, encode_rkyv, encode_rkyv_admitted_with_prefix_guarded,
         ExportedPartitionFile, FileCapabilityDto, FileIrSummaryDto, FingerprintDto,
         HydratedPartitionFile, IrCacheError, IrEdgeDto, IrIdentityStabilityDto, IrNodeDto,
         ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
     };
+    #[cfg(any(test, feature = "compact-test-support"))]
+    use crate::ir_cache::decode_rkyv;
     use crate::rust_lang::{RustParseStatus, RustSymbol};
 
     #[derive(rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
@@ -4928,6 +4930,7 @@ mod cache_codec {
         encode_rkyv(&dto)
     }
 
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub(super) fn decode_parsed(
         bytes: &[u8],
         max_blob: usize,
@@ -5286,14 +5289,18 @@ mod cache_codec {
         encode_rkyv(&dto)
     }
 
+    #[cfg(any(test, feature = "compact-test-support"))]
     pub(super) fn decode_resolved(
         bytes: &[u8],
         max_blob: usize,
         max_total: usize,
         acc: &mut usize,
     ) -> Result<ResolvedRustFile, IrCacheError> {
-        let d: ResolvedRustFileDto = decode_rkyv(bytes, max_blob, max_total, acc)?;
-        Ok(ResolvedRustFile {
+        Ok(resolved_from_dto(decode_rkyv(bytes, max_blob, max_total, acc)?))
+    }
+
+    fn resolved_from_dto(d: ResolvedRustFileDto) -> ResolvedRustFile {
+        ResolvedRustFile {
             summary: d.summary.into(),
             nodes: d.nodes,
             edges: d.edges.into_iter().map(IrEdgeDto::into_partition_edge).collect(),
@@ -5302,7 +5309,7 @@ mod cache_codec {
             unresolved_waiters: d.unresolved_waiters.into_iter().collect(),
             probed_targets: d.probed_targets.into_iter().map(Into::into).collect(),
             probed_mod_edges: d.probed_mod_edges.into_iter().collect(),
-        })
+        }
     }
 
     pub(super) fn encode_cache_row<E: ResolverRows<PartitionEdge>, U: ResolverRows<UnresolvedReference>, D: ResolverKeys>(
@@ -5479,76 +5486,166 @@ mod cache_codec {
         Ok(())
     }
 
-    fn archived_rust_cfg_bytes(cfg: &ArchivedCfgStatusDto) -> usize {
-        match cfg {
-            ArchivedCfgStatusDto::CfgUnknown(v) => v
-                .iter()
-                .map(|s| 24usize.saturating_add(crate::ir_cache::archived_str_heap_bytes(s)))
-                .fold(0usize, usize::saturating_add),
-            ArchivedCfgStatusDto::Unconditional | ArchivedCfgStatusDto::CfgTest => 0,
+    crate::ir_cache::decode_heap_inline!(RustParseStatusDto);
+    crate::ir_cache::decode_heap_struct! {
+        ModDeclDto => ArchivedModDeclDto { name, path_attr, has_non_literal_path, cfg, line };
+        UseDeclDto => ArchivedUseDeclDto { prefix, segments, local_alias, enclosing_container, is_glob, is_pub, cfg, line };
+        ImplDeclDto => ArchivedImplDeclDto { trait_name, type_name, cfg, line };
+        RustCallSiteDto => ArchivedRustCallSiteDto { enclosing_key, expr_kind, cfg, in_test_ctx, line, local_types };
+        RustSymbolDto => ArchivedRustSymbolDto {
+            key, name, container, qualified_name, kind, start_line, end_line, header_start_byte, decl_start_byte,
+            decl_end_byte, name_start_byte, name_end_byte, identity_stability, has_parse_error, fingerprint, docstring,
+            cfg_status, impl_trait,
+        };
+        RustFileExtractionDto => ArchivedRustFileExtractionDto { rel_path, module_name, parse_status, parse_error_count, symbols, capability };
+        ParsedRustFileDto => ArchivedParsedRustFileDto {
+            extraction, mod_decls, uses, impls, calls, has_macro_or_cfg_unknown, has_impl_or_trait, content_blake3,
+            body_fp, file_resolution_fp,
+        };
+        ResolvedRustFileDto => ArchivedResolvedRustFileDto {
+            summary, nodes, edges, unresolved_references, forward_file_deps, unresolved_waiters, probed_targets,
+            probed_mod_edges,
+        };
+    }
+    crate::ir_cache::decode_heap_enum! {
+        CfgStatusDto => ArchivedCfgStatusDto { Unconditional, CfgTest, CfgUnknown(preds: Vec<String>) }
+    }
+    crate::ir_cache::decode_heap_enum! {
+        RustCallKindDto => ArchivedRustCallKindDto {
+            Path(path: String), Method { receiver: String, method: String }, MacroArgPath(path: String),
+            UnsupportedMacro(name: String),
         }
     }
 
+    /// Owned bytes `parsed_from_dto` allocates beyond the consumed DTO: the
+    /// symbol, module, use, impl and call vectors, the shared `Arc<str>`
+    /// copies of call keys and local types, and the local-type maps.
+    /// `provider`: the provider summary converts no call sites.
+    fn parsed_conversion_bytes_for(
+        archived: &ArchivedParsedRustFileDto, acc: &mut crate::ir_cache::DecodeBytes, provider: bool,
+    ) -> Result<(), ResourceBudgetError> {
+        acc.rows::<RustSymbol>(archived.extraction.symbols.len())?;
+        acc.rows::<ModDecl>(archived.mod_decls.len())?;
+        acc.rows::<UseDecl>(archived.uses.len())?;
+        acc.rows::<ImplDecl>(archived.impls.len())?;
+        if provider {
+            return Ok(());
+        }
+        acc.rows::<RustCallSite>(archived.calls.len())?;
+        for call in archived.calls.iter() {
+            acc.arc_text(call.enclosing_key.len())?;
+            acc.collect_tree::<Arc<str>, (Arc<str>, bool)>(call.local_types.len())?;
+            let mut types = Ok(());
+            call.local_types.visit(|key, value| {
+                types = acc.arc_text(key.len()).and_then(|()| acc.arc_text(value.0.len()));
+                if types.is_ok() { std::ops::ControlFlow::Continue(()) } else { std::ops::ControlFlow::Break(()) }
+            });
+            types?;
+        }
+        Ok(())
+    }
+
+    fn parsed_conversion_bytes(
+        archived: &ArchivedParsedRustFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+    ) -> Result<(), ResourceBudgetError> {
+        parsed_conversion_bytes_for(archived, acc, false)
+    }
+
+    /// Owned bytes `decode_resolved` allocates beyond the consumed DTO: the
+    /// edge, unresolved, dependency, waiter, probe and module-edge sets.
+    fn resolved_conversion_bytes(
+        archived: &ArchivedResolvedRustFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+    ) -> Result<(), ResourceBudgetError> {
+        acc.collect_tree::<PartitionEdge, ()>(archived.edges.len())?;
+        acc.collect_tree::<UnresolvedReference, ()>(archived.unresolved_references.len())?;
+        acc.collect_tree::<String, ()>(archived.forward_file_deps.len())?;
+        acc.collect_tree::<String, ()>(archived.unresolved_waiters.len())?;
+        acc.collect_tree::<ProbedTarget, ()>(archived.probed_targets.len())?;
+        acc.collect_tree::<(String, String), ()>(archived.probed_mod_edges.len())
+    }
+
+    /// Decodes a stored (`source == false`) or freshly encoded (`source ==
+    /// true`) parsed payload under an exact archive-derived reservation.
+    pub(super) fn decode_parsed_admitted(
+        bytes: &[u8], max_blob: usize, max_total: usize, acc: &mut usize, gov: &mut ResourceGovernor, source: bool,
+    ) -> Result<(ParsedRustFile, AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+        crate::ir_cache::decode_rkyv_admitted::<ParsedRustFileDto, _, _>(
+            bytes, max_blob, max_total, acc, gov, "rust-cache-parsed", source, parsed_conversion_bytes, parsed_from_dto,
+        )
+    }
+
+    pub(super) fn decode_resolved_admitted(
+        bytes: &[u8], max_blob: usize, max_total: usize, acc: &mut usize, gov: &mut ResourceGovernor,
+    ) -> Result<(ResolvedRustFile, AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+        crate::ir_cache::decode_rkyv_admitted::<ResolvedRustFileDto, _, _>(
+            bytes, max_blob, max_total, acc, gov, "rust-cached-file", false, resolved_conversion_bytes,
+            |d| Ok(resolved_from_dto(d)),
+        )
+    }
+
+    /// Temporaries of `validate_cached_file`: the fingerprint recomputation
+    /// (one canonical key, configuration label or `Debug` spelling at a time
+    /// and the hex result), the second fingerprint, the normalized path, the
+    /// ownership prefix, and one edge's parsed source and target keys.
+    pub(super) fn validation_bytes(
+        h: &HydratedPartitionFile, parsed: &ParsedRustFile, resolved: &ResolvedRustFile,
+    ) -> Result<usize, ResourceBudgetError> {
+        use crate::partition_driver::add_work;
+        const RES: &str = "rust-cached-validation";
+        let label = |cfg: &CfgStatus| -> Result<usize, ResourceBudgetError> {
+            let CfgStatus::CfgUnknown(preds) = cfg else { return Ok(16) };
+            let joined = preds.iter().try_fold(preds.len(), |n, p| add_work(n, p.len(), RES))?;
+            let mut acc = crate::ir_cache::DecodeBytes::default();
+            acc.add(joined)?;
+            acc.grown_text(add_work(joined, 13, RES)?)?;
+            Ok(acc.bytes())
+        };
+        let mut temp = 3 * 32usize;
+        for symbol in &parsed.extraction.symbols {
+            let key = symbol.key.canonical_parts().iter().try_fold(0usize, |n, part| add_work(n, part.len(), RES))?;
+            temp = temp.max(key).max(label(&symbol.cfg_status)?);
+        }
+        for cfg in parsed.mod_decls.iter().map(|m| &m.cfg).chain(parsed.uses.iter().map(|u| &u.cfg)) {
+            temp = temp.max(label(cfg)?);
+        }
+        let mut acc = crate::ir_cache::DecodeBytes::default();
+        acc.add(temp)?;
+        acc.grown_text(32)?;
+        acc.grown_text(32)?;
+        acc.grown_text(h.rel_path.len())?;
+        acc.add(h.rel_path.len())?;
+        acc.grown_text(add_work(h.rel_path.len(), 2, RES)?)?;
+        let edge = resolved.edges.iter().map(|e| e.src.len().saturating_add(e.dst.len())).max().unwrap_or(0);
+        acc.add(edge)?;
+        Ok(acc.bytes())
+    }
+
+    /// `validate_cached_file` under an admission of its temporaries.
+    pub(super) fn validate_cached_file_admitted(
+        h: &HydratedPartitionFile, parsed: &ParsedRustFile, resolved: &ResolvedRustFile, effective_manifest_fp: &str,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+        let _validation = crate::ir_cache::admit_cache_working_set(
+            gov, "rust-cached-validation", &[(1, validation_bytes(h, parsed, resolved)?)],
+        )?;
+        Ok(validate_cached_file(h, parsed, resolved, effective_manifest_fp)?)
+    }
+
+    /// Owned bytes the provider summary holds at once: the deserialized
+    /// declaration fields and their conversion.
     fn archived_rust_provider_summary_bytes(
         a: &ArchivedParsedRustFileDto,
     ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
-        use crate::ir_cache::{archived_fingerprint_bytes, archived_str_heap_bytes, archived_symbol_key_bytes};
-        use crate::partition_driver::add_work;
-        const RES: &str = "rust-provider-summary";
-        let add = |acc: usize, n: usize| add_work(acc, n, RES);
-        let mut total = 512usize;
-        total = add(total, archived_str_heap_bytes(&a.extraction.rel_path))?;
-        total = add(total, archived_str_heap_bytes(&a.extraction.module_name))?;
-        for s in a.extraction.symbols.iter() {
-            total = add(total, std::mem::size_of::<crate::rust_lang::RustSymbol>())?;
-            total = add(total, archived_symbol_key_bytes(&s.key))?;
-            total = add(total, archived_str_heap_bytes(&s.name))?;
-            if let Some(c) = s.container.as_ref() {
-                total = add(total, archived_str_heap_bytes(c))?;
-            }
-            total = add(total, archived_str_heap_bytes(&s.qualified_name))?;
-            total = add(total, archived_str_heap_bytes(&s.kind))?;
-            total = add(total, archived_fingerprint_bytes(s.fingerprint.as_ref()))?;
-            if let Some(d) = s.docstring.as_ref() {
-                total = add(total, archived_str_heap_bytes(d))?;
-            }
-            if let Some(it) = s.impl_trait.as_ref() {
-                total = add(total, archived_str_heap_bytes(it))?;
-            }
-            total = add(total, archived_rust_cfg_bytes(&s.cfg_status))?;
+        let mut acc = crate::ir_cache::DecodeBytes::default();
+        acc.decoded::<RustFileExtractionDto>(&a.extraction)?;
+        acc.decoded::<Vec<ModDeclDto>>(&a.mod_decls)?;
+        acc.decoded::<Vec<UseDeclDto>>(&a.uses)?;
+        acc.decoded::<Vec<ImplDeclDto>>(&a.impls)?;
+        for text in [&a.content_blake3, &a.body_fp, &a.file_resolution_fp] {
+            acc.text(text)?;
         }
-        for m in a.mod_decls.iter() {
-            total = add(total, 96)?;
-            total = add(total, archived_str_heap_bytes(&m.name))?;
-            if let Some(p) = m.path_attr.as_ref() {
-                total = add(total, archived_str_heap_bytes(p))?;
-            }
-            total = add(total, archived_rust_cfg_bytes(&m.cfg))?;
-        }
-        for u in a.uses.iter() {
-            total = add(total, 128)?;
-            total = add(total, archived_str_heap_bytes(&u.prefix))?;
-            total = add(total, archived_str_heap_bytes(&u.local_alias))?;
-            if let Some(ec) = u.enclosing_container.as_ref() {
-                total = add(total, archived_str_heap_bytes(ec))?;
-            }
-            for seg in u.segments.iter() {
-                total = add(total, 24 + archived_str_heap_bytes(seg))?;
-            }
-            total = add(total, archived_rust_cfg_bytes(&u.cfg))?;
-        }
-        for imp in a.impls.iter() {
-            total = add(total, 96)?;
-            if let Some(t) = imp.trait_name.as_ref() {
-                total = add(total, archived_str_heap_bytes(t))?;
-            }
-            total = add(total, archived_str_heap_bytes(&imp.type_name))?;
-            total = add(total, archived_rust_cfg_bytes(&imp.cfg))?;
-        }
-        total = add(total, archived_str_heap_bytes(&a.content_blake3))?;
-        total = add(total, archived_str_heap_bytes(&a.body_fp))?;
-        total = add(total, archived_str_heap_bytes(&a.file_resolution_fp))?;
-        Ok(total)
+        parsed_conversion_bytes_for(a, &mut acc, true)?;
+        Ok(acc.bytes())
     }
 
     pub(super) fn read_provider_summary(
@@ -5595,7 +5692,6 @@ mod cache_codec {
         mut relationships: Option<&mut crate::partition_driver::DependencySink>,
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-        use crate::ir_cache::admit_cache_working_set;
         use crate::partition_driver::{compact_error, visit_borrowed_declarations};
         use crate::workspace_ir::PartitionKind;
 
@@ -5603,14 +5699,8 @@ mod cache_codec {
         for row in rows {
             let (resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = admit_cache_working_set(
-                    gov,
-                    "rust-cached-file",
-                    &[(2, resolved_bytes.len())],
-                )?;
-                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
-                    limits.max_total_hydrated_bytes, &mut decoded)?;
-                (resolved, scratch)
+                decode_resolved_admitted(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded, gov)?
             };
             if let Some(deps) = relationships.as_deref_mut() {
                 for edge in &resolved.edges {
@@ -5629,7 +5719,7 @@ mod cache_codec {
                         parsed_bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
                     }).ok_or_else(|| IrCacheError::CapExceeded("rust parsed cache exceeds byte cap".into()))?;
                     let (parsed, _parsed_guard) = read_provider_summary(&parsed_bytes, gov)?;
-                    validate_cached_file(row, &parsed, &resolved, manifest_fp)?;
+                    validate_cached_file_admitted(row, &parsed, &resolved, manifest_fp, gov)?;
                 }
                 let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
                 visit_borrowed_declarations(
@@ -7317,11 +7407,11 @@ mod compact_driver {
         gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize, String), crate::ir_cache::CompactCacheLoadError> {
         use crate::ir_cache::CachedEditClosure;
-        use cache_codec::{decode_parsed, decode_resolved, read_provider_summary, validate_cached_file};
+        use cache_codec::{decode_parsed_admitted, decode_resolved_admitted, read_provider_summary, validate_cached_file_admitted};
 
         let inputs = crate_inputs(batches, gov)?;
         let old_manifest_fp = compute_effective_rust_manifest_fp(old_manifests);
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Rust);
         let mut path_capacity = SummaryCapacity::default();
         for row in &previous {
             path_capacity.add(tree_row::<String, ()>())?;
@@ -7342,20 +7432,14 @@ mod compact_driver {
         for row in &previous {
             let (resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "rust-cached-file",
-                    &[(2, resolved_bytes.len())],
-                )?;
-                let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
-                    limits.max_total_hydrated_bytes, &mut decoded)?;
-                (resolved, scratch)
+                decode_resolved_admitted(&resolved_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes, &mut decoded, gov)?
             };
             let (mut parsed, _parsed_guard) = {
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
                 read_provider_summary(&parsed_bytes, gov)?
             };
-            validate_cached_file(row, &parsed, &resolved, &old_manifest_fp)?;
+            validate_cached_file_admitted(row, &parsed, &resolved, &old_manifest_fp, gov)?;
             retain_provider_summary(&mut parsed);
             parsed.extraction.symbols = Vec::new();
             let capacity = summary_capacity(&parsed)?;
@@ -7457,14 +7541,8 @@ mod compact_driver {
             let probe_changed = if !force && inputs.paths.contains(&row.rel_path) {
                 let (resolved, _resolved_guard) = {
                     let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                    let scratch = crate::ir_cache::admit_cache_working_set(
-                        gov,
-                        "rust-cached-probes",
-                        &[(2, resolved_bytes.len())],
-                    )?;
-                    let resolved = decode_resolved(&resolved_bytes, limits.max_blob_bytes,
-                        limits.max_total_hydrated_bytes, &mut decoded)?;
-                    (resolved, scratch)
+                    decode_resolved_admitted(&resolved_bytes, limits.max_blob_bytes,
+                        limits.max_total_hydrated_bytes, &mut decoded, gov)?
                 };
                 resolved.probed_targets.iter().any(|probe| {
                     let path = probe.probed_rel_path.as_str();
@@ -7507,28 +7585,18 @@ mod compact_driver {
                     },
                     gov,
                 )?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "rust-cache-resolve-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
-                let parsed = decode_parsed(
+                decode_parsed_admitted(
                     &parsed_bytes,
                     usize::MAX,
                     limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
                     &mut 0,
-                )?;
-                (parsed, decode)
+                    gov,
+                    true,
+                )?
             } else {
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "rust-cache-resolve-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
-                let parsed = decode_parsed(&parsed_bytes, limits.max_blob_bytes,
-                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()), &mut 0)?;
-                (parsed, decode)
+                decode_parsed_admitted(&parsed_bytes, limits.max_blob_bytes,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()), &mut 0, gov, false)?
             };
             let _query = admit_working_set(gov, "rust-resolver", &[
                 (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
@@ -7966,5 +8034,55 @@ mod s4_rust_ownership_tests {
         ).unwrap();
         assert_eq!(warm.cache_stats.load_outcome, CacheLoadOutcome::Hit);
         assert_eq!(warm.cache_stats.write_status, CacheWriteStatus::Written);
+    }
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::cache_codec::{decode_parsed_admitted, decode_resolved_admitted, read_provider_summary, validate_cached_file_admitted};
+    use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
+    use crate::workspace_ir::WorkspaceGraphBuilder;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn s4_hydration_rust_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("    let v{i} = x + {}; missing_target_{i:05}(v{i});\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("#[cfg(feature = \"f{}\")]\npub fn declared_{i:05}(a: i32, b: &str) -> i32 {{ a }}\n", i % 3)).collect();
+            let sources = BTreeMap::from([
+                ("src/lib.rs".to_owned(), b"pub mod heavy;\npub mod tiny;\n".to_vec()),
+                ("src/heavy.rs".to_owned(), format!("use crate::tiny::tiny_value;\n{defs}pub fn heavy_entry(x: i32) {{\n    tiny_value();\n{body}}}\n").into_bytes()),
+                ("src/tiny.rs".to_owned(), b"pub fn tiny_value() -> i32 { 1 }\n".to_vec()),
+            ]);
+            let manifests = BTreeMap::from([("Cargo.toml".to_owned(), b"[package]\nname = \"app\"\nversion = \"0.1.0\"\n".to_vec())]);
+            let mut builder = WorkspaceGraphBuilder::build_full_from_map_with_manifests(&sources, &manifests).unwrap();
+            let rows = rows(builder.export_cache_snapshot().unwrap());
+            for row in rows.iter().filter(|row| row.partition == "rust") {
+                let label = format!("rust calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_parsed_admitted(&row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_resolved_admitted(&row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} provider summary"), |gov| read_provider_summary(&row.parsed_payload, gov));
+                covered_and_denied(&format!("{label} validation"), |gov| {
+                    let (parsed, parsed_guard) = read_provider_summary(&row.parsed_payload, gov)?;
+                    let (resolved, resolved_guard) = decode_resolved_admitted(&row.resolved_payload, usize::MAX, usize::MAX, &mut 0, gov)?;
+                    let fp = crate::rust_ir::compute_effective_rust_manifest_fp(&manifests);
+                    validate_cached_file_admitted(row, &parsed, &resolved, &fp, gov)?;
+                    Ok((parsed, parsed_guard, resolved, resolved_guard))
+                });
+                let source = covered(&format!("{label} edit source"), None, |gov| {
+                    decode_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                }).unwrap();
+                let denied = covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+            }
+        }
     }
 }

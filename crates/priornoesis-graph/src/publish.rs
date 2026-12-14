@@ -743,15 +743,37 @@ fn compile_compact_warm_v2(
         let csharp_manifests_changed = manifests_changed && verified.manifests_changed(inventory, |path| {
             PartitionKind::for_manifest(path) == Some(PartitionKind::CSharp)
         });
-        let files = std::mem::take(verified.files_mut());
-        let mut partitions: [Vec<_>; crate::workspace_ir::PARTITION_SLOTS] = Default::default();
-        for row in files {
+        // Rows move from the verified spine into exact per-partition spines;
+        // each spine keeps its own reservation until the rows are regathered.
+        const ROW: usize = std::mem::size_of::<crate::ir_cache::HydratedPartitionFile>();
+        let (files, files_spine) = verified.take_files();
+        let mut counts = [0usize; crate::workspace_ir::PARTITION_SLOTS];
+        for row in &files {
             let kind = PartitionKind::from_cache_name(&row.partition)
                 .filter(|kind| kind.is_compiled())
                 .ok_or_else(|| crate::ir_cache::IrCacheError::Integrity(format!(
                     "unknown or disabled cached partition '{}'", row.partition,
                 )))?;
-            partitions[kind.slot_idx()].push(row);
+            counts[kind.slot_idx()] += 1;
+        }
+        let mut spines: [Option<crate::resource::AdmissionGuard>; crate::workspace_ir::PARTITION_SLOTS] = Default::default();
+        for (spine, &count) in spines.iter_mut().zip(&counts) {
+            *spine = Some(crate::ir_cache::admit_cache_working_set(&mut governor, "warm-partition-spine", &[(count, ROW)])?);
+        }
+        let mut partitions: [Vec<crate::ir_cache::HydratedPartitionFile>; crate::workspace_ir::PARTITION_SLOTS] =
+            std::array::from_fn(|slot| Vec::with_capacity(counts[slot]));
+        for row in files {
+            let slot = PartitionKind::from_cache_name(&row.partition).expect("classified cached partition").slot_idx();
+            partitions[slot].push(row);
+        }
+        drop(files_spine);
+        #[allow(unused_macros)]
+        macro_rules! edit_spine {
+            ($batches:expr, $gov:expr, $kind:expr) => {
+                crate::ir_cache::admit_cache_working_set($gov, "warm-partition-spine", &[(
+                    crate::ir_cache::partition_row_capacity($batches, $kind), ROW,
+                )])?
+            };
         }
         #[allow(unused_mut)]
         let mut fingerprints: [String; crate::workspace_ir::PARTITION_SLOTS] = Default::default();
@@ -796,9 +818,14 @@ fn compile_compact_warm_v2(
         #[cfg(feature = "lang-python")]
         if python_changed {
             let previous = crate::python_ir::hydrate_cached_python(python_rows, limits, &mut governor)?;
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Python);
             let (p, r) = crate::python_ir::resolve_cached_edits(
                 python_rows, &batches, &previous.dependencies, limits, &mut governor,
             )?;
+            spines[PartitionKind::Python.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Python.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Python) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Python row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             row_limits[PartitionKind::Python.slot_idx()] = fresh_rows;
@@ -808,7 +835,12 @@ fn compile_compact_warm_v2(
             let swift_rows = &mut partitions[PartitionKind::Swift.slot_idx()];
             let previous = crate::swift_ir::hydrate_cached_swift(swift_rows, limits, &mut governor)?;
             drop(previous);
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Swift);
             let p = crate::swift_ir::resolve_cached_swift_edits(swift_rows, &batches, &mut governor)?;
+            spines[PartitionKind::Swift.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Swift.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Swift) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Swift row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += p;
             row_limits[PartitionKind::Swift.slot_idx()] = fresh_rows;
@@ -816,10 +848,15 @@ fn compile_compact_warm_v2(
 
         #[cfg(any(feature = "lang-typescript", feature = "lang-javascript"))]
         if ts_js_changed {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::TsJs);
             let (p, r, fingerprint) = crate::ts_js_ir::resolve_cached_ts_js_edits(
                 &mut partitions[PartitionKind::TsJs.slot_idx()], &batches, verified.manifests(),
                 limits, &mut governor,
             )?;
+            spines[PartitionKind::TsJs.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::TsJs.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::TsJs) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm TsJs row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             fingerprints[PartitionKind::TsJs.slot_idx()] = fingerprint;
@@ -828,10 +865,15 @@ fn compile_compact_warm_v2(
 
         #[cfg(feature = "lang-rust")]
         if rust_changed {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Rust);
             let (p, r, fingerprint) = crate::rust_ir::resolve_cached_rust_edits(
                 &mut partitions[PartitionKind::Rust.slot_idx()], &batches, verified.manifests(),
                 limits, &mut governor,
             )?;
+            spines[PartitionKind::Rust.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Rust.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Rust) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Rust row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             fingerprints[PartitionKind::Rust.slot_idx()] = fingerprint;
@@ -840,9 +882,14 @@ fn compile_compact_warm_v2(
 
         #[cfg(feature = "lang-bash")]
         if bash_changed {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Bash);
             let (p, r) = crate::bash_ir::resolve_cached_bash_edits(
                 &mut partitions[PartitionKind::Bash.slot_idx()], &batches, limits, &mut governor,
             )?;
+            spines[PartitionKind::Bash.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Bash.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Bash) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Bash row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             row_limits[PartitionKind::Bash.slot_idx()] = fresh_rows;
@@ -856,7 +903,12 @@ fn compile_compact_warm_v2(
                 false
             };
             if kotlin_sources_changed || inventory_changed {
+                let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Kotlin);
                 let (p, r) = crate::kotlin_ir::resolve_cached_kotlin_edits(kotlin, &batches, limits, &mut governor)?;
+                spines[PartitionKind::Kotlin.slot_idx()] = Some(next_spine);
+                if partitions[PartitionKind::Kotlin.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Kotlin) {
+                    return Err(crate::ir_cache::IrCacheError::Integrity("warm Kotlin row spine grew beyond its admission".into()).into());
+                }
                 parsed += p;
                 resolved += r;
                 row_limits[PartitionKind::Kotlin.slot_idx()] = fresh_rows;
@@ -864,9 +916,14 @@ fn compile_compact_warm_v2(
         }
         #[cfg(feature = "lang-java")]
         if java_changed {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Java);
             let (p, r) = crate::java_ir::resolve_cached_java_edits(
                 &mut partitions[PartitionKind::Java.slot_idx()], &batches, limits, &mut governor,
             )?;
+            spines[PartitionKind::Java.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Java.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Java) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Java row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             row_limits[PartitionKind::Java.slot_idx()] = fresh_rows;
@@ -880,7 +937,12 @@ fn compile_compact_warm_v2(
                 false
             };
             if cpp_sources_changed || inventory_changed {
+                let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Cpp);
                 let (p, r) = crate::cpp_ir::resolve_cached_cpp_edits(cpp, &batches, limits, &mut governor)?;
+                spines[PartitionKind::Cpp.slot_idx()] = Some(next_spine);
+                if partitions[PartitionKind::Cpp.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Cpp) {
+                    return Err(crate::ir_cache::IrCacheError::Integrity("warm Cpp row spine grew beyond its admission".into()).into());
+                }
                 parsed += p;
                 resolved += r;
                 row_limits[PartitionKind::Cpp.slot_idx()] = fresh_rows;
@@ -895,7 +957,12 @@ fn compile_compact_warm_v2(
                 false
             };
             if c_sources_changed || inventory_changed {
+                let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::C);
                 let (p, r) = crate::c_ir::resolve_cached_c_edits(c, &batches, limits, &mut governor)?;
+                spines[PartitionKind::C.slot_idx()] = Some(next_spine);
+                if partitions[PartitionKind::C.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::C) {
+                    return Err(crate::ir_cache::IrCacheError::Integrity("warm C row spine grew beyond its admission".into()).into());
+                }
                 parsed += p;
                 resolved += r;
                 row_limits[PartitionKind::C.slot_idx()] = fresh_rows;
@@ -903,19 +970,29 @@ fn compile_compact_warm_v2(
         }
         #[cfg(feature = "lang-go")]
         if go_sources_changed || (go_manifests_changed && !partitions[PartitionKind::Go.slot_idx()].is_empty()) {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::Go);
             let (p, r) = crate::go_ir::resolve_cached_go_edits(
                 &mut partitions[PartitionKind::Go.slot_idx()], &batches, go_manifests_changed, limits, &mut governor,
             )?;
+            spines[PartitionKind::Go.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::Go.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::Go) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm Go row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             row_limits[PartitionKind::Go.slot_idx()] = fresh_rows;
         }
         #[cfg(feature = "lang-csharp")]
         if csharp_sources_changed || (csharp_manifests_changed && !partitions[PartitionKind::CSharp.slot_idx()].is_empty()) {
+            let next_spine = edit_spine!(&batches, &mut governor, PartitionKind::CSharp);
             let (p, r) = crate::csharp_ir::resolve_cached_csharp_edits(
                 &mut partitions[PartitionKind::CSharp.slot_idx()], &batches, csharp_manifests_changed,
                 verified.manifests(), limits, &mut governor,
             )?;
+            spines[PartitionKind::CSharp.slot_idx()] = Some(next_spine);
+            if partitions[PartitionKind::CSharp.slot_idx()].capacity() > crate::ir_cache::partition_row_capacity(&batches, PartitionKind::CSharp) {
+                return Err(crate::ir_cache::IrCacheError::Integrity("warm CSharp row spine grew beyond its admission".into()).into());
+            }
             parsed += p;
             resolved += r;
             row_limits[PartitionKind::CSharp.slot_idx()] = fresh_rows;
@@ -923,7 +1000,14 @@ fn compile_compact_warm_v2(
         let store = assemble_cached_v2_graph(
             &partitions, &row_limits, &fingerprints, &mut governor,
         )?;
-        *verified.files_mut() = partitions.into_iter().flatten().collect();
+        let total = partitions.iter().map(Vec::len).sum::<usize>();
+        let regathered = crate::ir_cache::admit_cache_working_set(&mut governor, "warm-partition-spine", &[(total, ROW)])?;
+        let mut files = Vec::with_capacity(total);
+        for partition in partitions {
+            files.extend(partition);
+        }
+        drop(spines);
+        verified.restore_files(files, regathered);
         Ok((store, parsed, resolved, cached))
     })();
     let (store, parsed, resolved, cached_with_guard) = match build {

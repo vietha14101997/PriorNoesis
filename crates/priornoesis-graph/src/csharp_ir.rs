@@ -30,8 +30,9 @@ use crate::ir::{
     verify_p1_ir_01_postcondition,
 };
 use crate::ir_cache::{
-    ExportedPartitionFile, HydratedPartitionFile, IrCacheError, decode_rkyv,
-};
+    ExportedPartitionFile, HydratedPartitionFile, IrCacheError, };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir_cache::decode_rkyv;
 use crate::scanner::CSHARP_SEMANTICS_COMPAT_VER;
 use crate::{FileCapability, RelationKind};
 
@@ -7979,39 +7980,244 @@ impl CsResolvedFileDto {
     }
 }
 
+crate::ir_cache::decode_heap_struct! {
+    CsIrNamespaceBlock => ArchivedCsIrNamespaceBlock { fqn, start_byte, end_byte };
+    CsIrUsingEntry => ArchivedCsIrUsingEntry {
+        raw_target, alias, is_static, is_global, scope_start_byte, scope_end_byte, line,
+    };
+    CsIrLocalBarrier => ArchivedCsIrLocalBarrier { name, decl_byte, scope_start_byte, scope_end_byte };
+    CsIrVarBinding => ArchivedCsIrVarBinding {
+        owner_type_fqn, name, raw_type, decl_byte, scope_start_byte, scope_end_byte, is_member,
+    };
+    CsIrTypeRefEvent => ArchivedCsIrTypeRefEvent {
+        enclosing_symbol, raw_type, base_name, qualifier, generic_arity, is_global_qualified, line, byte_offset,
+        isolated,
+    };
+    CsIrCallEvent => ArchivedCsIrCallEvent {
+        enclosing_symbol, receiver, method_name, type_arg_count, arg_modes, arg_kinds, has_named_arg,
+        is_object_creation, raw_target, line, byte_offset, isolated,
+    };
+    CsIrAuxExtraction => ArchivedCsIrAuxExtraction {
+        namespace_blocks, usings, barriers, var_bindings, type_refs, calls, isolated_ranges,
+        incomplete_using_context, has_incomplete_global_using, has_conditional_or_malformed_types,
+        csb_provider_fp, csb_file_resolution_fp,
+    };
+    CsCollisionNodeDto => ArchivedCsCollisionNodeDto { tag, text, opt_text, flag, children };
+    CsCollisionShapeDto => ArchivedCsCollisionShapeDto { nodes, root };
+    CsTypeSpecDto => ArchivedCsTypeSpecDto {
+        normalized_source, semantic_collision_norm, raw_spelling, is_predefined_value_type, is_predefined_ref_type,
+        contains_dynamic, contains_nullable_annotation, identity_confidence, collision_shape,
+    };
+    CsParamDto => ArchivedCsParamDto {
+        name, ty, pass_mode, is_params, is_this_extension, is_scoped, has_default_value,
+    };
+    CsTypeParamDto => ArchivedCsTypeParamDto { name, variance, constraints };
+    CsCallableDto => ArchivedCsCallableDto {
+        params, is_params, is_extension_method, is_static_constructor, is_partial, has_body, method_generic_arity,
+        explicit_interface, explicit_interface_spec, return_type, normalized_full_sig,
+    };
+    CsTypeMetaDto => ArchivedCsTypeMetaDto {
+        type_kind, namespace_name, type_path_with_arity, logical_fqn_with_arity, generic_arity, is_partial,
+        is_file_local, has_primary_constructor, primary_constructor_params, has_conditional_members,
+        has_unsupported_members, decl_conflict,
+    };
+    CsModifiersDto => ArchivedCsModifiersDto {
+        vis, is_static, is_partial, is_abstract, is_sealed, is_virtual, is_override, is_new, is_readonly, is_ref,
+        is_async, is_extern, is_unsafe, is_const, is_file_local, has_explicit_visibility, annotations,
+    };
+    CsSymbolDto => ArchivedCsSymbolDto {
+        canonical_key, owner_type_symbol_idx, name, container, qualified_name, kind, start_line, end_line,
+        header_start_byte, decl_start_byte, decl_end_byte, stmt_end_byte, name_start_byte, name_end_byte, is_ord,
+        has_parse_error, fp_hex, docstring, namespace_name, explicit_interface, explicit_interface_spec, modifiers,
+        type_params, type_meta, callable, member_type, semantic_collision_detected,
+    };
+    CsHeritageDto => ArchivedCsHeritageDto {
+        owner_symbol_idx, owner_canonical_key, owner_qualified_name, owner_logical_fqn, target_type,
+        base_list_index, is_primary_ctor_base, line,
+    };
+    CsUsingDirectiveDto => ArchivedCsUsingDirectiveDto {
+        raw_target, alias, is_global, is_static, is_unsupported_alias, namespace_scope, line,
+    };
+    CsScopeBarrierDto => ArchivedCsScopeBarrierDto { owner_symbol_idx, enclosing_symbol, kind, bound_names, line };
+    CsFileExtractDto => ArchivedCsFileExtractDto {
+        rel_path, usings, has_extern_alias, has_top_level_statements, has_conditional_compilation,
+        conditional_region_lines, symbols, heritage, scope_barriers, parse_status, parse_error_count, body_fp,
+        resolution_fp,
+    };
+    CsNodeDto => ArchivedCsNodeDto {
+        canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line,
+        is_mod, is_ord, has_parse_error, ast_v2_fp, resolution_fp, docstring,
+    };
+    CsResolvedFileDto => ArchivedCsResolvedFileDto {
+        compat_ver, grammar_epoch, rel_path, module_name, content_blake3, body_fp, resolution_fp, completeness,
+        parse_error_count, cap_parse_status, cap_unresolved, aux, nodes, edges, unresolved, forward_file_deps,
+        unresolved_waiters,
+    };
+}
+crate::ir_cache::decode_heap_enum! {
+    CsIrArgKind => ArchivedCsIrArgKind {
+        IntLitDecimal(value: i128), LongLit(value: i128), UIntLit(value: u64), ULongLit(value: u64), BoolLit,
+        StringLit, CharLit, FloatLit, DoubleLit, DecimalLit, NullLit, Ident(name: String), Unknown,
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    CsIrReceiverKind => ArchivedCsIrReceiverKind {
+        Unqualified, This, Base, GlobalQualified, Ident(name: String), Chain(parts: Vec<String>),
+        ObjectCreation(name: String), Complex,
+    }
+}
+
+/// Owned bytes `CsCollisionShapeDto::decode_node` allocates expanding the
+/// node tree from `idx`: copied text and alias, boxed qualifiers and
+/// elements, and argument/element vectors. A valid shape is a tree, so each
+/// node is expanded at most once; more visits than nodes is rejected before
+/// any expansion is materialized.
+fn cs_shape_bytes(
+    nodes: &rkyv::vec::ArchivedVec<ArchivedCsCollisionNodeDto>, idx: u32, depth: usize, visits: &mut usize,
+    acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::csharp_lang::CsTypeCollisionShape as S;
+    if depth > 64 {
+        return Err(IrCacheError::Integrity("C# collision shape nesting depth exceeded".to_string()).into());
+    }
+    *visits += 1;
+    if *visits > nodes.len() {
+        return Err(IrCacheError::Integrity("C# collision shape is not a tree".to_string()).into());
+    }
+    let n = nodes.get(idx as usize)
+        .ok_or_else(|| IrCacheError::Integrity("invalid C# collision node index".to_string()))?;
+    acc.text(&n.text)?;
+    acc.opt_text(&n.opt_text)?;
+    match n.tag {
+        3 | 5 | 7 => acc.rows::<S>(n.children.len().min(1))?,
+        4 => {
+            let boxed = usize::from(n.flag && !n.children.is_empty());
+            acc.rows::<S>(boxed)?;
+            acc.rows::<S>(n.children.len() - boxed)?;
+        }
+        6 => acc.rows::<S>(n.children.len())?,
+        _ => {}
+    }
+    let expanded = match n.tag {
+        3 | 5 | 7 => n.children.len().min(1),
+        4 | 6 => n.children.len(),
+        _ => 0,
+    };
+    for child in n.children.iter().take(expanded) {
+        cs_shape_bytes(nodes, child.to_native(), depth + 1, visits, acc)?;
+    }
+    Ok(())
+}
+
+fn cs_spec_bytes(
+    spec: &ArchivedCsTypeSpecDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    let shape = &spec.collision_shape;
+    cs_shape_bytes(&shape.nodes, shape.root.to_native(), 0, &mut 0, acc)
+}
+
+fn cs_params_bytes(
+    params: &rkyv::vec::ArchivedVec<ArchivedCsParamDto>, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    acc.rows::<crate::csharp_lang::CsParamSpec>(params.len())?;
+    params.iter().try_for_each(|param| cs_spec_bytes(&param.ty, acc))
+}
+
+/// Owned bytes `CsFileExtractDto::into_extraction` allocates beyond the
+/// consumed DTO: the symbol, type-parameter, parameter, heritage, using and
+/// barrier vectors; each symbol key (parsed from, or rebuilt as a copy of,
+/// its fields); fingerprint bytes and language label; and every expanded
+/// collision shape.
+fn cs_extraction_conversion_bytes(
+    archived: &ArchivedCsFileExtractDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    use crate::csharp_lang::{CsHeritageSpec, CsScopeBarrier, CsSymbol, CsTypeParamSpec, CsUsingDirective};
+    acc.rows::<CsSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        let rebuilt = archived.rel_path.len()
+            .saturating_add(symbol.container.as_ref().map_or(0, |c| c.len()))
+            .saturating_add(symbol.name.len())
+            .saturating_add(symbol.kind.len());
+        acc.add(rebuilt.max(symbol.canonical_key.len()))?;
+        if let Some(fp) = symbol.fp_hex.as_ref() {
+            acc.add(fp.len())?;
+            acc.add("csharp".len())?;
+        }
+        acc.rows::<CsTypeParamSpec>(symbol.type_params.len())?;
+        if let Some(meta) = symbol.type_meta.as_ref() {
+            cs_params_bytes(&meta.primary_constructor_params, acc)?;
+        }
+        if let Some(callable) = symbol.callable.as_ref() {
+            cs_params_bytes(&callable.params, acc)?;
+            for spec in [callable.explicit_interface_spec.as_ref(), callable.return_type.as_ref()].into_iter().flatten() {
+                cs_spec_bytes(spec, acc)?;
+            }
+        }
+        for spec in [symbol.explicit_interface_spec.as_ref(), symbol.member_type.as_ref()].into_iter().flatten() {
+            cs_spec_bytes(spec, acc)?;
+        }
+    }
+    acc.rows::<CsHeritageSpec>(archived.heritage.len())?;
+    acc.rows::<CsUsingDirective>(archived.usings.len())?;
+    acc.rows::<CsScopeBarrier>(archived.scope_barriers.len())?;
+    Ok(())
+}
+
+/// Owned bytes `CsResolvedFileDto::into_graph_rows` allocates beyond the
+/// consumed DTO: the node map with cloned keys, the edge and unresolved
+/// vectors with the unresolved stable sort, capability labels and the
+/// dependency and waiter sets.
+fn cs_resolution_conversion_bytes(
+    archived: &ArchivedCsResolvedFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    acc.collect_tree::<String, CsNodeDto>(archived.nodes.len())?;
+    archived.nodes.iter().try_for_each(|node| acc.text(&node.canonical_key))?;
+    acc.rows::<PartitionEdge>(archived.edges.len())?;
+    acc.rows::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.sort_scratch::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.text(&archived.cap_parse_status)?;
+    acc.add("csharp".len() + "ast_v2_local".len() + "csharp_ast_v2_cross_file".len())?;
+    acc.collect_tree::<String, ()>(archived.forward_file_deps.len())?;
+    acc.collect_tree::<String, ()>(archived.unresolved_waiters.len())
+}
+
+/// Decodes the extraction of a stored (`source == false`) or freshly encoded
+/// (`source == true`) C# parsed payload under a reservation computed from the
+/// validated archive before any owned state is materialized.
 fn decode_csharp_cached_extraction(
     parsed_payload: &[u8], limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize,
-    path: &str, gov: &mut crate::resource::ResourceGovernor,
-) -> Result<(u32, CSharpFileExtraction), crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::with_checked_cache_archive;
+    path: &str, gov: &mut crate::resource::ResourceGovernor, source: bool,
+) -> Result<(u32, CSharpFileExtraction, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    use crate::ir_cache::with_checked_cache_archive_gov;
     let (version, body) = parse_csirv_frame(parsed_payload,
         limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded, path)?;
     *decoded = decoded.checked_add(body.len()).filter(|&total| total <= limits.max_total_hydrated_bytes)
         .ok_or_else(|| IrCacheError::CapExceeded("C# parsed cache exceeds hydrated byte cap".into()))?;
-    let extraction = with_checked_cache_archive::<CsParsedFileDto, _>(
-        body, gov, "csharp-cached-extraction", |parsed| {
+    let (extraction, guard) = with_checked_cache_archive_gov::<CsParsedFileDto, _>(
+        body, gov, "csharp-cached-extraction", |parsed, gov| {
             if parsed.compat_ver.to_native() != CSHARP_SEMANTICS_COMPAT_VER
                 || parsed.grammar_epoch.to_native() != crate::ast_v2::CSHARP_GRAMMAR_EPOCH
             {
                 return Err(IrCacheError::IncompatiblePartition(format!(
                     "C# cache compat_ver or grammar_epoch mismatch for '{path}'",
-                )));
+                )).into());
             }
             // The V2 parse includes raw source. Declaration/interface checks
             // can borrow that record without constructing a source owner.
-            rkyv::deserialize::<CsFileExtractDto, rkyv::rancor::Error>(&parsed.extract)
+            let mut acc = crate::ir_cache::DecodeBytes::default();
+            acc.decoded::<CsFileExtractDto>(&parsed.extract)?;
+            cs_extraction_conversion_bytes(&parsed.extract, &mut acc)?;
+            let guard = crate::ir_cache::admit_decode(gov, "csharp-cached-extraction", acc.bytes(), source)?;
+            let extraction = rkyv::deserialize::<CsFileExtractDto, rkyv::rancor::Error>(&parsed.extract)
                 .map_err(|error| IrCacheError::Codec(error.to_string()))?
-                .into_extraction()
+                .into_extraction()?;
+            Ok((extraction, guard))
         },
     )?;
-    Ok((version, extraction))
+    Ok((version, extraction, guard))
 }
 
-fn decode_csharp_cached_resolution(
-    resolved_bytes: &[u8], limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize, path: &str,
-) -> Result<(CsCachedGraphRows, CsIrAuxExtraction), IrCacheError> {
-    let dto: CsResolvedFileDto = decode_rkyv(resolved_bytes, limits.max_blob_bytes,
-        limits.max_total_hydrated_bytes, decoded)?;
+fn cs_resolution_from_dto(dto: CsResolvedFileDto, path: &str) -> Result<(CsCachedGraphRows, CsIrAuxExtraction), IrCacheError> {
     if dto.compat_ver != CSHARP_SEMANTICS_COMPAT_VER
         || dto.grammar_epoch != crate::ast_v2::CSHARP_GRAMMAR_EPOCH
     {
@@ -8022,19 +8228,15 @@ fn decode_csharp_cached_resolution(
     dto.into_graph_rows()
 }
 
-#[allow(dead_code)]
-fn decode_verified_csharp_cache_file(
-    row: &HydratedPartitionFile, limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize,
+/// Governed counterpart of `decode_csharp_cached_resolution`.
+fn decode_csharp_cached_resolution_admitted(
+    resolved_bytes: &[u8], limits: priornoesis_storage::IrCacheLimits, decoded: &mut usize, path: &str,
     gov: &mut crate::resource::ResourceGovernor,
-) -> Result<(CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::ir_cache::CompactCacheLoadError> {
-    let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-    let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-    let _guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "csharp-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
-    )?;
-    decode_verified_csharp_cache_payloads(row, &parsed_bytes, &resolved_bytes, limits, decoded, gov)
+) -> Result<((CsCachedGraphRows, CsIrAuxExtraction), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    crate::ir_cache::decode_rkyv_admitted::<CsResolvedFileDto, _, _>(
+        resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded, gov,
+        "csharp-cached-resolution", false, cs_resolution_conversion_bytes, |dto| cs_resolution_from_dto(dto, path),
+    )
 }
 
 fn decode_verified_csharp_cache_file_admitted(
@@ -8045,24 +8247,23 @@ fn decode_verified_csharp_cache_file_admitted(
 ) -> Result<((CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
     let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
     let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "csharp-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
-    )?;
-    let (ext, resolved, aux) =
-        decode_verified_csharp_cache_payloads(row, &parsed_bytes, &resolved_bytes, limits, decoded, gov)?;
+    let bytes = check_csharp_cache_versions(row, &parsed_bytes, &resolved_bytes, limits, decoded)?;
+    let (_, ext, mut guard) = decode_csharp_cached_extraction(&parsed_bytes, limits, decoded, &row.rel_path, gov, false)?;
+    drop(parsed_bytes);
+    let ((resolved, aux), resolved_guard) = decode_csharp_cached_resolution_admitted(bytes, limits, decoded, &row.rel_path, gov)?;
+    guard.absorb(resolved_guard);
+    check_csharp_cache_metadata(row, &resolved, &aux)?;
     Ok(((ext, resolved, aux), guard))
 }
 
-fn decode_verified_csharp_cache_payloads(
+/// Frames of both payloads; returns the resolved archive body.
+fn check_csharp_cache_versions<'a>(
     row: &HydratedPartitionFile,
     parsed_payload: &[u8],
-    resolved_payload: &[u8],
+    resolved_payload: &'a [u8],
     limits: priornoesis_storage::IrCacheLimits,
     decoded: &mut usize,
-    gov: &mut crate::resource::ResourceGovernor,
-) -> Result<(CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::ir_cache::CompactCacheLoadError> {
+) -> Result<&'a [u8], IrCacheError> {
     let (parsed_version, _) = parse_csirv_frame(parsed_payload,
         limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path)?;
     let (version, bytes) = parse_csirv_frame(resolved_payload,
@@ -8070,15 +8271,19 @@ fn decode_verified_csharp_cache_payloads(
     if parsed_version != version {
         return Err(IrCacheError::Integrity(format!(
             "C# cache payload version mismatch ({parsed_version} vs {version}) for '{}'", row.rel_path,
-        )).into());
+        )));
     }
     if version != CSHARP_IR_CACHE_FORMAT_VER {
         return Err(IrCacheError::IncompatiblePartition(format!(
             "C# cache payload version {version} != expected {CSHARP_IR_CACHE_FORMAT_VER} for '{}'", row.rel_path,
-        )).into());
+        )));
     }
-    let (_, ext) = decode_csharp_cached_extraction(parsed_payload, limits, decoded, &row.rel_path, gov)?;
-    let (resolved, aux) = decode_csharp_cached_resolution(bytes, limits, decoded, &row.rel_path)?;
+    Ok(bytes)
+}
+
+fn check_csharp_cache_metadata(
+    row: &HydratedPartitionFile, resolved: &CsCachedGraphRows, aux: &CsIrAuxExtraction,
+) -> Result<(), IrCacheError> {
     if resolved.summary.rel_path != row.rel_path
         || resolved.summary.content_blake3 != row.content_blake3
         || resolved.summary.body_fp != row.body_fp
@@ -8089,9 +8294,9 @@ fn decode_verified_csharp_cache_payloads(
     {
         return Err(IrCacheError::Integrity(format!(
             "hydrated C# cache metadata mismatch for '{}'", row.rel_path,
-        )).into());
+        )));
     }
-    Ok((ext, resolved, aux))
+    Ok(())
 }
 
 pub(crate) fn emit_cached_csharp(
@@ -8109,15 +8314,10 @@ pub(crate) fn emit_cached_csharp(
         if let Some(deps) = relationships.as_deref_mut() {
             let (resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "csharp-cached-file",
-                    &[(2, resolved_bytes.len())],
-                )?;
                 let (_, bytes) = parse_csirv_frame(&resolved_bytes,
                     limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path)?;
-                let (resolved, _) = decode_csharp_cached_resolution(bytes, limits, &mut decoded, &row.rel_path)?;
-                (resolved, scratch)
+                let ((resolved, _), guard) = decode_csharp_cached_resolution_admitted(bytes, limits, &mut decoded, &row.rel_path, gov)?;
+                (resolved, guard)
             };
             for edge in &resolved.edges {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -8663,7 +8863,7 @@ mod compact_driver {
         use crate::ir_cache::{cache_reconcile_error, cached_explicit_dependencies};
         use crate::resource::allocate_admitted_vec;
 
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::CSharp);
         let project = csharp_project_inputs(batches, gov)?;
         let current_count = project.files.len();
         let mut path_bytes = SummaryCapacity::default();
@@ -8820,13 +9020,16 @@ mod compact_driver {
             }
             let edit = staged.remove(&idx);
             let ((stored, ext, aux), _parsed_guard) = if let Some(edit) = &edit {
-                let _decode = admit_working_set(gov, "csharp-cached-edit", &[(3, edit.parsed.len()), (3, edit.aux.len())])?;
                 let fresh = priornoesis_storage::IrCacheLimits {
                     max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits
                 };
-                let (_, ext) = decode_csharp_cached_extraction(&edit.parsed, fresh, &mut 0, path, gov)?;
-                let aux: CsIrAuxExtraction = decode_rkyv(&edit.aux, usize::MAX, usize::MAX, &mut 0)?;
-                ((None, ext, aux), _decode)
+                let (_, ext, mut decode) = decode_csharp_cached_extraction(&edit.parsed, fresh, &mut 0, path, gov, true)?;
+                let (aux, aux_guard) = crate::ir_cache::decode_rkyv_admitted::<CsIrAuxExtraction, _, _>(
+                    &edit.aux, usize::MAX, usize::MAX, &mut 0, gov, "csharp-cached-edit", true,
+                    |_, _| Ok::<_, ResourceBudgetError>(()), Ok,
+                )?;
+                decode.absorb(aux_guard);
+                ((None, ext, aux), decode)
             } else {
                 let mut old = old.expect("unchanged C# parse has a prior row");
                 let ((ext, _, aux), decode) =
@@ -9023,4 +9226,60 @@ fn s3c_csharp_streaming_projection() {
     assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::*;
+    use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
+
+    #[test]
+    fn s4_hydration_csharp_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("            MissingTarget{i:05}(x + {});\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!(
+                "        public System.Collections.Generic.Dictionary<string, List<Outer.Inner<int>>> Declared{i:05}(int a, ref string b, params object[] c) {{ return null; }}\n"
+            )).collect();
+            let src = format!("using System;\nusing System.Collections.Generic;\nnamespace App.Heavy {{\n    public class Outer {{\n        public class Inner<T> {{ public T Value; }}\n{defs}        public void HeavyEntry(int x) {{\n{body}        }}\n    }}\n}}\n");
+            let mut srcs = BTreeMap::new();
+            srcs.insert("src/Heavy.cs".to_string(), src.into_bytes());
+            srcs.insert("src/Tiny.cs".to_string(), b"namespace App.Tiny { public static class Tiny { public static int Value() { return 1; } } }\n".to_vec());
+            let rows = rows(CSharpGraphBuilder::build_from_sources(&srcs).export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("csharp calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_csharp_cached_extraction(&row.parsed_payload, limits, &mut 0, &row.rel_path, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    let (_, bytes) = parse_csirv_frame(&row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path)?;
+                    decode_csharp_cached_resolution_admitted(bytes, limits, &mut 0, &row.rel_path, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| {
+                    decode_verified_csharp_cache_file_admitted(row, limits, &mut 0, gov)
+                });
+                let fresh = priornoesis_storage::IrCacheLimits { max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits };
+                let source = covered(&format!("{label} edit source"), None, |gov| {
+                    decode_csharp_cached_extraction(&row.parsed_payload, fresh, &mut 0, &row.rel_path, gov, true)
+                }).unwrap();
+                let denied = covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_csharp_cached_extraction(&row.parsed_payload, fresh, &mut 0, &row.rel_path, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn s4_hydration_csharp_collision_shape_bound_rejects_non_tree_before_expansion() {
+        let leaf = CsCollisionNodeDto { tag: 9, text: "T".into(), opt_text: None, flag: false, children: Vec::new() };
+        let shared = CsCollisionNodeDto { tag: 6, text: String::new(), opt_text: None, flag: false, children: vec![0, 0] };
+        let shape = CsCollisionShapeDto { nodes: vec![leaf, shared], root: 1 };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&shape).unwrap();
+        let archived = rkyv::access::<ArchivedCsCollisionShapeDto, rkyv::rancor::Error>(&bytes).unwrap();
+        let mut acc = crate::ir_cache::DecodeBytes::default();
+        let result = cs_shape_bytes(&archived.nodes, archived.root.to_native(), 0, &mut 0, &mut acc);
+        assert!(matches!(result, Err(crate::ir_cache::CompactCacheLoadError::Cache(IrCacheError::Integrity(_)))));
+    }
 }

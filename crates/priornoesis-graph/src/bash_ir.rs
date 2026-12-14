@@ -26,8 +26,10 @@ use crate::ir::{
     ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ir_cache::{
-    decode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+    ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir_cache::decode_rkyv;
 use crate::scanner::is_bash_source_admitted;
 use crate::{Confidence, FileCapability, RelationKind};
 
@@ -556,6 +558,7 @@ impl BashGraphBuilder {
         Ok(builder)
     }
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_cache_file(
     entry: &HydratedPartitionFile,
@@ -579,23 +582,48 @@ fn decode_verified_bash_file_admitted(
     decoded_acc: &mut usize,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<((BashFileExtraction, PerFileResolution), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    check_bash_partition(entry)?;
     let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let (ext, mut guard) = decode_bash_parsed_admitted(
+        &parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded_acc, gov, false,
+    )?;
+    drop(parsed_bytes);
     let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "bash-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    let (res, resolved_guard) = decode_bash_resolved_admitted(
+        &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded_acc, gov,
     )?;
-    let decoded = decode_verified_bash_payloads(
-        entry,
-        &parsed_bytes,
-        &resolved_bytes,
-        limits.max_blob_bytes,
-        limits.max_total_hydrated_bytes,
-        decoded_acc,
+    drop(resolved_bytes);
+    guard.absorb(resolved_guard);
+    let _validation = crate::ir_cache::admit_cache_working_set(
+        gov, "bash-cached-validation", &[(1, bash_validation_bytes(&ext)?)],
     )?;
-    Ok((decoded, guard))
+    validate_bash_decoded(entry, &ext, &res)?;
+    Ok(((ext, res), guard))
 }
+
+/// Temporaries of `validate_bash_decoded`: one canonical key spelling at a
+/// time while fingerprinting, and the four fingerprint hex strings.
+fn bash_validation_bytes(ext: &BashFileExtraction) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
+    let mut longest = 0usize;
+    for symbol in &ext.symbols {
+        let len = symbol.key.canonical_parts().iter().try_fold(0usize, |n, part| {
+            crate::partition_driver::add_work(n, part.len(), "bash-cached-validation")
+        })?;
+        longest = longest.max(len);
+    }
+    Ok(crate::partition_driver::add_work(longest, 4 * 64, "bash-cached-validation")?)
+}
+
+fn check_bash_partition(entry: &HydratedPartitionFile) -> Result<(), IrCacheError> {
+    if entry.partition != "bash" {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "hydrated Bash entry '{}' has partition '{}'",
+            entry.rel_path, entry.partition
+        )));
+    }
+    Ok(())
+}
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_bash_payloads(
     entry: &HydratedPartitionFile,
@@ -605,12 +633,7 @@ fn decode_verified_bash_payloads(
     max_total_bytes: usize,
     decoded_acc: &mut usize,
 ) -> Result<(BashFileExtraction, PerFileResolution), IrCacheError> {
-    if entry.partition != "bash" {
-        return Err(IrCacheError::IncompatiblePartition(format!(
-            "hydrated Bash entry '{}' has partition '{}'",
-            entry.rel_path, entry.partition
-        )));
-    }
+    check_bash_partition(entry)?;
     let ext = decode_bash_parsed_v1(
         parsed_payload,
         max_blob_bytes,
@@ -623,6 +646,16 @@ fn decode_verified_bash_payloads(
         max_total_bytes,
         decoded_acc,
     )?;
+    validate_bash_decoded(entry, &ext, &res)?;
+    Ok((ext, res))
+}
+
+/// Admission, metadata, summary and ownership checks of a decoded row.
+fn validate_bash_decoded(
+    entry: &HydratedPartitionFile,
+    ext: &BashFileExtraction,
+    res: &PerFileResolution,
+) -> Result<(), IrCacheError> {
     let expected_pc = recompute_bash_provider_complete(&ext);
     let expected_pfp = recompute_bash_provider_fp(&ext);
     let expected_rfp = recompute_bash_resolution_fp(&ext);
@@ -678,10 +711,10 @@ fn decode_verified_bash_payloads(
             entry.rel_path
         )));
     }
-    let expected_prefix = format!("{}::", entry.rel_path);
+    let owned = |key: &str| key.strip_prefix(entry.rel_path.as_str()).is_some_and(|rest| rest.starts_with("::"));
     for (nk, n) in &res.nodes {
         if n.file_path != entry.rel_path
-            || !n.canonical_key.starts_with(&expected_prefix)
+            || !owned(&n.canonical_key)
             || n.canonical_key != *nk
         {
             return Err(IrCacheError::Integrity(format!(
@@ -691,7 +724,7 @@ fn decode_verified_bash_payloads(
         }
     }
     for e in &res.edges {
-        if e.site_file != entry.rel_path || !e.src.starts_with(&expected_prefix)
+        if e.site_file != entry.rel_path || !owned(&e.src)
         {
             return Err(IrCacheError::Integrity(format!(
                 "hydrated Bash edge ownership mismatch for '{}': '{}' -> '{}'",
@@ -707,7 +740,7 @@ fn decode_verified_bash_payloads(
             )));
         }
     }
-    Ok((ext, res))
+    Ok(())
 }
 
 fn is_file_approx_or_tainted(ext: &BashFileExtraction, summary: Option<&FileIrSummary>) -> bool {
@@ -1655,6 +1688,123 @@ struct BashFileResolvedDto {
     waiters: Vec<String>,
 }
 
+use crate::bash_lang::{
+    ArchivedBashCallKind, ArchivedBashCallSite, ArchivedBashSourceKind, ArchivedBashSourceSite,
+    ArchivedBashUnrepresentableFunc,
+};
+
+crate::ir_cache::decode_heap_struct! {
+    BashFileExtractDto => ArchivedBashFileExtractDto {
+        rel_path, module_name, is_admitted, parse_status, parse_error_count, symbols, unrepresentable_funcs,
+        source_sites, call_sites, first_cd_byte, has_eval, first_eval_byte, has_alias_or_expand_aliases, has_trap,
+        has_top_level_return_or_exit, has_unknown_top_level_stmt, has_any_source_cmd, has_dynamic_unset,
+        has_any_subshell_unset, unset_names, subshell_taint_spans, has_nested_or_conditional_or_dup_func,
+        has_dirname_shadow, has_top_level_parse_error, provider_complete, body_fp, provider_fp, resolution_fp,
+    };
+    BashSymbolDto => ArchivedBashSymbolDto {
+        canonical_key, name, qualified_name, kind, start_line, end_line, header_start_byte, decl_start_byte,
+        decl_end_byte, stmt_end_byte, name_start_byte, name_end_byte, is_durable, has_parse_error, fingerprint_str,
+        is_top_level_unconditional, is_unique_in_file, is_builtin_shadow, body_is_supported_compound,
+        eligible_callable_target,
+    };
+    BashUnrepresentableFunc => ArchivedBashUnrepresentableFunc { raw_name, line };
+    BashSourceSite => ArchivedBashSourceSite { raw_target, kind, line, start_byte, end_byte };
+    BashCallSite => ArchivedBashCallSite {
+        enclosing_symbol_idx, raw_target, kind, line, byte_offset, in_subshell_or_pipeline, has_parse_error,
+    };
+    BashFileResolvedDto => ArchivedBashFileResolvedDto {
+        nodes, edges, unresolved, rel_path, module_name, content_blake3, body_fp, resolution_fp, complete,
+        parse_status, parse_error_count, unresolved_count, module_deps, waiters,
+    };
+    BashNodeDto => ArchivedBashNodeDto {
+        canonical_key, file_path, module_name, name, qualified_name, kind, start_line, end_line, is_module,
+        is_durable, has_parse_error, ast_v2_fp, resolution_fp,
+    };
+    BashEdgeDto => ArchivedBashEdgeDto { src, dst, relation, confidence, prov_kind, site_file, site_line, evidence };
+    BashUnresDto => ArchivedBashUnresDto {
+        file, enclosing_symbol, line, kind, raw_target, reason_tag, reason_text, candidates,
+    };
+}
+crate::ir_cache::decode_heap_enum! {
+    BashSourceKind => ArchivedBashSourceKind {
+        StaticScriptRelative { resolved_rel_path: String },
+        Unsupported { is_external_or_missing: bool, is_top_level: bool },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    BashCallKind => ArchivedBashCallKind {
+        StaticWord(word: String),
+        PathQualified(path: String),
+        Dynamic(raw: String),
+        WrapperDispatch { wrapper: String, inner_target: String, inner_is_known_builtin: bool },
+    }
+}
+
+/// Owned bytes `into_extraction` allocates beyond the consumed DTO: the
+/// symbol vector, each parsed `SymbolKey` (substrings of the canonical key),
+/// fingerprint parsing (`lang` or legacy text, hash text, 16 decoded bytes)
+/// and the unset-name set.
+fn bash_parsed_conversion_bytes(
+    archived: &ArchivedBashFileExtractDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), ResourceBudgetError> {
+    acc.rows::<BashSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        acc.text(&symbol.canonical_key)?;
+        if let Some(fp) = symbol.fingerprint_str.as_ref() {
+            acc.add(fp.len())?;
+            acc.add(32 + 16)?;
+        }
+    }
+    acc.collect_tree::<String, ()>(archived.unset_names.len())
+}
+
+/// Owned bytes `decode_bash_resolved_v1` allocates beyond the consumed DTO:
+/// the node map with its cloned keys, the edge and unresolved vectors, the
+/// unresolved stable sort, the cloned dependency set, the waiter set and
+/// the capability labels.
+fn bash_resolved_conversion_bytes(
+    archived: &ArchivedBashFileResolvedDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), ResourceBudgetError> {
+    acc.collect_tree::<String, BashNodeDto>(archived.nodes.len())?;
+    archived.nodes.iter().try_for_each(|node| acc.text(&node.canonical_key))?;
+    acc.rows::<PartitionEdge>(archived.edges.len())?;
+    acc.rows::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.sort_scratch::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.collect_tree::<String, ()>(archived.module_deps.len())?;
+    archived.module_deps.iter().try_for_each(|dep| acc.text(dep))?;
+    acc.collect_tree::<String, ()>(archived.waiters.len())?;
+    acc.add("bash".len() + "ast_v2_local".len() + "bash_ast_v2_cross_file".len())
+}
+
+fn decode_bash_parsed_admitted(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    gov: &mut ResourceGovernor,
+    source: bool,
+) -> Result<(BashFileExtraction, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let (body, rem_blob) = validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
+    crate::ir_cache::decode_rkyv_admitted::<BashFileExtractDto, _, _>(
+        body, rem_blob, max_total_bytes, decoded_acc, gov, "bash-cached-parsed", source,
+        bash_parsed_conversion_bytes, BashFileExtractDto::into_extraction,
+    )
+}
+
+fn decode_bash_resolved_admitted(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    gov: &mut ResourceGovernor,
+) -> Result<(PerFileResolution, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let (body, rem_blob) = validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
+    crate::ir_cache::decode_rkyv_admitted::<BashFileResolvedDto, _, _>(
+        body, rem_blob, max_total_bytes, decoded_acc, gov, "bash-cached-resolution", false,
+        bash_resolved_conversion_bytes, bash_resolution_from_dto,
+    )
+}
+
 fn validate_bash_header(bytes: &[u8]) -> Result<&[u8], IrCacheError> {
     if bytes.len() < BASH_IR_CACHE_HEADER_LEN || &bytes[..8] != BASH_IR_CACHE_MAGIC {
         return Err(IrCacheError::Codec("invalid BASHIRV magic header".to_string()));
@@ -1997,6 +2147,7 @@ fn validate_bash_header_capped<'a>(
     }
     Ok((body, max_blob_bytes - BASH_IR_CACHE_HEADER_LEN))
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_bash_parsed_v1(
     bytes: &[u8],
@@ -2089,6 +2240,7 @@ fn encode_bash_resolved_v1(res: &PerFileResolution<impl AsRef<[PartitionEdge]>, 
     out.extend_from_slice(&body);
     Ok(out)
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_bash_resolved_v1(
     bytes: &[u8],
@@ -2100,6 +2252,10 @@ fn decode_bash_resolved_v1(
         validate_bash_header_capped(bytes, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let dto: BashFileResolvedDto =
         decode_rkyv(body, rem_blob, max_total_bytes, decoded_acc)?;
+    bash_resolution_from_dto(dto)
+}
+
+fn bash_resolution_from_dto(dto: BashFileResolvedDto) -> Result<PerFileResolution, IrCacheError> {
     let nodes = dto.nodes.into_iter().map(|node| {
         (node.canonical_key.clone(), node)
     }).collect();
@@ -2493,7 +2649,7 @@ mod compact_driver {
         use crate::ir_cache::{cache_reconcile_error, cached_explicit_dependencies};
         use crate::resource::AdmissionGuard;
 
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Bash);
         let live_count = batches.entries(PartitionKind::Bash).count();
         let _plan = admit_working_set(gov, "bash-cached-edit-plan", &[
             (previous.len(), size_of::<&str>() + size_of::<bool>() + 192),
@@ -2551,9 +2707,10 @@ mod compact_driver {
             });
             if let Some(row) = cached.filter(|_| unchanged) {
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                let ext = decode_bash_parsed_v1(
-                    &parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0,
+                let (ext, _decode) = decode_bash_parsed_admitted(
+                    &parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov, false,
                 )?;
+                drop(parsed_bytes);
                 insert_bash_export(&mut exports, ext, gov)?;
             } else {
                 let batch = batches.read_batch(entry, gov)?;
@@ -2609,21 +2766,19 @@ mod compact_driver {
                 let row = &mut rows[index];
                 let parsed = edits.remove(&index);
                 let (ext, payload_len, _parsed_guard) = if let Some((bytes, _hold)) = parsed.as_ref() {
-                    let decode = admit_working_set(gov, "bash-cached-edit", &[(3, bytes.len())])?;
-                    let ext = decode_bash_parsed_v1(bytes, usize::MAX, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0)?;
+                    let (ext, decode) = decode_bash_parsed_admitted(
+                        bytes, usize::MAX, limits.max_total_hydrated_bytes.max(bytes.len()), &mut 0, gov, true,
+                    )?;
                     (ext, bytes.len(), decode)
                 } else {
                     let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                    let decode = crate::ir_cache::admit_cache_working_set(
-                        gov,
-                        "bash-cached-edit",
-                        &[(2, parsed_bytes.len())],
-                    )?;
-                    let ext = decode_bash_parsed_v1(
+                    let (ext, decode) = decode_bash_parsed_admitted(
                         &parsed_bytes,
                         limits.max_blob_bytes,
                         limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
                         &mut 0,
+                        gov,
+                        false,
                     )?;
                     (ext, parsed_bytes.len(), decode)
                 };
@@ -2743,15 +2898,9 @@ pub(crate) fn emit_cached_bash(
         if let Some(deps) = relationships.as_deref_mut() {
             let (resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "bash-cached-file",
-                    &[(2, resolved_bytes.len())],
-                )?;
-                let resolved = decode_bash_resolved_v1(
-                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-                )?;
-                (resolved, scratch)
+                decode_bash_resolved_admitted(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, gov,
+                )?
             };
             for edge in resolved.edges.iter() {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -2817,4 +2966,46 @@ fn s3c_bash_streaming_projection() {
     assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::*;
+    use crate::ir_cache::decode_admission_controls::{covered_and_denied, rows};
+
+    #[test]
+    fn s4_hydration_bash_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("  missing_target_{i:05} \"$arg{}\"\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("declared_{i:05}() {{\n  echo {i}\n}}\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("scripts/heavy.sh".to_string(), format!("#!/bin/bash\n{defs}heavy_entry() {{\n{body}}}\n").into_bytes());
+            srcs.insert("scripts/tiny.sh".to_string(), b"#!/bin/bash\ntiny_value() {\n  echo 1\n}\n".to_vec());
+            let rows = rows(BashGraphBuilder::build_from_sources(&srcs).export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("bash calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_bash_parsed_admitted(&row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_bash_resolved_admitted(&row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| {
+                    decode_verified_bash_file_admitted(row, limits, &mut 0, gov)
+                });
+                let source = crate::ir_cache::decode_admission_controls::covered(&format!("{label} edit source"), None, |gov| {
+                    decode_bash_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                }).unwrap();
+                let denied = crate::ir_cache::decode_admission_controls::covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_bash_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+                if calls == 3_500 && decls == 2_000 && row.rel_path.ends_with("heavy.sh") {
+                    eprintln!("BASH sizes parsed={} resolved={}", row.parsed_payload.len(), row.resolved_payload.len());
+                }
+            }
+        }
+    }
 }

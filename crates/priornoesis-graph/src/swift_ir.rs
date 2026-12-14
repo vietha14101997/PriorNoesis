@@ -29,6 +29,7 @@ use crate::swift_lang::{
 use crate::workspace_ir::LanguagePartition;
 use crate::{FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
+#[cfg(any(test, feature = "compact-test-support"))]
 use rkyv::rancor;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -2923,6 +2924,7 @@ fn encode_sw_parsed_v1(ext: &SwiftFileExtraction) -> Result<Vec<u8>, IrCacheErro
         .map_err(|e| IrCacheError::Codec(format!("SWIRV parsed serialize failed: {e}")))?;
     Ok(frame_sw_blob(&raw))
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_sw_parsed_v1(
     bytes: &[u8],
@@ -2965,6 +2967,81 @@ fn encode_sw_resolved_v1(
         .map_err(|e| IrCacheError::Codec(format!("SWIRV resolved serialize failed: {e}")))?;
     Ok(frame_sw_blob(&raw))
 }
+
+crate::ir_cache::decode_heap_struct! {
+    SwResolvedDto => ArchivedSwResolvedDto {
+        nodes, edges, unresolved, summary_module_name, summary_body_fp, summary_completeness_tag,
+        summary_has_wildcard, summary_parse_err_cnt, summary_parse_status, summary_sym_res, summary_call_graph,
+        file_resolution_fp, resolution_fp, rejected_swift_paths,
+    };
+    SwIrNodeDto => ArchivedSwIrNodeDto {
+        canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line,
+        is_module, is_ordinal, has_parse_error, ast_v2_fp, resolution_fp,
+    };
+    SwIrEdgeDto => ArchivedSwIrEdgeDto { src, dst, rel_tag, prov_tag, site_file, site_line, evidence };
+    SwUnresDto => ArchivedSwUnresDto {
+        file, enclosing_symbol, line, kind_tag, raw_target, reason_tag, detail, candidates,
+    };
+}
+
+/// Owned bytes `dto_to_res` allocates beyond the consumed DTO: the converted
+/// edge and unresolved vectors, the unresolved stable sort, the summary
+/// path/fingerprint copies and language label, and the inventory set.
+fn sw_resolved_conversion_bytes(
+    archived: &ArchivedSwResolvedDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    acc.rows::<PartitionEdge>(archived.edges.len())?;
+    acc.rows::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.sort_scratch::<UnresolvedReference>(archived.unresolved.len())?;
+    if let Some(node) = archived.nodes.first() {
+        acc.text(&node.file_path)?;
+    }
+    acc.text(&archived.summary_body_fp)?;
+    acc.text(&archived.resolution_fp)?;
+    acc.add("swift".len())?;
+    acc.collect_tree::<String, ()>(archived.rejected_swift_paths.len())
+}
+
+/// Heap held by a decoded Swift inventory; `sw_resolved_conversion_bytes`
+/// and the deserialized path text admit at least this.
+fn sw_inventory_heap(inv: &SwiftPhysicalInventory) -> Result<usize, crate::resource::ResourceBudgetError> {
+    let mut bytes = crate::ir_cache::DecodeBytes::default();
+    bytes.tree::<String, ()>(inv.rejected_swift_paths.len())?;
+    inv.rejected_swift_paths.iter().try_for_each(|path| bytes.add(path.capacity()))?;
+    Ok(bytes.bytes())
+}
+
+/// Decodes a stored Swift resolved payload under a reservation computed
+/// from the validated archive before any owned state is materialized. The
+/// returned guard covers the decoded state and must outlive it.
+fn decode_sw_resolved_admitted(
+    bytes: &[u8],
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((FileResolutionOutput, SwiftPhysicalInventory), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    if bytes.len() > limits.max_blob_bytes {
+        return Err(IrCacheError::CapExceeded("SWIRV resolved blob exceeds max_blob_bytes".to_string()).into());
+    }
+    *decoded_acc = decoded_acc.saturating_add(bytes.len());
+    if *decoded_acc > limits.max_total_hydrated_bytes {
+        return Err(IrCacheError::CapExceeded("SWIRV total bytes exceed max_total_bytes".to_string()).into());
+    }
+    let (fmt, sem, epoch, adm) = inspect_sw_header(bytes)?;
+    if fmt != SW_IR_CACHE_FORMAT_VER
+        || sem != SWIFT_SEMANTICS_COMPAT_VER
+        || epoch != SWIFT_GRAMMAR_EPOCH
+        || adm != SW_ADMISSION_POLICY_VER
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "SWIRV resolved header mismatch ({fmt},{sem},{epoch},{adm})"
+        )).into());
+    }
+    crate::ir_cache::decode_archive_admitted::<SwResolvedDto, _, _>(
+        &bytes[SW_HEADER_LEN..], gov, "swift-cache-resolution", sw_resolved_conversion_bytes, dto_to_res,
+    )
+}
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_sw_resolved_v1(
     bytes: &[u8],
@@ -3586,6 +3663,34 @@ fn dto_to_res(d: SwResolvedDto) -> Result<(FileResolutionOutput, SwiftPhysicalIn
 mod d2_codec_tests {
     use super::*;
 
+    #[cfg(feature = "compact-test-support")]
+    #[test]
+    fn s4_hydration_swift_decode_admission_covers_resolved_heavy_rows() {
+        use crate::ir_cache::decode_admission_controls::{covered_and_denied, rows};
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("    missingTarget{i:05}(arg{})\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("public func declared{i:05}(a: Int, b: String?) -> Int {{ return a }}\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("Sources/App/Heavy.swift".to_string(), format!("{defs}public func heavyEntry() {{\n{body}}}\n").into_bytes());
+            srcs.insert("Sources/App/Tiny.swift".to_string(), b"public func tinyValue() -> Int { return 1 }\n".to_vec());
+            let rows = rows(SwiftGraphBuilder::build_from_sources(&srcs).export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("swift calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_sw_resolved_admitted(&row.resolved_payload, limits, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} resolved retaining inventory"), |gov| {
+                    let ((res, inventory), mut guard) = decode_sw_resolved_admitted(&row.resolved_payload, limits, &mut 0, gov)?;
+                    let retained = sw_inventory_heap(&inventory).map_err(crate::ir_cache::CompactCacheLoadError::Resource)?;
+                    let inventory_guard = guard.split_off(retained as u64);
+                    drop((res, guard));
+                    Ok((inventory, inventory_guard))
+                });
+            }
+        }
+    }
+
     #[test]
     fn p2d_def010_swift_unaligned_valid_slice_and_cap_exceeded() {
         let mut srcs = BTreeMap::new();
@@ -3746,7 +3851,7 @@ pub(crate) fn emit_cached_swift_nodes(
     sink: &mut crate::compact_ir::CompactGraphSink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::{admit_cache_working_set, with_checked_cache_archive};
+    use crate::ir_cache::with_checked_cache_archive;
     use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     let current_header = (SW_IR_CACHE_FORMAT_VER, SWIFT_SEMANTICS_COMPAT_VER,
         SWIFT_GRAMMAR_EPOCH, SW_ADMISSION_POLICY_VER);
@@ -3793,14 +3898,9 @@ pub(crate) fn emit_cached_swift_nodes(
                 Ok(())
             })?;
         }
-        let ((res, row_inventory), _resolved_guard) = {
+        let ((res, row_inventory), mut resolved_guard) = {
             let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-            let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[
-                (2, resolved_bytes.len()),
-            ])?;
-            let decoded_res = decode_sw_resolved_v1(&resolved_bytes, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
-            (decoded_res, scratch)
+            decode_sw_resolved_admitted(&resolved_bytes, limits, &mut decoded, gov)?
         };
         if res.file_resolution_fp != row.file_resolution_fp || res.resolution_fp != row.resolution_fp {
             return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift resolution metadata for '{}'", row.rel_path)).into());
@@ -3810,12 +3910,13 @@ pub(crate) fn emit_cached_swift_nodes(
         {
             return Err(IrCacheError::Integrity(format!("invalid Swift file_deps/waiters for '{}'", row.rel_path)).into());
         }
-        if let Some(old) = &inventory {
+        if let Some((old, _)) = &inventory {
             if old != &row_inventory {
                 return Err(IrCacheError::Integrity(format!("mismatched Swift inventory for '{}'", row.rel_path)).into());
             }
         } else {
-            inventory = Some(row_inventory);
+            let retained = sw_inventory_heap(&row_inventory)?;
+            inventory = Some((row_inventory, resolved_guard.split_off(retained as u64)));
         }
         let file = sink.emit_file(&res.summary, gov).map_err(compact_error)?;
         visit_borrowed_declarations(
@@ -3832,16 +3933,13 @@ pub(crate) fn emit_cached_swift_relationships(
     sink: &mut crate::compact_ir::CompactGraphSink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::admit_cache_working_set;
     use crate::partition_driver::compact_error;
     let mut decoded = 0;
     for row in rows {
         let (mut res, _resolved_guard) = {
             let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-            let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[(2, resolved_bytes.len())])?;
-            let (res, _) = decode_sw_resolved_v1(&resolved_bytes, limits.max_blob_bytes,
-                limits.max_total_hydrated_bytes, &mut decoded)?;
-            (res, scratch)
+            let ((res, _), guard) = decode_sw_resolved_admitted(&resolved_bytes, limits, &mut decoded, gov)?;
+            (res, guard)
         };
         res.edges.sort_unstable();
         res.edges.dedup();
@@ -3882,9 +3980,8 @@ pub(crate) fn resolve_cached_swift_edits(
     batches: &crate::partition_driver::SourceBatches<'_>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::admit_cache_working_set;
     use crate::workspace_ir::PartitionKind;
-    let previous = std::mem::take(rows);
+    let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Swift);
     let mut previous = previous.into_iter().peekable();
     let mut parser = crate::swift_lang::SwiftParser::default();
     let mut changed = 0;
@@ -3901,9 +3998,12 @@ pub(crate) fn resolve_cached_swift_edits(
             let mut row = old.expect("matched Swift row exists");
             let (res, inventory, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(priornoesis_storage::IrCacheLimits::default(), gov)?;
-                let scratch = admit_cache_working_set(gov, "swift-cache-resolution", &[(2, resolved_bytes.len())])?;
-                let (res, inventory) = decode_sw_resolved_v1(&resolved_bytes, usize::MAX, usize::MAX, &mut 0)?;
-                (res, inventory, scratch)
+                let unbounded = priornoesis_storage::IrCacheLimits {
+                    max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX,
+                    ..priornoesis_storage::IrCacheLimits::default()
+                };
+                let ((res, inventory), guard) = decode_sw_resolved_admitted(&resolved_bytes, unbounded, &mut 0, gov)?;
+                (res, inventory, guard)
             };
             if inventory != batches.inventory.swift_inventory {
                 let (payload, guard) =

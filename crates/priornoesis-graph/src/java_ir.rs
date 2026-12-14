@@ -8,8 +8,10 @@ use crate::ir::{
     UnresolvedReference,
 };
 use crate::ir_cache::{
-    decode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+    ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir_cache::decode_rkyv;
 use crate::java_lang::{
     extract_java_file_with_parser, new_java_parser, normalize_java_rel_path, JavaArgExpr,
     JavaBodyEvent, JavaCallReceiver, JavaCallableBodyEvents, JavaCallableMeta, JavaFileExtraction,
@@ -4600,6 +4602,7 @@ fn java_dep_group(parsed: &JavaParsedFile) -> priornoesis_storage::CachedDepGrou
         role: role.to_string(),
     }
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_java_file(
     h: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize,
@@ -4616,23 +4619,39 @@ fn decode_verified_java_file_admitted(
     decoded_acc: &mut usize,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<((JavaParsedFile, JavaResolvedFile), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let (max_blob, max_total) = (limits.max_blob_bytes, limits.max_total_hydrated_bytes);
     let parsed_bytes = h.parsed_payload_admitted(limits, gov)?;
     let resolved_bytes = h.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "java-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
-    )?;
-    let decoded = decode_verified_java_payloads(
-        h,
-        &parsed_bytes,
-        &resolved_bytes,
-        limits.max_blob_bytes,
-        limits.max_total_hydrated_bytes,
-        decoded_acc,
-    )?;
-    Ok((decoded, guard))
+    let (parsed, mut guard) = decode_java_parsed_admitted(&parsed_bytes, max_blob, max_total, decoded_acc, &h.rel_path, gov, false)?;
+    drop(parsed_bytes);
+    let (resolved, resolved_guard) = decode_java_resolved_admitted(&resolved_bytes, max_blob, max_total, decoded_acc, &h.rel_path, gov)?;
+    drop(resolved_bytes);
+    guard.absorb(resolved_guard);
+    let _validation = crate::ir_cache::admit_cache_working_set(gov, "java-cached-validation", &[(1, java_validation_bytes(&parsed)?)])?;
+    check_java_metadata(h, &parsed, &resolved)?;
+    Ok(((parsed, resolved), guard))
 }
+
+fn check_java_metadata(h: &HydratedPartitionFile, parsed: &JavaParsedFile, resolved: &JavaResolvedFile) -> Result<(), IrCacheError> {
+    let expected_group = java_dep_group(parsed);
+    if parsed.rel_path != h.rel_path
+        || resolved.summary.rel_path != h.rel_path
+        || parsed.content_blake3 != h.content_blake3
+        || parsed.ext.body_fp != h.body_fp
+        || parsed.ext.resolution_fp != h.file_resolution_fp
+        || resolved.summary.resolution_fp != h.resolution_fp
+        || resolved.forward_file_deps != h.expected_file_deps
+        || h.expected_dep_group.as_ref() != Some(&expected_group)
+        || resolved.unresolved_waiters != h.expected_waiter_keys
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "hydrated Java cache metadata mismatch for '{}'",
+            h.rel_path
+        )));
+    }
+    Ok(())
+}
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_java_payloads(
     h: &HydratedPartitionFile,
@@ -4662,22 +4681,7 @@ fn decode_verified_java_payloads(
         decode_rkyv(resolved_inner, max_blob_bytes, max_total_bytes, decoded_acc)?;
     let parsed: JavaParsedFile = parsed_dto.into();
     let resolved = JavaResolvedFile::try_from(resolved_dto)?;
-    let expected_group = java_dep_group(&parsed);
-    if parsed.rel_path != h.rel_path
-        || resolved.summary.rel_path != h.rel_path
-        || parsed.content_blake3 != h.content_blake3
-        || parsed.ext.body_fp != h.body_fp
-        || parsed.ext.resolution_fp != h.file_resolution_fp
-        || resolved.summary.resolution_fp != h.resolution_fp
-        || resolved.forward_file_deps != h.expected_file_deps
-        || h.expected_dep_group.as_ref() != Some(&expected_group)
-        || resolved.unresolved_waiters != h.expected_waiter_keys
-    {
-        return Err(IrCacheError::Integrity(format!(
-            "hydrated Java cache metadata mismatch for '{}'",
-            h.rel_path
-        )));
-    }
+    check_java_metadata(h, &parsed, &resolved)?;
     Ok((parsed, resolved))
 }
 
@@ -5798,6 +5802,158 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
 }
 
 
+crate::ir_cache::decode_heap_struct! {
+    JavaTypeSpecDto => ArchivedJavaTypeSpecDto { normalized_source, base_raw_type, is_primitive, array_dims };
+    JavaParamSpecDto => ArchivedJavaParamSpecDto { name, ty, is_varargs };
+    JavaJpmsRequiresDto => ArchivedJavaJpmsRequiresDto { module_name, is_transitive, is_static, line };
+    JavaJpmsExportsDto => ArchivedJavaJpmsExportsDto { package_name, to_modules, line };
+    JavaJpmsModuleDto => ArchivedJavaJpmsModuleDto { module_name, is_open, requires, exports, opens, uses, provides };
+    JavaCallableBodyEventsDto => ArchivedJavaCallableBodyEventsDto { enclosing_key, owner_type_qname, is_static, events };
+    JavaSymbolDto => ArchivedJavaSymbolDto {
+        key_canonical, name, container, qualified_name, kind, start_line, end_line, header_start_byte,
+        decl_start_byte, decl_end_byte, stmt_end_byte, name_start_byte, name_end_byte, stability, has_parse_error,
+        fingerprint_raw, docstring, visibility, is_static, is_final, is_abstract, is_default, is_sealed,
+        is_non_sealed, annotations, type_params, callable_params, field_type, record_components,
+        erased_collision_detected,
+    };
+    JavaParsedFileDto => ArchivedJavaParsedFileDto {
+        rel_path, content_blake3, package_name, is_module_info, is_package_info, jpms_module, imports, symbols,
+        heritage, type_refs, body_events, parse_status, parse_error_count, has_wildcard_import, body_fp,
+        resolution_fp, root_id, module_root, root_kind,
+    };
+    JavaIrNodeDto => ArchivedJavaIrNodeDto {
+        canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line, is_mod,
+        is_ord, has_parse_error, ast_v2_fp, resolution_fp, docstring,
+    };
+    JavaResolvedFileDto => ArchivedJavaResolvedFileDto {
+        rel_path, module_name, content_blake3, body_fp, resolution_fp, completeness, has_wildcard_import,
+        parse_error_count, cap_language, cap_tier, cap_parse_status, cap_sym_res, cap_call_graph, cap_unresolved,
+        nodes, edges, unresolved, forward_file_deps, unresolved_waiters,
+    };
+}
+crate::ir_cache::decode_heap_enum! {
+    JavaCallReceiverDto => ArchivedJavaCallReceiverDto {
+        Implicit, This, Super, ExprName(name: String), FieldAccess { base: String, field: String },
+        ConstructorOf(name: String), Dynamic,
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    JavaArgExprDto => ArchivedJavaArgExprDto {
+        IntLit, LongLit, FloatLit, DoubleLit, BoolLit, CharLit, StringLit, NullLit,
+        ArrayCreation { elem_type: String, dims: u8 }, Ident(name: String), Unknown,
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    JavaBodyEventDto => ArchivedJavaBodyEventDto {
+        ScopeEnter, ScopeExit,
+        LocalBind { name: String, type_expr: String },
+        MethodCall { receiver: JavaCallReceiverDto, method_name: String, args: Vec<JavaArgExprDto>, line: u32 },
+        ConstructorCall { target_type: String, is_anonymous: bool, args: Vec<JavaArgExprDto>, line: u32 },
+        MethodRef { target: String, method_name: String, line: u32 },
+        FieldRef { receiver: JavaCallReceiverDto, field_name: String, line: u32 },
+        TypeRef { type_expr: String, line: u32 },
+        UnsupportedScopeBarrier { kind: String, line: u32 },
+    }
+}
+
+/// Owned bytes `JavaParsedFile::from` allocates beyond the consumed DTO:
+/// the path copy, JPMS, import, symbol, heritage, type-ref, body-event,
+/// argument, type-parameter and parameter vectors; each symbol key (parsed,
+/// or rebuilt from copied fields) and fingerprint parsing.
+fn java_parsed_conversion_bytes(
+    archived: &ArchivedJavaParsedFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    acc.text(&archived.rel_path)?;
+    if let Some(module) = archived.jpms_module.as_ref() {
+        acc.rows::<JavaJpmsRequires>(module.requires.len())?;
+        acc.rows::<JavaJpmsExports>(module.exports.len() + module.opens.len())?;
+    }
+    acc.rows::<JavaImportSpec>(archived.imports.len())?;
+    acc.rows::<JavaSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        let rebuilt = symbol.container.as_ref().map_or(0, |c| c.len())
+            .saturating_add(symbol.name.len()).saturating_add(symbol.kind.len());
+        acc.add(rebuilt.max(symbol.key_canonical.len()))?;
+        if let Some(fp) = symbol.fingerprint_raw.as_ref() {
+            acc.add(fp.len())?;
+            acc.add(32 + 16)?;
+        }
+        acc.rows::<JavaTypeParamSpec>(symbol.type_params.len())?;
+        if let Some(callable) = symbol.callable_params.as_ref() {
+            acc.rows::<JavaParamSpec>(callable.0.len())?;
+        }
+        acc.rows::<JavaParamSpec>(symbol.record_components.len())?;
+    }
+    acc.rows::<JavaHeritageSpec>(archived.heritage.len())?;
+    acc.rows::<JavaTypeRefSite>(archived.type_refs.len())?;
+    acc.rows::<JavaCallableBodyEvents>(archived.body_events.len())?;
+    for body in archived.body_events.iter() {
+        acc.rows::<JavaBodyEvent>(body.events.len())?;
+        for event in body.events.iter() {
+            match event {
+                ArchivedJavaBodyEventDto::MethodCall { args, .. } | ArchivedJavaBodyEventDto::ConstructorCall { args, .. } => {
+                    acc.rows::<JavaArgExpr>(args.len())?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Owned bytes `JavaResolvedFile::try_from` allocates beyond the consumed
+/// DTO: the node map with cloned keys and shared node allocations; the edge
+/// and unresolved sets, both as owned rows and as shared rows; and the
+/// dependency and waiter sets.
+fn java_resolved_conversion_bytes(
+    archived: &ArchivedJavaResolvedFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    use std::sync::Arc;
+    acc.collect_tree::<String, Arc<JavaIrNodeDto>>(archived.nodes.len())?;
+    archived.nodes.iter().try_for_each(|node| acc.text(&node.canonical_key))?;
+    acc.arcs::<JavaIrNodeDto>(archived.nodes.len())?;
+    acc.tree::<PartitionEdge, ()>(archived.edges.len())?;
+    acc.arcs::<PartitionEdge>(archived.edges.len())?;
+    acc.collect_tree::<Arc<PartitionEdge>, ()>(archived.edges.len())?;
+    acc.tree::<UnresolvedReference, ()>(archived.unresolved.len())?;
+    acc.arcs::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.collect_tree::<Arc<UnresolvedReference>, ()>(archived.unresolved.len())?;
+    acc.collect_tree::<String, ()>(archived.forward_file_deps.len())?;
+    acc.collect_tree::<String, ()>(archived.unresolved_waiters.len())
+}
+
+/// Temporaries of `java_dep_group` during metadata validation.
+fn java_validation_bytes(parsed: &JavaParsedFile) -> Result<usize, crate::resource::ResourceBudgetError> {
+    let mut acc = crate::ir_cache::DecodeBytes::default();
+    acc.add(parsed.rel_path.len())?;
+    acc.add("java_pkg".len() + "consumer".len())?;
+    let pkg = parsed.ext.package_name.as_deref().map_or(0, str::len);
+    acc.grown_text(crate::partition_driver::add_work(parsed.root.module_root.len(), pkg + 1, "java-cached-validation")?)?;
+    Ok(acc.bytes())
+}
+
+fn decode_java_parsed_admitted(
+    payload: &[u8], max_blob: usize, max_total: usize, decoded_acc: &mut usize, path: &str,
+    gov: &mut crate::resource::ResourceGovernor, source: bool,
+) -> Result<(JavaParsedFile, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let inner = unframe_java_payload(payload, max_blob, max_total, decoded_acc, path)?;
+    crate::ir_cache::decode_rkyv_admitted::<JavaParsedFileDto, _, _>(
+        inner, max_blob, max_total, decoded_acc, gov, "java-cached-parsed", source,
+        java_parsed_conversion_bytes, |dto| Ok(dto.into()),
+    )
+}
+
+fn decode_java_resolved_admitted(
+    payload: &[u8], max_blob: usize, max_total: usize, decoded_acc: &mut usize, path: &str,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(JavaResolvedFile, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let inner = unframe_java_payload(payload, max_blob, max_total, decoded_acc, path)?;
+    crate::ir_cache::decode_rkyv_admitted::<JavaResolvedFileDto, _, _>(
+        inner, max_blob, max_total, decoded_acc, gov, "java-cached-resolution", false,
+        java_resolved_conversion_bytes, JavaResolvedFile::try_from,
+    )
+}
+
 use crate::ir_cache::BudgetClone;
 type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
 type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
@@ -6865,7 +7021,7 @@ mod compact_driver {
         use crate::ir_cache::cache_reconcile_error;
         use std::mem::size_of;
 
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Java);
         let mut work = SummaryCapacity::default();
         for row in &previous {
             work.add(row.rel_path.len())?;
@@ -7036,46 +7192,19 @@ mod compact_driver {
                     },
                     gov,
                 )?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "java-cached-edit",
-                    &[(2, parsed_bytes.len())],
+                let max_total = limits.max_total_hydrated_bytes.max(parsed_bytes.len());
+                let (parsed, decode) = decode_java_parsed_admitted(
+                    &parsed_bytes, usize::MAX, max_total, &mut 0, path, gov, true,
                 )?;
-                let mut decoded = 0;
-                let bytes = unframe_java_payload(
-                    &parsed_bytes,
-                    usize::MAX,
-                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
-                    &mut decoded,
-                    path,
-                )?;
-                let dto: JavaParsedFileDto = decode_rkyv(
-                    bytes,
-                    usize::MAX,
-                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
-                    &mut decoded,
-                )?;
-                (dto.into(), parsed_bytes.len(), decode)
+                (parsed, parsed_bytes.len(), decode)
             } else {
                 let row = old.as_ref().expect("dirty Java path has a parsed V2 payload");
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "java-cached-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
                 let max_total = limits.max_total_hydrated_bytes.max(parsed_bytes.len());
-                let mut decoded = 0;
-                let bytes = unframe_java_payload(
-                    &parsed_bytes,
-                    limits.max_blob_bytes,
-                    max_total,
-                    &mut decoded,
-                    path,
+                let (parsed, decode) = decode_java_parsed_admitted(
+                    &parsed_bytes, limits.max_blob_bytes, max_total, &mut 0, path, gov, false,
                 )?;
-                let dto: JavaParsedFileDto =
-                    decode_rkyv(bytes, limits.max_blob_bytes, max_total, &mut decoded)?;
-                (dto.into(), parsed_bytes.len(), decode)
+                (parsed, parsed_bytes.len(), decode)
             };
             let _query = driver.admit_resolution(&parsed, payload_len, gov)?;
             let mut output = ResolverOutputAdmission::new(gov)?;
@@ -7326,16 +7455,9 @@ pub(crate) fn emit_cached_java_relationships(
     for (index, row) in rows.iter().enumerate() {
         let (resolved, _resolved_guard) = {
             let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-            let scratch = crate::ir_cache::admit_cache_working_set(
-                gov,
-                "java-cached-file",
-                &[(2, resolved_bytes.len())],
-            )?;
-            let bytes = unframe_java_payload(
-                &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path,
-            )?;
-            let archive: JavaResolvedFileDto = decode_rkyv(bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-            (JavaResolvedFile::try_from(archive)?, scratch)
+            decode_java_resolved_admitted(
+                &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, &row.rel_path, gov,
+            )?
         };
         for edge in &resolved.edges {
             sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -7387,3 +7509,40 @@ fn s3d_java_v2_cache_restores_package_dependencies_as_groups() {
 }
 
 pub(crate) use compact_driver::{resolve_cached_java_edits, JavaPartitionDriver};
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::*;
+    use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
+
+    #[test]
+    fn s4_hydration_java_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("        missingTarget{i:05}(x + {});\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("    public java.util.List<String> declared{i:05}(int a, String... b) {{ return null; }}\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("src/main/java/app/Heavy.java".to_string(), format!("package app;\n\nimport app.tiny.Tiny;\n\npublic class Heavy {{\n{defs}    public void heavyEntry(int x) {{\n        Tiny.value();\n{body}    }}\n}}\n").into_bytes());
+            srcs.insert("src/main/java/app/tiny/Tiny.java".to_string(), b"package app.tiny;\n\npublic class Tiny { public static int value() { return 1; } }\n".to_vec());
+            let rows = rows(JavaGraphBuilder::build_full_from_map(&srcs).unwrap().export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("java calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_java_parsed_admitted(&row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_java_resolved_admitted(&row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, &row.rel_path, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| decode_verified_java_file_admitted(row, limits, &mut 0, gov));
+                let source = covered(&format!("{label} edit source"), None, |gov| {
+                    decode_java_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, &row.rel_path, gov, true)
+                }).unwrap();
+                let denied = covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_java_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, &row.rel_path, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+            }
+        }
+    }
+}

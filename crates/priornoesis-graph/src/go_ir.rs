@@ -18,9 +18,11 @@ use crate::ir::{
     verify_p1_ir_01_postcondition,
 };
 use crate::ir_cache::{
-    completeness_str, decode_rkyv, ExportedPartitionFile, FileIrSummaryDto,
+    completeness_str, ExportedPartitionFile, FileIrSummaryDto,
     HydratedPartitionFile, IrCacheError, IrNodeDto, ProbedTargetDto, UnresolvedReferenceDto,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir_cache::decode_rkyv;
 use crate::scanner::{scan_workspace_worktree, GO_SEMANTICS_COMPAT_VER};
 use crate::{FileCapability, RelationKind};
 use priornoesis_symbol::{Fingerprint, SymbolKey};
@@ -5435,6 +5437,7 @@ fn go_dep_group(parsed: &GoParsedFile) -> Option<priornoesis_storage::CachedDepG
         role: role.to_string(),
     })
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_go_file(
     h: &HydratedPartitionFile, max_blob: usize, max_total: usize, decoded_acc: &mut usize,
@@ -5457,21 +5460,17 @@ fn decode_verified_go_file_admitted(
 ) -> Result<((GoParsedFile, GoResolvedFile), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
     let parsed_bytes = h.parsed_payload_admitted(limits, gov)?;
     let resolved_bytes = h.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "go-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
-    )?;
-    let decoded = decode_verified_go_payloads(
+    decode_verified_go_payloads_admitted(
         h,
         &parsed_bytes,
         &resolved_bytes,
         limits.max_blob_bytes,
         limits.max_total_hydrated_bytes,
         decoded_acc,
-    )?;
-    Ok((decoded, guard))
+        gov,
+    )
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_go_payloads(
     h: &HydratedPartitionFile,
@@ -6707,6 +6706,326 @@ struct GoParsedFileV1LegacyDto {
     body_fp: String,
     file_resolution_fp: String,
     effective_manifest_fp: String,
+}
+
+crate::ir_cache::decode_heap_struct! {
+    GoFileBuildMetaDto => ArchivedGoFileBuildMetaDto {
+        is_test_file, is_external_test_pkg, build_constraints, filename_tags, has_build_constraint,
+    };
+    GoImportSpecDto => ArchivedGoImportSpecDto { path, alias, is_dot, is_blank, line };
+    GoSymbolDto => ArchivedGoSymbolDto {
+        key_canonical, name, container, qualified_name, kind, start_line, end_line, header_start_byte,
+        decl_start_byte, decl_end_byte, name_start_byte, name_end_byte, identity_stability, has_parse_error,
+        fingerprint_raw, docstring, exported, receiver_base_type, receiver_is_pointer, return_type,
+        has_build_constraint,
+    };
+    GoFileCapabilityDto => ArchivedGoFileCapabilityDto {
+        language, analysis_tier, parse_status, symbol_resolution, call_graph, unresolved_references,
+    };
+    GoEmbedEdgeSpecDto => ArchivedGoEmbedEdgeSpecDto { owner_name, owner_kind, embedded_type_expr, line };
+    GoStructFieldTypeDto => ArchivedGoStructFieldTypeDto { struct_name, field_name, type_expr, line };
+    GoExplicitIfaceAssertionDto => ArchivedGoExplicitIfaceAssertionDto {
+        iface_expr, impl_expr, impl_from_new_builtin, impl_type_refs, line,
+    };
+    GoTypeRefSiteDto => ArchivedGoTypeRefSiteDto { enclosing_symbol, type_expr, line };
+    GoFunctionBodyEventsDto => ArchivedGoFunctionBodyEventsDto {
+        enclosing_key, receiver_var, receiver_base_type, params, type_params, events,
+    };
+    GoParsedFileDto => ArchivedGoParsedFileDto {
+        rel_path, package_name, package_line_span, module_name, build_meta, parse_status, parse_error_count,
+        imports, symbols, embeds, struct_fields, interface_assertions, type_refs, body_events, decl_type_params,
+        capability, content_blake3, body_fp, file_resolution_fp, effective_manifest_fp,
+    };
+    GoExplicitIfaceAssertionV3LegacyDto => ArchivedGoExplicitIfaceAssertionV3LegacyDto {
+        iface_expr, impl_expr, impl_from_new_builtin, impl_type_refs, line,
+    };
+    GoFunctionBodyEventsV3LegacyDto => ArchivedGoFunctionBodyEventsV3LegacyDto {
+        enclosing_key, receiver_var, receiver_base_type, params, type_params, events,
+    };
+    GoParsedFileV3LegacyDto => ArchivedGoParsedFileV3LegacyDto {
+        rel_path, package_name, module_name, build_meta, parse_status, parse_error_count, imports, symbols, embeds,
+        struct_fields, interface_assertions, type_refs, body_events, decl_type_params, capability, content_blake3,
+        body_fp, file_resolution_fp, effective_manifest_fp,
+    };
+    GoExplicitIfaceAssertionV2LegacyDto => ArchivedGoExplicitIfaceAssertionV2LegacyDto { iface_expr, impl_expr, line };
+    GoFunctionBodyEventsV2LegacyDto => ArchivedGoFunctionBodyEventsV2LegacyDto {
+        enclosing_key, receiver_var, receiver_base_type, params, type_params, events,
+    };
+    GoParsedFileV2LegacyDto => ArchivedGoParsedFileV2LegacyDto {
+        rel_path, package_name, module_name, build_meta, parse_status, parse_error_count, imports, symbols, embeds,
+        struct_fields, interface_assertions, type_refs, body_events, decl_type_params, capability, content_blake3,
+        body_fp, file_resolution_fp, effective_manifest_fp,
+    };
+    GoFunctionBodyEventsV1LegacyDto => ArchivedGoFunctionBodyEventsV1LegacyDto {
+        enclosing_key, receiver_var, receiver_base_type, params, events,
+    };
+    GoParsedFileV1LegacyDto => ArchivedGoParsedFileV1LegacyDto {
+        rel_path, package_name, module_name, build_meta, parse_status, parse_error_count, imports, symbols, embeds,
+        struct_fields, interface_assertions, type_refs, body_events, capability, content_blake3, body_fp,
+        file_resolution_fp, effective_manifest_fp,
+    };
+    GoResolvedFileDto => ArchivedGoResolvedFileDto {
+        summary, nodes, edges, unresolved, forward_file_deps, unresolved_waiters, probed_targets,
+    };
+}
+crate::ir_cache::decode_heap_enum! {
+    GoBodyEventDto => ArchivedGoBodyEventDto {
+        ScopeEnter, ScopeExit,
+        LocalBind { name: String, explicit_type: Option<String>, inferred_type: Option<String>, is_func_literal: bool },
+        LocalTypeBind { name: String },
+        CallSite { callee_expr: String, line: u32 },
+        ValueRef { ident_expr: String, line: u32 },
+        TypeRef { type_expr: String, line: u32 },
+        BuiltinArgTypeBranchBegin { builtin: String },
+        BuiltinArgExprBranchBegin, BuiltinArgBranchEnd,
+        CallTypeArgsTypeBranchBegin { callee_expr: String },
+        CallTypeArgsExprBranchBegin, CallTypeArgsBranchEnd,
+        DirectReturnMethodCall { callee_fn_expr: String, method_name: String, raw_target: String, line: u32 },
+        BranchExpansionBoundHit { raw_target: String, line: u32 },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    GoBodyEventV3LegacyDto => ArchivedGoBodyEventV3LegacyDto {
+        ScopeEnter, ScopeExit,
+        LocalBind { name: String, explicit_type: Option<String>, inferred_type: Option<String>, is_func_literal: bool },
+        LocalTypeBind { name: String },
+        CallSite { callee_expr: String, line: u32 },
+        ValueRef { ident_expr: String, line: u32 },
+        TypeRef { type_expr: String, line: u32 },
+        BuiltinArgTypeBranchBegin { builtin: String },
+        BuiltinArgExprBranchBegin, BuiltinArgBranchEnd,
+        CallTypeArgsTypeBranchBegin { callee_expr: String },
+        CallTypeArgsExprBranchBegin, CallTypeArgsBranchEnd,
+        DirectReturnMethodCall { callee_fn_expr: String, method_name: String, raw_target: String, line: u32 },
+        BranchExpansionBoundHit { raw_target: String, line: u32 },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    GoBodyEventV2LegacyDto => ArchivedGoBodyEventV2LegacyDto {
+        ScopeEnter, ScopeExit,
+        LocalBind { name: String, explicit_type: Option<String>, inferred_type: Option<String>, is_func_literal: bool },
+        LocalTypeBind { name: String },
+        CallSite { callee_expr: String, line: u32 },
+        ValueRef { ident_expr: String, line: u32 },
+        TypeRef { type_expr: String, line: u32 },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    GoBodyEventV1LegacyDto => ArchivedGoBodyEventV1LegacyDto {
+        ScopeEnter, ScopeExit,
+        LocalBind { name: String, explicit_type: Option<String>, inferred_type: Option<String>, is_func_literal: bool },
+        CallSite { callee_expr: String, line: u32 },
+        ValueRef { ident_expr: String, line: u32 },
+        TypeRef { type_expr: String, line: u32 },
+    }
+}
+
+/// Owned bytes `GoParsedFileDto::try_into_parsed` allocates beyond the
+/// consumed DTO: the converted symbol, body-event and extraction vectors,
+/// each parsed symbol key and fingerprint, the branch-marker validation
+/// stack, and the declaration type-parameter map.
+fn go_parsed_conversion_bytes(
+    archived: &ArchivedGoParsedFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), ResourceBudgetError> {
+    acc.rows::<GoSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        acc.text(&symbol.key_canonical)?;
+        if let Some(fp) = symbol.fingerprint_raw.as_ref() {
+            acc.add(fp.len())?;
+            acc.add(32 + 16)?;
+        }
+    }
+    acc.rows::<GoFunctionBodyEvents>(archived.body_events.len())?;
+    for body in archived.body_events.iter() {
+        acc.rows::<GoBodyEvent>(body.events.len())?;
+        acc.grown_rows::<(u8, bool)>(body.events.len())?;
+    }
+    acc.rows::<GoImportSpec>(archived.imports.len())?;
+    acc.rows::<GoEmbedEdgeSpec>(archived.embeds.len())?;
+    acc.rows::<GoStructFieldType>(archived.struct_fields.len())?;
+    acc.rows::<GoExplicitIfaceAssertion>(archived.interface_assertions.len())?;
+    acc.rows::<GoTypeRefSite>(archived.type_refs.len())?;
+    acc.collect_tree::<String, Vec<String>>(archived.decl_type_params.len())
+}
+
+/// Owned bytes `GoResolvedFile::from` allocates beyond the consumed DTO.
+fn go_resolved_conversion_bytes(
+    archived: &ArchivedGoResolvedFileDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), ResourceBudgetError> {
+    acc.rows::<PartitionEdge>(archived.edges.len())?;
+    acc.rows::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.rows::<ProbedTarget>(archived.probed_targets.len())?;
+    acc.collect_tree::<String, ()>(archived.forward_file_deps.len())?;
+    acc.collect_tree::<String, ()>(archived.unresolved_waiters.len())
+}
+
+/// Temporaries of `go_dep_group` during metadata validation.
+fn go_validation_bytes(parsed: &GoParsedFile) -> Result<usize, ResourceBudgetError> {
+    let mut acc = crate::ir_cache::DecodeBytes::default();
+    acc.add(parsed.extraction.rel_path.len())?;
+    acc.add("go_pkg".len() + 32)?;
+    acc.grown_text(crate::partition_driver::add_work(
+        parsed.extraction.rel_path.len(), parsed.extraction.package_name.len() + 1, "go-cached-validation",
+    )?)?;
+    Ok(acc.bytes())
+}
+
+fn go_no_conversion<A>(_: &A, _: &mut crate::ir_cache::DecodeBytes) -> Result<(), ResourceBudgetError> {
+    Ok(())
+}
+
+fn decode_go_parsed_admitted(
+    body: &[u8], max_blob: usize, max_total: usize, decoded_acc: &mut usize, gov: &mut ResourceGovernor, source: bool,
+) -> Result<(GoParsedFile, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    crate::ir_cache::decode_rkyv_admitted::<GoParsedFileDto, _, _>(
+        body, max_blob, max_total, decoded_acc, gov, "go-cached-parsed", source,
+        go_parsed_conversion_bytes, GoParsedFileDto::try_into_parsed,
+    )
+}
+
+fn decode_go_resolved_admitted(
+    body: &[u8], max_blob: usize, max_total: usize, decoded_acc: &mut usize, gov: &mut ResourceGovernor,
+) -> Result<(GoResolvedFile, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    crate::ir_cache::decode_rkyv_admitted::<GoResolvedFileDto, _, _>(
+        body, max_blob, max_total, decoded_acc, gov, "go-cached-resolution", false,
+        go_resolved_conversion_bytes, |dto| Ok(dto.into()),
+    )
+}
+
+fn check_go_legacy_metadata(
+    h: &HydratedPartitionFile, rel_path: &str, content_blake3: &str, body_fp: &str, file_resolution_fp: &str,
+    resolved: &GoResolvedFile, version: &str,
+) -> Result<(), IrCacheError> {
+    if rel_path != h.rel_path
+        || resolved.summary.rel_path != h.rel_path
+        || content_blake3 != h.content_blake3
+        || body_fp != h.body_fp
+        || file_resolution_fp != h.file_resolution_fp
+        || resolved.summary.resolution_fp != h.resolution_fp
+        || resolved.forward_file_deps != h.expected_file_deps
+        || resolved.unresolved_waiters != h.expected_waiter_keys
+    {
+        return Err(IrCacheError::Integrity(format!(
+            "legacy Go {version}cache metadata mismatch for '{}'",
+            h.rel_path
+        )));
+    }
+    Ok(())
+}
+
+/// Governed counterpart of `decode_verified_go_payloads`: every checked
+/// decode, including legacy-version recognition, is admitted from its
+/// validated archive before owned state is materialized.
+fn decode_verified_go_payloads_admitted(
+    h: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob: usize,
+    max_total: usize,
+    decoded_acc: &mut usize,
+    gov: &mut ResourceGovernor,
+) -> Result<((GoParsedFile, GoResolvedFile), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    use crate::ir_cache::decode_rkyv_admitted;
+    let incompatible = |version: &str| IrCacheError::IncompatiblePartition(format!(
+        "integrity-valid legacy {version} cache payload for '{}' requires rebuild under GO_SEMANTICS_COMPAT_VER={GO_SEMANTICS_COMPAT_VER}",
+        h.rel_path
+    ));
+    let p_has_magic = parsed_payload.starts_with(GO_IR_BLOB_MAGIC);
+    let r_has_magic = resolved_payload.starts_with(GO_IR_BLOB_MAGIC);
+    if !(p_has_magic || r_has_magic) {
+        let (legacy_parsed, _parsed_guard) = decode_rkyv_admitted::<GoParsedFileV1LegacyDto, _, _>(
+            parsed_payload, max_blob, max_total, decoded_acc, gov, "go-cached-legacy", false, go_no_conversion, Ok,
+        )?;
+        let (legacy_resolved, _resolved_guard) = decode_go_resolved_admitted(resolved_payload, max_blob, max_total, decoded_acc, gov)?;
+        check_go_legacy_metadata(h, &legacy_parsed.rel_path, &legacy_parsed.content_blake3, &legacy_parsed.body_fp,
+            &legacy_parsed.file_resolution_fp, &legacy_resolved, "")?;
+        return Err(incompatible("unframed Go v1").into());
+    }
+    if !(p_has_magic
+        && r_has_magic
+        && parsed_payload.len() >= GO_IR_HEADER_LEN
+        && resolved_payload.len() >= GO_IR_HEADER_LEN)
+    {
+        return Err(IrCacheError::Codec(format!(
+            "malformed framed Go cache header for '{}'",
+            h.rel_path
+        )).into());
+    }
+    check_framed_budget(parsed_payload.len(), max_blob, max_total, decoded_acc)?;
+    check_framed_budget(resolved_payload.len(), max_blob, max_total, decoded_acc)?;
+    let p_ver = u32::from_le_bytes(parsed_payload[8..12].try_into().unwrap());
+    let r_ver = u32::from_le_bytes(resolved_payload[8..12].try_into().unwrap());
+    if p_ver != r_ver || p_ver == 0 {
+        return Err(IrCacheError::Integrity(format!(
+            "mismatched or invalid Go cache payload version ({p_ver}, {r_ver}) for '{}'",
+            h.rel_path
+        )).into());
+    }
+    let parsed_body = &parsed_payload[GO_IR_HEADER_LEN..];
+    let resolved_body = &resolved_payload[GO_IR_HEADER_LEN..];
+    match p_ver {
+        2 => {
+            let (legacy_parsed, _parsed_guard) = decode_rkyv_admitted::<GoParsedFileV2LegacyDto, _, _>(
+                parsed_body, max_blob, max_total, decoded_acc, gov, "go-cached-legacy", false, go_no_conversion, Ok,
+            )?;
+            let (legacy_resolved, _resolved_guard) = decode_go_resolved_admitted(resolved_body, max_blob, max_total, decoded_acc, gov)?;
+            check_go_legacy_metadata(h, &legacy_parsed.rel_path, &legacy_parsed.content_blake3, &legacy_parsed.body_fp,
+                &legacy_parsed.file_resolution_fp, &legacy_resolved, "v2 ")?;
+            Err(incompatible("Go v2").into())
+        }
+        3 => {
+            let (legacy_parsed, _parsed_guard) = decode_rkyv_admitted::<GoParsedFileV3LegacyDto, _, _>(
+                parsed_body, max_blob, max_total, decoded_acc, gov, "go-cached-legacy", false,
+                |archived: &ArchivedGoParsedFileV3LegacyDto, acc: &mut crate::ir_cache::DecodeBytes| {
+                    let longest = archived.body_events.iter().map(|body| body.events.len()).max().unwrap_or(0);
+                    acc.grown_rows::<(u8, bool)>(longest)
+                },
+                Ok,
+            )?;
+            let (legacy_resolved, _resolved_guard) = decode_go_resolved_admitted(resolved_body, max_blob, max_total, decoded_acc, gov)?;
+            for fbe in &legacy_parsed.body_events {
+                validate_v3_legacy_body_event_markers(&fbe.events)?;
+            }
+            check_go_legacy_metadata(h, &legacy_parsed.rel_path, &legacy_parsed.content_blake3, &legacy_parsed.body_fp,
+                &legacy_parsed.file_resolution_fp, &legacy_resolved, "v3 ")?;
+            Err(incompatible("Go v3").into())
+        }
+        4 => {
+            let (legacy_parsed, _parsed_guard) = decode_go_parsed_admitted(parsed_body, max_blob, max_total, decoded_acc, gov, false)?;
+            let (legacy_resolved, _resolved_guard) = decode_go_resolved_admitted(resolved_body, max_blob, max_total, decoded_acc, gov)?;
+            check_go_legacy_metadata(h, &legacy_parsed.extraction.rel_path, &legacy_parsed.content_blake3,
+                &legacy_parsed.body_fp, &legacy_parsed.file_resolution_fp, &legacy_resolved, "v4 ")?;
+            Err(incompatible("Go v4").into())
+        }
+        version if version != GO_SEMANTICS_COMPAT_VER => Err(IrCacheError::IncompatiblePartition(format!(
+            "Go cache payload version ({p_ver}, {r_ver}) != {GO_SEMANTICS_COMPAT_VER} for '{}'",
+            h.rel_path
+        )).into()),
+        _ => {
+            let (parsed, mut guard) = decode_go_parsed_admitted(parsed_body, max_blob, max_total, decoded_acc, gov, false)?;
+            let (resolved, resolved_guard) = decode_go_resolved_admitted(resolved_body, max_blob, max_total, decoded_acc, gov)?;
+            guard.absorb(resolved_guard);
+            let _validation = crate::ir_cache::admit_cache_working_set(gov, "go-cached-validation", &[(1, go_validation_bytes(&parsed)?)])?;
+            let expected_group = go_dep_group(&parsed);
+            if parsed.extraction.rel_path != h.rel_path
+                || resolved.summary.rel_path != h.rel_path
+                || parsed.content_blake3 != h.content_blake3
+                || parsed.body_fp != h.body_fp
+                || parsed.file_resolution_fp != h.file_resolution_fp
+                || resolved.summary.resolution_fp != h.resolution_fp
+                || resolved.forward_file_deps != h.expected_file_deps
+                || h.expected_dep_group != expected_group
+                || resolved.unresolved_waiters != h.expected_waiter_keys
+            {
+                return Err(IrCacheError::Integrity(format!(
+                    "hydrated Go cache metadata mismatch for '{}'",
+                    h.rel_path
+                )).into());
+            }
+            drop(expected_group);
+            Ok(((parsed, resolved), guard))
+        }
+    }
 }
 
 use crate::ir_cache::BudgetClone;
@@ -8146,7 +8465,7 @@ mod compact_driver {
         use crate::ir_cache::cache_reconcile_error;
         use std::mem::size_of;
 
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Go);
         let mut paths_capacity = SummaryCapacity::default();
         for row in &previous {
             paths_capacity.add(row.rel_path.len())?;
@@ -8354,29 +8673,22 @@ mod compact_driver {
                 let row = &mut rows[idx];
                 let edit = edits.remove(&idx);
                 let (mut parsed, payload_len, _parsed_guard) = if let Some((payload, _hold)) = edit.as_ref() {
-                    let decode = admit_working_set(gov, "go-cached-edit", &[(3, payload.len())])?;
                     let total = limits.max_total_hydrated_bytes.max(payload.len());
                     let mut decoded = 0;
                     check_framed_budget(payload.len(), usize::MAX, total, &mut decoded)?;
-                    let dto: GoParsedFileDto = decode_rkyv(&payload[GO_IR_HEADER_LEN..], usize::MAX, total, &mut decoded)?;
-                    (dto.try_into_parsed()?, payload.len(), decode)
+                    let (parsed, decode) = decode_go_parsed_admitted(
+                        &payload[GO_IR_HEADER_LEN..], usize::MAX, total, &mut decoded, gov, true,
+                    )?;
+                    (parsed, payload.len(), decode)
                 } else {
                     let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                    let decode = crate::ir_cache::admit_cache_working_set(
-                        gov,
-                        "go-cached-edit",
-                        &[(2, parsed_bytes.len())],
-                    )?;
                     let total = limits.max_total_hydrated_bytes.max(parsed_bytes.len());
                     let mut decoded = 0;
                     check_framed_budget(parsed_bytes.len(), limits.max_blob_bytes, total, &mut decoded)?;
-                    let dto: GoParsedFileDto = decode_rkyv(
-                        &parsed_bytes[GO_IR_HEADER_LEN..],
-                        limits.max_blob_bytes,
-                        total,
-                        &mut decoded,
+                    let (parsed, decode) = decode_go_parsed_admitted(
+                        &parsed_bytes[GO_IR_HEADER_LEN..], limits.max_blob_bytes, total, &mut decoded, gov, false,
                     )?;
-                    (dto.try_into_parsed()?, parsed_bytes.len(), decode)
+                    (parsed, parsed_bytes.len(), decode)
                 };
                 if manifest_changed {
                     parsed.effective_manifest_fp.clone_from(&model.global_manifest_fp);
@@ -8719,15 +9031,9 @@ pub(crate) fn emit_cached_go_relationships(
     for (index, row) in rows.iter().enumerate() {
         let (resolved, _resolved_guard) = {
             let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-            let scratch = crate::ir_cache::admit_cache_working_set(
-                gov,
-                "go-cached-file",
-                &[(2, resolved_bytes.len())],
-            )?;
             check_framed_budget(resolved_bytes.len(), limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-            let archived: GoResolvedFileDto = decode_rkyv(&resolved_bytes[GO_IR_HEADER_LEN..],
-                limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded)?;
-            (GoResolvedFile::from(archived), scratch)
+            decode_go_resolved_admitted(&resolved_bytes[GO_IR_HEADER_LEN..],
+                limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, gov)?
         };
         for edge in &resolved.edges {
             sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -8905,4 +9211,42 @@ fn s3b_go_dense_expression_files_admit_under_default_budget() {
     arithmetic.push_str("  return sum\n}\n");
     std::fs::write(root.path().join("main.go"), &arithmetic).unwrap();
     build(root.path()).unwrap();
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::*;
+    use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
+
+    #[test]
+    fn s4_hydration_go_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("\tmissingTarget{i:05}(x + {})\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("func Declared{i:05}(a int, b string) (int, error) {{ var v int = a; return v, nil }}\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("app/heavy.go".to_string(), format!("package app\n\nimport \"example.com/m/tiny\"\n\n{defs}func HeavyEntry(x int) {{\n\t_ = tiny.Value()\n{body}}}\n").into_bytes());
+            srcs.insert("tiny/tiny.go".to_string(), b"package tiny\n\nfunc Value() int { return 1 }\n".to_vec());
+            let manifests = BTreeMap::from([("go.mod".to_string(), b"module example.com/m\n\ngo 1.22\n".to_vec())]);
+            let rows = rows(GoGraphBuilder::build_full_from_map_with_manifests(&srcs, &manifests).unwrap().export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("go calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_go_parsed_admitted(&row.parsed_payload[GO_IR_HEADER_LEN..], limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_go_resolved_admitted(&row.resolved_payload[GO_IR_HEADER_LEN..], limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| decode_verified_go_file_admitted(row, limits, &mut 0, gov));
+                let source = covered(&format!("{label} edit source"), None, |gov| {
+                    decode_go_parsed_admitted(&row.parsed_payload[GO_IR_HEADER_LEN..], usize::MAX, usize::MAX, &mut 0, gov, true)
+                }).unwrap();
+                let denied = covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_go_parsed_admitted(&row.parsed_payload[GO_IR_HEADER_LEN..], usize::MAX, usize::MAX, &mut 0, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+            }
+        }
+    }
 }

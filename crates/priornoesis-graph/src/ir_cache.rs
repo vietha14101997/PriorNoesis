@@ -359,6 +359,7 @@ pub(crate) fn admit_stored_payload<'a>(
     feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
+#[allow(dead_code)]
 pub(crate) fn with_checked_cache_archive<T, O>(
     bytes: &[u8],
     governor: &mut crate::resource::ResourceGovernor,
@@ -389,12 +390,81 @@ where
     T: rkyv::Archive,
     for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>,
 {
+    with_checked_archive_admitting::<T, O>(bytes, governor, resource, admit_cache_decode, use_archive)
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Admission of cache decoding: a working-budget denial is a cache-specific
+/// capacity failure that permits the bounded fallback.
+fn admit_cache_decode(
+    governor: &mut crate::resource::ResourceGovernor, resource: &'static str, bytes: usize,
+) -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError> {
+    admit_cache_working_set(governor, resource, &[(1, bytes)])
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Admission of decoding inside a source build (cold replay of payloads the
+/// same build just encoded): a denial is a genuine budget failure.
+fn admit_source_decode(
+    governor: &mut crate::resource::ResourceGovernor, resource: &'static str, bytes: usize,
+) -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError> {
+    crate::partition_driver::admit_working_set(governor, resource, &[(1, bytes)]).map_err(CompactCacheLoadError::Resource)
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Admits a decode working set: cache-specific capacity failure for stored
+/// rows, genuine budget failure for payloads the running build encoded.
+#[allow(dead_code)]
+pub(crate) fn admit_decode(
+    governor: &mut crate::resource::ResourceGovernor, resource: &'static str, bytes: usize, source: bool,
+) -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError> {
+    if source { admit_source_decode(governor, resource, bytes) } else { admit_cache_decode(governor, resource, bytes) }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+type DecodeAdmission = fn(&mut crate::resource::ResourceGovernor, &'static str, usize)
+    -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError>;
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+fn with_checked_archive_admitting<T, O>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    admit: DecodeAdmission,
+    use_archive: impl FnOnce(&T::Archived, &mut crate::resource::ResourceGovernor) -> Result<O, CompactCacheLoadError>,
+) -> Result<O, CompactCacheLoadError>
+where
+    T: rkyv::Archive,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>,
+{
     #[repr(C, align(16))]
     #[derive(Clone, Copy)]
     struct AlignedBlock([u8; 16]);
 
     let blocks = bytes.len().div_ceil(16);
-    let _scratch = admit_cache_working_set(governor, resource, &[(blocks, 16)])?;
+    let _scratch = admit(governor, resource, blocks.checked_mul(16).ok_or_else(|| {
+        IrCacheError::CapExceeded(format!("{resource} archive length overflows"))
+    })?)?;
     let mut buf = crate::resource::allocate_admitted_vec(blocks, "compact-builder", resource)?;
     buf.resize(blocks, AlignedBlock([0; 16]));
     for (block, source) in buf.iter_mut().zip(bytes.chunks(16)) {
@@ -408,27 +478,130 @@ where
     use_archive(archive, governor)
 }
 
-#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
-pub(crate) fn archived_str_heap_bytes(s: &rkyv::string::ArchivedString) -> usize {
-    if s.is_empty() { 0 } else { s.len().max(16) }
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Decodes a checked archive into owned state under one reservation made
+/// from the validated archive before any owned allocation: the deserialized
+/// heap ([`DecodeHeap`]) plus the caller's bound for converting the decoded
+/// value (`conversion`). The aligned archive copy keeps its own reservation
+/// until conversion finishes; the returned guard covers the converted state
+/// and must outlive it. A working-budget denial is cache-specific.
+#[allow(dead_code)]
+pub(crate) fn decode_archive_admitted<T, O, E>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    conversion: impl FnOnce(&T::Archived, &mut DecodeBytes) -> Result<(), E>,
+    convert: impl FnOnce(T) -> Result<O, IrCacheError>,
+) -> Result<(O, crate::resource::AdmissionGuard), CompactCacheLoadError>
+where
+    E: Into<CompactCacheLoadError>,
+    T: DecodeHeap,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rancor::Error>>,
+{
+    decode_archive_admitting(bytes, governor, resource, admit_cache_decode, conversion, convert)
 }
 
-#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
-pub(crate) fn archived_symbol_key_bytes(key: &ArchivedSymbolKeyDto) -> usize {
-    archived_str_heap_bytes(&key.rel_path)
-        .saturating_add(key.container.as_ref().map_or(0, archived_str_heap_bytes))
-        .saturating_add(archived_str_heap_bytes(&key.name))
-        .saturating_add(archived_str_heap_bytes(&key.kind))
-        .saturating_add(key.sig_hash.as_ref().map_or(0, archived_str_heap_bytes))
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// [`decode_archive_admitted`] inside a source build, where a working-budget
+/// denial is a genuine budget failure rather than a cache fallback.
+#[allow(dead_code)]
+pub(crate) fn decode_archive_admitted_source<T, O, E>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    conversion: impl FnOnce(&T::Archived, &mut DecodeBytes) -> Result<(), E>,
+    convert: impl FnOnce(T) -> Result<O, IrCacheError>,
+) -> Result<(O, crate::resource::AdmissionGuard), CompactCacheLoadError>
+where
+    E: Into<CompactCacheLoadError>,
+    T: DecodeHeap,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rancor::Error>>,
+{
+    decode_archive_admitting(bytes, governor, resource, admit_source_decode, conversion, convert)
 }
 
-#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
-pub(crate) fn archived_fingerprint_bytes(fp: Option<&ArchivedFingerprintDto>) -> usize {
-    match fp {
-        None => 0,
-        Some(ArchivedFingerprintDto::LegacyV1(s)) => archived_str_heap_bytes(s),
-        Some(ArchivedFingerprintDto::AstV2 { lang, .. }) => archived_str_heap_bytes(lang),
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Governed counterpart of [`decode_rkyv`]: the same blob and aggregate
+/// hydration caps, then [`decode_archive_admitted`] (`source == false`) or
+/// [`decode_archive_admitted_source`] (`source == true`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decode_rkyv_admitted<T, O, E>(
+    bytes: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    source: bool,
+    conversion: impl FnOnce(&T::Archived, &mut DecodeBytes) -> Result<(), E>,
+    convert: impl FnOnce(T) -> Result<O, IrCacheError>,
+) -> Result<(O, crate::resource::AdmissionGuard), CompactCacheLoadError>
+where
+    E: Into<CompactCacheLoadError>,
+    T: DecodeHeap,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rancor::Error>>,
+{
+    if bytes.len() > max_blob_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "blob len {} exceeds max_blob_bytes {}",
+            bytes.len(),
+            max_blob_bytes
+        )).into());
     }
+    let next_acc = decoded_acc.saturating_add(bytes.len());
+    if next_acc > max_total_bytes {
+        return Err(IrCacheError::CapExceeded(format!(
+            "total decoded bytes {next_acc} exceeds max_total_hydrated_bytes {max_total_bytes}"
+        )).into());
+    }
+    *decoded_acc = next_acc;
+    let admit: DecodeAdmission = if source { admit_source_decode } else { admit_cache_decode };
+    decode_archive_admitting(bytes, governor, resource, admit, conversion, convert)
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+fn decode_archive_admitting<T, O, E>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    admit: DecodeAdmission,
+    conversion: impl FnOnce(&T::Archived, &mut DecodeBytes) -> Result<(), E>,
+    convert: impl FnOnce(T) -> Result<O, IrCacheError>,
+) -> Result<(O, crate::resource::AdmissionGuard), CompactCacheLoadError>
+where
+    E: Into<CompactCacheLoadError>,
+    T: DecodeHeap,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>
+        + rkyv::Deserialize<T, rkyv::api::high::HighDeserializer<rancor::Error>>,
+{
+    with_checked_archive_admitting::<T, _>(bytes, governor, resource, admit, |archived, gov| {
+        let mut acc = DecodeBytes::default();
+        T::decode_heap(archived, &mut acc).map_err(CompactCacheLoadError::Resource)?;
+        conversion(archived, &mut acc).map_err(Into::into)?;
+        let guard = admit(gov, resource, acc.bytes())?;
+        let value = rkyv::deserialize::<T, rancor::Error>(archived)
+            .map_err(|error| IrCacheError::Codec(format!("{resource} decode failed: {error}")))?;
+        Ok((convert(value)?, guard))
+    })
 }
 
 #[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
@@ -1425,6 +1598,7 @@ pub(crate) fn maybe_decompress_cache_blob(
 }
 
 #[allow(dead_code)]
+#[cfg(any(test, feature = "compact-test-support"))]
 pub(crate) fn decode_rkyv<T>(
     bytes: &[u8],
     max_blob_bytes: usize,
@@ -2496,6 +2670,138 @@ pub(crate) struct HydratedPartitionFile {
     pub(crate) row_guard: Option<crate::resource::AdmissionGuard>,
 }
 
+/// Builder controls for hydration decode admission: every allocation instant
+/// of a decode, and of holding and dropping its result, must be covered by
+/// bytes the thread admitted beforehand; denial must precede owned
+/// materialization; all reservations must be released afterwards.
+#[cfg(all(test, feature = "compact-test-support", any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+)))]
+pub(crate) mod decode_admission_controls {
+    /// The pinned toolchain's stable sort and B-tree construction stay within
+    /// the bounds `DecodeBytes::sort_scratch`, `collect_tree` and
+    /// `btree_insert_bytes` charge, at and around every threshold.
+    #[test]
+    fn s4_hydration_sort_and_btree_bounds_cover_std_allocations() {
+        use crate::resource::heap_meter;
+        use std::collections::BTreeSet;
+        for len in (0..=130).chain([200, 513, 1000]) {
+            let keys: Vec<String> = (0..len).rev().map(|i| format!("k{i:05}")).collect();
+            let mut sorted = keys.clone();
+            let mut acc = super::DecodeBytes::default();
+            acc.sort_scratch::<String>(len).unwrap();
+            let (_, reading) = heap_meter::measure(|| sorted.sort());
+            assert!(reading.peak_live <= acc.bytes() as i64, "sort of {len}: {reading:?} > {}", acc.bytes());
+            let mut acc = super::DecodeBytes::default();
+            acc.collect_tree::<String, ()>(len).unwrap();
+            let source = keys.clone();
+            let (set, reading) = heap_meter::measure(|| source.into_iter().collect::<BTreeSet<String>>());
+            assert!(reading.peak_live <= acc.bytes() as i64, "collect of {len}: {reading:?} > {}", acc.bytes());
+            drop(set);
+            let admitted: usize = (0..len).map(super::btree_insert_bytes::<String, ()>).sum();
+            let (inserted, reading) = heap_meter::measure(|| {
+                let mut inserted = BTreeSet::new();
+                for key in keys { inserted.insert(key); }
+                inserted
+            });
+            assert!(reading.peak_live <= admitted as i64, "insert of {len}: {reading:?} > {admitted}");
+            drop(inserted);
+        }
+    }
+
+    use super::{CompactCacheLoadError, ExportedPartitionFile, HydratedPartitionFile, IrCacheError};
+    use crate::resource::{heap_meter, ResourceBudgetConfig, ResourceGovernor};
+
+    pub(crate) fn rows(entries: Vec<ExportedPartitionFile>) -> Vec<HydratedPartitionFile> {
+        entries.into_iter().map(|e| HydratedPartitionFile {
+            rel_path: e.rel_path, partition: e.partition.to_string(), content_blake3: e.content_blake3,
+            body_fp: e.body_fp, file_resolution_fp: e.file_resolution_fp, resolution_fp: e.resolution_fp,
+            resolution_completeness: e.resolution_completeness.to_string(), parse_status: e.parse_status,
+            parse_error_count: e.parse_error_count, has_wildcard_import: e.has_wildcard_import,
+            parsed_payload: e.parsed_payload, resolved_payload: e.resolved_payload,
+            expected_file_deps: e.forward_file_deps, expected_dep_group: e.dep_group,
+            expected_waiter_keys: e.unresolved_waiter_keys, row_guard: None,
+        }).collect()
+    }
+
+    /// A governor whose ledger is already instantiated, so that its one-time
+    /// bookkeeping allocation is not attributed to the decode under test.
+    pub(crate) fn governor(limit: Option<u64>) -> ResourceGovernor {
+        let mut config = ResourceBudgetConfig::default();
+        if let Some(limit) = limit {
+            config.max_working_buffer_bytes = limit;
+        }
+        let mut gov = ResourceGovernor::new(config);
+        drop(crate::partition_driver::admit_working_set(&mut gov, "warm-up", &[(1, 1)]).unwrap());
+        gov
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Control { pub(crate) peak_live: i64, pub(crate) peak_transient: u64 }
+
+    /// Runs `decode` (which returns the decoded state with every guard that
+    /// covers it), holds the result, drops it, and checks coverage and release.
+    pub(crate) fn covered<T>(
+        label: &str, limit: Option<u64>,
+        decode: impl FnOnce(&mut ResourceGovernor) -> Result<T, CompactCacheLoadError>,
+    ) -> Result<Control, CompactCacheLoadError> {
+        let mut gov = governor(limit);
+        let (out, reading) = heap_meter::measure(|| decode(&mut gov).map(drop));
+        let snap = gov.ledger_snapshot();
+        assert!(reading.max_uncovered <= 0,
+            "{label}: {} live bytes were not admitted beforehand ({reading:?})", reading.max_uncovered);
+        if out.is_ok() {
+            assert!(reading.live_after <= 0, "{label}: decode retained {} bytes ({reading:?})", reading.live_after);
+        }
+        assert_eq!(snap.transient_working_bytes, 0, "{label}: reservations must be released");
+        out.map(|()| Control { peak_live: reading.peak_live, peak_transient: snap.peak_transient_working_bytes })
+    }
+
+    /// Positive control, then the same decode one byte below its observed
+    /// working peak: denied as a cache capacity failure before owned state
+    /// is materialized, leaving nothing reserved.
+    pub(crate) fn covered_and_denied<T>(
+        label: &str, mut decode: impl FnMut(&mut ResourceGovernor) -> Result<T, CompactCacheLoadError>,
+    ) -> Control {
+        let positive = covered(label, None, &mut decode).unwrap_or_else(|e| panic!("{label}: {e}"));
+        let tight = positive.peak_transient.checked_sub(1).expect("decode admits bytes");
+        let denied = covered(&format!("{label} (tight)"), Some(tight), &mut decode);
+        assert!(matches!(denied, Err(CompactCacheLoadError::Cache(IrCacheError::CapExceeded(_)))),
+            "{label}: tight decode must be denied as cache capacity, got {denied:?}");
+        positive
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Rows a warm partition holds after its edit pass: one per live source of
+/// the partition. The warm publisher admits this spine before the pass.
+pub(crate) fn partition_row_capacity(
+    batches: &crate::partition_driver::SourceBatches<'_>, kind: crate::workspace_ir::PartitionKind,
+) -> usize {
+    batches.entries(kind).count()
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Starts a warm edit pass: returns the previous rows and leaves `rows` an
+/// empty spine of exactly [`partition_row_capacity`] rows, so the pass never
+/// grows it beyond what the publisher admitted.
+pub(crate) fn rebuild_partition_rows(
+    rows: &mut Vec<HydratedPartitionFile>, batches: &crate::partition_driver::SourceBatches<'_>,
+    kind: crate::workspace_ir::PartitionKind,
+) -> Vec<HydratedPartitionFile> {
+    std::mem::replace(rows, Vec::with_capacity(partition_row_capacity(batches, kind)))
+}
+
 #[cfg(test)]
 impl HydratedPartitionFile {
     pub(crate) fn clone_unguarded_for_test(&self) -> Self {
@@ -2602,6 +2908,25 @@ pub(crate) fn compress_admitted_cache_blob(
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
 pub(crate) const CACHE_ENCODE_PHASE: &str = "ir-cache-encode";
+
+/// Upper bound of one node of a std B-tree map of `(K, V)`: the internal
+/// node layout (parent link, index and length, 11 keys and values, 12 child
+/// edges), with every field padded to pointer alignment.
+#[allow(dead_code)]
+pub(crate) const fn btree_node_bytes<K, V>() -> usize {
+    let word = std::mem::size_of::<usize>();
+    let leaf = word + 2 * 2 + 11 * std::mem::size_of::<K>() + 11 * std::mem::size_of::<V>();
+    leaf.div_ceil(word) * word + 12 * word
+}
+
+/// Node bytes an insertion into a B-tree currently holding `len` entries may
+/// need. Insert-only std B-trees keep at least five entries in every
+/// non-root node, so `n` entries occupy at most `ceil(n / 5)` nodes; charging
+/// one node whenever `len` is a multiple of five admits that many.
+#[allow(dead_code)]
+pub(crate) const fn btree_insert_bytes<K, V>(len: usize) -> usize {
+    if len % 5 == 0 { btree_node_bytes::<K, V>() } else { 0 }
+}
 
 /// Bytes charged for one B-tree entry built during cache encoding: a full node
 /// of keys, values and child slots plus node header slack per inserted entry.
@@ -3203,6 +3528,389 @@ budget_clone_copy!(bool, u8, u16, u32, u64, usize, i32, i64);
     feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
+/// Heap bytes that `rkyv::deserialize` allocates while materializing an
+/// archived value, computed from the validated archive before deserializing.
+/// Exact for rkyv 0.8: a `String` is allocated with capacity equal to its
+/// archived length, a `Vec<T>` with exactly `len * size_of::<T>()` bytes, a
+/// `Box<T>` with `size_of::<T>()`; options, tuples, arrays and scalars are
+/// inline. B-tree collections are bounded by one node per entry.
+pub(crate) trait DecodeHeap: rkyv::Archive {
+    fn decode_heap(archived: &Self::Archived, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError>;
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Checked accumulator for [`DecodeHeap`] and conversion bounds.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct DecodeBytes(usize);
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+#[allow(dead_code)]
+impl DecodeBytes {
+    pub(crate) fn bytes(&self) -> usize { self.0 }
+
+    pub(crate) fn add(&mut self, bytes: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.0 = crate::partition_driver::add_work(self.0, bytes, "cache-decode")?;
+        Ok(())
+    }
+
+    /// `len` elements of `T` in one exact-capacity buffer.
+    pub(crate) fn rows<T>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.add(crate::partition_driver::mul_work(len, std::mem::size_of::<T>(), "cache-decode")?)
+    }
+
+    /// A new owned copy of archived text.
+    pub(crate) fn text(&mut self, s: &rkyv::string::ArchivedString) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.add(s.len())
+    }
+
+    pub(crate) fn opt_text(&mut self, s: &rkyv::option::ArchivedOption<rkyv::string::ArchivedString>) -> Result<(), crate::resource::ResourceBudgetError> {
+        s.as_ref().map_or(Ok(()), |s| self.text(s))
+    }
+
+    /// An `Arc<str>` copy of `len` bytes: the two reference counts and the
+    /// text, padded to pointer alignment.
+    pub(crate) fn arc_text(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        let word = std::mem::size_of::<usize>();
+        let raw = crate::partition_driver::add_work(len, 2 * word, "cache-decode")?;
+        self.add(crate::partition_driver::mul_work(raw.div_ceil(word), word, "cache-decode")?)
+    }
+
+    /// A `String` of final length `len` built by appending (`format!`,
+    /// `push_str`): amortized growth ends below `2 * max(len, 8)` capacity,
+    /// and the last moving reallocation briefly holds the previous buffer.
+    pub(crate) fn grown_text(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.add(crate::partition_driver::mul_work(len.max(8), 3, "cache-decode")?)
+    }
+
+    /// A `Vec<T>` of final length `len` grown by pushes: amortized growth
+    /// ends below `2 * max(len, 8)` elements and the last moving
+    /// reallocation briefly holds the previous buffer.
+    pub(crate) fn grown_rows<T>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.rows::<T>(crate::partition_driver::mul_work(len.max(8), 3, "cache-decode")?)
+    }
+
+    /// `len` separate `Arc<T>` allocations: two reference counts and `T`,
+    /// padded to the allocation's alignment.
+    pub(crate) fn arcs<T>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        let inner = std::alloc::Layout::new::<[usize; 2]>()
+            .extend(std::alloc::Layout::new::<T>()).map(|(layout, _)| layout.pad_to_align().size())
+            .unwrap_or(usize::MAX);
+        self.add(crate::partition_driver::mul_work(len, inner, "cache-decode")?)
+    }
+
+    /// `len` B-tree entries of `(K, V)`, one node per entry at most.
+    pub(crate) fn tree<K, V>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.add(crate::partition_driver::mul_work(len, cache_tree_row::<K, V>(), "cache-decode")?)
+    }
+
+    /// Heap scratch of a stable `sort` over `len` elements of `T` (pinned
+    /// toolchain driftsort): none up to 20 elements (insertion sort),
+    /// otherwise at most `max(len, 48)` elements.
+    pub(crate) fn sort_scratch<T>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        if len > 20 { self.rows::<T>(len.max(48)) } else { Ok(()) }
+    }
+
+    /// Collecting `len` owned keys into a `BTreeSet<K>` (or `BTreeMap<K, _>`
+    /// rows of `(K, V)`): the collected vector, its stable sort and one
+    /// node per entry at most.
+    pub(crate) fn collect_tree<K, V>(&mut self, len: usize) -> Result<(), crate::resource::ResourceBudgetError> {
+        self.rows::<(K, V)>(len)?;
+        self.sort_scratch::<(K, V)>(len)?;
+        self.tree::<K, V>(len)
+    }
+
+    /// The deserialized heap of `archived`.
+    pub(crate) fn decoded<T: DecodeHeap>(&mut self, archived: &T::Archived) -> Result<(), crate::resource::ResourceBudgetError> {
+        T::decode_heap(archived, self)
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Length of `value`'s `Debug` spelling, measured without allocating.
+#[allow(dead_code)]
+pub(crate) fn debug_len(value: &impl std::fmt::Debug) -> usize {
+    struct Count(usize);
+    impl std::fmt::Write for Count {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    let _ = std::fmt::Write::write_fmt(&mut count, format_args!("{value:?}"));
+    count.0
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Field step of [`decode_heap_struct`]: the owner projection fixes the
+/// owned field type, so the archived field is measured as that type.
+#[inline]
+pub(crate) fn decode_field_heap<O, T: DecodeHeap>(
+    _owner: fn(&O) -> &T, archived: &T::Archived, acc: &mut DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    T::decode_heap(archived, acc)
+}
+
+/// Implements [`DecodeHeap`] for scalar types without owned heap data.
+#[allow(unused_macros)]
+macro_rules! decode_heap_inline {
+    ($($ty:ty),* $(,)?) => {
+        $(impl crate::ir_cache::DecodeHeap for $ty {
+            #[inline]
+            fn decode_heap(
+                _: &Self::Archived, _: &mut crate::ir_cache::DecodeBytes,
+            ) -> Result<(), crate::resource::ResourceBudgetError> {
+                Ok(())
+            }
+        })*
+    };
+}
+
+/// Implements [`DecodeHeap`] for structs by destructuring the archived value
+/// exhaustively; a field missing from the list is a compile error.
+#[allow(unused_macros)]
+macro_rules! decode_heap_struct {
+    ($($ty:ident => $arch:ident { $($field:ident),* $(,)? });+ $(;)?) => {$(
+        impl crate::ir_cache::DecodeHeap for $ty {
+            #[allow(unused_variables)]
+            fn decode_heap(
+                archived: &$arch, acc: &mut crate::ir_cache::DecodeBytes,
+            ) -> Result<(), crate::resource::ResourceBudgetError> {
+                let $arch { $($field),* } = archived;
+                $(crate::ir_cache::decode_field_heap(|owner: &$ty| &owner.$field, $field, acc)?;)*
+                Ok(())
+            }
+        }
+    )+};
+}
+
+/// Implements [`DecodeHeap`] for enums by matching every archived variant;
+/// variant fields carry their owned types, which must archive to the bound
+/// field types.
+#[allow(unused_macros)]
+macro_rules! decode_heap_enum {
+    ($ty:ident => $arch:ident {
+        $($var:ident $(( $($tf:ident : $tt:ty),* $(,)? ))? $({ $($sf:ident : $st:ty),* $(,)? })?),* $(,)?
+    }) => {
+        impl crate::ir_cache::DecodeHeap for $ty {
+            #[allow(unused_variables)]
+            fn decode_heap(
+                archived: &$arch, acc: &mut crate::ir_cache::DecodeBytes,
+            ) -> Result<(), crate::resource::ResourceBudgetError> {
+                match archived {
+                    $($arch::$var $(( $($tf),* ))? $({ $($sf),* })? => {
+                        $($(<$tt as crate::ir_cache::DecodeHeap>::decode_heap($tf, acc)?;)*)?
+                        $($(<$st as crate::ir_cache::DecodeHeap>::decode_heap($sf, acc)?;)*)?
+                    })*
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {decode_heap_enum, decode_heap_inline, decode_heap_struct};
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+decode_heap_inline!(bool, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, char, ());
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl DecodeHeap for String {
+    fn decode_heap(archived: &rkyv::string::ArchivedString, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        acc.text(archived)
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: DecodeHeap> DecodeHeap for Vec<T> {
+    fn decode_heap(archived: &rkyv::vec::ArchivedVec<T::Archived>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        acc.rows::<T>(archived.len())?;
+        archived.iter().try_for_each(|item| T::decode_heap(item, acc))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: DecodeHeap> DecodeHeap for Option<T> {
+    fn decode_heap(archived: &rkyv::option::ArchivedOption<T::Archived>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        archived.as_ref().map_or(Ok(()), |item| T::decode_heap(item, acc))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: DecodeHeap> DecodeHeap for Box<T> {
+    fn decode_heap(archived: &rkyv::boxed::ArchivedBox<T::Archived>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        acc.rows::<T>(1)?;
+        T::decode_heap(archived.get(), acc)
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: DecodeHeap, const N: usize> DecodeHeap for [T; N] {
+    fn decode_heap(archived: &[T::Archived; N], acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        archived.iter().try_for_each(|item| T::decode_heap(item, acc))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<K: DecodeHeap + Ord> DecodeHeap for BTreeSet<K>
+where K::Archived: Ord,
+{
+    fn decode_heap(archived: &rkyv::collections::btree_set::ArchivedBTreeSet<K::Archived>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        acc.tree::<K, ()>(archived.len())?;
+        match archived.visit(|key| match K::decode_heap(key, acc) {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(error) => std::ops::ControlFlow::Break(error),
+        }) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<K: DecodeHeap + Ord, V: DecodeHeap> DecodeHeap for BTreeMap<K, V>
+where K::Archived: Ord,
+{
+    fn decode_heap(archived: &rkyv::collections::btree_map::ArchivedBTreeMap<K::Archived, V::Archived>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+        acc.tree::<K, V>(archived.len())?;
+        match archived.visit(|key, value| match K::decode_heap(key, acc).and_then(|()| V::decode_heap(value, acc)) {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(error) => std::ops::ControlFlow::Break(error),
+        }) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+macro_rules! decode_heap_tuple {
+    ($name:ident, $($t:ident $i:tt),+) => {
+        #[cfg(any(
+            feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+            feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+            feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+        ))]
+        impl<$($t: DecodeHeap),+> DecodeHeap for ($($t,)+) {
+            fn decode_heap(archived: &rkyv::tuple::$name<$($t::Archived),+>, acc: &mut DecodeBytes) -> Result<(), crate::resource::ResourceBudgetError> {
+                $($t::decode_heap(&archived.$i, acc)?;)+
+                Ok(())
+            }
+        }
+    };
+}
+decode_heap_tuple!(ArchivedTuple2, A 0, B 1);
+decode_heap_tuple!(ArchivedTuple3, A 0, B 1, C 2);
+decode_heap_tuple!(ArchivedTuple4, A 0, B 1, C 2, D 3);
+decode_heap_tuple!(ArchivedTuple5, A 0, B 1, C 2, D 3, E 4);
+decode_heap_tuple!(ArchivedTuple6, A 0, B 1, C 2, D 3, E 4, F 5);
+decode_heap_tuple!(ArchivedTuple7, A 0, B 1, C 2, D 3, E 4, F 5, G 6);
+decode_heap_tuple!(ArchivedTuple8, A 0, B 1, C 2, D 3, E 4, F 5, G 6, H 7);
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+mod shared_dto_decode_heap {
+    use super::*;
+    use crate::{Confidence, RelationKind};
+
+    decode_heap_inline!(
+        NodeIdentityKindDto, IrIdentityStabilityDto, IrResolutionCompletenessDto, EdgeProvenanceKindDto,
+        UnresolvedRefKindDto, ProbeOutcomeDto, RelationKind, Confidence,
+    );
+    decode_heap_struct! {
+        CommunityCacheStateV1LegacyDto => ArchivedCommunityCacheStateV1LegacyDto {
+            baseline_node_keys, baseline_semantic_edges, baseline_node_communities,
+        };
+        SymbolKeyDto => ArchivedSymbolKeyDto { rel_path, container, name, kind, sig_hash };
+        FileCapabilityDto => ArchivedFileCapabilityDto {
+            language, analysis_tier, parse_status, symbol_resolution, call_graph, unresolved_references,
+        };
+        FileIrSummaryDto => ArchivedFileIrSummaryDto {
+            rel_path, module_name, content_blake3, body_fp, resolution_fp, resolution_completeness,
+            has_wildcard_import, parse_error_count, capability,
+        };
+        IrNodeDto => ArchivedIrNodeDto {
+            canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line,
+            identity_kind, identity_stability, has_parse_error, ast_v2_fp, resolution_fp, docstring,
+        };
+        IrEdgeDto => ArchivedIrEdgeDto {
+            src, dst, relation, confidence, prov_kind, prov_site_file, prov_site_line, prov_evidence,
+        };
+        UnresolvedReferenceDto => ArchivedUnresolvedReferenceDto { file, enclosing_symbol, line, kind, raw_target, reason };
+        ProbedTargetDto => ArchivedProbedTargetDto { specifier, probed_rel_path, outcome };
+    }
+    decode_heap_enum! {
+        FingerprintDto => ArchivedFingerprintDto {
+            LegacyV1(raw: String),
+            AstV2 { lang: String, normalizer_ver: u16, grammar_epoch: u32, blake3_128: [u8; 16] },
+        }
+    }
+    decode_heap_enum! {
+        UnresolvedRefReasonDto => ArchivedUnresolvedRefReasonDto {
+            ExternalOrMissingModule, SymbolNotFoundInModule, UnboundName, DynamicReceiver, DynamicCallee,
+            AmbiguousTarget { candidates: Vec<String> }, SnapshotOrdinalOnlyTarget { candidates: Vec<String> },
+            ParseErrorInSite, WildcardSourceUnavailable, ReExportCycle, DynamicImportOrRequire,
+            UnsupportedBuildConfig { detail: String }, MacroOrCfgUnsupported, UnrepresentableSymbolName,
+        }
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
 impl BudgetClone for String {
     fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
         b.string(self)
@@ -3546,8 +4254,23 @@ impl VerifiedV2Cache {
         changed || live.peek().is_some()
     }
 
-    pub(crate) fn files_mut(&mut self) -> &mut Vec<HydratedPartitionFile> {
-        &mut self.rows.files
+    /// Moves the verified row spine out together with the part of the
+    /// retained verification reservation that covers its buffer.
+    pub(crate) fn take_files(&mut self) -> (Vec<HydratedPartitionFile>, Option<crate::resource::AdmissionGuard>) {
+        let files = std::mem::take(&mut self.rows.files);
+        let spine = (files.capacity() as u64).saturating_mul(std::mem::size_of::<HydratedPartitionFile>() as u64);
+        let guard = self.rows.retained_guard.as_mut()
+            .map(|retained| retained.split_off(spine.min(retained.bytes())));
+        (files, guard)
+    }
+
+    /// Reinstalls a row spine with the reservation covering its buffer.
+    pub(crate) fn restore_files(&mut self, files: Vec<HydratedPartitionFile>, spine: crate::resource::AdmissionGuard) {
+        self.rows.files = files;
+        match self.rows.retained_guard.as_mut() {
+            Some(retained) => retained.absorb(spine),
+            None => self.rows.retained_guard = Some(spine),
+        }
     }
 
     pub(crate) fn manifests_changed(
@@ -3588,7 +4311,7 @@ impl VerifiedV2Cache {
         IrCache::decode_cached_communities(
             &self.metadata.worktree_id, &self.metadata.community_state_blake3,
             self.metadata.community_state_blob.as_deref(), limits, gov,
-            |blob| IrCache::decode_legacy_communities(blob, limits, bind_legacy),
+            |blob, gov| IrCache::decode_legacy_communities(blob, limits, gov, bind_legacy),
         )
     }
 
@@ -3825,7 +4548,7 @@ impl IrCache {
             Ok(builder) => {
                 let cached_comm = Self::decode_cached_communities(
                     &community.worktree_id, &community.community_state_blake3,
-                    community.community_state_blob.as_deref(), limits, None, |blob| {
+                    community.community_state_blob.as_deref(), limits, None, |blob, _| {
                         // Historical V1 has no structural fingerprint and
                         // never reuses community state on a Go worktree.
                         let graph = builder.graph();
@@ -3834,7 +4557,7 @@ impl IrCache {
                         if has_go {
                             return None;
                         }
-                        Self::decode_legacy_communities(blob, limits, |keys| {
+                        Self::decode_legacy_communities(blob, limits, None, |keys| {
                             let ((baseline_keys, _, _), fingerprint) =
                                 crate::leiden::project_graph_ir_with_struct_fp(graph).ok()?;
                             (baseline_keys == keys).then_some(fingerprint)
@@ -3868,7 +4591,9 @@ impl IrCache {
         blob: Option<&[u8]>,
         limits: IrCacheLimits,
         mut gov: Option<&mut crate::resource::ResourceGovernor>,
-        legacy_state: impl FnOnce(&[u8]) -> Option<crate::leiden::CommunityCacheState>,
+        legacy_state: impl FnOnce(
+            &[u8], Option<&mut crate::resource::ResourceGovernor>,
+        ) -> Option<(crate::leiden::CommunityCacheState, Option<crate::resource::AdmissionGuard>)>,
     ) -> Option<(crate::leiden::CommunityCacheState, Option<crate::resource::AdmissionGuard>)> {
         let blob = blob?;
         if digest.is_empty() || compute_community_state_blake3(worktree_id, blob) != digest {
@@ -3915,6 +4640,7 @@ impl IrCache {
             {
                 return None;
             }
+            #[cfg_attr(not(any(test, feature = "compact-test-support")), allow(unused_mut))]
             let mut decoded = header.len();
             let (state, guard) = match gov {
                 // The aligned archive copy is admitted by the checked-archive
@@ -3945,38 +4671,60 @@ impl IrCache {
                         },
                     ).ok()?
                 }
+                #[cfg(any(test, feature = "compact-test-support"))]
                 None => (
                     decode_rkyv::<crate::leiden::CommunityCacheState>(
                         body, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
                     ).ok()?,
                     None,
                 ),
+                #[cfg(not(any(test, feature = "compact-test-support")))]
+                None => {
+                    let _ = decoded;
+                    return None;
+                }
             };
             return (state.baseline_node_keys.len() == state.baseline_node_communities.len())
                 .then_some((state, guard));
         }
-        legacy_state(&unwrapped).map(|state| (state, None))
+        legacy_state(&unwrapped, gov)
     }
 
+    /// Historical V1 community state. With a governor the owned state is
+    /// admitted from the validated archive before deserialization and the
+    /// guard travels with the state; ungoverned decoding is test-support only.
     fn decode_legacy_communities(
         blob: &[u8],
         limits: IrCacheLimits,
+        gov: Option<&mut crate::resource::ResourceGovernor>,
         fingerprint: impl FnOnce(&[String]) -> Option<[u8; 32]>,
-    ) -> Option<crate::leiden::CommunityCacheState> {
+    ) -> Option<(crate::leiden::CommunityCacheState, Option<crate::resource::AdmissionGuard>)> {
         let mut decoded = 0;
-        let state = decode_rkyv::<CommunityCacheStateV1LegacyDto>(
-            blob, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-        ).ok()?;
+        let (state, guard) = match gov {
+            Some(gov) => {
+                let (state, guard) = decode_rkyv_admitted::<CommunityCacheStateV1LegacyDto, _, _>(
+                    blob, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, gov,
+                    "community-cache-state", false, |_, _| Ok::<_, crate::resource::ResourceBudgetError>(()), Ok,
+                ).ok()?;
+                (state, Some(guard))
+            }
+            #[cfg(any(test, feature = "compact-test-support"))]
+            None => (decode_rkyv::<CommunityCacheStateV1LegacyDto>(
+                blob, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+            ).ok()?, None),
+            #[cfg(not(any(test, feature = "compact-test-support")))]
+            None => return None,
+        };
         if state.baseline_node_keys.len() != state.baseline_node_communities.len() {
             return None;
         }
         let fingerprint = fingerprint(&state.baseline_node_keys)?;
-        Some(crate::leiden::CommunityCacheState {
+        Some((crate::leiden::CommunityCacheState {
             baseline_node_keys: state.baseline_node_keys,
             baseline_semantic_edges: state.baseline_semantic_edges,
             baseline_node_communities: state.baseline_node_communities,
             baseline_struct_edges_blake3: fingerprint,
-        })
+        }, guard))
     }
 
     fn reset_failed_v2_read<T>(
@@ -4280,7 +5028,7 @@ impl IrCache {
                     .raw_bytes
                     .capacity()
                     .saturating_add(m.rel_path.capacity())
-                    .saturating_add(64);
+                    .saturating_add(btree_insert_bytes::<String, Vec<u8>>(rows.manifests.len()));
                 Self::absorb_pre_or_admit(
                     &mut rows.retained_guard,
                     pre_guard,
@@ -4315,7 +5063,8 @@ impl IrCache {
             }
             IrCacheSnapshotV3Row::Dependency(src, dst) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &src) {
-                    let bytes = dst.capacity().saturating_add(48);
+                    let bytes = dst.capacity()
+                        .saturating_add(btree_insert_bytes::<String, ()>(rows.files[file].expected_file_deps.len()));
                     Self::absorb_pre_or_admit(
                         &mut rows.files[file].row_guard,
                         pre_guard,
@@ -4353,7 +5102,8 @@ impl IrCache {
             }
             IrCacheSnapshotV3Row::Waiter(key, path) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &path) {
-                    let bytes = key.capacity().saturating_add(48);
+                    let bytes = key.capacity()
+                        .saturating_add(btree_insert_bytes::<String, ()>(rows.files[file].expected_waiter_keys.len()));
                     Self::absorb_pre_or_admit(
                         &mut rows.files[file].row_guard,
                         pre_guard,

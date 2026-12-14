@@ -320,6 +320,8 @@ impl ResourceGovernor {
             .checked_add(bytes)
             .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
         if class == CapacityClass::TransientWorking && new_class > limit {
+            #[cfg(all(test, feature = "compact-test-support"))]
+            heap_meter::denied();
             return Err(ResourceBudgetError::WorkingBudgetExceeded {
                 phase,
                 resource,
@@ -364,6 +366,8 @@ impl ResourceGovernor {
         inner.peak_managed_total_bytes = inner.peak_managed_total_bytes.max(new_total);
         #[cfg(feature = "compact-test-support")]
         GLOBAL_MANAGED_FOR_TEST.fetch_add(bytes as i64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(test, feature = "compact-test-support"))]
+        heap_meter::managed(bytes as i64);
         Ok(())
     }
 
@@ -396,6 +400,8 @@ impl ResourceGovernor {
         )?;
         #[cfg(feature = "compact-test-support")]
         GLOBAL_MANAGED_FOR_TEST.fetch_sub(bytes as i64, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(test, feature = "compact-test-support"))]
+        heap_meter::managed(-(bytes as i64));
         Ok(())
     }
 
@@ -557,6 +563,101 @@ static GLOBAL_MANAGED_FOR_TEST: std::sync::atomic::AtomicI64 = std::sync::atomic
 #[doc(hidden)]
 pub fn global_managed_bytes_for_test() -> i64 {
     GLOBAL_MANAGED_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Test-binary heap meter: on a thread that enables it, every allocation
+/// instant compares the thread's live Rust heap growth with the bytes that
+/// thread has admitted to any ledger since the meter was started.
+#[cfg(all(test, feature = "compact-test-support"))]
+pub(crate) mod heap_meter {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Default)]
+    struct State { on: bool, frozen: bool, live: i64, managed: i64, peak_live: i64, max_uncovered: i64 }
+
+    thread_local! {
+        static STATE: Cell<State> = const { Cell::new(State { on: false, frozen: false, live: 0, managed: 0, peak_live: 0, max_uncovered: 0 }) };
+    }
+
+    pub(crate) fn managed(delta: i64) {
+        let _ = STATE.try_with(|cell| {
+            let mut s = cell.get();
+            if s.on {
+                s.managed += delta;
+                cell.set(s);
+            }
+        });
+    }
+
+    /// A working-budget denial: coverage is judged up to this instant; what
+    /// follows is error reporting and unwinding of covered state.
+    pub(crate) fn denied() {
+        let _ = STATE.try_with(|cell| {
+            let mut s = cell.get();
+            if s.on {
+                s.frozen = true;
+                cell.set(s);
+            }
+        });
+    }
+
+    fn live(delta: i64) {
+        let _ = STATE.try_with(|cell| {
+            let mut s = cell.get();
+            if s.on {
+                s.live += delta;
+                s.peak_live = s.peak_live.max(s.live);
+                if delta > 0 && !s.frozen {
+                    s.max_uncovered = s.max_uncovered.max(s.live - s.managed);
+                }
+                cell.set(s);
+            }
+        });
+    }
+
+    /// Peak live heap growth and the largest (live growth - admitted growth)
+    /// observed at any allocation instant while `f` ran on this thread.
+    #[derive(Debug, Clone, Copy)]
+    pub(crate) struct Reading { pub(crate) peak_live: i64, pub(crate) max_uncovered: i64, pub(crate) live_after: i64, pub(crate) managed_after: i64 }
+
+    pub(crate) fn measure<R>(f: impl FnOnce() -> R) -> (R, Reading) {
+        STATE.with(|cell| cell.set(State { on: true, ..State::default() }));
+        let out = f();
+        let s = STATE.with(|cell| { let s = cell.get(); cell.set(State::default()); s });
+        (out, Reading { peak_live: s.peak_live, max_uncovered: s.max_uncovered, live_after: s.live, managed_after: s.managed })
+    }
+
+    struct Meter;
+
+    unsafe impl GlobalAlloc for Meter {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc(layout) };
+            if !ptr.is_null() { live(layout.size() as i64); }
+            ptr
+        }
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let ptr = unsafe { System.alloc_zeroed(layout) };
+            if !ptr.is_null() { live(layout.size() as i64); }
+            ptr
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) };
+            live(-(layout.size() as i64));
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let out = unsafe { System.realloc(ptr, layout, new_size) };
+            if !out.is_null() {
+                // A moving reallocation briefly holds both blocks.
+                live(new_size as i64);
+                live(-(layout.size() as i64));
+            }
+            out
+        }
+    }
+
+    #[global_allocator]
+    static METER: Meter = Meter;
 }
 
 /// Owns a charge on a ledger until it is dropped or transferred to another owner.

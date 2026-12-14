@@ -25,8 +25,10 @@ use crate::ir::{
     ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ir_cache::{
-    decode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+    ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
 };
+#[cfg(any(test, feature = "compact-test-support"))]
+use crate::ir_cache::decode_rkyv;
 use crate::export_index::SummaryLookup;
 use crate::partition_driver::{DependencyKeyRows, DependencyKeySet, ResolverOutputAdmission, ResolverVec};
 use crate::resource::ResourceBudgetError;
@@ -2363,6 +2365,160 @@ struct CFileResolvedDto {
     known_rejected_headers: Vec<String>,
 }
 
+use crate::c_lang::{
+    ArchivedCCallArg, ArchivedCCallKind, ArchivedCCallSite, ArchivedCFuncDeclInfo, ArchivedCFuncDefInfo,
+    ArchivedCIncludeKind, ArchivedCIncludeSite, ArchivedCSigStatus, ArchivedCSimpleType, ArchivedCTopLevelItem,
+};
+
+crate::ir_cache::decode_heap_inline!(CSimpleBaseType, CStorageSpec);
+crate::ir_cache::decode_heap_struct! {
+    CFileExtractDto => ArchivedCFileExtractDto {
+        rel_path, module_name, admission_rule_ver, is_header, is_admitted, parse_status, parse_error_count,
+        has_top_level_parse_error, has_unsupported_lexing, has_pragma_once, canonical_include_guard, symbols,
+        func_defs, top_level_items, call_sites, referenced_idents, body_fp, provider_fp, resolution_fp,
+    };
+    CSymbolDto => ArchivedCSymbolDto {
+        canonical_key, name, qualified_name, kind, start_line, end_line, header_start_byte, decl_start_byte,
+        decl_end_byte, stmt_end_byte, name_start_byte, name_end_byte, is_durable, has_parse_error, fingerprint_str,
+        is_conditional,
+    };
+    CSimpleType => ArchivedCSimpleType { base, base_const, base_volatile, ptr_quals };
+    CIncludeSite => ArchivedCIncludeSite { kind, line, start_byte, is_conditional };
+    CFuncDeclInfo => ArchivedCFuncDeclInfo {
+        name, storage, sig, has_unsupported_attr, line, start_byte, is_conditional, has_parse_error,
+    };
+    CFuncDefInfo => ArchivedCFuncDefInfo {
+        symbol_idx, name, storage, sig, has_unsupported_attr, start_byte, end_byte, line, is_conditional,
+        has_parse_error, has_body_preproc_hazard,
+    };
+    CCallSite => ArchivedCCallSite {
+        func_def_idx, enclosing_symbol_idx, kind, raw_target, arg_count, args, line, byte_offset, shadowed_by_local,
+        shadowed_by_block_func_decl, has_prior_body_preproc_hazard, has_generic_in_expr, has_parse_error,
+        enclosing_call_targets,
+    };
+    CFileResolvedDto => ArchivedCFileResolvedDto {
+        nodes, edges, unresolved, rel_path, module_name, content_blake3, body_fp, resolution_fp, complete,
+        parse_status, parse_error_count, unresolved_count, module_deps, waiters, known_rejected_headers,
+    };
+    CNodeDto => ArchivedCNodeDto {
+        canonical_key, file_path, module_name, name, qualified_name, kind, start_line, end_line, is_module,
+        is_durable, has_parse_error, ast_v2_fp, resolution_fp,
+    };
+    CEdgeDto => ArchivedCEdgeDto { src, dst, relation, confidence, prov_kind, site_file, site_line, evidence };
+    CUnresDto => ArchivedCUnresDto {
+        file, enclosing_symbol, line, kind, raw_target, reason_tag, reason_text, candidates,
+    };
+}
+crate::ir_cache::decode_heap_enum! {
+    CSigStatus => ArchivedCSigStatus {
+        Supported { ret: CSimpleType, params: Vec<CSimpleType>, is_variadic: bool },
+        Unsupported { reason: String },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    CIncludeKind => ArchivedCIncludeKind {
+        Quoted { raw: String, resolved_rel: Option<String> },
+        AngleBracket { raw: String },
+        MacroGenerated { raw: String },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    CTopLevelItem => ArchivedCTopLevelItem {
+        Include(site: CIncludeSite),
+        NonGuardMacroDef { name: String, is_function_like: bool, line: u32, start_byte: usize },
+        Undef { name: String, line: u32, start_byte: usize },
+        UnknownDirective { raw: String, line: u32, start_byte: usize },
+        NonGuardConditional { start_byte: usize, end_byte: usize, line: u32, macro_names: Vec<String>, decl_names: Vec<String> },
+        FuncDecl(decl: CFuncDeclInfo),
+        FuncDef(index: usize),
+        OrdinaryShadow { name: String, start_byte: usize },
+        UnsupportedTopLevel { line: u32, start_byte: usize },
+    }
+}
+crate::ir_cache::decode_heap_enum! {
+    CCallKind => ArchivedCCallKind { DirectIdent(name: String), DynamicIndirect(raw: String) }
+}
+crate::ir_cache::decode_heap_enum! {
+    CCallArg => ArchivedCCallArg { ExactScalarType(ty: CSimpleType), OrdinaryStringLiteral, Unsupported }
+}
+
+/// Owned bytes `into_extraction` allocates beyond the consumed DTO: the
+/// symbol vector, each parsed `SymbolKey` (substrings of the canonical key)
+/// and fingerprint parsing (`lang` or legacy text, hash text, 16 bytes).
+fn c_parsed_conversion_bytes(
+    archived: &ArchivedCFileExtractDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    acc.rows::<CSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        acc.text(&symbol.canonical_key)?;
+        if let Some(fp) = symbol.fingerprint_str.as_ref() {
+            acc.add(fp.len())?;
+            acc.add(32 + 16)?;
+        }
+    }
+    Ok(())
+}
+
+/// Owned bytes `decode_c_resolved_v2` and the caller's rejected-header set
+/// allocate beyond the consumed DTO: the node map with cloned keys, the edge
+/// and unresolved vectors, capability labels, and the dependency, waiter and
+/// rejected-header sets.
+fn c_resolved_conversion_bytes(
+    archived: &ArchivedCFileResolvedDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), crate::resource::ResourceBudgetError> {
+    acc.collect_tree::<String, CNodeDto>(archived.nodes.len())?;
+    archived.nodes.iter().try_for_each(|node| acc.text(&node.canonical_key))?;
+    acc.rows::<PartitionEdge>(archived.edges.len())?;
+    acc.rows::<UnresolvedReference>(archived.unresolved.len())?;
+    acc.add("c".len() + "ast_v2_local".len() + "c_ast_v2_cross_file".len())?;
+    acc.collect_tree::<String, ()>(archived.module_deps.len())?;
+    acc.collect_tree::<String, ()>(archived.waiters.len())?;
+    acc.collect_tree::<String, ()>(archived.known_rejected_headers.len())
+}
+
+fn decode_c_parsed_admitted(
+    bytes: &[u8], max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor, source: bool,
+) -> Result<(CFileExtraction, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let body = validate_c_header(bytes)?;
+    crate::ir_cache::decode_rkyv_admitted::<CFileExtractDto, _, _>(
+        body, max_blob_bytes, max_total_bytes, decoded_acc, gov, "c-cached-parsed", source,
+        c_parsed_conversion_bytes, CFileExtractDto::into_extraction,
+    )
+}
+
+fn decode_c_resolved_admitted(
+    bytes: &[u8], max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<((PerFileResolution, Vec<String>), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let body = validate_c_header(bytes)?;
+    crate::ir_cache::decode_rkyv_admitted::<CFileResolvedDto, _, _>(
+        body, max_blob_bytes, max_total_bytes, decoded_acc, gov, "c-cached-resolution", false,
+        c_resolved_conversion_bytes, c_resolution_from_dto,
+    )
+}
+
+/// Heap of a retained rejected-header set; the resolved decode admits it.
+fn c_rejected_heap(set: &BTreeSet<String>) -> Result<usize, crate::resource::ResourceBudgetError> {
+    let mut bytes = crate::ir_cache::DecodeBytes::default();
+    bytes.tree::<String, ()>(set.len())?;
+    set.iter().try_for_each(|path| bytes.add(path.capacity()))?;
+    Ok(bytes.bytes())
+}
+
+/// Temporaries of the C fingerprint checks: one canonical key spelling at a
+/// time and two fingerprint hex strings.
+fn c_validation_bytes(ext: &CFileExtraction) -> Result<usize, crate::resource::ResourceBudgetError> {
+    let mut longest = 0usize;
+    for symbol in &ext.symbols {
+        let len = symbol.key.canonical_parts().iter().try_fold(0usize, |n, part| {
+            crate::partition_driver::add_work(n, part.len(), "c-cached-validation")
+        })?;
+        longest = longest.max(len);
+    }
+    crate::partition_driver::add_work(longest, 2 * 64, "c-cached-validation")
+}
+
 fn inspect_c_header(bytes: &[u8]) -> Result<(u32, &[u8]), IrCacheError> {
     if bytes.len() < C_IR_CACHE_HEADER_LEN || &bytes[..8] != C_IR_CACHE_MAGIC {
         return Err(IrCacheError::Codec("invalid CIRV magic header".to_string()));
@@ -2748,6 +2904,7 @@ fn encode_c_parsed_v2(ext: &CFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     out.extend_from_slice(&body);
     Ok(out)
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_c_parsed_v2(
     bytes: &[u8],
@@ -2850,6 +3007,7 @@ fn encode_c_resolved_v2(
     out.extend_from_slice(&body);
     Ok(out)
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_c_resolved_v2(
     bytes: &[u8],
@@ -2859,6 +3017,10 @@ fn decode_c_resolved_v2(
 ) -> Result<(PerFileResolution, Vec<String>), IrCacheError> {
     let body = validate_c_header(bytes)?;
     let dto: CFileResolvedDto = decode_rkyv(body, max_blob_bytes, max_total_bytes, decoded_acc)?;
+    c_resolution_from_dto(dto)
+}
+
+fn c_resolution_from_dto(dto: CFileResolvedDto) -> Result<(PerFileResolution, Vec<String>), IrCacheError> {
     let nodes = dto.nodes.into_iter().map(|node| {
         (node.canonical_key.clone(), node)
     }).collect();
@@ -3562,7 +3724,7 @@ mod compact_driver {
         limits: priornoesis_storage::IrCacheLimits, gov: &mut ResourceGovernor,
     ) -> Result<(usize, usize), crate::ir_cache::CompactCacheLoadError> {
         validate_c_cache_headers_admitted(rows.iter(), limits, gov)?;
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::C);
         let count = batches.entries(PartitionKind::C).count();
         let _plan = admit_working_set(gov, "c-cache-edit-plan", &[
             (previous.len(), size_of::<&str>() + 128),
@@ -3613,7 +3775,7 @@ mod compact_driver {
             full = true;
         }
         let rejected = &batches.inventory.c_rejected_header_paths;
-        full |= rejected_before.as_ref().is_some_and(|previous| previous != rejected);
+        full |= rejected_before.as_ref().is_some_and(|(previous, _)| previous != rejected);
         let ctx = CResolutionContext::build(&driver.exports, &driver.call_names, rejected, gov)?;
         let mut resolved = 0;
         let mut previous = previous.into_iter().peekable();
@@ -3627,30 +3789,23 @@ mod compact_driver {
                 continue;
             }
             let ((ext, _parsed_guard), held_len) = if let Some((payload, _hold)) = edit.as_ref() {
-                let decode = admit_working_set(gov, "c-cached-edit", &[(3, payload.len())])?;
-                let ext = decode_c_parsed_v2(
-                    payload,
-                    usize::MAX,
-                    limits.max_total_hydrated_bytes.max(payload.len()),
-                    &mut 0,
+                let decoded = decode_c_parsed_admitted(
+                    payload, usize::MAX, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0, gov, true,
                 )?;
-                ((ext, decode), payload.len())
+                (decoded, payload.len())
             } else {
                 let row = old.as_ref().expect("C resolution requires a checked or freshly parsed payload");
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "c-cached-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
-                let ext = decode_c_parsed_v2(
+                let decoded = decode_c_parsed_admitted(
                     &parsed_bytes,
                     limits.max_blob_bytes,
                     limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
                     &mut 0,
+                    gov,
+                    false,
                 )?;
                 let len = parsed_bytes.len();
-                ((ext, decode), len)
+                (decoded, len)
             };
             let _ = held_len;
             ctx.with_resolution(&ext, false, gov, |result, gov| {
@@ -3797,6 +3952,7 @@ fn validate_c_cache_headers_inner<'a, E: From<IrCacheError>>(
     }
     Ok(())
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_c_file(
     entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize, decoded_acc: &mut usize,
@@ -3817,43 +3973,44 @@ fn decode_verified_c_file_admitted(
     entry: &HydratedPartitionFile,
     limits: priornoesis_storage::IrCacheLimits,
     decoded_acc: &mut usize,
-    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+    expected_rejected_headers: &mut Option<(BTreeSet<String>, crate::resource::AdmissionGuard)>,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<((CFileExtraction, PerFileResolution), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
     let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let (ext, mut guard) = decode_c_parsed_admitted(
+        &parsed_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded_acc, gov, false,
+    )?;
+    drop(parsed_bytes);
+    check_c_admission(entry, &ext)?;
+    {
+        let _validation = crate::ir_cache::admit_cache_working_set(gov, "c-cached-validation", &[(1, c_validation_bytes(&ext)?)])?;
+        check_c_fingerprints(entry, &ext)?;
+    }
     let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "c-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
+    let ((res, entry_rejected), resolved_guard) = decode_c_resolved_admitted(
+        &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, decoded_acc, gov,
     )?;
-    let decoded = decode_verified_c_payloads(
-        entry,
-        &parsed_bytes,
-        &resolved_bytes,
-        limits.max_blob_bytes,
-        limits.max_total_hydrated_bytes,
-        decoded_acc,
-        expected_rejected_headers,
-    )?;
-    Ok((decoded, guard))
+    drop(resolved_bytes);
+    guard.absorb(resolved_guard);
+    let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
+    match expected_rejected_headers {
+        Some((prev_rej, _)) if prev_rej != &entry_rej_set => {
+            return Err(IrCacheError::Integrity(format!(
+                "mismatched rejected-header inventory in hydrated C entry '{}'",
+                entry.rel_path
+            )).into());
+        }
+        Some(_) => {}
+        None => {
+            let retained = c_rejected_heap(&entry_rej_set)?;
+            *expected_rejected_headers = Some((entry_rej_set, guard.split_off(retained as u64)));
+        }
+    }
+    check_c_resolution(entry, &ext, &res)?;
+    Ok(((ext, res), guard))
 }
 
-fn decode_verified_c_payloads(
-    entry: &HydratedPartitionFile,
-    parsed_payload: &[u8],
-    resolved_payload: &[u8],
-    max_blob_bytes: usize,
-    max_total_bytes: usize,
-    decoded_acc: &mut usize,
-    expected_rejected_headers: &mut Option<BTreeSet<String>>,
-) -> Result<(CFileExtraction, PerFileResolution), IrCacheError> {
-    let ext = decode_c_parsed_v2(
-        parsed_payload,
-        max_blob_bytes,
-        max_total_bytes,
-        decoded_acc,
-    )?;
+fn check_c_admission(entry: &HydratedPartitionFile, ext: &CFileExtraction) -> Result<(), IrCacheError> {
     if ext.rel_path != entry.rel_path
         || ext.admission_rule_ver != C_ADMISSION_RULE_VER
         || !ext.is_admitted
@@ -3864,34 +4021,24 @@ fn decode_verified_c_payloads(
             entry.rel_path
         )));
     }
+    Ok(())
+}
+
+fn check_c_fingerprints(entry: &HydratedPartitionFile, ext: &CFileExtraction) -> Result<(), IrCacheError> {
     if ext.body_fp != entry.content_blake3
         || ext.body_fp != entry.body_fp
-        || recompute_c_provider_fp(&ext) != entry.file_resolution_fp
-        || recompute_c_resolution_fp(&ext) != entry.resolution_fp
+        || recompute_c_provider_fp(ext) != entry.file_resolution_fp
+        || recompute_c_resolution_fp(ext) != entry.resolution_fp
     {
         return Err(IrCacheError::IncompatiblePartition(format!(
             "stale or mismatched C cache metadata for '{}'",
             entry.rel_path
         )));
     }
+    Ok(())
+}
 
-    let (res, entry_rejected) = decode_c_resolved_v2(
-        resolved_payload,
-        max_blob_bytes,
-        max_total_bytes,
-        decoded_acc,
-    )?;
-    let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
-    if let Some(prev_rej) = expected_rejected_headers {
-        if prev_rej != &entry_rej_set {
-            return Err(IrCacheError::Integrity(format!(
-                "mismatched rejected-header inventory in hydrated C entry '{}'",
-                entry.rel_path
-            )));
-        }
-    } else {
-        *expected_rejected_headers = Some(entry_rej_set);
-    }
+fn check_c_resolution(entry: &HydratedPartitionFile, ext: &CFileExtraction, res: &PerFileResolution) -> Result<(), IrCacheError> {
     let summary = res.file_summary.as_ref().ok_or_else(|| {
         IrCacheError::Integrity(format!(
             "missing FileIrSummary in hydrated C entry '{}'",
@@ -3914,6 +4061,45 @@ fn decode_verified_c_payloads(
             entry.rel_path
         )));
     }
+    Ok(())
+}
+#[cfg(any(test, feature = "compact-test-support"))]
+
+fn decode_verified_c_payloads(
+    entry: &HydratedPartitionFile,
+    parsed_payload: &[u8],
+    resolved_payload: &[u8],
+    max_blob_bytes: usize,
+    max_total_bytes: usize,
+    decoded_acc: &mut usize,
+    expected_rejected_headers: &mut Option<BTreeSet<String>>,
+) -> Result<(CFileExtraction, PerFileResolution), IrCacheError> {
+    let ext = decode_c_parsed_v2(
+        parsed_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    check_c_admission(entry, &ext)?;
+    check_c_fingerprints(entry, &ext)?;
+    let (res, entry_rejected) = decode_c_resolved_v2(
+        resolved_payload,
+        max_blob_bytes,
+        max_total_bytes,
+        decoded_acc,
+    )?;
+    let entry_rej_set: BTreeSet<String> = entry_rejected.into_iter().collect();
+    if let Some(prev_rej) = expected_rejected_headers {
+        if prev_rej != &entry_rej_set {
+            return Err(IrCacheError::Integrity(format!(
+                "mismatched rejected-header inventory in hydrated C entry '{}'",
+                entry.rel_path
+            )));
+        }
+    } else {
+        *expected_rejected_headers = Some(entry_rej_set);
+    }
+    check_c_resolution(entry, &ext, &res)?;
     Ok((ext, res))
 }
 
@@ -3950,15 +4136,10 @@ pub(crate) fn emit_cached_c(
         if let Some(deps) = relationships.as_deref_mut() {
             let (resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "c-cached-file",
-                    &[(2, resolved_bytes.len())],
+                let ((resolved, _), guard) = decode_c_resolved_admitted(
+                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, gov,
                 )?;
-                let (resolved, _) = decode_c_resolved_v2(
-                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-                )?;
-                (resolved, scratch)
+                (resolved, guard)
             };
             for edge in &resolved.edges {
                 sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -4040,4 +4221,46 @@ fn s3c_c_streaming_projection() {
     assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
     drop(graph);
     assert_eq!(governor.ledger_snapshot().managed_total_bytes, 0);
+}
+
+#[cfg(all(test, feature = "compact-test-support"))]
+mod s4_hydration_decode_tests {
+    use super::*;
+    use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
+
+    #[test]
+    fn s4_hydration_c_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("    missing_target_{i:05}(x + {});\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("int declared_{i:05}(int a, const char *b) {{ return a; }}\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("src/heavy.c".to_string(), format!("#include \"tiny.h\"\n{defs}void heavy_entry(int x) {{\n{body}}}\n").into_bytes());
+            srcs.insert("src/tiny.h".to_string(), b"int tiny_value(void);\n".to_vec());
+            srcs.insert("src/tiny.c".to_string(), b"#include \"tiny.h\"\nint tiny_value(void) { return 1; }\n".to_vec());
+            let rows = rows(CGraphBuilder::build_from_sources(&srcs).export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("c calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_c_parsed_admitted(&row.parsed_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov, false)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_c_resolved_admitted(&row.resolved_payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| {
+                    let mut rejected = None;
+                    let decoded = decode_verified_c_file_admitted(row, limits, &mut 0, &mut rejected, gov)?;
+                    Ok((decoded, rejected))
+                });
+                let source = covered(&format!("{label} edit source"), None, |gov| {
+                    decode_c_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                }).unwrap();
+                let denied = covered(&format!("{label} edit source tight"), Some(source.peak_transient - 1), |gov| {
+                    decode_c_parsed_admitted(&row.parsed_payload, usize::MAX, usize::MAX, &mut 0, gov, true)
+                });
+                assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. }))),
+                    "{label}: source decode denial is a genuine budget failure, got {denied:?}");
+            }
+        }
+    }
 }

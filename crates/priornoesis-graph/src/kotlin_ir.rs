@@ -3693,6 +3693,27 @@ struct UnresolvedDto {
     candidates: Vec<String>,
 }
 
+crate::ir_cache::decode_heap_struct! {
+    KtParsedDto => ArchivedKtParsedDto {
+        rel_path, body_fp, is_admitted, source_root_kind, source_root_mod, source_root_set, package_name,
+        poisoned_header, parse_status, parse_error_count, has_wildcard_import, has_kmp_expect_actual, module_key,
+        imports, symbols, supertypes, ctor_delegations, call_sites,
+    };
+    KtSymbolDto => ArchivedKtSymbolDto {
+        key, container, name, qualified_name, kind, full_sig, sig_hash, visibility, modality, flags, type_params,
+        params, return_type, spans, identity_stability, has_parse_error, fingerprint,
+    };
+    KtArgDto => ArchivedKtArgDto { kind, int_val_str, str_a, flag_a, is_named, smart_cast_failed };
+    KtSupertypeDto => ArchivedKtSupertypeDto {
+        owner_class_key, owner_ctor_key, raw_type_name, simple_name, is_delegated_by, has_ctor_args, ctor_args, line,
+    };
+    KtCtorDelegDto => ArchivedKtCtorDelegDto { owner_class_key, ctor_key, is_this, args, line };
+    KtCallSiteDto => ArchivedKtCallSiteDto {
+        enclosing_symbol, enclosing_class_key, flags, form_kind, str_a, str_b, super_qualifier, recv_binding, args,
+        local_shadow, receiver_shadow, line,
+    };
+}
+
 fn write_kt_header(out: &mut Vec<u8>) {
     out.extend_from_slice(KT_IR_CACHE_MAGIC);
     out.extend_from_slice(&KT_IR_CACHE_FORMAT_VER.to_le_bytes());
@@ -4483,6 +4504,103 @@ fn encode_kt_parsed_v1_guarded(
     }
 }
 
+/// Owned bytes `dto_to_ext` allocates beyond the deserialized DTO, which it
+/// consumes: the converted import, symbol, parameter, supertype, delegation,
+/// call-site and argument vectors; the per-symbol key clones; fingerprint
+/// parsing (`lang` and hash text plus the 16 decoded bytes); and the shared
+/// `Arc<str>` copies of call-site and argument text.
+fn kt_parsed_conversion_bytes(
+    archived: &ArchivedKtParsedDto, acc: &mut crate::ir_cache::DecodeBytes,
+) -> Result<(), ResourceBudgetError> {
+    let args = |acc: &mut crate::ir_cache::DecodeBytes, args: &rkyv::vec::ArchivedVec<ArchivedKtArgDto>| {
+        acc.rows::<KotlinCallArg>(args.len())?;
+        args.iter().filter(|arg| arg.kind == 8).try_for_each(|arg| acc.arc_text(arg.str_a.len()))
+    };
+    acc.text(&archived.rel_path)?;
+    acc.rows::<crate::kotlin_lang::KotlinImport>(archived.imports.len())?;
+    acc.rows::<KotlinSymbol>(archived.symbols.len())?;
+    for symbol in archived.symbols.iter() {
+        acc.text(&archived.rel_path)?;
+        acc.opt_text(&symbol.container)?;
+        acc.text(&symbol.name)?;
+        acc.text(&symbol.kind)?;
+        acc.opt_text(&symbol.sig_hash)?;
+        acc.rows::<KotlinParam>(symbol.params.len())?;
+        if let Some(fp) = symbol.fingerprint.as_ref() {
+            acc.add(fp.len())?;
+            acc.add(32 + 16)?;
+        }
+    }
+    acc.rows::<crate::kotlin_lang::KotlinSupertypeRef>(archived.supertypes.len())?;
+    archived.supertypes.iter().try_for_each(|sup| args(acc, &sup.ctor_args))?;
+    acc.rows::<crate::kotlin_lang::KotlinCtorDelegation>(archived.ctor_delegations.len())?;
+    archived.ctor_delegations.iter().try_for_each(|cd| args(acc, &cd.args))?;
+    acc.rows::<KotlinCallSite>(archived.call_sites.len())?;
+    for cs in archived.call_sites.iter() {
+        acc.arc_text(cs.enclosing_symbol.len())?;
+        if let Some(key) = cs.enclosing_class_key.as_ref() {
+            acc.arc_text(key.len())?;
+        }
+        if let Some(rb) = cs.recv_binding.as_ref() {
+            acc.arc_text(rb.0.len())?;
+            acc.arc_text(rb.1.len())?;
+        }
+        args(acc, &cs.args)?;
+    }
+    Ok(())
+}
+
+/// Decodes a stored Kotlin parsed payload under a reservation computed from
+/// the validated archive before any owned state is materialized. The
+/// returned guard covers the extraction and must outlive it.
+fn decode_kt_parsed_admitted(
+    bytes: &[u8],
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut ResourceGovernor,
+) -> Result<(KotlinFileExtraction, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    decode_kt_parsed_admitting(bytes, limits, decoded_acc, gov, false)
+}
+
+/// `source`: the payload was encoded by the running cold build, so a denial
+/// is a genuine budget failure rather than a cache fallback.
+fn decode_kt_parsed_admitting(
+    bytes: &[u8],
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    gov: &mut ResourceGovernor,
+    source: bool,
+) -> Result<(KotlinFileExtraction, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    if bytes.len() > limits.max_blob_bytes {
+        return Err(IrCacheError::CapExceeded("KTIRV parsed blob exceeds max_blob_bytes".to_string()).into());
+    }
+    *decoded_acc = decoded_acc.saturating_add(bytes.len());
+    if *decoded_acc > limits.max_total_hydrated_bytes {
+        return Err(IrCacheError::CapExceeded("KTIRV total bytes exceed max_total_bytes".to_string()).into());
+    }
+    let (fmt, sem, epoch, adm) = inspect_kt_header(bytes)?;
+    if fmt != KT_IR_CACHE_FORMAT_VER
+        || sem != KOTLIN_SEMANTICS_COMPAT_VER
+        || epoch != KOTLIN_GRAMMAR_EPOCH
+        || adm != KT_ADMISSION_POLICY_VER
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "KTIRV parsed header mismatch ({fmt},{sem},{epoch},{adm})"
+        )).into());
+    }
+    let body = &bytes[KT_HEADER_LEN..];
+    if source {
+        crate::ir_cache::decode_archive_admitted_source::<KtParsedDto, _, _>(
+            body, gov, "kotlin-cold-cache-decode", kt_parsed_conversion_bytes, |dto| Ok(dto_to_ext(dto)),
+        )
+    } else {
+        crate::ir_cache::decode_archive_admitted::<KtParsedDto, _, _>(
+            body, gov, "kotlin-cached-parsed", kt_parsed_conversion_bytes, |dto| Ok(dto_to_ext(dto)),
+        )
+    }
+}
+#[cfg(any(test, feature = "compact-test-support"))]
+
 fn decode_kt_parsed_v1(
     bytes: &[u8],
     max_blob_bytes: usize,
@@ -4571,9 +4689,10 @@ fn kt_resolved_decode_bytes(archived: &ArchivedKtResolvedDto) -> Result<usize, R
         s.as_ref().map_or(Ok(()), |s| bytes.add(s.len()))
     };
     let set = |bytes: &mut crate::export_index::SummaryCapacity, items: &rkyv::vec::ArchivedVec<rkyv::string::ArchivedString>| -> Result<(), ResourceBudgetError> {
-        bytes.add(crate::partition_driver::mul_work(items.len(), size_of::<String>(), RESOURCE)?)?;
-        bytes.add(crate::partition_driver::mul_work(items.len(), size_of::<String>(), RESOURCE)?)?;
-        bytes.add(crate::partition_driver::mul_work(items.len(), crate::ir_cache::cache_tree_row::<String, ()>(), RESOURCE)?)?;
+        let mut collect = crate::ir_cache::DecodeBytes::default();
+        collect.rows::<String>(items.len())?;
+        collect.collect_tree::<String, ()>(items.len())?;
+        bytes.add(collect.bytes())?;
         for item in items.iter() {
             bytes.add(item.len())?;
         }
@@ -4596,8 +4715,11 @@ fn kt_resolved_decode_bytes(archived: &ArchivedKtResolvedDto) -> Result<usize, R
     }
     let unresolved = archived.unresolved.len();
     bytes.add(crate::partition_driver::mul_work(
-        unresolved, size_of::<UnresolvedDto>() + 2 * size_of::<UnresolvedReference>(), RESOURCE,
+        unresolved, size_of::<UnresolvedDto>() + size_of::<UnresolvedReference>(), RESOURCE,
     )?)?;
+    let mut sort = crate::ir_cache::DecodeBytes::default();
+    sort.sort_scratch::<UnresolvedReference>(unresolved)?;
+    bytes.add(sort.bytes())?;
     for reference in archived.unresolved.iter() {
         for s in [&reference.file, &reference.raw_target, &reference.detail] {
             text(&mut bytes, s)?;
@@ -4659,6 +4781,7 @@ fn decode_kt_resolved_admitted(
         },
     )
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_kt_resolved_v1(
     bytes: &[u8],
@@ -5472,6 +5595,41 @@ mod tests {
         n
     }
 
+    #[cfg(feature = "compact-test-support")]
+    #[test]
+    fn s4_hydration_kotlin_decode_admission_covers_parsed_and_resolved_heavy_rows() {
+        use crate::ir_cache::decode_admission_controls::{covered_and_denied, rows};
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        for (calls, decls) in [(0usize, 0usize), (25, 0), (40, 30), (3_500, 0), (7_000, 0), (0, 2_000), (3_500, 2_000)] {
+            let body: String = (0..calls).map(|i| format!("    missingTarget{i:05}(arg{})\n", i % 7)).collect();
+            let defs: String = (0..decls).map(|i| format!("fun declared{i:05}(a: Int, b: String?): Int = a\n")).collect();
+            let mut srcs = BTreeMap::new();
+            srcs.insert("src/heavy/Heavy.kt".to_string(),
+                format!("package heavy\n\n{defs}fun heavyEntry() {{\n{body}}}\n").into_bytes());
+            srcs.insert("src/tiny/Tiny.kt".to_string(), b"package tiny\n\nfun tinyValue(): Int = 1\n".to_vec());
+            let rows = rows(KotlinGraphBuilder::build_from_sources(&srcs).export_cache_entries().unwrap());
+            for row in &rows {
+                let label = format!("kotlin calls={calls} decls={decls} {}", row.rel_path);
+                covered_and_denied(&format!("{label} parsed"), |gov| {
+                    decode_kt_parsed_admitted(&row.parsed_payload, limits, &mut 0, gov)
+                });
+                covered_and_denied(&format!("{label} resolved"), |gov| {
+                    decode_kt_resolved_admitted(&row.resolved_payload, limits, &mut 0, KotlinParseStatus::Ok, gov)
+                });
+                covered_and_denied(&format!("{label} file"), |gov| {
+                    let mut inventory = None;
+                    let decoded = decode_verified_kt_file_admitted(row, limits, &mut 0, &mut inventory, gov)?;
+                    Ok((decoded, inventory))
+                });
+                covered_and_denied(&format!("{label} cold replay"), |gov| {
+                    let len = row.parsed_payload.len();
+                    let limits = priornoesis_storage::IrCacheLimits { max_blob_bytes: len, max_total_hydrated_bytes: len, ..limits };
+                    decode_kt_parsed_admitted(&row.parsed_payload, limits, &mut 0, gov)
+                });
+            }
+        }
+    }
+
     #[test]
     fn s4_fail7_kotlin_refresh_decode_admission_covers_decoded_state_and_denies_first() {
         use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
@@ -6129,7 +6287,7 @@ mod compact_driver {
         use std::mem::size_of;
 
         validate_kt_cache_headers_admitted(rows.iter(), limits, gov)?;
-        let previous = std::mem::take(rows);
+        let previous = crate::ir_cache::rebuild_partition_rows(rows, batches, crate::workspace_ir::PartitionKind::Kotlin);
         let current_count = batches.entries(PartitionKind::Kotlin).count();
         let mut paths = SummaryCapacity::default();
         for row in &previous {
@@ -6189,7 +6347,7 @@ mod compact_driver {
             add_kotlin_summary(&mut exports, ext, gov)?;
         }
 
-        let old_inventory = old_inventory.unwrap_or_default();
+        let (old_inventory, _old_inventory_guard) = old_inventory.map_or_else(|| (Default::default(), None), |(inv, guard)| (inv, Some(guard)));
         let next_inventory = normalize_inventory(&batches.inventory.kotlin_inventory, &exports);
         let inventory_changed = next_inventory != old_inventory;
         // Provider changes own at most one invalidation key for each old and
@@ -6267,31 +6425,28 @@ mod compact_driver {
                     },
                     gov,
                 )?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "kotlin-cached-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
-                let ext = decode_kt_parsed_v1(
+                let (ext, decode) = decode_kt_parsed_admitted(
                     &parsed_bytes,
-                    usize::MAX,
-                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    priornoesis_storage::IrCacheLimits {
+                        max_blob_bytes: usize::MAX,
+                        max_total_hydrated_bytes: limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                        ..limits
+                    },
                     &mut 0,
+                    gov,
                 )?;
                 (ext, parsed_bytes.len(), decode)
             } else {
                 let row = old.expect("resolution requires old or newly parsed Kotlin payload");
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
-                let decode = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "kotlin-cached-edit",
-                    &[(2, parsed_bytes.len())],
-                )?;
-                let ext = decode_kt_parsed_v1(
+                let (ext, decode) = decode_kt_parsed_admitted(
                     &parsed_bytes,
-                    limits.max_blob_bytes,
-                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    priornoesis_storage::IrCacheLimits {
+                        max_total_hydrated_bytes: limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                        ..limits
+                    },
                     &mut 0,
+                    gov,
                 )?;
                 (ext, parsed_bytes.len(), decode)
             };
@@ -6367,9 +6522,15 @@ mod compact_driver {
                 let mut scratch;
                 let ext = if let Some(cached) = &cached {
                     let len = cached.payload.len();
-                    _codec = admit_working_set(gov, "kotlin-cold-cache-decode", &[(4, len)])?;
-                    let ext = decode_kt_parsed_v1(&cached.payload, len, len, &mut 0)
-                        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+                    let limits = priornoesis_storage::IrCacheLimits {
+                        max_blob_bytes: len, max_total_hydrated_bytes: len, ..Default::default()
+                    };
+                    let (ext, codec) = decode_kt_parsed_admitting(&cached.payload, limits, &mut 0, gov, true)
+                        .map_err(|error| match error {
+                            crate::ir_cache::CompactCacheLoadError::Resource(error) => PublishError::from(error),
+                            other => std::io::Error::new(std::io::ErrorKind::InvalidData, other.to_string()).into(),
+                        })?;
+                    _codec = codec;
                     if ext.rel_path != batch.entry.rel_path {
                         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Kotlin cache replay inventory order changed").into());
                     }
@@ -6491,6 +6652,7 @@ fn validate_kt_cache_headers_inner<'a, E: From<IrCacheError>>(
     }
     Ok(())
 }
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_kt_file(
     entry: &HydratedPartitionFile, max_blob_bytes: usize, max_total_bytes: usize,
@@ -6507,31 +6669,59 @@ fn decode_verified_kt_file(
     )
 }
 
+/// Decodes both payloads of a cached Kotlin row, each under its own exact
+/// archive-derived reservation; the returned guard covers both decoded
+/// values. The first row's physical inventory is retained in
+/// `expected_inv` together with the part of the reservation covering it.
 fn decode_verified_kt_file_admitted(
     entry: &HydratedPartitionFile,
     limits: priornoesis_storage::IrCacheLimits,
     decoded_acc: &mut usize,
-    expected_inv: &mut Option<KotlinPhysicalInventory>,
+    expected_inv: &mut Option<(KotlinPhysicalInventory, crate::resource::AdmissionGuard)>,
     gov: &mut ResourceGovernor,
 ) -> Result<((KotlinFileExtraction, FileResolutionOutput), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
     let parsed_bytes = entry.parsed_payload_admitted(limits, gov)?;
+    let (ext, mut guard) = decode_kt_parsed_admitted(&parsed_bytes, limits, decoded_acc, gov)?;
+    drop(parsed_bytes);
+    if ext.rel_path != entry.rel_path || !ext.is_admitted {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "invalid Kotlin admission metadata for '{}'",
+            entry.rel_path
+        )).into());
+    }
     let resolved_bytes = entry.resolved_payload_admitted(limits, gov)?;
-    let guard = crate::ir_cache::admit_cache_working_set(
-        gov,
-        "kotlin-cached-file",
-        &[(2, parsed_bytes.len()), (2, resolved_bytes.len())],
-    )?;
-    let decoded = decode_verified_kt_payloads(
-        entry,
-        &parsed_bytes,
-        &resolved_bytes,
-        limits.max_blob_bytes,
-        limits.max_total_hydrated_bytes,
-        decoded_acc,
-        expected_inv,
-    )?;
-    Ok((decoded, guard))
+    let ((res, row_inv), resolved_guard) = decode_kt_resolved_admitted(&resolved_bytes, limits, decoded_acc, ext.parse_status, gov)?;
+    drop(resolved_bytes);
+    guard.absorb(resolved_guard);
+    validate_kt_metadata(entry, &ext, &res)?;
+    match expected_inv {
+        Some((prev_inv, _)) if *prev_inv != row_inv => {
+            return Err(IrCacheError::Integrity(format!(
+                "mismatched KotlinPhysicalInventory in hydrated entry '{}'",
+                entry.rel_path
+            )).into());
+        }
+        Some(_) => {}
+        None => {
+            let retained = kt_inventory_heap(&row_inv).map_err(crate::ir_cache::CompactCacheLoadError::Resource)?;
+            let inv_guard = guard.split_off(retained as u64);
+            *expected_inv = Some((row_inv, inv_guard));
+        }
+    }
+    Ok(((ext, res), guard))
 }
+
+/// Heap held by a decoded physical inventory: one B-tree node per entry at
+/// most plus the path text. `kt_resolved_decode_bytes` admits at least this.
+fn kt_inventory_heap(inv: &KotlinPhysicalInventory) -> Result<usize, ResourceBudgetError> {
+    let mut bytes = crate::ir_cache::DecodeBytes::default();
+    for set in [&inv.rejected_kt_paths, &inv.colocated_java_paths] {
+        bytes.tree::<String, ()>(set.len())?;
+        set.iter().try_for_each(|path| bytes.add(path.capacity()))?;
+    }
+    Ok(bytes.bytes())
+}
+#[cfg(any(test, feature = "compact-test-support"))]
 
 fn decode_verified_kt_payloads(
     entry: &HydratedPartitionFile,
@@ -6565,13 +6755,34 @@ fn decode_verified_kt_payloads(
     Ok((ext, res))
 }
 
-/// Metadata and inventory checks shared by governed and ungoverned decoding.
+/// Metadata and inventory checks of ungoverned decoding.
+#[cfg(any(test, feature = "compact-test-support"))]
 fn validate_kt_decoded(
     entry: &HydratedPartitionFile,
     ext: &KotlinFileExtraction,
     res: &FileResolutionOutput,
     row_inv: KotlinPhysicalInventory,
     expected_inv: &mut Option<KotlinPhysicalInventory>,
+) -> Result<(), IrCacheError> {
+    validate_kt_metadata(entry, ext, res)?;
+    if let Some(prev_inv) = expected_inv {
+        if prev_inv != &row_inv {
+            return Err(IrCacheError::Integrity(format!(
+                "mismatched KotlinPhysicalInventory in hydrated entry '{}'",
+                entry.rel_path
+            )));
+        }
+    } else {
+        *expected_inv = Some(row_inv);
+    }
+    Ok(())
+}
+
+/// Row metadata checks shared by governed and ungoverned decoding.
+fn validate_kt_metadata(
+    entry: &HydratedPartitionFile,
+    ext: &KotlinFileExtraction,
+    res: &FileResolutionOutput,
 ) -> Result<(), IrCacheError> {
     if ext.body_fp != entry.content_blake3
         || ext.body_fp != entry.body_fp
@@ -6591,16 +6802,6 @@ fn validate_kt_decoded(
             "mismatched Kotlin file_deps/waiters for '{}'",
             entry.rel_path
         )));
-    }
-    if let Some(prev_inv) = expected_inv {
-        if prev_inv != &row_inv {
-            return Err(IrCacheError::Integrity(format!(
-                "mismatched KotlinPhysicalInventory in hydrated entry '{}'",
-                entry.rel_path
-            )));
-        }
-    } else {
-        *expected_inv = Some(row_inv);
     }
     Ok(())
 }
@@ -6646,15 +6847,8 @@ pub(crate) fn emit_cached_kotlin(
             };
             let (mut resolved, _resolved_guard) = {
                 let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
-                let scratch = crate::ir_cache::admit_cache_working_set(
-                    gov,
-                    "kotlin-cached-file",
-                    &[(2, resolved_bytes.len())],
-                )?;
-                let (resolved, _) = decode_kt_resolved_v1(
-                    &resolved_bytes, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded, status,
-                )?;
-                (resolved, scratch)
+                let ((resolved, _), guard) = decode_kt_resolved_admitted(&resolved_bytes, limits, &mut decoded, status, gov)?;
+                (resolved, guard)
             };
             resolved.edges.sort_unstable();
             resolved.edges.dedup();
