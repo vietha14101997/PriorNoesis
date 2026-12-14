@@ -5,7 +5,7 @@
 ```bash
 curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/main/install.sh | bash
 # version-pinned:
-curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-alpha.2/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-alpha.3/install.sh | bash
 ```
 
 `install.sh` needs only base macOS tools (bash 3.2, curl, shasum, tar), no sudo, and no GitHub authentication once the repository is public. It:
@@ -27,7 +27,7 @@ Download the archive and `SHA256SUMS.txt` from the release page, then:
 
 ```bash
 shasum -a 256 -c SHA256SUMS.txt --ignore-missing
-tar -xzf priornoesis-2.0.0-alpha.2-macos-arm64.tar.gz && cd priornoesis-2.0.0-alpha.2-macos-arm64
+tar -xzf priornoesis-2.0.0-alpha.3-macos-arm64.tar.gz && cd priornoesis-2.0.0-alpha.3-macos-arm64
 shasum -a 256 -c BINARY_SHA256.txt
 ./bin/priornoesis install --global --dry-run --json && ./bin/priornoesis install --global
 ```

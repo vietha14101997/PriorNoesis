@@ -4,7 +4,7 @@
 
 *Knowledge before reasoning.*
 
-[![Release](https://img.shields.io/badge/release-v2.0.0--alpha.2-blue)](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.2)
+[![Release](https://img.shields.io/badge/release-v2.0.0--alpha.3-blue)](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.3)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20arm64-lightgrey)](docs/install.md)
 [![Runtime](https://img.shields.io/badge/runtime-native%20Rust-orange)](Cargo.toml)
@@ -32,7 +32,7 @@ priornoesis mode status
 
 Open a new agent session and work normally. The installed guidance tells the agent when to prepare context, when to use structural navigation, and when direct search is sufficient.
 
-[Installation guide](docs/install.md) · [Download release](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.2) · [Runtime and network policy](docs/contracts/runtime-mode.md)
+[Installation guide](docs/install.md) · [Download release](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.3) · [Runtime and network policy](docs/contracts/runtime-mode.md)
 
 ## Why PriorNoesis?
 
@@ -115,7 +115,7 @@ Online mode is optional enrichment. Configure a TypeSafe or OpenRouter key using
 
 When semantic judgment is unavailable, native functionality remains available; optional judgments fall back or are withheld as appropriate. Explicit `decide`, `batch` and `verify` report failure rather than fabricate answers.
 
-The separate [zero-network build](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.2), `priornoesis-offline`, has no network client compiled in. Configured Offline mode in the standard runtime blocks provider requests and automatic update notices; explicitly requested software updates still use the public release network. Use the zero-network build for compile-time network isolation.
+The separate [zero-network build](https://github.com/vietha14101997/PriorNoesis/releases/tag/v2.0.0-alpha.3), `priornoesis-offline`, has no network client compiled in. Configured Offline mode in the standard runtime blocks provider requests and automatic update notices; explicitly requested software updates still use the public release network. Use the zero-network build for compile-time network isolation.
 
 ## Manage your installation
 
@@ -135,7 +135,7 @@ Existing JEV Suite installations can upgrade in place using the same installer. 
 
 ## Release scope and documentation
 
-**v2.0.0-alpha.2** is an open-source prerelease verified on macOS arm64. Its binaries are ad-hoc signed, not Developer ID signed or notarized. Release checksums establish file integrity, not publisher authentication. Other platforms are not release-verified.
+**v2.0.0-alpha.3** is an open-source prerelease verified on macOS arm64. Its binaries are ad-hoc signed, not Developer ID signed or notarized. Release checksums establish file integrity, not publisher authentication. Other platforms are not release-verified.
 
 - [Installation, upgrade, update and uninstall](docs/install.md)
 - [Runtime mode, provider authority and offline fallback](docs/contracts/runtime-mode.md)

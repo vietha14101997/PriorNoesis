@@ -2,7 +2,7 @@
 # PriorNoesis one-line installer bootstrap (macOS arm64).
 #
 #   curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/main/install.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-alpha.2/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/vietha14101997/PriorNoesis/v2.0.0-alpha.3/install.sh | bash
 #
 # The bootstrap only downloads, verifies and hands over to the native installer
 # (`priornoesis install`), which owns hooks, rules, skills, backups and ownership records.
@@ -11,7 +11,7 @@
 # adoption of an existing offline-build installation). Requires only macOS base tools.
 set -euo pipefail
 
-VERSION="${PRIORNOESIS_VERSION:-2.0.0-alpha.2}"
+VERSION="${PRIORNOESIS_VERSION:-2.0.0-alpha.3}"
 BASE_URL="${PRIORNOESIS_RELEASE_BASE_URL:-https://github.com/vietha14101997/PriorNoesis/releases/download}"
 ARCHIVE="priornoesis-${VERSION}-macos-arm64.tar.gz"
 TOP="priornoesis-${VERSION}-macos-arm64"
