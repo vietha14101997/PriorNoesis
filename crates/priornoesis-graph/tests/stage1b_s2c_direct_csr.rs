@@ -125,6 +125,7 @@ fn mixed_workspace_fixture() -> GraphIr {
     .into_graph()
 }
 
+#[cfg(feature = "lang-go")]
 fn go_receiver_fixture() -> GraphIr {
     let sources = BTreeMap::from([
         (
@@ -201,6 +202,7 @@ fn s2c_direct_compact_matches_legacy_mixed_workspace() {
     assert_direct_parity(&ir, "mixed workspace");
 }
 
+#[cfg(feature = "lang-go")]
 #[test]
 fn s2c_direct_compact_matches_legacy_go_receiver() {
     let ir = go_receiver_fixture();

@@ -1624,7 +1624,7 @@ mod tests {
     use super::*;
     use crate::csr::OwnedCsrView;
     use crate::csr::CsrGraphSnapshot;
-    #[cfg(feature = "lang-rust")]
+    #[cfg(any(feature = "lang-rust", feature = "lang-java"))]
     use crate::GraphIndexView;
     use std::os::unix::fs::symlink;
 

@@ -8360,7 +8360,8 @@ mod go_hydrated_observation_tests {
                 hyd_py.graph(), Some(&comm_py), CommunityPolicy::default(), &LeidenConfig::default(),
             ).unwrap();
             assert!(!dec.recomputed, "Go-free V1 community state must satisfy hysteresis reuse");
-            #[cfg(feature = "compact-test-support")]
+            // The warm publication below edits and republishes a Python file.
+            #[cfg(all(feature = "compact-test-support", feature = "lang-python"))]
             {
                 drop(guard);
                 fs::write(ws.join("a.py"), b"def f1():\n    return 2\ndef f2():\n    return f1()\n").unwrap();

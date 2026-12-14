@@ -13,7 +13,7 @@ thread_local! {
     static TEST_REPORTED_EXTRA_CAPACITY_ELEMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static TEST_FORCE_RESERVATION_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static TEST_EXACT_ALLOCATION_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    #[cfg(any(feature = "lang-go", feature = "lang-python"))]
+    #[cfg(any(feature = "lang-go", feature = "lang-python", feature = "lang-java", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp"))]
     static TEST_DENY_SITE: std::cell::Cell<Option<(&'static str, &'static str, usize)>> = const { std::cell::Cell::new(None) };
     static TEST_FAIL_EXACT_SITE: std::cell::Cell<Option<(&'static str, &'static str)>> = const { std::cell::Cell::new(None) };
     static TEST_FORCE_WATCHDOG_SAMPLE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -334,7 +334,7 @@ impl ResourceGovernor {
             .managed_total_bytes
             .checked_add(bytes)
             .ok_or(ResourceBudgetError::CapacityArithmeticOverflow { phase, resource })?;
-        #[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+        #[cfg(all(test, any(feature = "lang-go", feature = "lang-python", feature = "lang-java", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp")))]
         if test_deny_site(phase, resource) {
             return Err(ResourceBudgetError::ManagedBudgetExceeded {
                 phase, resource, requested_bytes: bytes,
@@ -517,7 +517,7 @@ impl ResourceGovernor {
     }
 }
 
-#[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+#[cfg(all(test, any(feature = "lang-go", feature = "lang-python", feature = "lang-java", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp")))]
 fn test_deny_site(phase: &'static str, resource: &'static str) -> bool {
     TEST_DENY_SITE.with(|site| match site.get() {
         Some((expected_phase, expected_resource, skip))
@@ -535,7 +535,7 @@ fn test_deny_site(phase: &'static str, resource: &'static str) -> bool {
     })
 }
 
-#[cfg(all(test, any(feature = "lang-go", feature = "lang-python")))]
+#[cfg(all(test, any(feature = "lang-go", feature = "lang-python", feature = "lang-java", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp")))]
 pub(crate) fn with_test_denial<T>(
     phase: &'static str,
     resource: &'static str,

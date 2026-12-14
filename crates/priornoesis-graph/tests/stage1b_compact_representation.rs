@@ -206,12 +206,14 @@ fn s1b_type_layout_and_budgeted_measurements_are_observable() {
     );
 }
 
+#[cfg(any(feature = "lang-java", feature = "lang-go"))]
 fn file_id(ir: &GraphIr, path: &str) -> priornoesis_graph::dep_store::CompactFileId {
     priornoesis_graph::dep_store::CompactFileId(
         ir.files.keys().position(|p| p == path).expect(path) as u32,
     )
 }
 
+#[cfg(any(feature = "lang-java", feature = "lang-go"))]
 fn collect_forward(
     store: &priornoesis_graph::dep_store::DependencyStore,
     fid: priornoesis_graph::dep_store::CompactFileId,
@@ -225,6 +227,7 @@ fn collect_forward(
 }
 
 
+#[cfg(any(feature = "lang-java", feature = "lang-go"))]
 fn collect_reverse(
     store: &priornoesis_graph::dep_store::DependencyStore,
     fid: priornoesis_graph::dep_store::CompactFileId,
@@ -237,6 +240,7 @@ fn collect_reverse(
     out
 }
 
+#[cfg(any(feature = "lang-java", feature = "lang-go"))]
 fn production_reverse_set(ir: &GraphIr, path: &str) -> Vec<u32> {
     let mut out: Vec<u32> = ir
         .dependencies
@@ -251,6 +255,7 @@ fn production_reverse_set(ir: &GraphIr, path: &str) -> Vec<u32> {
     out
 }
 
+#[cfg(any(feature = "lang-java", feature = "lang-go"))]
 fn production_dep_set(ir: &GraphIr, path: &str) -> Vec<u32> {
     let mut out: Vec<u32> = ir
         .dependencies
@@ -265,6 +270,7 @@ fn production_dep_set(ir: &GraphIr, path: &str) -> Vec<u32> {
     out
 }
 
+#[cfg(feature = "lang-java")]
 #[test]
 fn s1b_java_group_matches_production_asymmetry_fixture() {
     let sources = BTreeMap::from([
@@ -298,6 +304,7 @@ fn s1b_java_group_matches_production_asymmetry_fixture() {
     }
 }
 
+#[cfg(feature = "lang-go")]
 #[test]
 fn s1b_go_group_matches_production_three_role_fixture() {
     let sources = BTreeMap::from([
@@ -1196,6 +1203,7 @@ fn fixture_root() -> std::path::PathBuf {
 #[test]
 fn s1b_golden_fixture_roundtrips_broaden_production_coverage() {
     let root = fixture_root();
+    #[cfg(feature = "lang-java")]
     for rel in [
         "phase2b/java_core_overloads",
         "phase2b/java_imports_and_generics",
@@ -1204,6 +1212,7 @@ fn s1b_golden_fixture_roundtrips_broaden_production_coverage() {
         let ir = priornoesis_graph::JavaGraphBuilder::build_full_from_dir(&root.join(rel)).unwrap().into_graph();
         assert_exact_roundtrip(&ir, rel);
     }
+    #[cfg(feature = "lang-go")]
     for rel in [
         "phase2b/go_single_module",
         "phase2b/go_workspace_multi_mod",
@@ -1673,6 +1682,7 @@ fn s2a_direct_validation_resource_admission_releases_scratch_on_rejection() {
     assert_eq!(after.managed_total_bytes, before.managed_total_bytes);
 }
 
+#[cfg(feature = "lang-java")]
 #[test]
 fn s2a_direct_validation_group_symmetry_without_expansion() {
     let sources = BTreeMap::from([
@@ -2298,6 +2308,7 @@ fn s2b_compact_utf8_and_prefix_pathological_match() {
     s2b_assert_detect_parity(&ir, "utf8 vietnamese path");
 }
 
+#[cfg(feature = "lang-go")]
 fn s2b_go_fixture() -> GraphIr {
     let sources = BTreeMap::from([
         (
@@ -2324,6 +2335,7 @@ fn s2b_go_fixture() -> GraphIr {
     priornoesis_graph::GoGraphBuilder::build_full_from_map(&sources).unwrap().into_graph()
 }
 
+#[cfg(feature = "lang-go")]
 #[test]
 fn s2b_compact_go_receiver_roles_match_legacy() {
     let ir = s2b_go_fixture();
@@ -2423,6 +2435,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
     // Mutation 2: structural parent identity — point the Go method node's
     // container (receiver "S") at a nonexistent name in the compact store
     // only; the cross-file receiver pair must disappear from the projection.
+    #[cfg(feature = "lang-go")]
     {
         let go_ir = s2b_go_fixture();
         let mut gov = governor();
@@ -2468,6 +2481,7 @@ fn s2b_compact_negative_controls_detect_mutations() {
     // Mutation 4: Go eligibility — removing Go ownership metadata from the
     // compact store must remove the cross-file receiver pair (projection
     // graph discriminator).
+    #[cfg(feature = "lang-go")]
     {
         let go_ir = s2b_go_fixture();
         let mut gov = governor();
@@ -2540,6 +2554,7 @@ fn s2b_compact_generation_binding_rejects_mutated_and_wrong_stores() {
     };
 
     // Wrong store entirely.
+    #[cfg(feature = "lang-go")]
     expect_mismatch(&assignment, &fresh(&s2b_go_fixture()), "wrong store");
 
     // Permuted node ids (same logical graph, different store indices).
@@ -2610,6 +2625,7 @@ fn s2b_compact_generation_binding_rejects_mutated_and_wrong_stores() {
     }
 
     // Go eligibility mutation.
+    #[cfg(feature = "lang-go")]
     {
         let go_ir = s2b_go_fixture();
         let mut gov2 = governor();
@@ -2634,6 +2650,7 @@ fn s2b_compact_generation_binding_rejects_mutated_and_wrong_stores() {
     }
 }
 
+#[cfg(feature = "lang-go")]
 #[test]
 fn s2b_compact_go_receiver_discriminators_match_legacy() {
     let cases: Vec<(&str, BTreeMap<String, Vec<u8>>)> = vec![
@@ -2878,36 +2895,39 @@ fn s2b_compact_hysteresis_scenarios_match_legacy() {
         "force recompute",
     );
 
-    // Go structural-fingerprint change: same keys, method container changed
-    // from the receiver type to a nonexistent name in the new graph.
-    let go_ir = s2b_go_fixture();
-    let go_first = priornoesis_graph::leiden::decide_or_recompute_communities(
-        &go_ir,
-        None,
-        priornoesis_graph::CommunityPolicy::default(),
-        &cfg,
-    )
-    .unwrap();
-    let mut go_ir2 = go_ir.clone();
+    #[cfg(feature = "lang-go")]
     {
-        let key = go_ir2
-            .nodes
-            .keys()
-            .find(|k| {
-                let n = go_ir2.nodes.get(*k).unwrap();
-                n.name == "M" && n.kind == "method"
-            })
-            .expect("method node")
-            .clone();
-        let node = std::sync::Arc::make_mut(go_ir2.nodes.get_mut(&key).unwrap());
-        node.container = Some("NoSuchType".into());
+        // Go structural-fingerprint change: same keys, method container changed
+        // from the receiver type to a nonexistent name in the new graph.
+        let go_ir = s2b_go_fixture();
+        let go_first = priornoesis_graph::leiden::decide_or_recompute_communities(
+            &go_ir,
+            None,
+            priornoesis_graph::CommunityPolicy::default(),
+            &cfg,
+        )
+        .unwrap();
+        let mut go_ir2 = go_ir.clone();
+        {
+            let key = go_ir2
+                .nodes
+                .keys()
+                .find(|k| {
+                    let n = go_ir2.nodes.get(*k).unwrap();
+                    n.name == "M" && n.kind == "method"
+                })
+                .expect("method node")
+                .clone();
+            let node = std::sync::Arc::make_mut(go_ir2.nodes.get_mut(&key).unwrap());
+            node.container = Some("NoSuchType".into());
+        }
+        compare(
+            &go_ir2,
+            Some(&go_first.cache_state),
+            priornoesis_graph::CommunityPolicy::default(),
+            "go structural fingerprint change",
+        );
     }
-    compare(
-        &go_ir2,
-        Some(&go_first.cache_state),
-        priornoesis_graph::CommunityPolicy::default(),
-        "go structural fingerprint change",
-    );
 }
 
 #[test]

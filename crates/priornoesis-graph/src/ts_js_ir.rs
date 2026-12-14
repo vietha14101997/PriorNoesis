@@ -6784,7 +6784,8 @@ mod s4_ts_ownership_tests {
     }
 }
 
-#[cfg(all(test, feature = "compact-test-support"))]
+// The fixture is TypeScript; JavaScript-only builds do not extract it.
+#[cfg(all(test, feature = "compact-test-support", feature = "lang-typescript"))]
 mod s4_hydration_decode_tests {
     use super::cache_codec::{decode_parsed_admitted, decode_resolved_admitted, read_provider_summary, validate_cached_file_admitted};
     use crate::ir_cache::decode_admission_controls::{covered, covered_and_denied, rows};
