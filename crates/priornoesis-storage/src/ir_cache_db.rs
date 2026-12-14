@@ -2316,9 +2316,19 @@ impl<'g> IrCacheDb<'g> {
         &self,
         visit: impl FnMut(IrCacheSnapshotV3Row) -> Result<(), IrCacheDbError>,
     ) -> Result<(), IrCacheDbError> {
+        self.visit_snapshot_v3_with_admission(|_, _| Ok(()), visit)
+    }
+
+    /// Visit rows from one checked V3 read transaction, calling `before_row`
+    /// with zero-copy column byte sizes before allocating row buffers.
+    pub fn visit_snapshot_v3_with_admission(
+        &self,
+        before_row: impl FnMut(&'static str, usize) -> Result<(), IrCacheDbError>,
+        visit: impl FnMut(IrCacheSnapshotV3Row) -> Result<(), IrCacheDbError>,
+    ) -> Result<(), IrCacheDbError> {
         #[cfg(not(unix))]
         {
-            let _ = visit;
+            let _ = (before_row, visit);
             Err(IrCacheDbError::UnsupportedPlatform(
                 "IR cache requires Unix".to_string(),
             ))
@@ -2332,9 +2342,21 @@ impl<'g> IrCacheDb<'g> {
 
             conn.execute_batch("BEGIN DEFERRED;")
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?;
-            let res = self.visit_snapshot_v3_tx(conn, visit);
+            let res = self.visit_snapshot_v3_tx(conn, before_row, visit);
             let _ = conn.execute_batch("ROLLBACK;");
             res
+        }
+    }
+
+    #[cfg(unix)]
+    fn row_ref_len(row: &rusqlite::Row<'_>, idx: usize) -> Result<usize, IrCacheDbError> {
+        match row
+            .get_ref(idx)
+            .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
+        {
+            rusqlite::types::ValueRef::Null => Ok(0),
+            rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => Ok(b.len()),
+            rusqlite::types::ValueRef::Integer(_) | rusqlite::types::ValueRef::Real(_) => Ok(0),
         }
     }
 
@@ -2342,6 +2364,7 @@ impl<'g> IrCacheDb<'g> {
     fn visit_snapshot_v3_tx(
         &self,
         conn: &Connection,
+        mut before_row: impl FnMut(&'static str, usize) -> Result<(), IrCacheDbError>,
         mut visit: impl FnMut(IrCacheSnapshotV3Row) -> Result<(), IrCacheDbError>,
     ) -> Result<(), IrCacheDbError> {
         let mut meta_stmt = conn
@@ -2436,6 +2459,11 @@ impl<'g> IrCacheDb<'g> {
         } else {
             0
         };
+
+        let meta_pre_bytes = comm_len_usize
+            .saturating_add(Self::row_ref_len(row, 11)?)
+            .saturating_add(Self::row_ref_len(row, 12)?);
+        before_row("verified-cache-meta", meta_pre_bytes)?;
 
         let meta = IrCacheMetaRow {
             worktree_id,
@@ -2640,6 +2668,10 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
+                let pre_bytes = Self::row_ref_len(r, 0)?
+                    .saturating_add(Self::row_ref_len(r, 3)?)
+                    .saturating_add(64);
+                before_row("verified-cache-manifest", pre_bytes)?;
                 visit(IrCacheSnapshotV3Row::Manifest(CachedManifestRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -2669,6 +2701,17 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
+                let pre_bytes = Self::row_ref_len(r, 0)?
+                    .saturating_add(Self::row_ref_len(r, 1)?)
+                    .saturating_add(Self::row_ref_len(r, 2)?)
+                    .saturating_add(Self::row_ref_len(r, 3)?)
+                    .saturating_add(Self::row_ref_len(r, 4)?)
+                    .saturating_add(Self::row_ref_len(r, 5)?)
+                    .saturating_add(Self::row_ref_len(r, 6)?)
+                    .saturating_add(Self::row_ref_len(r, 7)?)
+                    .saturating_add(Self::row_ref_len(r, 11)?)
+                    .saturating_add(Self::row_ref_len(r, 13)?);
+                before_row("verified-cache-row", pre_bytes)?;
                 visit(IrCacheSnapshotV3Row::File(CachedFileRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     partition: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -2732,6 +2775,8 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
+                let pre_bytes = Self::row_ref_len(r, 1)?.saturating_add(48);
+                before_row("verified-cache-dep", pre_bytes)?;
                 visit(IrCacheSnapshotV3Row::Dependency(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -2753,6 +2798,12 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
+                let pre_bytes = std::mem::size_of::<CachedDepGroupRow>()
+                    .saturating_add(Self::row_ref_len(r, 0)?)
+                    .saturating_add(Self::row_ref_len(r, 1)?)
+                    .saturating_add(Self::row_ref_len(r, 2)?)
+                    .saturating_add(Self::row_ref_len(r, 3)?);
+                before_row("verified-cache-dep-group", pre_bytes)?;
                 visit(IrCacheSnapshotV3Row::DepGroup(CachedDepGroupRow {
                     rel_path: r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     group_kind: r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -2775,6 +2826,8 @@ impl<'g> IrCacheDb<'g> {
                 .next()
                 .map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?
             {
+                let pre_bytes = Self::row_ref_len(r, 0)?.saturating_add(48);
+                before_row("verified-cache-waiter", pre_bytes)?;
                 visit(IrCacheSnapshotV3Row::Waiter(
                     r.get(0).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
                     r.get(1).map_err(|e| map_sqlite_err(e, IR_CACHE_BUSY_TIMEOUT_MS))?,
@@ -5659,5 +5712,61 @@ mod reset_probe_classification_tests {
         let loaded = reopened.load_snapshot_v3().unwrap().unwrap();
         assert_eq!(loaded.meta.legacy.last_generation_id, 2);
         assert_eq!(loaded.files.len(), 800);
+    }
+
+    #[test]
+    fn s4_obs_b_visit_snapshot_v3_with_admission_denies_before_blob_visit() {
+        use super::*;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = GraphWorktreeLayout::new(dir.path(), "wt_obs_b").unwrap();
+        layout.ensure_dirs().unwrap();
+        let mut lock = WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let mut db = IrCacheDb::open_or_create(&layout, IrCacheLimits::default(), &guard).unwrap();
+        let mut snap = make_valid_v2_snapshot("wt_obs_b", 1);
+        snap.files.push(CachedFileRow {
+            rel_path: "a.java".to_string(),
+            partition: "java".to_string(),
+            content_blake3: "11".repeat(32),
+            body_fp: "22".repeat(32),
+            file_resolution_fp: "33".repeat(32),
+            resolution_fp: "44".repeat(32),
+            resolution_completeness: "complete".to_string(),
+            parse_status: "ok".to_string(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload_blake3: "55".repeat(32),
+            parsed_payload: vec![0xABu8; 65_536],
+            resolved_payload_blake3: "66".repeat(32),
+            resolved_payload: vec![0xCDu8; 65_536],
+            updated_at_unix: 1_700_000_001,
+        });
+        db.write_snapshot_v2(&snap, &guard).unwrap();
+        drop(db);
+
+        let reader = IrCacheDb::open_existing(&layout, IrCacheLimits::default(), &guard)
+            .unwrap()
+            .unwrap();
+        let mut saw_file_row = false;
+        let err = reader
+            .visit_snapshot_v3_with_admission(
+                |resource, bytes| {
+                    if resource == "verified-cache-row" && bytes > 16_384 {
+                        return Err(IrCacheDbError::CapExceeded(format!(
+                            "pre-admit rejected {resource}: {bytes}"
+                        )));
+                    }
+                    Ok(())
+                },
+                |row| {
+                    if matches!(row, IrCacheSnapshotV3Row::File(_)) {
+                        saw_file_row = true;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, IrCacheDbError::CapExceeded(_)));
+        assert!(!saw_file_row);
     }
 }

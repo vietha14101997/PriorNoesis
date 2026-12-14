@@ -4848,17 +4848,78 @@ mod cache_codec {
         Ok(())
     }
 
-    fn ts_js_provider_summary_bytes(p: &ParsedTsJsFile) -> usize {
-        p.extraction
-            .symbols
-            .len()
-            .saturating_mul(std::mem::size_of::<crate::ts_js::TsJsSymbol>())
-            .saturating_add(p.imports.len().saturating_mul(64))
-            .saturating_add(p.reexports.len().saturating_mul(64))
-            .saturating_add(p.exported_names.len().saturating_mul(64))
-            .saturating_add(p.heritage.len().saturating_mul(64))
-            .saturating_add(p.inferred_returns.len().saturating_mul(64))
-            .saturating_add(512)
+    fn archived_ts_js_provider_summary_bytes(
+        a: &ArchivedParsedTsJsFileDto,
+    ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
+        use crate::ir_cache::{archived_fingerprint_bytes, archived_str_heap_bytes, archived_symbol_key_bytes};
+        use crate::partition_driver::add_work;
+        const RES: &str = "ts-js-provider-summary";
+        const BTREE_LEAF_FLOOR: usize = 640;
+        let add = |acc: usize, n: usize| add_work(acc, n, RES);
+        let mut total = 512usize;
+        total = add(total, archived_str_heap_bytes(&a.extraction.rel_path))?;
+        total = add(total, archived_str_heap_bytes(&a.extraction.module_name))?;
+        total = add(total, archived_str_heap_bytes(&a.extraction.language))?;
+        for s in a.extraction.symbols.iter() {
+            total = add(total, std::mem::size_of::<crate::ts_js::TsJsSymbol>())?;
+            total = add(total, archived_symbol_key_bytes(&s.key))?;
+            total = add(total, archived_str_heap_bytes(&s.name))?;
+            if let Some(c) = s.container.as_ref() {
+                total = add(total, archived_str_heap_bytes(c))?;
+            }
+            total = add(total, archived_str_heap_bytes(&s.qualified_name))?;
+            total = add(total, archived_str_heap_bytes(&s.kind))?;
+            total = add(total, archived_fingerprint_bytes(s.fingerprint.as_ref()))?;
+            if let Some(d) = s.docstring.as_ref() {
+                total = add(total, archived_str_heap_bytes(d))?;
+            }
+        }
+        for u in a.extraction.unrepresentable_symbols.iter() {
+            total = add(total, std::mem::size_of::<crate::ts_js::UnrepresentableTsJsSymbol>())?;
+            total = add(total, archived_str_heap_bytes(&u.raw_name))?;
+            if let Some(c) = u.container.as_ref() {
+                total = add(total, archived_str_heap_bytes(c))?;
+            }
+            total = add(total, archived_str_heap_bytes(&u.kind))?;
+        }
+        for imp in a.imports.iter() {
+            total = add(total, std::mem::size_of::<ImportBinding>())?;
+            total = add(total, archived_str_heap_bytes(&imp.local_name))?;
+            total = add(total, archived_str_heap_bytes(&imp.specifier))?;
+            if let Some(n) = imp.imported_name.as_ref() {
+                total = add(total, archived_str_heap_bytes(n))?;
+            }
+        }
+        for item in a.side_effect_imports.iter() {
+            total = add(total, 16 + archived_str_heap_bytes(&item.0))?;
+        }
+        for re in a.reexports.iter() {
+            total = add(total, std::mem::size_of::<ReExportDecl>())?;
+            total = add(total, archived_str_heap_bytes(&re.specifier))?;
+            for item in re.items.iter() {
+                total = add(total, 64 + archived_str_heap_bytes(&item.0) + archived_str_heap_bytes(&item.1))?;
+            }
+        }
+        if !a.exported_names.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in a.exported_names.iter() {
+                total = add(total, 64 + archived_str_heap_bytes(k) + archived_str_heap_bytes(v))?;
+            }
+        }
+        for h in a.heritage.iter() {
+            total = add(total, std::mem::size_of::<HeritageSite>())?;
+            total = add(total, archived_str_heap_bytes(&h.sub_key) + archived_str_heap_bytes(&h.target_name))?;
+        }
+        if !a.inferred_returns.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in a.inferred_returns.iter() {
+                total = add(total, 64 + archived_str_heap_bytes(k) + archived_str_heap_bytes(v))?;
+            }
+        }
+        total = add(total, archived_str_heap_bytes(&a.content_blake3))?;
+        total = add(total, archived_str_heap_bytes(&a.body_fp))?;
+        total = add(total, archived_str_heap_bytes(&a.file_resolution_fp))?;
+        Ok(total)
     }
 
     pub(super) fn read_provider_summary(
@@ -4872,30 +4933,33 @@ mod cache_codec {
 
         // File fingerprints and cache compatibility depend on declarations and
         // configuration. Caller-local body sites can stay in the V2 archive.
-        let parsed = crate::ir_cache::with_checked_cache_archive::<ParsedTsJsFileDto, _>(
-            bytes, gov, "ts-js-parsed-cache", |archive| parsed_from_dto(ParsedTsJsFileDto {
-                extraction: field(&archive.extraction)?,
-                imports: field(&archive.imports)?,
-                side_effect_imports: field(&archive.side_effect_imports)?,
-                reexports: field(&archive.reexports)?,
-                exported_names: field(&archive.exported_names)?,
-                calls: Vec::new(),
-                dynamics: Vec::new(),
-                heritage: field(&archive.heritage)?,
-                inferred_returns: field(&archive.inferred_returns)?,
-                has_unannotated_factory: field(&archive.has_unannotated_factory)?,
-                has_exported_alias: field(&archive.has_exported_alias)?,
-                content_blake3: field(&archive.content_blake3)?,
-                body_fp: field(&archive.body_fp)?,
-                file_resolution_fp: field(&archive.file_resolution_fp)?,
-            }),
-        )?;
-        let summary_guard = crate::ir_cache::admit_cache_working_set(
-            gov,
-            "ts-js-provider-summary",
-            &[(1, ts_js_provider_summary_bytes(&parsed))],
-        )?;
-        Ok((parsed, summary_guard))
+        crate::ir_cache::with_checked_cache_archive_gov::<ParsedTsJsFileDto, _>(
+            bytes, gov, "ts-js-parsed-cache", |archive, gov| {
+                let summary_bytes = archived_ts_js_provider_summary_bytes(archive)?;
+                let summary_guard = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "ts-js-provider-summary",
+                    &[(1, summary_bytes)],
+                )?;
+                let parsed = parsed_from_dto(ParsedTsJsFileDto {
+                    extraction: field(&archive.extraction)?,
+                    imports: field(&archive.imports)?,
+                    side_effect_imports: field(&archive.side_effect_imports)?,
+                    reexports: field(&archive.reexports)?,
+                    exported_names: field(&archive.exported_names)?,
+                    calls: Vec::new(),
+                    dynamics: Vec::new(),
+                    heritage: field(&archive.heritage)?,
+                    inferred_returns: field(&archive.inferred_returns)?,
+                    has_unannotated_factory: field(&archive.has_unannotated_factory)?,
+                    has_exported_alias: field(&archive.has_exported_alias)?,
+                    content_blake3: field(&archive.content_blake3)?,
+                    body_fp: field(&archive.body_fp)?,
+                    file_resolution_fp: field(&archive.file_resolution_fp)?,
+                })?;
+                Ok((parsed, summary_guard))
+            },
+        )
     }
 
     pub(crate) fn emit_cached_ts_js(
@@ -5979,6 +6043,7 @@ mod compact_driver {
                     gov,
                 )
                 .map_err(crate::ir_cache::CompactCacheLoadError::Cache)?;
+                let (payload, hold) = crate::ir_cache::compress_admitted_cache_blob(payload, Some(hold), gov)?;
                 edits.insert(index, (payload, hold));
                 if let Some(row) = &old {
                     let surface = row.file_resolution_fp != parsed.file_resolution_fp;
@@ -6015,8 +6080,28 @@ mod compact_driver {
         let resolved = closure.resolve(&new_paths, rows, force_resolve, gov, |index, row, gov| {
             let changed = edits.remove(&index);
             let (parsed, _parsed_guard) = if let Some((payload, _hold)) = changed.as_ref() {
-                let decode = admit_working_set(gov, "ts-js-cache-resolve-edit", &[(3, payload.len())])?;
-                let parsed = decode_parsed(payload, usize::MAX, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+                let parsed_bytes = crate::ir_cache::admit_stored_payload(
+                    payload,
+                    priornoesis_storage::IrCacheLimits {
+                        max_blob_bytes: usize::MAX,
+                        max_total_hydrated_bytes: limits.max_total_hydrated_bytes.max(
+                            crate::ir_cache::stored_uncompressed_len(payload),
+                        ),
+                        ..limits
+                    },
+                    gov,
+                )?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "ts-js-cache-resolve-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let parsed = decode_parsed(
+                    &parsed_bytes,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    &mut 0,
+                )?;
                 (parsed, decode)
             } else {
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
@@ -6057,15 +6142,15 @@ mod compact_driver {
             let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
             drop(_query);
             drop(changed);
-            let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
+            let (parsed_payload, p_guard) = cache_codec::encode_parsed_owned(
                 parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
             )?;
             drop(_parsed_guard);
-            let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
+            let (resolved_payload, r_guard) = cache_codec::encode_resolved_owned(
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
             drop(output);
-            Ok(crate::ir_cache::ExportedPartitionFile {
+            crate::ir_cache::ExportedPartitionFile {
                 rel_path,
                 partition: "ts_js",
                 content_blake3,
@@ -6082,7 +6167,7 @@ mod compact_driver {
                 dep_group: None,
                 unresolved_waiter_keys,
             }
-            .into_hydrated())
+            .into_hydrated_admitted(gov, Some(p_guard), Some(r_guard), Some(_meta_guard))
         })?;
         Ok((parsed_count, resolved, context.fingerprint))
     }
@@ -6279,6 +6364,14 @@ mod compact_driver {
 
 pub(crate) use cache_codec::emit_cached_ts_js;
 pub(crate) use compact_driver::{resolve_cached_ts_js_edits, TsJsPartitionDriver};
+
+#[cfg(test)]
+pub(crate) fn s4_test_read_provider_summary_bytes(
+    bytes: &[u8],
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
+    cache_codec::read_provider_summary(bytes, gov).map(|_| ())
+}
 
 #[cfg(all(test, feature = "compact-test-support", feature = "lang-typescript"))]
 #[test]

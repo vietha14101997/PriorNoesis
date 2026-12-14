@@ -551,6 +551,16 @@ pub(crate) struct AdmissionGuard {
     armed: bool,
 }
 
+impl std::fmt::Debug for AdmissionGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionGuard")
+            .field("class", &self.class)
+            .field("bytes", &self.bytes)
+            .field("armed", &self.armed)
+            .finish()
+    }
+}
+
 impl AdmissionGuard {
     fn new(ledger: Arc<Mutex<LedgerInner>>, class: CapacityClass, bytes: u64) -> Self {
         Self { ledger, class, bytes, armed: true }
@@ -569,12 +579,7 @@ impl AdmissionGuard {
     }
 
     pub(crate) fn disarm(&mut self) { self.armed = false; }
-    #[cfg(any(
-        feature = "compact-test-support", feature = "lang-python", feature = "lang-typescript",
-        feature = "lang-javascript", feature = "lang-rust", feature = "lang-java",
-        feature = "lang-kotlin", feature = "lang-swift", feature = "lang-go",
-        feature = "lang-bash", feature = "lang-csharp", feature = "lang-c", feature = "lang-cpp"
-    ))]
+    #[allow(dead_code)]
     pub(crate) fn bytes(&self) -> u64 { self.bytes }
     pub(crate) fn absorb(&mut self, mut other: AdmissionGuard) {
         assert!(self.armed && other.armed);

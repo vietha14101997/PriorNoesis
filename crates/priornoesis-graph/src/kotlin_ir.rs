@@ -3723,10 +3723,21 @@ fn inspect_kt_header(bytes: &[u8]) -> Result<(u32, u32, u32, u32), IrCacheError>
 fn encode_cache_row(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory,
-    mut gov: Option<&mut ResourceGovernor>,
+    gov: Option<&mut ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
-    let parsed_payload = encode_kt_parsed_v1(ext, gov.as_deref_mut())?;
-    encode_cache_row_with_parsed(rel, ext, res, inventory, parsed_payload, gov)
+    let (row, _p_guard, _r_guard) = encode_cache_row_guarded(rel, ext, res, inventory, gov)?;
+    Ok(row)
+}
+
+fn encode_cache_row_guarded(
+    rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    inventory: &KotlinPhysicalInventory,
+    mut gov: Option<&mut ResourceGovernor>,
+) -> Result<(ExportedPartitionFile, Option<crate::resource::AdmissionGuard>, Option<crate::resource::AdmissionGuard>), IrCacheError> {
+    let (parsed_payload, p_guard) = encode_kt_parsed_v1_guarded(ext, gov.as_deref_mut())?;
+    let (row, r_guard) =
+        encode_cache_row_with_parsed_guarded(rel, ext, res, inventory, parsed_payload, gov)?;
+    Ok((row, p_guard, r_guard))
 }
 
 fn encode_cache_row_with_parsed(
@@ -3734,8 +3745,18 @@ fn encode_cache_row_with_parsed(
     inventory: &KotlinPhysicalInventory, parsed_payload: Vec<u8>,
     gov: Option<&mut ResourceGovernor>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
-    let resolved_payload = encode_kt_resolved_v1(res, inventory, gov)?;
-    Ok(ExportedPartitionFile {
+    let (row, _r_guard) =
+        encode_cache_row_with_parsed_guarded(rel, ext, res, inventory, parsed_payload, gov)?;
+    Ok(row)
+}
+
+fn encode_cache_row_with_parsed_guarded(
+    rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    inventory: &KotlinPhysicalInventory, parsed_payload: Vec<u8>,
+    gov: Option<&mut ResourceGovernor>,
+) -> Result<(ExportedPartitionFile, Option<crate::resource::AdmissionGuard>), IrCacheError> {
+    let (resolved_payload, r_guard) = encode_kt_resolved_v1_guarded(res, inventory, gov)?;
+    Ok((ExportedPartitionFile {
         partition: "kotlin",
         rel_path: rel.to_owned(),
         content_blake3: ext.body_fp.clone(),
@@ -3757,7 +3778,7 @@ fn encode_cache_row_with_parsed(
         forward_file_deps: res.file_deps.keys().cloned().collect(),
         dep_group: None,
         unresolved_waiter_keys: res.waiter_keys.keys().cloned().collect(),
-    })
+    }, r_guard))
 }
 
 fn kt_min_str_heap(s: &str) -> usize {
@@ -3961,10 +3982,18 @@ fn kt_resolved_wire_and_working_bytes(
     Ok((wire, dto_bytes))
 }
 
+#[allow(dead_code)]
 fn encode_kt_parsed_v1(
     ext: &KotlinFileExtraction,
     gov: Option<&mut ResourceGovernor>,
 ) -> Result<Vec<u8>, IrCacheError> {
+    encode_kt_parsed_v1_guarded(ext, gov).map(|(bytes, _)| bytes)
+}
+
+fn encode_kt_parsed_v1_guarded(
+    ext: &KotlinFileExtraction,
+    gov: Option<&mut ResourceGovernor>,
+) -> Result<(Vec<u8>, Option<crate::resource::AdmissionGuard>), IrCacheError> {
     let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
     let wire_lb = kt_parsed_wire_lower_bound(ext).map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
     if wire_lb > max_blob {
@@ -3988,7 +4017,7 @@ fn encode_kt_parsed_v1(
             .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
         let dto = ext_to_dto(ext);
         let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
-        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+        let (bytes, guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
             &dto,
             &prefix,
             max_blob,
@@ -3996,10 +4025,11 @@ fn encode_kt_parsed_v1(
             initial_scratch,
             gov,
         )?;
-        Ok(bytes)
+        Ok((bytes, Some(guard)))
     } else {
         let dto = ext_to_dto(ext);
-        crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)
+        let bytes = crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)?;
+        Ok((bytes, None))
     }
 }
 
@@ -4034,11 +4064,11 @@ fn decode_kt_parsed_v1(
     Ok(dto_to_ext(dto))
 }
 
-fn encode_kt_resolved_v1(
+fn encode_kt_resolved_v1_guarded(
     res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inv: &KotlinPhysicalInventory,
     gov: Option<&mut ResourceGovernor>,
-) -> Result<Vec<u8>, IrCacheError> {
+) -> Result<(Vec<u8>, Option<crate::resource::AdmissionGuard>), IrCacheError> {
     let max_blob = priornoesis_storage::MAX_BLOB_BYTES;
     let (wire_lb, dto_bytes) = kt_resolved_wire_and_working_bytes(res, inv)
         .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
@@ -4060,7 +4090,7 @@ fn encode_kt_resolved_v1(
             .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
         let dto = res_to_dto(res, inv);
         let initial_scratch = (wire_lb / 4).clamp(64 * 1024, max_blob.max(64 * 1024));
-        let (bytes, _guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
+        let (bytes, guard) = crate::ir_cache::encode_rkyv_admitted_with_prefix_guarded(
             &dto,
             &prefix,
             max_blob,
@@ -4068,10 +4098,11 @@ fn encode_kt_resolved_v1(
             initial_scratch,
             gov,
         )?;
-        Ok(bytes)
+        Ok((bytes, Some(guard)))
     } else {
         let dto = res_to_dto(res, inv);
-        crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)
+        let bytes = crate::ir_cache::encode_rkyv_with_prefix(&dto, &prefix, max_blob)?;
+        Ok((bytes, None))
     }
 }
 
@@ -4858,11 +4889,15 @@ mod tests {
                 expected_file_deps: e.forward_file_deps,
                 expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
+                row_guard: None,
             })
             .collect();
 
         for (offset, val) in [(8usize, 2u32), (8, 99), (12, 2), (16, 2), (20, 2)] {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             for row in &mut tam {
                 row.parsed_payload[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
                 row.resolved_payload[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
@@ -4876,7 +4911,10 @@ mod tests {
 
         // Bad magic, truncated, mixed framing
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             tam[0].parsed_payload[0] = b'X';
             let refs: Vec<_> = tam.iter().collect();
             assert!(matches!(
@@ -4885,7 +4923,10 @@ mod tests {
             ));
         }
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             tam[0].parsed_payload.truncate(30);
             let refs: Vec<_> = tam.iter().collect();
             assert!(matches!(
@@ -4894,7 +4935,10 @@ mod tests {
             ));
         }
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             tam[0].parsed_payload[8..12].copy_from_slice(&2u32.to_le_bytes());
             let refs: Vec<_> = tam.iter().collect();
             assert!(matches!(
@@ -4911,7 +4955,10 @@ mod tests {
             let kb_other = KotlinGraphBuilder::build_from_sources_with_inventory(&srcs, &inv_other);
             let other_entries = kb_other.export_cache_entries().unwrap();
             let e1 = &other_entries[1];
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             tam[1] = HydratedPartitionFile {
                 rel_path: e1.rel_path.clone(),
                 partition: e1.partition.to_string(),
@@ -4928,6 +4975,7 @@ mod tests {
                 expected_file_deps: e1.forward_file_deps.clone(),
                 expected_dep_group: e1.dep_group.clone(),
                 expected_waiter_keys: e1.unresolved_waiter_keys.clone(),
+                row_guard: None,
             };
             let refs: Vec<_> = tam.iter().collect();
             assert!(matches!(
@@ -4997,6 +5045,7 @@ mod tests {
                 expected_file_deps: e.forward_file_deps,
                 expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
+                row_guard: None,
             })
             .collect();
         tam_hydrated[0].expected_waiter_keys.insert("kt:pkg:bogus".to_string());
@@ -5532,8 +5581,8 @@ mod compact_driver {
             let mut scratch = batch.rust_scratch(gov)?;
             let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
             parser.reset();
-            let payload = encode_kt_parsed_v1(&ext, Some(gov))?;
-            let held = admit_working_set(gov, "kotlin-cached-edited-payload", &[(1, payload.capacity())])?;
+            let (payload, held) = encode_kt_parsed_v1_guarded(&ext, Some(gov))?;
+            let (payload, held) = crate::ir_cache::compress_admitted_cache_blob(payload, held, gov)?;
             edits.insert(index, (payload, held));
             changed.insert(entry.rel_path.clone());
             add_kotlin_summary(&mut exports, ext, gov)?;
@@ -5599,21 +5648,38 @@ mod compact_driver {
                         limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, status)?;
                     drop(resolved_bytes);
                     drop(_scratch);
-                    old.resolved_payload = encode_kt_resolved_v1(&resolved, &next_inventory, Some(gov))?;
+                    let (new_resolved, new_r_guard) =
+                        encode_kt_resolved_v1_guarded(&resolved, &next_inventory, Some(gov))?;
+                    old.refresh_resolved_payload_admitted(new_resolved, new_r_guard, gov)?;
                 }
                 rows.push(old);
                 continue;
             }
             let old = old.as_ref();
             let (ext, payload_len, _parsed_guard) = if let Some((payload, _held)) = edit.as_ref() {
-                let decode = admit_working_set(gov, "kotlin-cached-edit", &[(3, payload.len())])?;
-                let ext = decode_kt_parsed_v1(
+                let parsed_bytes = crate::ir_cache::admit_stored_payload(
                     payload,
+                    priornoesis_storage::IrCacheLimits {
+                        max_blob_bytes: usize::MAX,
+                        max_total_hydrated_bytes: limits.max_total_hydrated_bytes.max(
+                            crate::ir_cache::stored_uncompressed_len(payload),
+                        ),
+                        ..limits
+                    },
+                    gov,
+                )?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "kotlin-cached-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let ext = decode_kt_parsed_v1(
+                    &parsed_bytes,
                     usize::MAX,
-                    limits.max_total_hydrated_bytes.max(payload.len()),
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
                     &mut 0,
                 )?;
-                (ext, payload.len(), decode)
+                (ext, parsed_bytes.len(), decode)
             } else {
                 let row = old.expect("resolution requires old or newly parsed Kotlin payload");
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
@@ -5635,7 +5701,9 @@ mod compact_driver {
             ])?;
 
             let resolved = resolve_file_with_admission(&ext, &ctx, true, Some(gov))?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &next_inventory, Some(gov))?.into_hydrated());
+            let (exported, p_guard, r_guard) =
+                encode_cache_row_guarded(&ext.rel_path, &ext, &resolved, &next_inventory, Some(gov))?;
+            rows.push(exported.into_hydrated_admitted(gov, p_guard, r_guard, None)?);
             resolved_count += 1;
         }
         Ok((parsed_count, resolved_count))

@@ -3325,8 +3325,8 @@ mod compact_driver {
                 ((ext, decode), len)
             };
             let _ = held_len;
-            ctx.with_resolution(&ext, true, gov, |result, _| {
-                rows.push(encode_cache_row(&ext.rel_path, &ext, &result, rejected)?.into_hydrated());
+            ctx.with_resolution(&ext, true, gov, |result, gov| {
+                rows.push(encode_cache_row(&ext.rel_path, &ext, &result, rejected)?.into_hydrated_admitted(gov, None, None, None)?);
                 Ok::<_, crate::ir_cache::CompactCacheLoadError>(())
             })?;
             resolved += 1;

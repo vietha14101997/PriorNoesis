@@ -7719,12 +7719,155 @@ mod cache_codec {
         Ok((resolved, scratch))
     }
 
+    fn archived_py_name_expr_bytes(e: &ArchivedRawNameExprDto) -> usize {
+        use crate::ir_cache::archived_str_heap_bytes;
+        match e {
+            ArchivedRawNameExprDto::Simple(s) | ArchivedRawNameExprDto::Dynamic(s) => archived_str_heap_bytes(s),
+            ArchivedRawNameExprDto::Attribute { receiver_chain, attr } => receiver_chain
+                .iter()
+                .map(|s| 24usize.saturating_add(archived_str_heap_bytes(s)))
+                .fold(archived_str_heap_bytes(attr), usize::saturating_add),
+        }
+    }
+
+    fn archived_py_callee_expr_bytes(e: &ArchivedRawCalleeExprDto) -> usize {
+        use crate::ir_cache::archived_str_heap_bytes;
+        match e {
+            ArchivedRawCalleeExprDto::Simple(s) | ArchivedRawCalleeExprDto::Dynamic(s) => archived_str_heap_bytes(s),
+            ArchivedRawCalleeExprDto::SuperAttribute { attr } => archived_str_heap_bytes(attr),
+            ArchivedRawCalleeExprDto::Attribute { receiver_chain, attr } => receiver_chain
+                .iter()
+                .map(|s| 24usize.saturating_add(archived_str_heap_bytes(s)))
+                .fold(archived_str_heap_bytes(attr), usize::saturating_add),
+        }
+    }
+
+    fn archived_python_provider_summary_bytes(
+        a: &ArchivedParsedPythonFileDto,
+    ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
+        use crate::ir_cache::{archived_fingerprint_bytes, archived_str_heap_bytes, archived_symbol_key_bytes};
+        use crate::partition_driver::add_work;
+        const RES: &str = "python-provider-summary";
+        const BTREE_LEAF_FLOOR: usize = 640;
+        let add = |acc: usize, n: usize| add_work(acc, n, RES);
+        let mut total = 512usize;
+        total = add(total, archived_str_heap_bytes(&a.rel_path))?;
+        total = add(total, archived_str_heap_bytes(&a.module_name))?;
+        total = add(total, archived_str_heap_bytes(&a.content_blake3))?;
+        total = add(total, archived_str_heap_bytes(&a.body_fp))?;
+        total = add(total, archived_str_heap_bytes(&a.resolution_fp))?;
+        total = add(total, archived_str_heap_bytes(&a.extraction.rel_path))?;
+        for s in a.extraction.symbols.iter() {
+            total = add(total, std::mem::size_of::<PythonSymbolDto>())?;
+            total = add(total, archived_symbol_key_bytes(&s.key))?;
+            total = add(total, archived_str_heap_bytes(&s.qualified_name))?;
+            total = add(total, archived_str_heap_bytes(&s.name))?;
+            total = add(total, archived_str_heap_bytes(&s.kind))?;
+            if let Some(c) = s.container.as_ref() {
+                total = add(total, archived_str_heap_bytes(c))?;
+            }
+            for d in s.decorators.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(d))?;
+            }
+            for p in s.parameters.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(p))?;
+            }
+            for ps in s.param_specs.iter() {
+                total = add(total, std::mem::size_of::<PythonParamDto>() + archived_str_heap_bytes(&ps.name))?;
+                if let Some(ann) = ps.annotation.as_ref() {
+                    total = add(total, archived_str_heap_bytes(ann))?;
+                }
+                if let Some(h) = ps.annotation_canonical_hash.as_ref() {
+                    total = add(total, archived_str_heap_bytes(h))?;
+                }
+            }
+            if let Some(ra) = s.return_annotation.as_ref() {
+                total = add(total, archived_str_heap_bytes(ra))?;
+            }
+            for bc in s.base_classes.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(bc))?;
+            }
+            total = add(total, archived_fingerprint_bytes(s.fingerprint.as_ref()))?;
+            total = add(total, archived_str_heap_bytes(&s.resolution_fp))?;
+        }
+        for sc in a.extraction.scopes.iter() {
+            total = add(total, std::mem::size_of::<PythonScopeDto>() + archived_str_heap_bytes(&sc.name))?;
+            for b in sc.bindings.iter() {
+                total = add(total, std::mem::size_of::<LocalBindingDto>() + archived_str_heap_bytes(&b.name))?;
+                if let Some(th) = b.type_hint.as_ref() {
+                    total = add(total, archived_str_heap_bytes(th))?;
+                }
+                if let Some(ic) = b.inferred_call.as_ref() {
+                    total = add(total, archived_str_heap_bytes(ic))?;
+                }
+                if let Some(sk) = b.symbol_key.as_ref() {
+                    total = add(total, archived_str_heap_bytes(sk))?;
+                }
+            }
+            for g in sc.global_names.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(g))?;
+            }
+            for nl in sc.nonlocal_names.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(nl))?;
+            }
+        }
+        for si in a.scoped_imports.iter() {
+            total = add(total, std::mem::size_of::<RawScopedImportDto>() + archived_str_heap_bytes(&si.enclosing_symbol))?;
+            if let Some(m) = si.module.as_ref() {
+                total = add(total, archived_str_heap_bytes(m))?;
+            }
+            for item in si.names.iter() {
+                let (n, alias) = (&item.0, &item.1);
+                total = add(total, 48 + archived_str_heap_bytes(n))?;
+                if let Some(al) = alias.as_ref() {
+                    total = add(total, archived_str_heap_bytes(al))?;
+                }
+            }
+        }
+        for bs in a.base_sites.iter() {
+            total = add(total, std::mem::size_of::<RawBaseSiteDto>() + archived_str_heap_bytes(&bs.class_key) + archived_str_heap_bytes(&bs.raw_base))?;
+            total = add(total, archived_py_name_expr_bytes(&bs.base_expr))?;
+            for ge in bs.generic_arg_exprs.iter() {
+                total = add(total, std::mem::size_of::<RawNameExprDto>() + archived_py_name_expr_bytes(ge))?;
+            }
+        }
+        if !a.return_exprs.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in a.return_exprs.iter() {
+                total = add(total, 64 + archived_str_heap_bytes(k))?;
+                for re in v.iter() {
+                    total = add(total, std::mem::size_of::<RawReturnExprDto>())?;
+                    match re {
+                        ArchivedRawReturnExprDto::Call(c) => total = add(total, archived_py_callee_expr_bytes(c))?,
+                        ArchivedRawReturnExprDto::Name(n) => total = add(total, archived_str_heap_bytes(n))?,
+                        ArchivedRawReturnExprDto::NoneLiteral | ArchivedRawReturnExprDto::Other => {}
+                    }
+                }
+            }
+        }
+        if !a.module_aliases.is_empty() {
+            total = add(total, BTREE_LEAF_FLOOR)?;
+            for (k, v) in a.module_aliases.iter() {
+                total = add(total, 64 + archived_str_heap_bytes(k))?;
+                for al in v.iter() {
+                    total = add(total, std::mem::size_of::<RawAliasDefDto>() + archived_py_name_expr_bytes(&al.target))?;
+                }
+            }
+        }
+        if let Some(all) = a.static_all_exports.as_ref() {
+            for s in all.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(s))?;
+            }
+        }
+        Ok(total)
+    }
+
     fn with_verified_parsed_archive<T>(
         row: &HydratedPartitionFile,
         gov: &mut ResourceGovernor,
         limits: priornoesis_storage::IrCacheLimits,
         decoded: &mut usize,
-        use_archive: impl FnOnce(&ArchivedParsedPythonFileDto) -> Result<T, IrCacheError>,
+        use_archive: impl FnOnce(&ArchivedParsedPythonFileDto, &mut ResourceGovernor) -> Result<T, crate::ir_cache::CompactCacheLoadError>,
     ) -> Result<T, crate::ir_cache::CompactCacheLoadError> {
         let bytes = row.parsed_payload_admitted(limits, gov)?;
         if bytes.len() > limits.max_blob_bytes {
@@ -7732,8 +7875,8 @@ mod cache_codec {
         }
         let total = decoded.checked_add(bytes.len()).filter(|&n| n <= limits.max_total_hydrated_bytes)
             .ok_or_else(|| IrCacheError::CapExceeded("Python cache exceeds the hydrated byte cap".into()))?;
-        let result = crate::ir_cache::with_checked_cache_archive::<ParsedPythonFileDto, _>(
-            &bytes, gov, "python-cache-archive", |parsed| {
+        let result = crate::ir_cache::with_checked_cache_archive_gov::<ParsedPythonFileDto, _>(
+            &bytes, gov, "python-cache-archive", |parsed, gov| {
                 let status = match parsed.extraction.parse_status {
                     ArchivedParseStatusDto::Ok => ParseStatus::Ok,
                     ArchivedParseStatusDto::PartialError => ParseStatus::PartialError,
@@ -7749,16 +7892,25 @@ mod cache_codec {
                 {
                     return Err(IrCacheError::Integrity(format!(
                         "hydrated python metadata mismatch for '{}'", row.rel_path,
-                    )));
+                    )).into());
                 }
-                use_archive(parsed)
+                use_archive(parsed, gov)
             },
         )?;
         *decoded = total;
         Ok(result)
     }
 
-    fn read_provider_summary(archived: &ArchivedParsedPythonFileDto) -> Result<ParsedPythonFileIr, IrCacheError> {
+    fn read_provider_summary(
+        archived: &ArchivedParsedPythonFileDto,
+        gov: &mut ResourceGovernor,
+    ) -> Result<(ParsedPythonFileIr, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+        let summary_bytes = archived_python_provider_summary_bytes(archived)?;
+        let summary_guard = crate::ir_cache::admit_cache_working_set(
+            gov,
+            "python-provider-summary",
+            &[(1, summary_bytes)],
+        )?;
         macro_rules! read {
             ($field:expr) => {
                 rkyv::deserialize::<_, rkyv::rancor::Error>($field)
@@ -7770,7 +7922,7 @@ mod cache_codec {
         for symbol in &mut symbols {
             symbol.docstring = None;
         }
-        parsed_from_dto(ParsedPythonFileDto {
+        let parsed = parsed_from_dto(ParsedPythonFileDto {
             rel_path: archived.rel_path.as_str().to_owned(),
             module_name: archived.module_name.as_str().to_owned(),
             content_blake3: archived.content_blake3.as_str().to_owned(),
@@ -7795,7 +7947,8 @@ mod cache_codec {
             module_aliases: read!(&archived.module_aliases),
             static_all_exports: read!(&archived.static_all_exports),
             has_wildcard_import: archived.has_wildcard_import,
-        })
+        })?;
+        Ok((parsed, summary_guard))
     }
 
     pub(crate) fn emit_cached_python_nodes(
@@ -7807,7 +7960,7 @@ mod cache_codec {
         use crate::partition_driver::{compact_error, visit_borrowed_declarations};
         let mut decoded = 0;
         for row in rows {
-            with_verified_parsed_archive(row, gov, limits, &mut decoded, |_| Ok(()))?;
+            with_verified_parsed_archive(row, gov, limits, &mut decoded, |_, _| Ok(()))?;
             let (records, _resolved_guard) = decode_verified_resolution_wire(row, limits, gov, &mut decoded)?;
             let summary: FileIrSummary = records.summary.into();
             let file = sink.emit_file(&summary, gov).map_err(compact_error)?;
@@ -8004,8 +8157,10 @@ mod cache_codec {
             });
             if unchanged {
                 let row = old_row.expect("content match implies a row");
-                let provider = with_verified_parsed_archive(&row, gov, limits, &mut decoded, read_provider_summary)?;
+                let (provider, _provider_guard) =
+                    with_verified_parsed_archive(&row, gov, limits, &mut decoded, read_provider_summary)?;
                 exports.try_push(provider, gov)?;
+                drop(_provider_guard);
                 rows.push(row);
                 continue;
             }
@@ -8042,6 +8197,7 @@ mod cache_codec {
                 expected_file_deps: BTreeSet::new(),
                 expected_dep_group: None,
                 expected_waiter_keys: BTreeSet::new(),
+                row_guard: None,
             }));
             parsed.call_sites.clear();
             parsed.ref_sites.clear();
@@ -8102,7 +8258,7 @@ mod cache_codec {
                 let resolved: ResolvedFileIr<_, _, ExportVec<String>> = resolve_file_with_admission(&parsed, &exports, &modules, (edges, unresolved), true)?;
                 let exported = encode_cache_row(&parsed, &resolved, resolved.edges.as_slice().iter(),
                     resolved.unresolved_references.as_slice().iter())?;
-                *row = exported.into_hydrated();
+                *row = exported.into_hydrated_admitted(gov, None, None, None)?;
                 drop(resolved);
                 drop(_parsed_guard);
                 modules.output_admission = None;
@@ -8174,6 +8330,8 @@ mod cache_codec {
         let moved = hydrate_cached_python(&rows, limits, &mut gov).unwrap();
         assert_eq!(&moved.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());
         drop(moved);
+        assert!(gov.ledger_snapshot().managed_total_bytes > 0);
+        drop(rows);
         assert_eq!(gov.ledger_snapshot().managed_total_bytes, 0);
     }
 
@@ -8209,6 +8367,7 @@ mod cache_codec {
                 expected_file_deps: row.forward_file_deps,
                 expected_dep_group: row.dep_group,
                 expected_waiter_keys: row.unresolved_waiter_keys,
+                row_guard: None,
             }
         }).collect();
 
@@ -8222,7 +8381,8 @@ mod cache_codec {
         };
         let mut decoded = 0;
         for row in &rows {
-            let provider = with_verified_parsed_archive(row, &mut governor, limits, &mut decoded, read_provider_summary).unwrap();
+            let (provider, _provider_guard) =
+                with_verified_parsed_archive(row, &mut governor, limits, &mut decoded, read_provider_summary).unwrap();
             let mut ordinary = decode_parsed(&row.parsed_payload, limits.max_blob_bytes,
                 limits.max_total_hydrated_bytes, &mut 0).unwrap();
             ordinary.call_sites.clear();

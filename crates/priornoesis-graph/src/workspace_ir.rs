@@ -4794,6 +4794,7 @@ mod tests {
                 expected_file_deps: ef.forward_file_deps,
                 expected_dep_group: ef.dep_group,
                 expected_waiter_keys: ef.unresolved_waiter_keys,
+                row_guard: None,
             })
             .collect();
 

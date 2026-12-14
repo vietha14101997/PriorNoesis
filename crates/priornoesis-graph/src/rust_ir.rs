@@ -5442,15 +5442,76 @@ mod cache_codec {
         Ok(())
     }
 
-    fn rust_provider_summary_bytes(p: &ParsedRustFile) -> usize {
-        p.extraction
-            .symbols
-            .len()
-            .saturating_mul(std::mem::size_of::<crate::rust_lang::RustSymbol>())
-            .saturating_add(p.mod_decls.len().saturating_mul(96))
-            .saturating_add(p.uses.len().saturating_mul(128))
-            .saturating_add(p.impls.len().saturating_mul(96))
-            .saturating_add(512)
+    fn archived_rust_cfg_bytes(cfg: &ArchivedCfgStatusDto) -> usize {
+        match cfg {
+            ArchivedCfgStatusDto::CfgUnknown(v) => v
+                .iter()
+                .map(|s| 24usize.saturating_add(crate::ir_cache::archived_str_heap_bytes(s)))
+                .fold(0usize, usize::saturating_add),
+            ArchivedCfgStatusDto::Unconditional | ArchivedCfgStatusDto::CfgTest => 0,
+        }
+    }
+
+    fn archived_rust_provider_summary_bytes(
+        a: &ArchivedParsedRustFileDto,
+    ) -> Result<usize, crate::ir_cache::CompactCacheLoadError> {
+        use crate::ir_cache::{archived_fingerprint_bytes, archived_str_heap_bytes, archived_symbol_key_bytes};
+        use crate::partition_driver::add_work;
+        const RES: &str = "rust-provider-summary";
+        let add = |acc: usize, n: usize| add_work(acc, n, RES);
+        let mut total = 512usize;
+        total = add(total, archived_str_heap_bytes(&a.extraction.rel_path))?;
+        total = add(total, archived_str_heap_bytes(&a.extraction.module_name))?;
+        for s in a.extraction.symbols.iter() {
+            total = add(total, std::mem::size_of::<crate::rust_lang::RustSymbol>())?;
+            total = add(total, archived_symbol_key_bytes(&s.key))?;
+            total = add(total, archived_str_heap_bytes(&s.name))?;
+            if let Some(c) = s.container.as_ref() {
+                total = add(total, archived_str_heap_bytes(c))?;
+            }
+            total = add(total, archived_str_heap_bytes(&s.qualified_name))?;
+            total = add(total, archived_str_heap_bytes(&s.kind))?;
+            total = add(total, archived_fingerprint_bytes(s.fingerprint.as_ref()))?;
+            if let Some(d) = s.docstring.as_ref() {
+                total = add(total, archived_str_heap_bytes(d))?;
+            }
+            if let Some(it) = s.impl_trait.as_ref() {
+                total = add(total, archived_str_heap_bytes(it))?;
+            }
+            total = add(total, archived_rust_cfg_bytes(&s.cfg_status))?;
+        }
+        for m in a.mod_decls.iter() {
+            total = add(total, 96)?;
+            total = add(total, archived_str_heap_bytes(&m.name))?;
+            if let Some(p) = m.path_attr.as_ref() {
+                total = add(total, archived_str_heap_bytes(p))?;
+            }
+            total = add(total, archived_rust_cfg_bytes(&m.cfg))?;
+        }
+        for u in a.uses.iter() {
+            total = add(total, 128)?;
+            total = add(total, archived_str_heap_bytes(&u.prefix))?;
+            total = add(total, archived_str_heap_bytes(&u.local_alias))?;
+            if let Some(ec) = u.enclosing_container.as_ref() {
+                total = add(total, archived_str_heap_bytes(ec))?;
+            }
+            for seg in u.segments.iter() {
+                total = add(total, 24 + archived_str_heap_bytes(seg))?;
+            }
+            total = add(total, archived_rust_cfg_bytes(&u.cfg))?;
+        }
+        for imp in a.impls.iter() {
+            total = add(total, 96)?;
+            if let Some(t) = imp.trait_name.as_ref() {
+                total = add(total, archived_str_heap_bytes(t))?;
+            }
+            total = add(total, archived_str_heap_bytes(&imp.type_name))?;
+            total = add(total, archived_rust_cfg_bytes(&imp.cfg))?;
+        }
+        total = add(total, archived_str_heap_bytes(&a.content_blake3))?;
+        total = add(total, archived_str_heap_bytes(&a.body_fp))?;
+        total = add(total, archived_str_heap_bytes(&a.file_resolution_fp))?;
+        Ok(total)
     }
 
     pub(super) fn read_provider_summary(
@@ -5464,26 +5525,29 @@ mod cache_codec {
 
         // File fingerprints and cache compatibility depend on declarations and
         // configuration. Caller-local body sites can stay in the V2 archive.
-        let parsed = crate::ir_cache::with_checked_cache_archive::<ParsedRustFileDto, _>(
-            bytes, gov, "rust-parsed-cache", |archive| parsed_from_dto(ParsedRustFileDto {
-                extraction: field(&archive.extraction)?,
-                mod_decls: field(&archive.mod_decls)?,
-                uses: field(&archive.uses)?,
-                impls: field(&archive.impls)?,
-                calls: Vec::new(),
-                has_macro_or_cfg_unknown: field(&archive.has_macro_or_cfg_unknown)?,
-                has_impl_or_trait: field(&archive.has_impl_or_trait)?,
-                content_blake3: field(&archive.content_blake3)?,
-                body_fp: field(&archive.body_fp)?,
-                file_resolution_fp: field(&archive.file_resolution_fp)?,
-            }),
-        )?;
-        let summary_guard = crate::ir_cache::admit_cache_working_set(
-            gov,
-            "rust-provider-summary",
-            &[(1, rust_provider_summary_bytes(&parsed))],
-        )?;
-        Ok((parsed, summary_guard))
+        crate::ir_cache::with_checked_cache_archive_gov::<ParsedRustFileDto, _>(
+            bytes, gov, "rust-parsed-cache", |archive, gov| {
+                let summary_bytes = archived_rust_provider_summary_bytes(archive)?;
+                let summary_guard = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "rust-provider-summary",
+                    &[(1, summary_bytes)],
+                )?;
+                let parsed = parsed_from_dto(ParsedRustFileDto {
+                    extraction: field(&archive.extraction)?,
+                    mod_decls: field(&archive.mod_decls)?,
+                    uses: field(&archive.uses)?,
+                    impls: field(&archive.impls)?,
+                    calls: Vec::new(),
+                    has_macro_or_cfg_unknown: field(&archive.has_macro_or_cfg_unknown)?,
+                    has_impl_or_trait: field(&archive.has_impl_or_trait)?,
+                    content_blake3: field(&archive.content_blake3)?,
+                    body_fp: field(&archive.body_fp)?,
+                    file_resolution_fp: field(&archive.file_resolution_fp)?,
+                })?;
+                Ok((parsed, summary_guard))
+            },
+        )
     }
 
     pub(crate) fn emit_cached_rust(
@@ -6596,6 +6660,7 @@ mod tests {
                 expected_file_deps: e.forward_file_deps,
                 expected_dep_group: e.dep_group,
                 expected_waiter_keys: e.unresolved_waiter_keys,
+                row_guard: None,
             })
             .collect();
 
@@ -6631,7 +6696,10 @@ mod tests {
 
         // Tamper 1: Foreign-source edge with non-RustTraitImpl provenance must fail with Integrity.
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             let mut res_b = decode_b(&tam);
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
@@ -6655,7 +6723,10 @@ mod tests {
 
         // Tamper 2: Wrong relation on foreign-src RustTraitImpl edge must fail with Integrity.
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             let mut res_b = decode_b(&tam);
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
@@ -6676,7 +6747,10 @@ mod tests {
 
         // Tamper 3: Incorrect provenance.site_file ("src/a.rs" inside src/b.rs) must fail with Integrity.
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             let mut res_b = decode_b(&tam);
             let mut new_edges = BTreeSet::new();
             for mut e in std::mem::take(&mut res_b.edges) {
@@ -6697,7 +6771,10 @@ mod tests {
 
         // Tamper 4: Missing required foreign-source dependency in forward_file_deps must fail with Integrity.
         {
-            let mut tam = hydrated.clone();
+            let mut tam: Vec<HydratedPartitionFile> = hydrated
+                .iter()
+                .map(HydratedPartitionFile::clone_unguarded_for_test)
+                .collect();
             let mut res_b = decode_b(&tam);
             res_b.forward_file_deps.remove("src/a.rs");
             reencode_b(&mut tam, &res_b);
@@ -7306,6 +7383,7 @@ mod compact_driver {
                     gov,
                 )
                 .map_err(crate::ir_cache::CompactCacheLoadError::Cache)?;
+                let (payload, hold) = crate::ir_cache::compress_admitted_cache_blob(payload, Some(hold), gov)?;
                 edits.insert(index, (payload, hold));
                 if let Some(row) = old {
                     let surface = row.file_resolution_fp != parsed.file_resolution_fp;
@@ -7381,8 +7459,28 @@ mod compact_driver {
         let resolved = closure.resolve(&new_paths, rows, force, gov, |index, row, gov| {
             let changed = edits.remove(&index);
             let (parsed, _parsed_guard) = if let Some((payload, _hold)) = changed.as_ref() {
-                let decode = admit_working_set(gov, "rust-cache-resolve-edit", &[(3, payload.len())])?;
-                let parsed = decode_parsed(payload, usize::MAX, limits.max_total_hydrated_bytes.max(payload.len()), &mut 0)?;
+                let parsed_bytes = crate::ir_cache::admit_stored_payload(
+                    payload,
+                    priornoesis_storage::IrCacheLimits {
+                        max_blob_bytes: usize::MAX,
+                        max_total_hydrated_bytes: limits.max_total_hydrated_bytes.max(
+                            crate::ir_cache::stored_uncompressed_len(payload),
+                        ),
+                        ..limits
+                    },
+                    gov,
+                )?;
+                let decode = crate::ir_cache::admit_cache_working_set(
+                    gov,
+                    "rust-cache-resolve-edit",
+                    &[(2, parsed_bytes.len())],
+                )?;
+                let parsed = decode_parsed(
+                    &parsed_bytes,
+                    usize::MAX,
+                    limits.max_total_hydrated_bytes.max(parsed_bytes.len()),
+                    &mut 0,
+                )?;
                 (parsed, decode)
             } else {
                 let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
@@ -7423,15 +7521,15 @@ mod compact_driver {
             let unresolved_waiter_keys: BTreeSet<String> = resolved.unresolved_waiters.iter_rows().cloned().collect();
             drop(_query);
             drop(changed);
-            let (parsed_payload, _p_guard) = cache_codec::encode_parsed_owned(
+            let (parsed_payload, p_guard) = cache_codec::encode_parsed_owned(
                 parsed, parsed_wire_lb, parsed_spine, max_blob, gov,
             )?;
             drop(_parsed_guard);
-            let (resolved_payload, _r_guard) = cache_codec::encode_resolved_owned(
+            let (resolved_payload, r_guard) = cache_codec::encode_resolved_owned(
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
             drop(output);
-            Ok(crate::ir_cache::ExportedPartitionFile {
+            crate::ir_cache::ExportedPartitionFile {
                 rel_path,
                 partition: "rust",
                 content_blake3,
@@ -7448,7 +7546,7 @@ mod compact_driver {
                 dep_group: None,
                 unresolved_waiter_keys,
             }
-            .into_hydrated())
+            .into_hydrated_admitted(gov, Some(p_guard), Some(r_guard), Some(_meta_guard))
         })?;
         Ok((parsed_count, resolved, inputs.fingerprint))
     }

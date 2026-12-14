@@ -8037,7 +8037,7 @@ mod compact_driver {
                     approximate.insert(shared);
                 }
                 add_go_cache_relationships(&parsed, &resolver.waiters, &mut next)?;
-                *row = encode_cache_row(&parsed, &next)?.into_hydrated();
+                *row = encode_cache_row(&parsed, &next)?.into_hydrated_admitted(gov, None, None, None)?;
             }
             resolved.extend(wave);
             if !approximate.is_empty() {

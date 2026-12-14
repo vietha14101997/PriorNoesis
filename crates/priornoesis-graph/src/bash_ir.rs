@@ -2369,7 +2369,7 @@ mod compact_driver {
                 if parsed.is_some() && is_file_approx_or_tainted(&ext, result.file_summary.as_ref()) {
                     approximate.insert(new_shared(index));
                 }
-                *row = encode_cache_row(&ext.rel_path, &ext, &result)?.into_hydrated();
+                *row = encode_cache_row(&ext.rel_path, &ext, &result)?.into_hydrated_admitted(gov, None, None, None)?;
             }
             resolved.extend(wave);
             let next = cached_explicit_dependencies(&new_paths,

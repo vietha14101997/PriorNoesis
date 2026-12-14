@@ -6633,7 +6633,7 @@ mod compact_driver {
             let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
             let _ = payload_len;
             let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, true, gov)?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)?.into_hydrated());
+            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)?.into_hydrated_admitted(gov, None, None, None)?);
         }
         Ok((edits, rows.len()))
     }

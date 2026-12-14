@@ -368,6 +368,26 @@ where
     T: rkyv::Archive,
     for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>,
 {
+    with_checked_cache_archive_gov::<T, O>(bytes, governor, resource, |archive, _| {
+        use_archive(archive).map_err(CompactCacheLoadError::from)
+    })
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) fn with_checked_cache_archive_gov<T, O>(
+    bytes: &[u8],
+    governor: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+    use_archive: impl FnOnce(&T::Archived, &mut crate::resource::ResourceGovernor) -> Result<O, CompactCacheLoadError>,
+) -> Result<O, CompactCacheLoadError>
+where
+    T: rkyv::Archive,
+    for<'a> T::Archived: rkyv::bytecheck::CheckBytes<rkyv::api::high::HighValidator<'a, rancor::Error>>,
+{
     #[repr(C, align(16))]
     #[derive(Clone, Copy)]
     struct AlignedBlock([u8; 16]);
@@ -384,7 +404,30 @@ where
     let aligned = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes.len()) };
     let archive = rkyv::access::<T::Archived, rancor::Error>(aligned)
         .map_err(|error| IrCacheError::Codec(format!("{resource} bytecheck failed: {error}")))?;
-    Ok(use_archive(archive)?)
+    use_archive(archive, governor)
+}
+
+#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) fn archived_str_heap_bytes(s: &rkyv::string::ArchivedString) -> usize {
+    if s.is_empty() { 0 } else { s.len().max(16) }
+}
+
+#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) fn archived_symbol_key_bytes(key: &ArchivedSymbolKeyDto) -> usize {
+    archived_str_heap_bytes(&key.rel_path)
+        .saturating_add(key.container.as_ref().map_or(0, archived_str_heap_bytes))
+        .saturating_add(archived_str_heap_bytes(&key.name))
+        .saturating_add(archived_str_heap_bytes(&key.kind))
+        .saturating_add(key.sig_hash.as_ref().map_or(0, archived_str_heap_bytes))
+}
+
+#[cfg(any(feature = "lang-python", feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
+pub(crate) fn archived_fingerprint_bytes(fp: Option<&ArchivedFingerprintDto>) -> usize {
+    match fp {
+        None => 0,
+        Some(ArchivedFingerprintDto::LegacyV1(s)) => archived_str_heap_bytes(s),
+        Some(ArchivedFingerprintDto::AstV2 { lang, .. }) => archived_str_heap_bytes(lang),
+    }
 }
 
 #[cfg(any(feature = "lang-rust", feature = "lang-typescript", feature = "lang-javascript"))]
@@ -2418,7 +2461,7 @@ pub(crate) struct ExportedPartitionFile {
 pub(crate) type CacheRowVisitor<'a> = &'a mut dyn FnMut(Result<ExportedPartitionFile, IrCacheError>) -> bool;
 
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct HydratedPartitionFile {
     pub rel_path: String,
     pub partition: String,
@@ -2435,6 +2478,31 @@ pub(crate) struct HydratedPartitionFile {
     pub expected_file_deps: BTreeSet<String>,
     pub expected_dep_group: Option<CachedDepGroupRow>,
     pub expected_waiter_keys: BTreeSet<String>,
+    pub(crate) row_guard: Option<crate::resource::AdmissionGuard>,
+}
+
+#[cfg(test)]
+impl HydratedPartitionFile {
+    pub(crate) fn clone_unguarded_for_test(&self) -> Self {
+        Self {
+            rel_path: self.rel_path.clone(),
+            partition: self.partition.clone(),
+            content_blake3: self.content_blake3.clone(),
+            body_fp: self.body_fp.clone(),
+            file_resolution_fp: self.file_resolution_fp.clone(),
+            resolution_fp: self.resolution_fp.clone(),
+            resolution_completeness: self.resolution_completeness.clone(),
+            parse_status: self.parse_status.clone(),
+            parse_error_count: self.parse_error_count,
+            has_wildcard_import: self.has_wildcard_import,
+            parsed_payload: self.parsed_payload.clone(),
+            resolved_payload: self.resolved_payload.clone(),
+            expected_file_deps: self.expected_file_deps.clone(),
+            expected_dep_group: self.expected_dep_group.clone(),
+            expected_waiter_keys: self.expected_waiter_keys.clone(),
+            row_guard: None,
+        }
+    }
 }
 
 #[cfg(any(feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-java", feature = "lang-go"))]
@@ -2456,6 +2524,7 @@ impl HydratedPartitionFile {
             expected_file_deps: BTreeSet::new(),
             expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
+            row_guard: None,
         }
     }
 }
@@ -2465,7 +2534,94 @@ impl HydratedPartitionFile {
     feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
+fn ensure_guard_covers(
+    existing: Option<crate::resource::AdmissionGuard>,
+    needed: usize,
+    gov: &mut crate::resource::ResourceGovernor,
+    resource: &'static str,
+) -> Result<crate::resource::AdmissionGuard, CompactCacheLoadError> {
+    let needed_u64 = needed as u64;
+    if let Some(mut g) = existing {
+        if g.bytes() >= needed_u64 {
+            return Ok(g);
+        }
+        let extra = needed_u64 - g.bytes();
+        let topup = admit_cache_working_set(gov, resource, &[(1, extra as usize)])?;
+        g.absorb(topup);
+        Ok(g)
+    } else {
+        admit_cache_working_set(gov, resource, &[(1, needed)])
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) fn compress_admitted_cache_blob(
+    raw: Vec<u8>,
+    raw_guard: Option<crate::resource::AdmissionGuard>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> Result<(Vec<u8>, crate::resource::AdmissionGuard), CompactCacheLoadError> {
+    if raw.starts_with(IR_CACHE_LZ4_MAGIC) || raw.len() < IR_CACHE_LZ4_FILE_MIN_BYTES {
+        let cap = raw.capacity();
+        let guard = ensure_guard_covers(raw_guard, cap, gov, "hydrated-cache-blob")?;
+        return Ok((raw, guard));
+    }
+    let out = maybe_compress_cache_blob(raw, IR_CACHE_LZ4_FILE_MIN_BYTES, Some(gov))
+        .map_err(CompactCacheLoadError::Cache)?;
+    if out.starts_with(IR_CACHE_LZ4_MAGIC) {
+        let out_guard = admit_cache_working_set(gov, "hydrated-cache-blob", &[(1, out.capacity())])?;
+        drop(raw_guard);
+        Ok((out, out_guard))
+    } else {
+        let cap = out.capacity();
+        let guard = ensure_guard_covers(raw_guard, cap, gov, "hydrated-cache-blob")?;
+        Ok((out, guard))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+fn exported_metadata_owned_bytes(e: &ExportedPartitionFile) -> usize {
+    let mut bytes = e
+        .rel_path
+        .capacity()
+        .saturating_add(e.partition.len())
+        .saturating_add(e.resolution_completeness.len())
+        .saturating_add(e.content_blake3.capacity())
+        .saturating_add(e.body_fp.capacity())
+        .saturating_add(e.file_resolution_fp.capacity())
+        .saturating_add(e.resolution_fp.capacity())
+        .saturating_add(e.parse_status.capacity());
+    for d in &e.forward_file_deps {
+        bytes = bytes.saturating_add(d.capacity()).saturating_add(48);
+    }
+    if let Some(grp) = &e.dep_group {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<CachedDepGroupRow>())
+            .saturating_add(grp.rel_path.capacity())
+            .saturating_add(grp.group_kind.capacity())
+            .saturating_add(grp.group_key.capacity())
+            .saturating_add(grp.role.capacity());
+    }
+    for w in &e.unresolved_waiter_keys {
+        bytes = bytes.saturating_add(w.capacity()).saturating_add(48);
+    }
+    bytes
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
 impl ExportedPartitionFile {
+    #[cfg(test)]
     pub(crate) fn into_hydrated(self) -> HydratedPartitionFile {
         HydratedPartitionFile {
             rel_path: self.rel_path,
@@ -2483,16 +2639,51 @@ impl ExportedPartitionFile {
             expected_file_deps: self.forward_file_deps,
             expected_dep_group: self.dep_group,
             expected_waiter_keys: self.unresolved_waiter_keys,
+            row_guard: None,
         }
+    }
+
+    pub(crate) fn into_hydrated_admitted(
+        self,
+        gov: &mut crate::resource::ResourceGovernor,
+        parsed_guard: Option<crate::resource::AdmissionGuard>,
+        resolved_guard: Option<crate::resource::AdmissionGuard>,
+        meta_guard: Option<crate::resource::AdmissionGuard>,
+    ) -> Result<HydratedPartitionFile, CompactCacheLoadError> {
+        let meta_bytes = exported_metadata_owned_bytes(&self);
+        let mut row_guard = ensure_guard_covers(
+            meta_guard,
+            meta_bytes,
+            gov,
+            "hydrated-cache-row-meta",
+        )?;
+        let (parsed_payload, p_guard) =
+            compress_admitted_cache_blob(self.parsed_payload, parsed_guard, gov)?;
+        row_guard.absorb(p_guard);
+        let (resolved_payload, r_guard) =
+            compress_admitted_cache_blob(self.resolved_payload, resolved_guard, gov)?;
+        row_guard.absorb(r_guard);
+        Ok(HydratedPartitionFile {
+            rel_path: self.rel_path,
+            partition: self.partition.into(),
+            content_blake3: self.content_blake3,
+            body_fp: self.body_fp,
+            file_resolution_fp: self.file_resolution_fp,
+            resolution_fp: self.resolution_fp,
+            resolution_completeness: self.resolution_completeness.into(),
+            parse_status: self.parse_status,
+            parse_error_count: self.parse_error_count,
+            has_wildcard_import: self.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            expected_file_deps: self.forward_file_deps,
+            expected_dep_group: self.dep_group,
+            expected_waiter_keys: self.unresolved_waiter_keys,
+            row_guard: Some(row_guard),
+        })
     }
 }
 
-#[cfg(any(
-    feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
-    feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
-    feature = "lang-c", feature = "lang-cpp", feature = "lang-bash", feature = "lang-kotlin",
-    feature = "lang-swift"
-))]
 #[cfg(any(
     feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript",
     feature = "lang-rust", feature = "lang-go", feature = "lang-java", feature = "lang-csharp",
@@ -2514,6 +2705,28 @@ impl HydratedPartitionFile {
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<AdmittedPayload<'_>, CompactCacheLoadError> {
         admit_stored_payload(&self.resolved_payload, limits, gov)
+    }
+
+    #[cfg(feature = "lang-kotlin")]
+    pub(crate) fn refresh_resolved_payload_admitted(
+        &mut self,
+        new_resolved: Vec<u8>,
+        new_guard: Option<crate::resource::AdmissionGuard>,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<(), CompactCacheLoadError> {
+        let old_cap = self.resolved_payload.capacity();
+        let (compressed, comp_guard) = compress_admitted_cache_blob(new_resolved, new_guard, gov)?;
+        self.resolved_payload = compressed;
+        if let Some(existing) = self.row_guard.as_mut() {
+            let release = (old_cap as u64).min(existing.bytes());
+            if release > 0 {
+                existing.release_part(release);
+            }
+            existing.absorb(comp_guard);
+        } else {
+            self.row_guard = Some(comp_guard);
+        }
+        Ok(())
     }
 }
 
@@ -2613,31 +2826,35 @@ impl VerifiedV2Cache {
         self,
     ) -> (
         BTreeMap<String, Vec<u8>>,
-        impl Iterator<Item = ExportedPartitionFile>,
+        impl Iterator<Item = (ExportedPartitionFile, Option<crate::resource::AdmissionGuard>)>,
         Option<crate::resource::AdmissionGuard>,
     ) {
         let retained_guard = self.rows.retained_guard;
-        let rows = self.rows.files.into_iter().map(|row| ExportedPartitionFile {
-            rel_path: row.rel_path,
-            partition: crate::workspace_ir::PartitionKind::from_cache_name(&row.partition)
-                .expect("validated compact cache partition").cache_name(),
-            content_blake3: row.content_blake3,
-            body_fp: row.body_fp,
-            file_resolution_fp: row.file_resolution_fp,
-            resolution_fp: row.resolution_fp,
-            resolution_completeness: if row.resolution_completeness == "complete" {
-                "complete"
-            } else {
-                "conservative_approximate"
-            },
-            parse_status: row.parse_status,
-            parse_error_count: row.parse_error_count,
-            has_wildcard_import: row.has_wildcard_import,
-            parsed_payload: row.parsed_payload,
-            resolved_payload: row.resolved_payload,
-            forward_file_deps: row.expected_file_deps,
-            dep_group: row.expected_dep_group,
-            unresolved_waiter_keys: row.expected_waiter_keys,
+        let rows = self.rows.files.into_iter().map(|row| {
+            let guard = row.row_guard;
+            let exported = ExportedPartitionFile {
+                rel_path: row.rel_path,
+                partition: crate::workspace_ir::PartitionKind::from_cache_name(&row.partition)
+                    .expect("validated compact cache partition").cache_name(),
+                content_blake3: row.content_blake3,
+                body_fp: row.body_fp,
+                file_resolution_fp: row.file_resolution_fp,
+                resolution_fp: row.resolution_fp,
+                resolution_completeness: if row.resolution_completeness == "complete" {
+                    "complete"
+                } else {
+                    "conservative_approximate"
+                },
+                parse_status: row.parse_status,
+                parse_error_count: row.parse_error_count,
+                has_wildcard_import: row.has_wildcard_import,
+                parsed_payload: row.parsed_payload,
+                resolved_payload: row.resolved_payload,
+                forward_file_deps: row.expected_file_deps,
+                dep_group: row.expected_dep_group,
+                unresolved_waiter_keys: row.expected_waiter_keys,
+            };
+            (exported, guard)
         });
         (self.rows.manifests, rows, retained_guard)
     }
@@ -3022,13 +3239,54 @@ impl IrCache {
         resource: &'static str,
         bytes: usize,
     ) -> Result<(), IrCacheError> {
+        Self::absorb_pre_or_admit(retained, None, gov, resource, bytes)
+    }
+
+    fn absorb_pre_or_admit(
+        retained: &mut Option<crate::resource::AdmissionGuard>,
+        pre_guard: Option<crate::resource::AdmissionGuard>,
+        gov: &mut Option<&mut crate::resource::ResourceGovernor>,
+        resource: &'static str,
+        actual_bytes: usize,
+    ) -> Result<(), IrCacheError> {
+        let actual_u64 = actual_bytes as u64;
+        if let Some(pre) = pre_guard {
+            if pre.bytes() < actual_u64 {
+                let extra = actual_u64 - pre.bytes();
+                if let Some(g) = gov.as_deref_mut() {
+                    let topup = g
+                        .try_admit_guard(
+                            crate::resource::CapacityClass::TransientWorking,
+                            "ir-cache-verify",
+                            resource,
+                            extra,
+                        )
+                        .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
+                    if let Some(existing) = retained.as_mut() {
+                        existing.absorb(pre);
+                        existing.absorb(topup);
+                    } else {
+                        let mut combined = pre;
+                        combined.absorb(topup);
+                        *retained = Some(combined);
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(existing) = retained.as_mut() {
+                existing.absorb(pre);
+            } else {
+                *retained = Some(pre);
+            }
+            return Ok(());
+        }
         if let Some(g) = gov.as_deref_mut() {
             let guard = g
                 .try_admit_guard(
                     crate::resource::CapacityClass::TransientWorking,
                     "ir-cache-verify",
                     resource,
-                    bytes as u64,
+                    actual_u64,
                 )
                 .map_err(|e| IrCacheError::CapExceeded(e.to_string()))?;
             if let Some(existing) = retained.as_mut() {
@@ -3045,56 +3303,102 @@ impl IrCache {
         db: &IrCacheDb,
         compat_key: &IrCacheCompatKey,
         limits: IrCacheLimits,
-        mut gov: Option<&mut crate::resource::ResourceGovernor>,
+        gov: Option<&mut crate::resource::ResourceGovernor>,
     ) -> Result<Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>, IrCacheDbError> {
-        let mut staged = None;
-        let mut hydrated_acc = 0usize;
-        db.visit_snapshot_v3(|event| {
-            if let IrCacheSnapshotV3Row::Metadata(meta, counts) = event {
-                // An incompatible cache still completes the checked read so
-                // storage errors keep their existing precedence over graph checks.
-                let rows = compat_key.matches_meta_v2(&meta).then(|| {
-                    let mut retained_guard = None;
-                    let init_bytes = counts
-                        .files
-                        .saturating_mul(std::mem::size_of::<HydratedPartitionFile>())
-                        .saturating_add(
-                            meta.legacy
-                                .community_state_blob
-                                .as_ref()
-                                .map_or(0, Vec::capacity),
-                        );
-                    if let Err(err) = Self::admit_stored_chunk(
-                        &mut retained_guard,
-                        &mut gov,
-                        "verified-cache-spine",
-                        init_bytes,
-                    ) {
-                        return Err(err);
-                    }
-                    let mut files = Vec::new();
-                    if files.try_reserve_exact(counts.files).is_err() {
-                        return Err(IrCacheError::CapExceeded(format!(
-                            "verified cache file spine reservation failed ({} rows)",
-                            counts.files
-                        )));
-                    }
-                    Ok(ValidatedCacheRows {
-                        manifests: BTreeMap::new(),
-                        files,
-                        orphan_membership: false,
-                        retained_guard,
-                    })
-                });
-                staged = Some((meta, rows));
-            } else if let Some((_, Some(Ok(rows)))) = &mut staged {
-                if let Err(error) = Self::accept_cache_row(rows, event, limits, &mut hydrated_acc, &mut gov) {
-                    staged.as_mut().expect("metadata precedes rows").1 = Some(Err(error));
+        use std::cell::RefCell;
+
+        struct StreamState<'g> {
+            gov: Option<&'g mut crate::resource::ResourceGovernor>,
+            pending: Option<crate::resource::AdmissionGuard>,
+            staged: Option<(IrCacheMetaV2, Option<Result<ValidatedCacheRows, IrCacheError>>)>,
+            hydrated_acc: usize,
+        }
+
+        let state = RefCell::new(StreamState {
+            gov,
+            pending: None,
+            staged: None,
+            hydrated_acc: 0,
+        });
+
+        db.visit_snapshot_v3_with_admission(
+            |resource, bytes| {
+                let mut st = state.borrow_mut();
+                st.pending = None;
+                if let Some(g) = st.gov.as_deref_mut() {
+                    let guard = g
+                        .try_admit_guard(
+                            crate::resource::CapacityClass::TransientWorking,
+                            "ir-cache-verify",
+                            resource,
+                            bytes as u64,
+                        )
+                        .map_err(|e| IrCacheDbError::CapExceeded(e.to_string()))?;
+                    st.pending = Some(guard);
                 }
-            }
-            Ok(())
-        })?;
-        Ok(staged.map(|(meta, rows)| {
+                Ok(())
+            },
+            |event| {
+                let mut st = state.borrow_mut();
+                let pre_guard = st.pending.take();
+                if let IrCacheSnapshotV3Row::Metadata(meta, counts) = event {
+                    // An incompatible cache still completes the checked read so
+                    // storage errors keep their existing precedence over graph checks.
+                    let rows = compat_key.matches_meta_v2(&meta).then(|| {
+                        let mut retained_guard = None;
+                        let meta_actual = meta
+                            .legacy
+                            .community_state_blob
+                            .as_ref()
+                            .map_or(0, Vec::capacity)
+                            .saturating_add(meta.legacy.last_dirty_sig_hex.capacity())
+                            .saturating_add(meta.legacy.community_state_blake3.capacity());
+                        if let Err(err) = Self::absorb_pre_or_admit(
+                            &mut retained_guard,
+                            pre_guard,
+                            &mut st.gov,
+                            "verified-cache-meta",
+                            meta_actual,
+                        ) {
+                            return Err(err);
+                        }
+                        let spine_bytes =
+                            counts.files.saturating_mul(std::mem::size_of::<HydratedPartitionFile>());
+                        if let Err(err) = Self::admit_stored_chunk(
+                            &mut retained_guard,
+                            &mut st.gov,
+                            "verified-cache-spine",
+                            spine_bytes,
+                        ) {
+                            return Err(err);
+                        }
+                        let mut files = Vec::new();
+                        if files.try_reserve_exact(counts.files).is_err() {
+                            return Err(IrCacheError::CapExceeded(format!(
+                                "verified cache file spine reservation failed ({} rows)",
+                                counts.files
+                            )));
+                        }
+                        Ok(ValidatedCacheRows {
+                            manifests: BTreeMap::new(),
+                            files,
+                            orphan_membership: false,
+                            retained_guard,
+                        })
+                    });
+                    st.staged = Some((meta, rows));
+                } else {
+                    let StreamState { gov, staged, hydrated_acc, .. } = &mut *st;
+                    if let Some((_, Some(Ok(rows)))) = staged {
+                        if let Err(error) = Self::accept_cache_row(rows, event, limits, hydrated_acc, gov, pre_guard) {
+                            staged.as_mut().expect("metadata precedes rows").1 = Some(Err(error));
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(state.into_inner().staged.map(|(meta, rows)| {
             let rows = rows.map(|rows| rows.and_then(Self::finish_cache_rows));
             (meta, rows)
         }))
@@ -3120,7 +3424,7 @@ impl IrCache {
             .chain(snap.dep_groups.into_iter().map(IrCacheSnapshotV3Row::DepGroup))
             .chain(snap.unresolved_waiters.into_iter().map(|(k, f)| IrCacheSnapshotV3Row::Waiter(k, f)))
         {
-            Self::accept_cache_row(&mut rows, event, limits, &mut hydrated_acc, &mut no_gov)?;
+            Self::accept_cache_row(&mut rows, event, limits, &mut hydrated_acc, &mut no_gov, None)?;
         }
         let mut decomp_acc = 0usize;
         for f in &mut rows.files {
@@ -3158,6 +3462,7 @@ impl IrCache {
         limits: IrCacheLimits,
         hydrated_acc: &mut usize,
         gov: &mut Option<&mut crate::resource::ResourceGovernor>,
+        pre_guard: Option<crate::resource::AdmissionGuard>,
     ) -> Result<(), IrCacheError> {
         match event {
             IrCacheSnapshotV3Row::Metadata(..) => unreachable!("cache metadata is consumed first"),
@@ -3173,11 +3478,17 @@ impl IrCache {
                     .capacity()
                     .saturating_add(m.rel_path.capacity())
                     .saturating_add(64);
-                Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-manifest", bytes)?;
+                Self::absorb_pre_or_admit(
+                    &mut rows.retained_guard,
+                    pre_guard,
+                    gov,
+                    "verified-cache-manifest",
+                    bytes,
+                )?;
                 rows.manifests.insert(m.rel_path, m.raw_bytes);
             }
             IrCacheSnapshotV3Row::File(file) => {
-                let verified = Self::verify_file_row(file, limits, hydrated_acc)?;
+                let mut verified = Self::verify_file_row(file, limits, hydrated_acc)?;
                 let row_bytes = verified
                     .parsed_payload
                     .capacity()
@@ -3190,13 +3501,25 @@ impl IrCache {
                     .saturating_add(verified.resolution_fp.capacity())
                     .saturating_add(verified.resolution_completeness.capacity())
                     .saturating_add(verified.parse_status.capacity());
-                Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-row", row_bytes)?;
+                Self::absorb_pre_or_admit(
+                    &mut verified.row_guard,
+                    pre_guard,
+                    gov,
+                    "verified-cache-row",
+                    row_bytes,
+                )?;
                 rows.files.push(verified);
             }
             IrCacheSnapshotV3Row::Dependency(src, dst) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &src) {
                     let bytes = dst.capacity().saturating_add(48);
-                    Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-dep", bytes)?;
+                    Self::absorb_pre_or_admit(
+                        &mut rows.files[file].row_guard,
+                        pre_guard,
+                        gov,
+                        "verified-cache-dep",
+                        bytes,
+                    )?;
                     rows.files[file].expected_file_deps.insert(dst);
                 } else {
                     rows.orphan_membership = true;
@@ -3212,7 +3535,13 @@ impl IrCache {
                             .saturating_add(grp.group_kind.capacity())
                             .saturating_add(grp.group_key.capacity())
                             .saturating_add(grp.role.capacity());
-                        Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-dep-group", bytes)?;
+                        Self::absorb_pre_or_admit(
+                            &mut rows.files[file].row_guard,
+                            pre_guard,
+                            gov,
+                            "verified-cache-dep-group",
+                            bytes,
+                        )?;
                         rows.files[file].expected_dep_group = Some(grp);
                     }
                 } else {
@@ -3222,7 +3551,13 @@ impl IrCache {
             IrCacheSnapshotV3Row::Waiter(key, path) => {
                 if let Some(file) = Self::cache_file_row(&rows.files, &path) {
                     let bytes = key.capacity().saturating_add(48);
-                    Self::admit_stored_chunk(&mut rows.retained_guard, gov, "verified-cache-waiter", bytes)?;
+                    Self::absorb_pre_or_admit(
+                        &mut rows.files[file].row_guard,
+                        pre_guard,
+                        gov,
+                        "verified-cache-waiter",
+                        bytes,
+                    )?;
                     rows.files[file].expected_waiter_keys.insert(key);
                 } else {
                     rows.orphan_membership = true;
@@ -3306,6 +3641,7 @@ impl IrCache {
             expected_file_deps: BTreeSet::new(),
             expected_dep_group: None,
             expected_waiter_keys: BTreeSet::new(),
+            row_guard: None,
         })
     }
 
@@ -10911,6 +11247,163 @@ mod s4_cache_pipeline_unit_tests {
         let err = admit_stored_payload(&comp, IrCacheLimits::default(), &mut tight).err().unwrap();
         assert!(matches!(err, CompactCacheLoadError::Cache(IrCacheError::CapExceeded(_))));
         assert_eq!(tight.ledger_snapshot().managed_total_bytes, 0);
+    }
+
+    #[cfg(all(feature = "lang-typescript", feature = "lang-rust"))]
+    #[test]
+    fn s4_fail5_warm_20_file_ts_and_rust_add_retains_admission_and_parity() {
+        use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+
+        // TS 20-file warm add: 60 nested 100-byte namespaces + 100 functions per file
+        let ts_src = tempfile::tempdir().unwrap();
+        let ts_g = tempfile::tempdir().unwrap();
+        let ts_byp_g = tempfile::tempdir().unwrap();
+        std::fs::write(ts_src.path().join("seed.ts"), b"export const seed = 1;\n").unwrap();
+        let cold_ts = GraphPublisher::publish_worktree_with_cache_options(
+            ts_src.path(), ts_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(cold_ts.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let mut ns_prefix = String::new();
+        let mut ns_suffix = String::new();
+        for depth in 0..60usize {
+            let name = format!("N_{depth:02}_{}", "X".repeat(95));
+            ns_prefix.push_str(&format!("export namespace {name} {{\n"));
+            ns_suffix.push_str("}\n");
+        }
+        let fns: String = (0..100).map(|j| format!("export function fn_{j}(): number {{ return {j}; }}\n")).collect();
+        let added_ts = format!("{ns_prefix}{fns}{ns_suffix}");
+        for i in 0..20 {
+            std::fs::write(ts_src.path().join(format!("mod_{i:02}.ts")), added_ts.as_bytes()).unwrap();
+        }
+
+        let warm_ts = GraphPublisher::publish_worktree_with_cache_options(
+            ts_src.path(), ts_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(warm_ts.outcome, PublishOutcome::Published { .. }));
+        assert_eq!(warm_ts.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm_ts.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(warm_ts.cache_stats.files_reparsed, 20);
+        assert_eq!(warm_ts.cache_stats.files_reresolved, 20);
+
+        let byp_ts = GraphPublisher::publish_worktree_with_cache_options(
+            ts_src.path(), ts_byp_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Bypass, IrCacheLimits::default(),
+        ).unwrap();
+        if let (PublishOutcome::Published { manifest: wm, .. }, PublishOutcome::Published { manifest: bm, .. }) =
+            (&warm_ts.outcome, &byp_ts.outcome)
+        {
+            assert_eq!(wm.node_count, bm.node_count);
+            assert_eq!(wm.edge_count, bm.edge_count);
+        } else {
+            panic!("expected published TS outcomes");
+        }
+
+        // Rust 20-file twin
+        let rs_src = tempfile::tempdir().unwrap();
+        let rs_g = tempfile::tempdir().unwrap();
+        let rs_byp_g = tempfile::tempdir().unwrap();
+        std::fs::write(rs_src.path().join("Cargo.toml"), b"[package]\nname = \"f5r\"\nversion = \"0.1.0\"\n").unwrap();
+        std::fs::create_dir_all(rs_src.path().join("src")).unwrap();
+        std::fs::write(rs_src.path().join("src/lib.rs"), b"pub fn seed() -> u32 { 1 }\n").unwrap();
+        let cold_rs = GraphPublisher::publish_worktree_with_cache_options(
+            rs_src.path(), rs_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(cold_rs.cache_stats.write_status, CacheWriteStatus::Written);
+
+        let mut mod_pre = String::new();
+        let mut mod_suf = String::new();
+        for depth in 0..60usize {
+            let name = format!("n_{depth:02}_{}", "x".repeat(95));
+            mod_pre.push_str(&format!("pub mod {name} {{\n"));
+            mod_suf.push_str("}\n");
+        }
+        let rs_fns: String = (0..100).map(|j| format!("pub fn fn_{j}() -> u32 {{ {j} }}\n")).collect();
+        let added_rs = format!("{mod_pre}{rs_fns}{mod_suf}");
+        let mut lib_rs = String::from("pub fn seed() -> u32 { 1 }\n");
+        for i in 0..20 {
+            lib_rs.push_str(&format!("pub mod m{i:02};\n"));
+            std::fs::write(rs_src.path().join(format!("src/m{i:02}.rs")), added_rs.as_bytes()).unwrap();
+        }
+        std::fs::write(rs_src.path().join("src/lib.rs"), lib_rs.as_bytes()).unwrap();
+
+        let warm_rs = GraphPublisher::publish_worktree_with_cache_options(
+            rs_src.path(), rs_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert_eq!(warm_rs.cache_stats.load_outcome, CacheLoadOutcome::Hit);
+        assert_eq!(warm_rs.cache_stats.write_status, CacheWriteStatus::Written);
+        assert_eq!(warm_rs.cache_stats.files_reparsed, 21);
+
+        let byp_rs = GraphPublisher::publish_worktree_with_cache_options(
+            rs_src.path(), rs_byp_g.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Bypass, IrCacheLimits::default(),
+        ).unwrap();
+        if let (PublishOutcome::Published { manifest: wm, .. }, PublishOutcome::Published { manifest: bm, .. }) =
+            (&warm_rs.outcome, &byp_rs.outcome)
+        {
+            assert_eq!(wm.node_count, bm.node_count);
+            assert_eq!(wm.edge_count, bm.edge_count);
+        } else {
+            panic!("expected published Rust outcomes");
+        }
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn s4_obs_a_and_b_pre_allocation_denial_and_cleanup() {
+        use crate::publish::{GraphPublisher, PublishHooks, PublishOptions, PublishOutcome};
+
+        let dir = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        let layout = GraphPublisher::layout_for_worktree(dir.path(), graphs.path()).unwrap();
+        let long_export = "E".repeat(32_768);
+        std::fs::write(dir.path().join("a.ts"), format!("export const {long_export} = 1;\n").as_bytes()).unwrap();
+        let cold = GraphPublisher::publish_worktree_with_cache_options(
+            dir.path(), graphs.path(), &PublishOptions::default(), &mut PublishHooks::default(),
+            crate::scanner::ScanOptions::default(), CachePolicy::Enabled, IrCacheLimits::default(),
+        ).unwrap();
+        assert!(matches!(cold.outcome, PublishOutcome::Published { .. }));
+        assert_eq!(cold.cache_stats.write_status, CacheWriteStatus::Written);
+
+        // Observation B: tight TransientWorking denies SQLite row read before Vec allocation -> CapExceededBypass & zero leak.
+        let mut lock = priornoesis_storage::WorktreeCacheBuildLock::open(&layout).unwrap();
+        let guard = lock.acquire().unwrap();
+        let compat = IrCacheCompatKey::current_default_for_layout(&layout);
+        let mut tight_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 16 * 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let (_, load_out, _) = IrCache::load_verified_v2(
+            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled, Some(&mut tight_gov),
+        ).unwrap();
+        assert_eq!(load_out, CacheLoadOutcome::CapExceededBypass);
+        assert_eq!(tight_gov.ledger_snapshot().managed_total_bytes, 0);
+
+        // Full load succeeds, then Observation A pre-deserialization TS provider summary check denies under tight budget.
+        let mut full_gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let (verified_opt, load_ok, _) = IrCache::load_verified_v2(
+            &layout, &guard, &compat, IrCacheLimits::default(), CachePolicy::Enabled, Some(&mut full_gov),
+        ).unwrap();
+        assert_eq!(load_ok, CacheLoadOutcome::Hit);
+        let verified = verified_opt.unwrap();
+        let row = &verified.rows.files[0];
+        let mut sum_gov = ResourceGovernor::new(ResourceBudgetConfig {
+            max_working_buffer_bytes: 16 * 1024,
+            ..ResourceBudgetConfig::default()
+        });
+        let admitted = row.parsed_payload_admitted(IrCacheLimits::default(), &mut sum_gov);
+        if let Ok(bytes) = admitted {
+            // Even if compressed slice < 16 KiB, full archived string bytes > 32 KiB must deny pre-deserialization.
+            let res = crate::ts_js_ir::s4_test_read_provider_summary_bytes(&bytes, &mut sum_gov);
+            assert!(res.is_err());
+        }
+        assert_eq!(sum_gov.ledger_snapshot().managed_total_bytes, 0);
+        drop(verified);
+        assert_eq!(full_gov.ledger_snapshot().managed_total_bytes, 0);
     }
 }
 

@@ -3556,7 +3556,7 @@ pub(crate) fn resolve_cached_swift_edits(
             let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
             let _resolution = admit_swift_resolution(&ext, batch.bytes().len(), gov)?;
             let resolved = resolve_file_with_admission(&ext, true, Some(gov))?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory)?.into_hydrated());
+            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory)?.into_hydrated_admitted(gov, None, None, None)?);
             parser.reset();
             changed += 1;
         }

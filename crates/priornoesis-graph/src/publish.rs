@@ -912,7 +912,11 @@ fn compile_compact_warm_v2(
     };
     let (manifests, files, verified_guard) = verified.into_exported_rows();
     let staged = match StagedV2Rows::new(&mut governor) {
-        Ok(mut rows) => match files.into_iter().try_for_each(|file| rows.push(file, limits, &mut governor)) {
+        Ok(mut rows) => match files.into_iter().try_for_each(|(file, row_guard)| {
+            let res = rows.push(file, limits, &mut governor);
+            drop(row_guard);
+            res
+        }) {
             Ok(()) if manifests_changed => {
                 drop(manifests);
                 collect_v2_manifests(root, inventory, &mut rows, limits, &mut governor)?

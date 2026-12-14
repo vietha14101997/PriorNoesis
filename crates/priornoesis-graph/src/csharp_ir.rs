@@ -8364,7 +8364,7 @@ mod compact_driver {
                 let mut edit = edit.expect("fresh C# payload is staged");
                 std::mem::take(&mut edit.parsed)
             });
-            rows.push(encode_csharp_cache_resolution(&record, bytes)?.into_hydrated());
+            rows.push(encode_csharp_cache_resolution(&record, bytes)?.into_hydrated_admitted(gov, None, None, None)?);
         }
         Ok((parsed_count, dirty.len()))
     }
