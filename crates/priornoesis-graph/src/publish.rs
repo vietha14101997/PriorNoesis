@@ -175,7 +175,7 @@ impl StagedV2Rows {
         gov: &mut crate::resource::ResourceGovernor,
     ) -> Result<(), CacheStagingSkip> {
         use crate::ir_cache::{
-            maybe_compress_cache_blob, stored_uncompressed_len, IrCacheError,
+            maybe_compress_cache_blob_guarded, stored_uncompressed_len, IrCacheError,
             IR_CACHE_LZ4_FILE_MIN_BYTES,
         };
         use crate::partition_driver::{add_work, mul_work};
@@ -203,18 +203,22 @@ impl StagedV2Rows {
                 "V2 cache staging exceeds configured cache limits".to_owned(),
             ));
         }
-        row.parsed_payload = maybe_compress_cache_blob(
+        // Compressed buffers keep their transient admission until the
+        // persistent row hold below covers them.
+        let (parsed_payload, _parsed_out) = maybe_compress_cache_blob_guarded(
             row.parsed_payload,
             IR_CACHE_LZ4_FILE_MIN_BYTES,
             Some(gov),
         )
         .map_err(map_cache_err)?;
-        row.resolved_payload = maybe_compress_cache_blob(
+        row.parsed_payload = parsed_payload;
+        let (resolved_payload, _resolved_out) = maybe_compress_cache_blob_guarded(
             row.resolved_payload,
             IR_CACHE_LZ4_FILE_MIN_BYTES,
             Some(gov),
         )
         .map_err(map_cache_err)?;
+        row.resolved_payload = resolved_payload;
         let blobs = add(row.parsed_payload.len(), row.resolved_payload.len())?;
         let blob_bytes = add(self.blob_bytes, blobs)?;
         if (blob_bytes as u64) > limits.max_db_bytes {
@@ -326,6 +330,17 @@ fn collect_v2_manifests(
 #[cfg(feature = "compact-test-support")]
 type PublicationObservation = (&'static str, crate::resource::ResourceLedgerSnapshot);
 
+/// Count of observed publication phase samples, so allocator-level probes can
+/// attribute measurements to the segment between two observed phases.
+#[cfg(feature = "compact-test-support")]
+static PUBLICATION_PHASE_SEQ_FOR_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(feature = "compact-test-support")]
+#[doc(hidden)]
+pub fn publication_phase_seq_for_test() -> usize {
+    PUBLICATION_PHASE_SEQ_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(feature = "compact-test-support")]
 thread_local! {
     static PUBLICATION_OBSERVATIONS: std::cell::RefCell<Option<Vec<PublicationObservation>>> =
@@ -395,6 +410,7 @@ fn sample_compact_publication(
     PUBLICATION_OBSERVATIONS.with_borrow_mut(|trace| {
         if let Some(trace) = trace {
             trace.push((phase, governor.ledger_snapshot()));
+            PUBLICATION_PHASE_SEQ_FOR_TEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     });
     #[cfg(not(any(target_os = "macos", feature = "compact-test-support")))]
@@ -418,7 +434,7 @@ fn compile_bounded_publication(
     let mut staging_governor = governor.for_dirty_overlay();
     let mut staged = cache_limits.map(|_| StagedV2Rows::new(&mut staging_governor));
     let store = if let Some(limits) = cache_limits.filter(|_| matches!(staged, Some(Ok(_)))) {
-        let mut accept_row = |file: Result<crate::ir_cache::ExportedPartitionFile, crate::ir_cache::IrCacheError>| {
+        let mut accept_row = |file: Result<crate::ir_cache::AdmittedCacheRow, crate::ir_cache::IrCacheError>| {
             if let Some(Ok(ref mut rows)) = staged {
                 let added = file
                     .map_err(|error| match error {
@@ -427,7 +443,12 @@ fn compile_bounded_publication(
                         }
                         other => CacheStagingSkip::Failed(other.to_string()),
                     })
-                    .and_then(|file| rows.push(file, limits, &mut staging_governor));
+                    .and_then(|file| {
+                        let (file, transient) = file.into_parts();
+                        let pushed = rows.push(file, limits, &mut staging_governor);
+                        drop(transient);
+                        pushed
+                    });
                 if let Err(skip) = added {
                     staged = Some(Err(skip));
                 }
@@ -464,13 +485,13 @@ fn lower_compact_publication(
     governor: &mut crate::resource::ResourceGovernor,
     meta: CsrHeaderMetadata,
     staged: CompactV2Staging,
-    cached: Option<CommunityCacheState>,
+    cached: Option<(CommunityCacheState, Option<crate::resource::AdmissionGuard>)>,
     community_policy: CommunityPolicy,
     cache_stats: &mut PublishCacheStats,
 ) -> Result<(PublicationSnapshot, Option<PublicationCacheSource>), PublishError> {
     use crate::csr::compact_csr::{compile_compact_store_for_publication, CompactCsrFailure};
     use crate::leiden::{
-        decide_or_recompute_compact_with_projection, detect_communities_compact_with_projection,
+        detect_communities_compact_with_projection,
         project_compact_graph, CompactLeidenError,
     };
 
@@ -481,8 +502,9 @@ fn lower_compact_publication(
     };
     let projection = project_compact_graph(&store, governor).map_err(leiden_error)?;
     let (assigned, decision) = if matches!(staged, Some(Ok(_))) || cached.is_some() {
-        (None, Some(decide_or_recompute_compact_with_projection(
-            &store, governor, cached.as_ref(), community_policy, &LeidenConfig::default(), &projection,
+        (None, Some(crate::leiden::decide_or_recompute_compact_cached(
+            &store, governor, cached.map(|(state, guard)| (std::borrow::Cow::Owned(state), guard)),
+            community_policy, &LeidenConfig::default(), &projection,
         ).map_err(leiden_error)?))
     } else {
         (Some(detect_communities_compact_with_projection(
@@ -734,7 +756,9 @@ fn compile_compact_warm_v2(
                 projection.matches_node_keys(&previous, keys).then(|| projection.struct_edges_blake3())
             })
         } else {
-            verified.community_state(limits, Some(&mut governor), |_| None)
+            // Current-format community state is decoded after the partition
+            // build, so its admission does not overlap re-resolution.
+            None
         };
         #[cfg(feature = "lang-python")]
         let python_rows = &mut partitions[PartitionKind::Python.slot_idx()];
@@ -877,7 +901,7 @@ fn compile_compact_warm_v2(
         *verified.files_mut() = partitions.into_iter().flatten().collect();
         Ok((store, parsed, resolved, cached))
     })();
-    let (store, parsed, resolved, cached) = match build {
+    let (store, parsed, resolved, cached_with_guard) = match build {
         Ok(result) => result,
         Err(CompactCacheLoadError::Scan(error)) => return Err(error.into()),
         Err(CompactCacheLoadError::Resource(error)) => {
@@ -910,6 +934,11 @@ fn compile_compact_warm_v2(
             return Ok(None);
         }
     };
+    let cached_with_guard = match cached_with_guard {
+        Some(cached) => Some(cached),
+        None if !bind_legacy_community => verified.community_state(limits, Some(&mut governor), |_| None),
+        None => None,
+    };
     let (manifests, files, verified_guard) = verified.into_exported_rows();
     let staged = match StagedV2Rows::new(&mut governor) {
         Ok(mut rows) => match files.into_iter().try_for_each(|(file, row_guard)| {
@@ -933,8 +962,10 @@ fn compile_compact_warm_v2(
     cache_stats.cache_misses = parsed as u64;
     cache_stats.files_reparsed = parsed as u64;
     cache_stats.files_reresolved = resolved as u64;
+    // The decoded community state travels with its hydration admission; a
+    // reusing decision takes both instead of cloning the state.
     lower_compact_publication(
-        store, &mut governor, meta, Some(staged), cached, community_policy, cache_stats,
+        store, &mut governor, meta, Some(staged), cached_with_guard, community_policy, cache_stats,
     ).map(Some)
 }
 

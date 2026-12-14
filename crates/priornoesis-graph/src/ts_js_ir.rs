@@ -6150,24 +6150,29 @@ mod compact_driver {
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
             drop(output);
-            crate::ir_cache::ExportedPartitionFile {
-                rel_path,
-                partition: "ts_js",
-                content_blake3,
-                body_fp,
-                file_resolution_fp,
-                resolution_fp,
-                resolution_completeness,
-                parse_status,
-                parse_error_count,
-                has_wildcard_import,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps,
-                dep_group: None,
-                unresolved_waiter_keys,
-            }
-            .into_hydrated_admitted(gov, Some(p_guard), Some(r_guard), Some(_meta_guard))
+            crate::ir_cache::AdmittedCacheRow::new(
+                crate::ir_cache::ExportedPartitionFile {
+                    rel_path,
+                    partition: "ts_js",
+                    content_blake3,
+                    body_fp,
+                    file_resolution_fp,
+                    resolution_fp,
+                    resolution_completeness,
+                    parse_status,
+                    parse_error_count,
+                    has_wildcard_import,
+                    parsed_payload,
+                    resolved_payload,
+                    forward_file_deps,
+                    dep_group: None,
+                    unresolved_waiter_keys,
+                },
+                p_guard,
+                r_guard,
+                _meta_guard,
+            )?
+            .into_hydrated(gov)
         })?;
         Ok((parsed_count, resolved, context.fingerprint))
     }
@@ -6284,7 +6289,7 @@ mod compact_driver {
                                 ))
                             }
                             Err(error) => return Err(PublishError::ResourceBudget(error)),
-                            Ok(_meta_guard) => {
+                            Ok(meta_guard) => {
                                 let rel_path = parsed.extraction.rel_path.clone();
                                 let content_blake3 = parsed.content_blake3.clone();
                                 let body_fp = parsed.body_fp.clone();
@@ -6310,7 +6315,7 @@ mod compact_driver {
                                     gov,
                                 ) {
                                     Err(err) => Err(err),
-                                    Ok((parsed_payload, _p_guard)) => {
+                                    Ok((parsed_payload, p_guard)) => {
                                         drop(scratch);
                                         match cache_codec::encode_resolved_owned(
                                             resolved,
@@ -6320,9 +6325,9 @@ mod compact_driver {
                                             gov,
                                         ) {
                                             Err(err) => Err(err),
-                                            Ok((resolved_payload, _r_guard)) => {
+                                            Ok((resolved_payload, r_guard)) => {
                                                 drop(output);
-                                                let keep = capture(Ok(
+                                                let row = crate::ir_cache::AdmittedCacheRow::new(
                                                     crate::ir_cache::ExportedPartitionFile {
                                                         rel_path,
                                                         partition: "ts_js",
@@ -6340,8 +6345,11 @@ mod compact_driver {
                                                         dep_group: None,
                                                         unresolved_waiter_keys,
                                                     },
-                                                ));
-                                                if !keep {
+                                                    p_guard,
+                                                    r_guard,
+                                                    meta_guard,
+                                                );
+                                                if !crate::ir_cache::deliver_cache_row(capture, row)? {
                                                     cache_rows = None;
                                                 }
                                                 return Ok(());
@@ -6413,7 +6421,7 @@ fn s3d_ts_js_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

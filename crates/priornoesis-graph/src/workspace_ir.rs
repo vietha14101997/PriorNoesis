@@ -5050,7 +5050,7 @@ mod s3a_compact_builder_tests {
         let mut actual = Vec::new();
         let graph = WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
             root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
-            Some(&mut |row| { actual.push(row.unwrap()); true }),
+            Some(&mut |row| { actual.push(row.unwrap().into_parts().0); true }),
         ).unwrap();
         assert_eq!(actual, legacy.export_cache_snapshot().unwrap());
         assert_eq!(&graph.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());

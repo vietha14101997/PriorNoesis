@@ -30,7 +30,7 @@ use crate::ir::{
     verify_p1_ir_01_postcondition,
 };
 use crate::ir_cache::{
-    ExportedPartitionFile, HydratedPartitionFile, IrCacheError, decode_rkyv, encode_rkyv,
+    ExportedPartitionFile, HydratedPartitionFile, IrCacheError, decode_rkyv,
 };
 use crate::scanner::CSHARP_SEMANTICS_COMPAT_VER;
 use crate::{FileCapability, RelationKind};
@@ -6161,6 +6161,7 @@ impl CSharpGraphBuilder {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn frame_csirv_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(CSHARP_IR_CACHE_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(CSHARP_IR_CACHE_MAGIC);
@@ -6214,12 +6215,14 @@ struct CsCollisionShapeDto {
 }
 
 impl CsCollisionShapeDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_shape(shape: &crate::csharp_lang::CsTypeCollisionShape) -> Self {
         let mut nodes = Vec::new();
         let root = Self::push_shape(shape, &mut nodes);
         Self { nodes, root }
     }
 
+#[cfg(any(test, feature = "compact-test-support"))]
     fn push_shape(
         shape: &crate::csharp_lang::CsTypeCollisionShape,
         nodes: &mut Vec<CsCollisionNodeDto>,
@@ -6441,6 +6444,7 @@ struct CsTypeSpecDto {
 }
 
 impl CsTypeSpecDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_spec(ts: &crate::csharp_lang::CsTypeSpec) -> Self {
         Self {
             normalized_source: ts.normalized_source.clone(),
@@ -6494,6 +6498,7 @@ struct CsParamDto {
 }
 
 impl CsParamDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_param(p: &crate::csharp_lang::CsParamSpec) -> Self {
         Self {
             name: p.name.clone(),
@@ -6752,6 +6757,7 @@ fn decode_decl_conflict_strict(c: u8) -> Result<CsTypeDeclConflict, IrCacheError
 }
 
 impl CsFileExtractDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_extraction(ext: &CSharpFileExtraction) -> Self {
         Self {
             rel_path: ext.rel_path.clone(),
@@ -7227,6 +7233,486 @@ fn decode_cs_prov(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
     }
 }
 
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+use crate::ir_cache::BudgetClone;
+
+fn cs_header() -> [u8; CSHARP_IR_CACHE_HEADER_LEN] {
+    let mut header = [0u8; CSHARP_IR_CACHE_HEADER_LEN];
+    header[..8].copy_from_slice(CSHARP_IR_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&CSHARP_IR_CACHE_FORMAT_VER.to_le_bytes());
+    header
+}
+
+/// Budgeted `fp_to_opt_string`.
+fn cs_fp_string_budgeted(
+    bg: &mut CacheBudget<'_>,
+    fp: Option<&priornoesis_symbol::Fingerprint>,
+) -> CacheBudgetResult<Option<String>> {
+    fp.map(|f| match f {
+        priornoesis_symbol::Fingerprint::AstV2 { blake3_128, .. } => {
+            let mut hex_buf = [0u8; 32];
+            hex::encode_to_slice(blake3_128, &mut hex_buf).expect("16 bytes encode to 32 hex digits");
+            bg.string(std::str::from_utf8(&hex_buf).expect("ASCII hex"))
+        }
+        other => bg.debug_string(other),
+    })
+    .transpose()
+}
+
+impl CsCollisionShapeDto {
+    fn shape_node_count(shape: &crate::csharp_lang::CsTypeCollisionShape) -> usize {
+        use crate::csharp_lang::CsTypeCollisionShape as S;
+        1 + match shape {
+            S::Named { qualifier, .. } => qualifier.as_deref().map_or(0, Self::shape_node_count),
+            S::Generic { qualifier, args, .. } => {
+                qualifier.as_deref().map_or(0, Self::shape_node_count)
+                    + args.iter().map(Self::shape_node_count).sum::<usize>()
+            }
+            S::Array { elem, .. } | S::Ref { elem, .. } => Self::shape_node_count(elem),
+            S::Tuple(elems) => elems.iter().map(Self::shape_node_count).sum::<usize>(),
+            _ => 0,
+        }
+    }
+
+    /// Budgeted twin of `from_shape`: the node arena is reserved once at its
+    /// exact final length and each child list is admitted before allocation.
+    fn from_shape_budgeted(
+        bg: &mut CacheBudget<'_>,
+        shape: &crate::csharp_lang::CsTypeCollisionShape,
+    ) -> CacheBudgetResult<Self> {
+        let count = Self::shape_node_count(shape);
+        let mut nodes = Vec::new();
+        bg.admit(count.saturating_mul(std::mem::size_of::<CsCollisionNodeDto>()))?;
+        nodes.try_reserve_exact(count).map_err(|_| IrCacheError::CapExceeded("C# collision node reserve failed".into()))?;
+        let root = Self::push_shape_budgeted(bg, shape, &mut nodes)?;
+        debug_assert_eq!(nodes.len(), count);
+        Ok(Self { nodes, root })
+    }
+
+    fn push_shape_budgeted(
+        bg: &mut CacheBudget<'_>,
+        shape: &crate::csharp_lang::CsTypeCollisionShape,
+        nodes: &mut Vec<CsCollisionNodeDto>,
+    ) -> CacheBudgetResult<u32> {
+        use crate::csharp_lang::CsTypeCollisionShape as S;
+        let leaf = |tag, text| CsCollisionNodeDto { tag, text, opt_text: None, flag: false, children: Vec::new() };
+        fn children_of(bg: &mut CacheBudget<'_>, len: usize) -> CacheBudgetResult<Vec<u32>> {
+            bg.admit(len * std::mem::size_of::<u32>())?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(len).map_err(|_| IrCacheError::CapExceeded("C# collision child reserve failed".into()))?;
+            Ok(out)
+        }
+        let node = match shape {
+            S::Predef(s) => leaf(0, s.budget_clone(bg)?),
+            S::NullablePredef(s) => leaf(1, s.budget_clone(bg)?),
+            S::Binder(s) => leaf(2, s.budget_clone(bg)?),
+            S::Named { alias, qualifier, name } => {
+                let children = match qualifier {
+                    Some(q) => {
+                        let mut children = children_of(bg, 1)?;
+                        children.push(Self::push_shape_budgeted(bg, q, nodes)?);
+                        children
+                    }
+                    None => Vec::new(),
+                };
+                CsCollisionNodeDto {
+                    tag: 3,
+                    text: name.budget_clone(bg)?,
+                    opt_text: alias.budget_clone(bg)?,
+                    flag: false,
+                    children,
+                }
+            }
+            S::Generic { alias, qualifier, name, args } => {
+                let mut children = children_of(bg, 1 + args.len())?;
+                if let Some(q) = qualifier {
+                    children.push(Self::push_shape_budgeted(bg, q, nodes)?);
+                }
+                for a in args {
+                    children.push(Self::push_shape_budgeted(bg, a, nodes)?);
+                }
+                CsCollisionNodeDto {
+                    tag: 4,
+                    text: name.budget_clone(bg)?,
+                    opt_text: alias.budget_clone(bg)?,
+                    flag: qualifier.is_some(),
+                    children,
+                }
+            }
+            S::Array { elem, ranks } => {
+                let c = Self::push_shape_budgeted(bg, elem, nodes)?;
+                let mut children = children_of(bg, 1)?;
+                children.push(c);
+                CsCollisionNodeDto { tag: 5, text: ranks.budget_clone(bg)?, opt_text: None, flag: false, children }
+            }
+            S::Tuple(elems) => {
+                let mut children = children_of(bg, elems.len())?;
+                for e in elems {
+                    children.push(Self::push_shape_budgeted(bg, e, nodes)?);
+                }
+                CsCollisionNodeDto { tag: 6, text: String::new(), opt_text: None, flag: false, children }
+            }
+            S::Ref { readonly, elem } => {
+                let c = Self::push_shape_budgeted(bg, elem, nodes)?;
+                let mut children = children_of(bg, 1)?;
+                children.push(c);
+                CsCollisionNodeDto { tag: 7, text: String::new(), opt_text: None, flag: *readonly, children }
+            }
+            S::UnresolvedAlias(s) => leaf(8, s.budget_clone(bg)?),
+            S::Raw(s) => leaf(9, s.budget_clone(bg)?),
+        };
+        let idx = nodes.len() as u32;
+        if nodes.len() == nodes.capacity() {
+            return Err(IrCacheError::Integrity("C# collision node count changed during encoding".into()).into());
+        }
+        nodes.push(node);
+        Ok(idx)
+    }
+}
+
+impl CsTypeSpecDto {
+    fn from_spec_budgeted(bg: &mut CacheBudget<'_>, ts: &crate::csharp_lang::CsTypeSpec) -> CacheBudgetResult<Self> {
+        Ok(Self {
+            normalized_source: ts.normalized_source.budget_clone(bg)?,
+            semantic_collision_norm: ts.semantic_collision_norm.budget_clone(bg)?,
+            raw_spelling: ts.raw_spelling.budget_clone(bg)?,
+            is_predefined_value_type: ts.is_predefined_value_type,
+            is_predefined_ref_type: ts.is_predefined_ref_type,
+            contains_dynamic: ts.contains_dynamic,
+            contains_nullable_annotation: ts.contains_nullable_annotation,
+            identity_confidence: match ts.identity_confidence {
+                crate::csharp_lang::CsTypeIdentityConfidence::Proven => 0,
+                crate::csharp_lang::CsTypeIdentityConfidence::UnresolvedContextual => 1,
+            },
+            collision_shape: CsCollisionShapeDto::from_shape_budgeted(bg, &ts.collision_shape)?,
+        })
+    }
+}
+
+impl CsParamDto {
+    fn from_param_budgeted(bg: &mut CacheBudget<'_>, p: &crate::csharp_lang::CsParamSpec) -> CacheBudgetResult<Self> {
+        Ok(Self {
+            name: p.name.budget_clone(bg)?,
+            ty: CsTypeSpecDto::from_spec_budgeted(bg, &p.ty)?,
+            pass_mode: encode_pass_mode(p.pass_mode),
+            is_params: p.is_params,
+            is_this_extension: p.is_this_extension,
+            is_scoped: p.is_scoped,
+            has_default_value: p.has_default_value,
+        })
+    }
+}
+
+impl CsFileExtractDto {
+    fn from_extraction_budgeted(bg: &mut CacheBudget<'_>, ext: &CSharpFileExtraction) -> CacheBudgetResult<Self> {
+        Ok(Self {
+            rel_path: ext.rel_path.budget_clone(bg)?,
+            usings: bg.vec(ext.usings.iter(), |bg, u| Ok(CsUsingDirectiveDto {
+                    raw_target: u.raw_target.budget_clone(bg)?,
+                    alias: u.alias.budget_clone(bg)?,
+                    is_global: u.is_global,
+                    is_static: u.is_static,
+                    is_unsupported_alias: u.is_unsupported_alias,
+                    namespace_scope: u.namespace_scope.budget_clone(bg)?,
+                    line: u.line,
+                }))?,
+            has_extern_alias: ext.has_extern_alias,
+            has_top_level_statements: ext.has_top_level_statements,
+            has_conditional_compilation: ext.has_conditional_compilation,
+            conditional_region_lines: ext.conditional_region_lines.budget_clone(bg)?,
+            symbols: bg.vec(ext.symbols.iter(), |bg, s| Ok(CsSymbolDto {
+                    canonical_key: bg.concat(&s.key.canonical_parts())?,
+                    owner_type_symbol_idx: s.owner_type_symbol_idx,
+                    name: s.name.budget_clone(bg)?,
+                    container: s.container.budget_clone(bg)?,
+                    qualified_name: s.qualified_name.budget_clone(bg)?,
+                    kind: s.kind.budget_clone(bg)?,
+                    start_line: s.start_line,
+                    end_line: s.end_line,
+                    header_start_byte: s.header_start_byte,
+                    decl_start_byte: s.decl_start_byte,
+                    decl_end_byte: s.decl_end_byte,
+                    stmt_end_byte: s.stmt_end_byte,
+                    name_start_byte: s.name_start_byte,
+                    name_end_byte: s.name_end_byte,
+                    is_ord: s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+                    has_parse_error: s.has_parse_error,
+                    fp_hex: cs_fp_string_budgeted(bg, s.fingerprint.as_ref())?,
+                    docstring: s.docstring.budget_clone(bg)?,
+                    namespace_name: s.namespace_name.budget_clone(bg)?,
+                    explicit_interface: s.explicit_interface.budget_clone(bg)?,
+                    explicit_interface_spec: s
+                        .explicit_interface_spec
+                        .as_ref()
+                        .map(|v| CsTypeSpecDto::from_spec_budgeted(bg, v)).transpose()?,
+                    modifiers: CsModifiersDto {
+                        vis: encode_vis(s.modifiers.visibility),
+                        is_static: s.modifiers.is_static,
+                        is_partial: s.modifiers.is_partial,
+                        is_abstract: s.modifiers.is_abstract,
+                        is_sealed: s.modifiers.is_sealed,
+                        is_virtual: s.modifiers.is_virtual,
+                        is_override: s.modifiers.is_override,
+                        is_new: s.modifiers.is_new,
+                        is_readonly: s.modifiers.is_readonly,
+                        is_ref: s.modifiers.is_ref,
+                        is_async: s.modifiers.is_async,
+                        is_extern: s.modifiers.is_extern,
+                        is_unsafe: s.modifiers.is_unsafe,
+                        is_const: s.modifiers.is_const,
+                        is_file_local: s.modifiers.is_file_local,
+                        has_explicit_visibility: s.modifiers.has_explicit_visibility,
+                        annotations: s.modifiers.annotations.budget_clone(bg)?,
+                    },
+                    type_params: bg.vec(s.type_params.iter(), |bg, tp| Ok(CsTypeParamDto {
+                            name: tp.name.budget_clone(bg)?,
+                            variance: tp.variance.budget_clone(bg)?,
+                            constraints: tp.constraints.budget_clone(bg)?,
+                        }))?,
+                    type_meta: s.type_meta.as_ref().map(|tm| -> CacheBudgetResult<_> { Ok(CsTypeMetaDto {
+                        type_kind: encode_type_kind(tm.type_kind),
+                        namespace_name: tm.namespace_name.budget_clone(bg)?,
+                        type_path_with_arity: tm.type_path_with_arity.budget_clone(bg)?,
+                        logical_fqn_with_arity: tm.logical_fqn_with_arity.budget_clone(bg)?,
+                        generic_arity: tm.generic_arity,
+                        is_partial: tm.is_partial,
+                        is_file_local: tm.is_file_local,
+                        has_primary_constructor: tm.has_primary_constructor,
+                        primary_constructor_params: bg.vec(tm.primary_constructor_params.iter(), |bg, v| CsParamDto::from_param_budgeted(bg, v))?,
+                        has_conditional_members: tm.has_conditional_members,
+                        has_unsupported_members: tm.has_unsupported_members,
+                        decl_conflict: encode_decl_conflict(tm.decl_conflict),
+                    }) }).transpose()?,
+                    callable: s.callable.as_ref().map(|cm| -> CacheBudgetResult<_> { Ok(CsCallableDto {
+                        params: bg.vec(cm.params.iter(), |bg, v| CsParamDto::from_param_budgeted(bg, v))?,
+                        is_params: cm.is_params,
+                        is_extension_method: cm.is_extension_method,
+                        is_static_constructor: cm.is_static_constructor,
+                        is_partial: cm.is_partial,
+                        has_body: cm.has_body,
+                        method_generic_arity: cm.method_generic_arity,
+                        explicit_interface: cm.explicit_interface.budget_clone(bg)?,
+                        explicit_interface_spec: cm
+                            .explicit_interface_spec
+                            .as_ref()
+                            .map(|v| CsTypeSpecDto::from_spec_budgeted(bg, v)).transpose()?,
+                        return_type: cm.return_type.as_ref().map(|v| CsTypeSpecDto::from_spec_budgeted(bg, v)).transpose()?,
+                        normalized_full_sig: cm.normalized_full_sig.budget_clone(bg)?,
+                    }) }).transpose()?,
+                    member_type: s.member_type.as_ref().map(|v| CsTypeSpecDto::from_spec_budgeted(bg, v)).transpose()?,
+                    semantic_collision_detected: s.semantic_collision_detected,
+                }))?,
+            heritage: bg.vec(ext.heritage.iter(), |bg, h| Ok(CsHeritageDto {
+                    owner_symbol_idx: h.owner_symbol_idx,
+                    owner_canonical_key: h.owner_canonical_key.budget_clone(bg)?,
+                    owner_qualified_name: h.owner_qualified_name.budget_clone(bg)?,
+                    owner_logical_fqn: h.owner_logical_fqn.budget_clone(bg)?,
+                    target_type: h.target_type.budget_clone(bg)?,
+                    base_list_index: h.base_list_index,
+                    is_primary_ctor_base: h.is_primary_ctor_base,
+                    line: h.line,
+                }))?,
+            scope_barriers: bg.vec(ext.scope_barriers.iter(), |bg, sb| Ok(CsScopeBarrierDto {
+                    owner_symbol_idx: sb.owner_symbol_idx,
+                    enclosing_symbol: sb.enclosing_symbol.budget_clone(bg)?,
+                    kind: sb.kind.budget_clone(bg)?,
+                    bound_names: sb.bound_names.budget_clone(bg)?,
+                    line: sb.line,
+                }))?,
+            parse_status: match ext.parse_status {
+                crate::csharp_lang::CSharpParseStatus::Ok => 0,
+                crate::csharp_lang::CSharpParseStatus::PartialError => 1,
+                crate::csharp_lang::CSharpParseStatus::Failed => 2,
+            },
+            parse_error_count: ext.parse_error_count,
+            body_fp: ext.body_fp.budget_clone(bg)?,
+            resolution_fp: ext.resolution_fp.budget_clone(bg)?,
+        })
+    }
+}
+
+/// Governed parsed payload. The source buffer is moved into the DTO under the
+/// caller's existing source admission; every other DTO allocation is admitted
+/// before it is made.
+fn encode_csharp_cache_parse_admitted(
+    path: &str, extraction: &CSharpFileExtraction, source_bytes: Vec<u8>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "csharp-cache-parsed-dto")?;
+    let parsed = CsParsedFileDto {
+        compat_ver: CSHARP_SEMANTICS_COMPAT_VER,
+        grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
+        rel_path: bg.string(path)?,
+        source_bytes,
+        extract: CsFileExtractDto::from_extraction_budgeted(&mut bg, extraction)?,
+    };
+    let encoded = bg.encode(&parsed, &cs_header());
+    drop(parsed);
+    drop(bg);
+    encoded
+}
+
+/// Budgeted twin of `csharp_declaration_nodes` (last row for a key wins).
+fn csharp_declaration_nodes_budgeted(
+    bg: &mut CacheBudget<'_>,
+    file: &String, ext: &CSharpFileExtraction, aux: &CsIrAuxExtraction,
+    topology: &CsProjectTopology,
+) -> CacheBudgetResult<BTreeMap<String, CsNodeDto>> {
+    let project = topology.file_to_project.get(file).map_or("", String::as_str);
+    let mut hasher = blake3::Hasher::new();
+    crate::ir::hash_frame(&mut hasher, b"FRFP", aux.csb_file_resolution_fp.as_bytes());
+    crate::ir::hash_frame(&mut hasher, b"EMFP", topology.topology_fp.as_bytes());
+    let mut module_fp_buf = [0u8; 32];
+    hex::encode_to_slice(&hasher.finalize().as_bytes()[..16], &mut module_fp_buf).expect("16 bytes encode to 32 hex digits");
+    let module_fp = std::str::from_utf8(&module_fp_buf).expect("ASCII hex");
+    let sources = std::iter::once(None).chain(ext.symbols.iter().map(Some));
+    bg.tree_map(sources, |bg, symbol| {
+        let key = match symbol {
+            Some(symbol) => bg.concat(&symbol.key.canonical_parts())?,
+            None => bg.concat(&[file, "::<module>#module"])?,
+        };
+        let fingerprint = cs_fp_string_budgeted(bg, symbol.and_then(|symbol| symbol.fingerprint.as_ref()))?;
+        let node = csharp_node_fields(file, ext, aux, project, module_fp, &key, symbol, fingerprint.as_deref());
+        let dto = CsNodeDto {
+            file_path: bg.string(file)?,
+            module_name: bg.string(node.module_name)?,
+            container: bg.opt_string(node.container)?,
+            name: bg.string(node.name)?,
+            qualified_name: bg.string(node.qualified_name)?,
+            kind: bg.string(node.kind)?,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            is_mod: node.identity_kind == NodeIdentityKind::Module,
+            is_ord: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+            has_parse_error: node.has_parse_error,
+            resolution_fp: bg.string(node.resolution_fp)?,
+            docstring: bg.opt_string(node.docstring)?,
+            ast_v2_fp: fingerprint,
+            canonical_key: bg.string(&key)?,
+        };
+        Ok((key, dto))
+    })
+}
+
+fn cs_unresolved_tuple(bg: &mut CacheBudget<'_>, u: &UnresolvedReference) -> CacheBudgetResult<CsUnresolvedDtoTuple> {
+    let k = match u.kind {
+        UnresolvedRefKind::Import => 0,
+        UnresolvedRefKind::Call => 1,
+        UnresolvedRefKind::Inheritance => 2,
+        UnresolvedRefKind::Reference => 3,
+    };
+    let (rk, det, cands) = match &u.reason {
+        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+        UnresolvedRefReason::AmbiguousTarget { candidates } => (3, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => (4, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::WildcardSourceUnavailable => (5, String::new(), Vec::new()),
+        UnresolvedRefReason::UnsupportedBuildConfig { detail } => (6, bg.string(detail)?, Vec::new()),
+        _ => (0, String::new(), Vec::new()),
+    };
+    Ok((
+        bg.string(&u.file)?,
+        bg.opt_string(u.enclosing_symbol.as_deref())?,
+        u.line,
+        k,
+        bg.string(&u.raw_target)?,
+        rk,
+        det,
+        cands,
+    ))
+}
+
+/// Governed C# cache row from an owned resolution record. The auxiliary
+/// extraction and declaration nodes move into the DTO under their existing
+/// ownership; metadata, edges and unresolved rows are admitted before they are
+/// copied. `parsed_payload` arrives with the guard covering its capacity.
+fn encode_csharp_resolution_admitted(
+    rf: CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    topology: &CsProjectTopology,
+    parsed_payload: Vec<u8>,
+    parsed_guard: crate::resource::AdmissionGuard,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let mut meta = CacheBudget::new(gov, "csharp-cache-row-meta")?;
+    let rel_path = meta.string(&rf.rel_path)?;
+    let content_blake3 = meta.string(&rf.content_blake3)?;
+    let body_fp = meta.string(&rf.summary.body_fp)?;
+    let file_resolution_fp = meta.string(&rf.aux.csb_file_resolution_fp)?;
+    let resolution_fp = meta.string(&rf.summary.resolution_fp)?;
+    let parse_status = meta.string(&rf.summary.capability.parse_status)?;
+    let forward_file_deps = meta.tree_set(rf.forward_file_deps.keys().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(rf.unresolved_waiters.keys().map(String::as_str))?;
+    let meta_guard = meta.into_guard();
+    let completeness = rf.summary.resolution_completeness;
+    let parse_error_count = rf.summary.parse_error_count;
+    let mut bg = CacheBudget::new(gov, "csharp-cache-resolved-dto")?;
+    debug_assert!(rf.nodes.is_empty(), "C# cache nodes are built under the encode budget");
+    let nodes = csharp_declaration_nodes_budgeted(&mut bg, &rf.rel_path, &rf.extract, &rf.aux, topology)?;
+    let edges = bg.vec(rf.edges.as_ref().iter(), |bg, e| Ok((
+        bg.string(&e.src)?,
+        bg.string(&e.dst)?,
+        e.fields().relation as u8,
+        encode_cs_prov(e.fields().kind)?,
+        bg.string(&e.site_file)?,
+        e.site_line,
+        bg.strings(&e.evidence)?,
+    )))?;
+    let unresolved = bg.vec(rf.unresolved.as_ref().iter(), cs_unresolved_tuple)?;
+    let forward = bg.vec_counted(rf.forward_file_deps.keys().count(), rf.forward_file_deps.keys(), |bg, d| bg.string(d))?;
+    let waiters = bg.vec_counted(rf.unresolved_waiters.keys().count(), rf.unresolved_waiters.keys(), |bg, w| bg.string(w))?;
+    let dto = CsResolvedFileDto {
+        compat_ver: CSHARP_SEMANTICS_COMPAT_VER,
+        grammar_epoch: crate::ast_v2::CSHARP_GRAMMAR_EPOCH,
+        rel_path: bg.string(&rf.rel_path)?,
+        module_name: bg.string(&rf.summary.module_name)?,
+        content_blake3: bg.string(&rf.content_blake3)?,
+        body_fp: bg.string(&rf.summary.body_fp)?,
+        resolution_fp: bg.string(&rf.summary.resolution_fp)?,
+        completeness: if completeness == IrResolutionCompleteness::Complete { 0 } else { 1 },
+        parse_error_count,
+        cap_parse_status: bg.string(&rf.summary.capability.parse_status)?,
+        cap_unresolved: rf.summary.capability.unresolved_references,
+        nodes: bg.vec(nodes.into_values(), |_, node| Ok(node))?,
+        aux: rf.aux,
+        edges,
+        unresolved,
+        forward_file_deps: forward,
+        unresolved_waiters: waiters,
+    };
+    let encoded = bg.encode(&dto, &cs_header());
+    drop(dto);
+    drop(bg);
+    let (resolved_payload, resolved_guard) = encoded?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            rel_path,
+            partition: "csharp",
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            resolution_completeness: match completeness {
+                IrResolutionCompleteness::Complete => "complete",
+                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+            },
+            parse_status,
+            parse_error_count,
+            has_wildcard_import: false,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: None,
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>, source_bytes: Vec<u8>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
@@ -7234,6 +7720,7 @@ fn encode_cache_row(
     encode_csharp_cache_resolution(rf, parsed_payload)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_csharp_cache_parse(
     path: &str, extraction: &CSharpFileExtraction, source_bytes: Vec<u8>,
 ) -> Result<Vec<u8>, IrCacheError> {
@@ -7244,14 +7731,15 @@ fn encode_csharp_cache_parse(
         source_bytes,
         extract: CsFileExtractDto::from_extraction(extraction),
     };
-    Ok(frame_csirv_payload(encode_rkyv(&parsed)?))
+    Ok(frame_csirv_payload(crate::ir_cache::encode_rkyv(&parsed)?))
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_csharp_cache_resolution(
     rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>, parsed_payload: Vec<u8>,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
     let resolved_dto = CsResolvedFileDto::from_resolved(rf)?;
-    let resolved_payload = frame_csirv_payload(encode_rkyv(&resolved_dto)?);
+    let resolved_payload = frame_csirv_payload(crate::ir_cache::encode_rkyv(&resolved_dto)?);
     let comp_str = match rf.summary.resolution_completeness {
         IrResolutionCompleteness::Complete => "complete",
         IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
@@ -7285,6 +7773,7 @@ struct CsCachedGraphRows {
 }
 
 impl CsResolvedFileDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_resolved(rf: &CSharpResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>) -> Result<Self, IrCacheError> {
         let mut edges = Vec::with_capacity(rf.edges.as_ref().len());
         for e in rf.edges.as_ref() {
@@ -7553,7 +8042,7 @@ fn decode_verified_csharp_cache_file_admitted(
     limits: priornoesis_storage::IrCacheLimits,
     decoded: &mut usize,
     gov: &mut crate::resource::ResourceGovernor,
-) -> Result<((CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction, Vec<u8>), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+) -> Result<((CSharpFileExtraction, CsCachedGraphRows, CsIrAuxExtraction), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
     let parsed_bytes = row.parsed_payload_admitted(limits, gov)?;
     let resolved_bytes = row.resolved_payload_admitted(limits, gov)?;
     let guard = crate::ir_cache::admit_cache_working_set(
@@ -7563,7 +8052,7 @@ fn decode_verified_csharp_cache_file_admitted(
     )?;
     let (ext, resolved, aux) =
         decode_verified_csharp_cache_payloads(row, &parsed_bytes, &resolved_bytes, limits, decoded, gov)?;
-    Ok(((ext, resolved, aux, parsed_bytes.as_slice().to_vec()), guard))
+    Ok(((ext, resolved, aux), guard))
 }
 
 fn decode_verified_csharp_cache_payloads(
@@ -7640,7 +8129,7 @@ pub(crate) fn emit_cached_csharp(
                 resolved.forward_file_deps.iter().map(String::as_str),
                 resolved.unresolved_waiters.iter().map(String::as_str), false, gov)?;
         } else {
-            let ((_, resolved, _, _), _file_guard) =
+            let ((_, resolved, _), _file_guard) =
                 decode_verified_csharp_cache_file_admitted(row, limits, &mut decoded, gov)?;
             let file = sink.emit_file(&resolved.summary, gov).map_err(compact_error)?;
             for (key, node) in &resolved.nodes {
@@ -8155,8 +8644,9 @@ mod compact_driver {
 
     struct CSharpEditedParse {
         parsed: Vec<u8>,
+        parsed_guard: AdmissionGuard,
         aux: Vec<u8>,
-        _payloads: AdmissionGuard,
+        _aux_guard: AdmissionGuard,
     }
 
     fn affects_global_csharp_surface(aux: &CsIrAuxExtraction) -> bool {
@@ -8200,7 +8690,7 @@ mod compact_driver {
         let mut staged = BTreeMap::new();
         let mut decoded = 0;
         for row in &previous {
-            let ((ext, _, aux, _), _file_guard) =
+            let ((ext, _, aux), _file_guard) =
                 decode_verified_csharp_cache_file_admitted(row, limits, &mut decoded, gov)?;
             if let Ok(idx) = paths.binary_search(&row.rel_path.as_str()) {
                 let mut digest = [0; 32];
@@ -8234,12 +8724,10 @@ mod compact_driver {
             let _source = admit_working_set(gov, "csharp-cache-source", &[(1, batch.bytes().len())])?;
             let mut source = allocate_admitted_vec(batch.bytes().len(), "compact-builder", "csharp-cache-source")?;
             source.extend_from_slice(batch.bytes());
-            let parsed = encode_csharp_cache_parse(&entry.rel_path, &ext, source)?;
-            let encoded_aux = encode_rkyv(&aux)?;
-            let _payloads = admit_working_set(gov, "csharp-cached-edited-payloads", &[
-                (1, parsed.capacity()), (1, encoded_aux.capacity()),
-            ])?;
-            staged.insert(idx, CSharpEditedParse { parsed, aux: encoded_aux, _payloads });
+            let (parsed, parsed_guard) = encode_csharp_cache_parse_admitted(&entry.rel_path, &ext, source, gov)?;
+            drop(_source);
+            let (encoded_aux, _aux_guard) = CacheBudget::new(gov, "csharp-cache-aux")?.encode(&aux, &[])?;
+            staged.insert(idx, CSharpEditedParse { parsed, parsed_guard, aux: encoded_aux, _aux_guard });
             dirty.insert(idx);
             insert_csharp_summary(&mut parser.exports, ext, aux, gov)?;
         }
@@ -8331,7 +8819,7 @@ mod compact_driver {
                 continue;
             }
             let edit = staged.remove(&idx);
-            let ((parsed, ext, aux), _parsed_guard) = if let Some(edit) = &edit {
+            let ((stored, ext, aux), _parsed_guard) = if let Some(edit) = &edit {
                 let _decode = admit_working_set(gov, "csharp-cached-edit", &[(3, edit.parsed.len()), (3, edit.aux.len())])?;
                 let fresh = priornoesis_storage::IrCacheLimits {
                     max_blob_bytes: usize::MAX, max_total_hydrated_bytes: usize::MAX, ..limits
@@ -8340,10 +8828,12 @@ mod compact_driver {
                 let aux: CsIrAuxExtraction = decode_rkyv(&edit.aux, usize::MAX, usize::MAX, &mut 0)?;
                 ((None, ext, aux), _decode)
             } else {
-                let old = old.expect("unchanged C# parse has a prior row");
-                let ((ext, _, aux, raw_parsed), decode) =
+                let mut old = old.expect("unchanged C# parse has a prior row");
+                let ((ext, _, aux), decode) =
                     decode_verified_csharp_cache_file_admitted(&old, limits, &mut 0, gov)?;
-                ((Some(raw_parsed), ext, aux), decode)
+                // The unchanged stored parsed payload moves into the new row with
+                // its share of the old row's reservation; nothing is re-encoded.
+                ((Some(old.take_parsed_payload_admitted(gov)?), ext, aux), decode)
             };
             let _query = admit_working_set(gov, "csharp-resolver", &[
                 (1, bounds.type_query.bytes()), (1, bounds.file_query), (2, bounds.overload_query),
@@ -8354,17 +8844,16 @@ mod compact_driver {
             let file = &entries[idx].rel_path;
             let result = resolve_csharp_file(file, &ext, &aux, &hash, &project.topology,
                 &parser.exports, &model, Some(gov))?;
-            let nodes = csharp_declaration_nodes(file, &ext, &aux, &project.topology);
             let record = CSharpResolvedFile {
                 rel_path: path.to_owned(), source_bytes: Vec::new(), content_blake3: hash, extract: ext, aux,
-                summary: result.summary, nodes, edges: result.edges, unresolved: result.unresolved,
+                summary: result.summary, nodes: BTreeMap::new(), edges: result.edges, unresolved: result.unresolved,
                 forward_file_deps: result.forward_file_deps, unresolved_waiters: result.unresolved_waiters,
             };
-            let bytes = parsed.unwrap_or_else(|| {
-                let mut edit = edit.expect("fresh C# payload is staged");
-                std::mem::take(&mut edit.parsed)
+            let (bytes, bytes_guard) = stored.unwrap_or_else(|| {
+                let edit = edit.expect("fresh C# payload is staged");
+                (edit.parsed, edit.parsed_guard)
             });
-            rows.push(encode_csharp_cache_resolution(&record, bytes)?.into_hydrated_admitted(gov, None, None, None)?);
+            rows.push(encode_csharp_resolution_admitted(record, &project.topology, bytes, bytes_guard, gov)?.into_hydrated(gov)?);
         }
         Ok((parsed_count, dirty.len()))
     }
@@ -8447,7 +8936,8 @@ mod compact_driver {
                         batch.bytes().len(), "compact-builder", "csharp-cache-source",
                     )?;
                     source_bytes.extend_from_slice(batch.bytes());
-                    let nodes = csharp_declaration_nodes(&path, &ext, &aux, &project.topology);
+                    let parsed = encode_csharp_cache_parse_admitted(&path, &ext, source_bytes, gov);
+                    drop(_source);
                     let record = CSharpResolvedFile {
                         rel_path: path,
                         source_bytes: Vec::new(),
@@ -8455,13 +8945,16 @@ mod compact_driver {
                         extract: ext,
                         aux,
                         summary: resolved.summary,
-                        nodes,
+                        nodes: BTreeMap::new(),
                         edges: resolved.edges,
                         unresolved: resolved.unresolved,
                         forward_file_deps: resolved.forward_file_deps,
                         unresolved_waiters: resolved.unresolved_waiters,
                     };
-                    if !capture(encode_cache_row(&record, source_bytes)) {
+                    let row = parsed.and_then(|(payload, guard)| {
+                        encode_csharp_resolution_admitted(record, &project.topology, payload, guard, gov)
+                    });
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }
@@ -8523,7 +9016,7 @@ fn s3c_csharp_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &scan, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

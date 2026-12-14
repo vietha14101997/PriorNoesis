@@ -18,7 +18,7 @@ use crate::ir::{
     verify_p1_ir_01_postcondition,
 };
 use crate::ir_cache::{
-    completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileIrSummaryDto,
+    completeness_str, decode_rkyv, ExportedPartitionFile, FileIrSummaryDto,
     HydratedPartitionFile, IrCacheError, IrNodeDto, ProbedTargetDto, UnresolvedReferenceDto,
 };
 use crate::scanner::{scan_workspace_worktree, GO_SEMANTICS_COMPAT_VER};
@@ -5682,6 +5682,7 @@ fn decode_verified_go_payloads(
 const GO_IR_BLOB_MAGIC: &[u8; 8] = b"GOIRV\0\0\0";
 const GO_IR_HEADER_LEN: usize = 12;
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn frame_go_payload_ver(ver: u32, raw_rkyv: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(GO_IR_HEADER_LEN + raw_rkyv.len());
     out.extend_from_slice(GO_IR_BLOB_MAGIC);
@@ -5690,6 +5691,7 @@ fn frame_go_payload_ver(ver: u32, raw_rkyv: Vec<u8>) -> Vec<u8> {
     out
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn frame_go_payload(raw_rkyv: Vec<u8>) -> Vec<u8> {
     frame_go_payload_ver(GO_SEMANTICS_COMPAT_VER, raw_rkyv)
 }
@@ -6707,6 +6709,242 @@ struct GoParsedFileV1LegacyDto {
     effective_manifest_fp: String,
 }
 
+use crate::ir_cache::BudgetClone;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+
+impl crate::ir_cache::BudgetFrom<GoFileBuildMeta> for GoFileBuildMetaDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, m: &GoFileBuildMeta) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            is_test_file: m.is_test_file,
+            is_external_test_pkg: m.is_external_test_pkg,
+            build_constraints: m.build_constraints.budget_clone(bg)?,
+            filename_tags: m.filename_tags.budget_clone(bg)?,
+            has_build_constraint: m.has_build_constraint,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoImportSpec> for GoImportSpecDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, i: &GoImportSpec) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            path: i.path.budget_clone(bg)?,
+            alias: i.alias.budget_clone(bg)?,
+            is_dot: i.is_dot,
+            is_blank: i.is_blank,
+            line: i.line,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<FileCapability> for GoFileCapabilityDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, c: &FileCapability) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            language: c.language.budget_clone(bg)?,
+            analysis_tier: c.analysis_tier,
+            parse_status: c.parse_status.budget_clone(bg)?,
+            symbol_resolution: c.symbol_resolution.budget_clone(bg)?,
+            call_graph: c.call_graph.budget_clone(bg)?,
+            unresolved_references: c.unresolved_references,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoSymbol> for GoSymbolDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, s: &GoSymbol) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            key_canonical: bg.concat(&s.key.canonical_parts())?,
+            name: s.name.budget_clone(bg)?,
+            container: s.container.budget_clone(bg)?,
+            qualified_name: s.qualified_name.budget_clone(bg)?,
+            kind: s.kind.budget_clone(bg)?,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            header_start_byte: s.header_start_byte as u64,
+            decl_start_byte: s.decl_start_byte as u64,
+            decl_end_byte: s.decl_end_byte as u64,
+            name_start_byte: s.name_start_byte as u64,
+            name_end_byte: s.name_end_byte as u64,
+            identity_stability: encode_stability_u8(s.identity_stability),
+            has_parse_error: s.has_parse_error,
+            fingerprint_raw: s.fingerprint.as_ref().map(|f| bg.fingerprint_storage(f)).transpose()?,
+            docstring: s.docstring.budget_clone(bg)?,
+            exported: s.exported,
+            receiver_base_type: s.receiver_base_type.budget_clone(bg)?,
+            receiver_is_pointer: s.receiver_is_pointer,
+            return_type: s.return_type.budget_clone(bg)?,
+            has_build_constraint: s.has_build_constraint,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoEmbedEdgeSpec> for GoEmbedEdgeSpecDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, e: &GoEmbedEdgeSpec) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            owner_name: e.owner_name.budget_clone(bg)?,
+            owner_kind: e.owner_kind.budget_clone(bg)?,
+            embedded_type_expr: e.embedded_type_expr.budget_clone(bg)?,
+            line: e.line,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoStructFieldType> for GoStructFieldTypeDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, f: &GoStructFieldType) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            struct_name: f.struct_name.budget_clone(bg)?,
+            field_name: f.field_name.budget_clone(bg)?,
+            type_expr: f.type_expr.budget_clone(bg)?,
+            line: f.line,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoExplicitIfaceAssertion> for GoExplicitIfaceAssertionDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, a: &GoExplicitIfaceAssertion) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            iface_expr: a.iface_expr.budget_clone(bg)?,
+            impl_expr: a.impl_expr.budget_clone(bg)?,
+            impl_from_new_builtin: a.impl_from_new_builtin,
+            impl_type_refs: a.impl_type_refs.budget_clone(bg)?,
+            line: a.line,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoTypeRefSite> for GoTypeRefSiteDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, t: &GoTypeRefSite) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            enclosing_symbol: t.enclosing_symbol.budget_clone(bg)?,
+            type_expr: t.type_expr.budget_clone(bg)?,
+            line: t.line,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoBodyEvent> for GoBodyEventDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, ev: &GoBodyEvent) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        match ev {
+            GoBodyEvent::ScopeEnter => Self::ScopeEnter,
+            GoBodyEvent::ScopeExit => Self::ScopeExit,
+            GoBodyEvent::LocalBind {
+                name,
+                explicit_type,
+                inferred_type,
+                is_func_literal,
+            } => Self::LocalBind {
+                name: name.budget_clone(bg)?,
+                explicit_type: explicit_type.budget_clone(bg)?,
+                inferred_type: inferred_type.budget_clone(bg)?,
+                is_func_literal: *is_func_literal,
+            },
+            GoBodyEvent::LocalTypeBind { name } => Self::LocalTypeBind { name: name.budget_clone(bg)? },
+            GoBodyEvent::CallSite { callee_expr, line } => Self::CallSite {
+                callee_expr: callee_expr.budget_clone(bg)?,
+                line: *line,
+            },
+            GoBodyEvent::ValueRef { ident_expr, line } => Self::ValueRef {
+                ident_expr: ident_expr.budget_clone(bg)?,
+                line: *line,
+            },
+            GoBodyEvent::TypeRef { type_expr, line } => Self::TypeRef {
+                type_expr: type_expr.budget_clone(bg)?,
+                line: *line,
+            },
+            GoBodyEvent::BuiltinArgTypeBranchBegin { builtin } => Self::BuiltinArgTypeBranchBegin {
+                builtin: builtin.budget_clone(bg)?,
+            },
+            GoBodyEvent::BuiltinArgExprBranchBegin => Self::BuiltinArgExprBranchBegin,
+            GoBodyEvent::BuiltinArgBranchEnd => Self::BuiltinArgBranchEnd,
+            GoBodyEvent::CallTypeArgsTypeBranchBegin { callee_expr } => {
+                Self::CallTypeArgsTypeBranchBegin {
+                    callee_expr: callee_expr.budget_clone(bg)?,
+                }
+            }
+            GoBodyEvent::CallTypeArgsExprBranchBegin => Self::CallTypeArgsExprBranchBegin,
+            GoBodyEvent::CallTypeArgsBranchEnd => Self::CallTypeArgsBranchEnd,
+            GoBodyEvent::DirectReturnMethodCall {
+                callee_fn_expr,
+                method_name,
+                raw_target,
+                line,
+            } => Self::DirectReturnMethodCall {
+                callee_fn_expr: callee_fn_expr.budget_clone(bg)?,
+                method_name: method_name.budget_clone(bg)?,
+                raw_target: raw_target.budget_clone(bg)?,
+                line: *line,
+            },
+            GoBodyEvent::BranchExpansionBoundHit { raw_target, line } => {
+                Self::BranchExpansionBoundHit {
+                    raw_target: raw_target.budget_clone(bg)?,
+                    line: *line,
+                }
+            }
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoFunctionBodyEvents> for GoFunctionBodyEventsDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, b: &GoFunctionBodyEvents) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            enclosing_key: b.enclosing_key.budget_clone(bg)?,
+            receiver_var: b.receiver_var.budget_clone(bg)?,
+            receiver_base_type: b.receiver_base_type.budget_clone(bg)?,
+            params: b.params.budget_clone(bg)?,
+            type_params: b.type_params.budget_clone(bg)?,
+            events: bg.vec(b.events.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<GoParsedFile> for GoParsedFileDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, p: &GoParsedFile) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            rel_path: p.extraction.rel_path.budget_clone(bg)?,
+            package_name: p.extraction.package_name.budget_clone(bg)?,
+            package_line_span: p.extraction.package_line_span,
+            module_name: p.extraction.module_name.budget_clone(bg)?,
+            build_meta: crate::ir_cache::BudgetFrom::budget_from(bg, &p.extraction.build_meta)?,
+            parse_status: encode_parse_status_u8(p.extraction.parse_status),
+            parse_error_count: p.extraction.parse_error_count,
+            imports: bg.vec(p.extraction.imports.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            symbols: bg.vec(p.extraction.symbols.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            embeds: bg.vec(p.extraction.embeds.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            struct_fields: bg.vec(p.extraction.struct_fields.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            interface_assertions: bg.vec(p.extraction.interface_assertions.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            type_refs: bg.vec(p.extraction.type_refs.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            body_events: bg.vec(p.extraction.body_events.iter(), |bg, v| crate::ir_cache::BudgetFrom::budget_from(bg, v))?,
+            decl_type_params: bg.vec(p.extraction.decl_type_params.iter(), |bg, (k, v)| Ok((k.budget_clone(bg)?, v.budget_clone(bg)?)))?,
+            capability: crate::ir_cache::BudgetFrom::budget_from(bg, &p.extraction.capability)?,
+            content_blake3: p.content_blake3.budget_clone(bg)?,
+            body_fp: p.body_fp.budget_clone(bg)?,
+            file_resolution_fp: p.file_resolution_fp.budget_clone(bg)?,
+            effective_manifest_fp: p.effective_manifest_fp.budget_clone(bg)?,
+        }
+    })
+    }
+}
+
 #[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 struct GoResolvedFileDto {
     summary: FileIrSummaryDto,
@@ -6981,7 +7219,7 @@ pub(crate) mod go_native_config_observation_tests {
                 builtin: "new".to_string(),
             });
         }
-        frame_go_payload_ver(4, encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+        frame_go_payload_ver(4, crate::ir_cache::encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
     pub(crate) fn test_build_v4_invalid_package_span_parsed_payload(
@@ -6993,7 +7231,7 @@ pub(crate) mod go_native_config_observation_tests {
         let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
         let mut p = builder.files[rel_path].parsed.clone();
         p.extraction.package_line_span = span;
-        frame_go_payload_ver(4, encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+        frame_go_payload_ver(4, crate::ir_cache::encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
     pub(crate) fn test_build_v5_unbalanced_marker_parsed_payload(
@@ -7008,7 +7246,7 @@ pub(crate) mod go_native_config_observation_tests {
                 builtin: "new".to_string(),
             });
         }
-        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+        frame_go_payload(crate::ir_cache::encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
     pub(crate) fn test_build_v5_invalid_package_span_parsed_payload(
@@ -7020,7 +7258,7 @@ pub(crate) mod go_native_config_observation_tests {
         let builder = GoGraphBuilder::build_full_from_map_with_manifests(sources, manifests).unwrap();
         let mut p = builder.files[rel_path].parsed.clone();
         p.extraction.package_line_span = span;
-        frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
+        frame_go_payload(crate::ir_cache::encode_rkyv(&GoParsedFileDto::from(&p)).unwrap())
     }
 
     #[test]
@@ -7443,6 +7681,7 @@ mod overlay_waiter_admission_tests {
     }
 }
 
+#[cfg(test)]
 fn encode_cache_row(
     p: &GoParsedFile,
     r: &GoResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
@@ -7450,6 +7689,7 @@ fn encode_cache_row(
     encode_cache_row_with_peer_filter(p, r, None)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row_with_peer_filter(
     p: &GoParsedFile,
     r: &GoResolvedFile<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
@@ -7475,8 +7715,8 @@ fn encode_cache_row_with_peer_filter(
         parse_status: p.extraction.parse_status.as_str().to_string(),
         parse_error_count: p.extraction.parse_error_count,
         has_wildcard_import: has_dot,
-        parsed_payload: frame_go_payload(encode_rkyv(&parsed_dto)?),
-        resolved_payload: frame_go_payload(encode_rkyv(&resolved_dto)?),
+        parsed_payload: frame_go_payload(crate::ir_cache::encode_rkyv(&parsed_dto)?),
+        resolved_payload: frame_go_payload(crate::ir_cache::encode_rkyv(&resolved_dto)?),
         forward_file_deps: explicit_deps,
         dep_group: go_dep_group(p),
         unresolved_waiter_keys: r.unresolved_waiters.clone(),
@@ -7750,6 +7990,118 @@ mod compact_driver {
         }
     }
 
+    /// Governed Go cache row. Metadata (including the package dependency
+    /// group), the parsed payload, sorted declaration nodes and the resolved
+    /// payload are each admitted before allocation.
+    fn encode_cache_row_admitted(
+        p: &GoParsedFile, r: &CompactGoResolution, waiters: &BudgetedWaiterSink<'_>,
+        gov: &mut ResourceGovernor,
+    ) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+        type Budget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+        let header = {
+            let mut header = [0u8; GO_IR_HEADER_LEN];
+            header[..8].copy_from_slice(GO_IR_BLOB_MAGIC);
+            header[8..12].copy_from_slice(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+            header
+        };
+        let waiter_keys = || waiters.keys.iter().map(|key| {
+            let key = std::str::from_utf8(key.as_slice()).expect("validated waiter fragments");
+            key.strip_prefix("go:").expect("workspace waiter prefix")
+        });
+        let mut meta = Budget::new(gov, "go-cache-row-meta")?;
+        let rel_path = meta.string(&p.extraction.rel_path)?;
+        let content_blake3 = meta.string(&p.content_blake3)?;
+        let body_fp = meta.string(&p.body_fp)?;
+        let file_resolution_fp = meta.string(&p.file_resolution_fp)?;
+        let resolution_fp = meta.string(&r.summary.resolution_fp)?;
+        let parse_status = meta.string(p.extraction.parse_status.as_str())?;
+        let forward_file_deps = meta.tree_set(r.forward_file_deps.keys().map(String::as_str))?;
+        let unresolved_waiter_keys =
+            meta.tree_set(r.unresolved_waiters.iter().map(String::as_str).chain(waiter_keys()))?;
+        let dep_group = if p.extraction.package_name.is_empty() {
+            None
+        } else {
+            let dir = p.extraction.rel_path.rsplit_once('/').map_or("", |(d, _)| d);
+            let role = CachedGoRole::from_metadata(&p.extraction.build_meta).as_str();
+            meta.admit(std::mem::size_of::<priornoesis_storage::CachedDepGroupRow>())?;
+            Some(priornoesis_storage::CachedDepGroupRow {
+                rel_path: meta.string(&p.extraction.rel_path)?,
+                group_kind: meta.string("go_pkg")?,
+                group_key: meta.concat(&[dir, "\0", &p.extraction.package_name])?,
+                role: meta.string(role)?,
+            })
+        };
+        let meta_guard = meta.into_guard();
+
+        let mut bg = Budget::new(gov, "go-cache-parsed-dto")?;
+        let parsed_dto: GoParsedFileDto = crate::ir_cache::BudgetFrom::budget_from(&mut bg, p)?;
+        let parsed = bg.encode(&parsed_dto, &header);
+        drop(parsed_dto);
+        drop(bg);
+        let (parsed_payload, parsed_guard) = parsed?;
+
+        let mut bg = Budget::new(gov, "go-cache-resolved-dto")?;
+        let path = &p.extraction.rel_path;
+        let sources = std::iter::once(None).chain(p.extraction.symbols.iter().map(Some));
+        let mut nodes = bg.vec_counted(p.extraction.symbols.len() + 1, sources, |bg, symbol| {
+            let key = match symbol {
+                Some(symbol) => bg.concat(&symbol.key.canonical_parts())?,
+                None => bg.concat(&[path, "::<module>#module"])?,
+            };
+            let fingerprint = symbol
+                .and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|value| bg.fingerprint_storage(value))
+                .transpose()?;
+            let node = bg.node_fields(path, go_node_fields(p, &key, symbol, fingerprint.as_deref()))?;
+            let temporaries = key.len() + fingerprint.as_ref().map_or(0, String::len);
+            drop(key);
+            drop(fingerprint);
+            bg.release(temporaries);
+            Ok(node)
+        })?;
+        // Stable merge sort scratch never exceeds the slice length.
+        let sort_scratch = nodes.len() * std::mem::size_of::<IrNodeDto>();
+        bg.admit(sort_scratch)?;
+        nodes.sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
+        bg.release(sort_scratch);
+        let resolved_dto = GoResolvedFileDto {
+            summary: bg.summary(&r.summary)?,
+            nodes,
+            edges: bg.vec(r.edges.as_ref().iter(), |bg, e| bg.edge(e))?,
+            unresolved: bg.vec(r.unresolved.as_ref().iter(), |bg, u| bg.unresolved(u))?,
+            forward_file_deps: bg.vec_counted(r.forward_file_deps.keys().count(), r.forward_file_deps.keys(), |bg, d| bg.string(d))?,
+            unresolved_waiters: bg.vec(unresolved_waiter_keys.iter(), |bg, w| bg.string(w))?,
+            probed_targets: bg.vec(r.probed_targets.iter(), |bg, t| bg.probed_target(t))?,
+        };
+        let resolved = bg.encode(&resolved_dto, &header);
+        drop(resolved_dto);
+        drop(bg);
+        let (resolved_payload, resolved_guard) = resolved?;
+        crate::ir_cache::AdmittedCacheRow::new(
+            ExportedPartitionFile {
+                rel_path,
+                partition: "go",
+                content_blake3,
+                body_fp,
+                file_resolution_fp,
+                resolution_fp,
+                resolution_completeness: completeness_str(r.summary.resolution_completeness),
+                parse_status,
+                parse_error_count: p.extraction.parse_error_count,
+                has_wildcard_import: p.extraction.imports.iter().any(|i| i.is_dot),
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps,
+                dep_group,
+                unresolved_waiter_keys,
+            },
+            parsed_guard,
+            resolved_guard,
+            meta_guard,
+        )
+    }
+
+    #[cfg(test)]
     fn add_go_cache_relationships(
         parsed: &GoParsedFile, waiters: &BudgetedWaiterSink<'_>,
         resolved: &mut CompactGoResolution,
@@ -7918,8 +8270,17 @@ mod compact_driver {
                 seeds.insert(shared);
                 approximate.insert(shared);
             }
-            let payload = frame_go_payload(encode_rkyv(&GoParsedFileDto::from(&parsed))?);
-            let guard = admit_working_set(gov, "go-cached-edited-payload", &[(1, payload.capacity())])?;
+            let (payload, guard) = {
+                let mut bg = crate::ir_cache::CacheEncodeBudget::new(gov, "go-cache-parsed-dto")?;
+                let dto: GoParsedFileDto = crate::ir_cache::BudgetFrom::budget_from(&mut bg, &parsed)?;
+                let mut header = [0u8; GO_IR_HEADER_LEN];
+                header[..8].copy_from_slice(GO_IR_BLOB_MAGIC);
+                header[8..12].copy_from_slice(&GO_SEMANTICS_COMPAT_VER.to_le_bytes());
+                let encoded = bg.encode(&dto, &header);
+                drop(dto);
+                drop(bg);
+                encoded?
+            };
             edits.insert(idx, (payload, guard));
             dirty.insert(idx);
             insert_go_summary(&mut driver, parsed, gov)?;
@@ -8027,7 +8388,7 @@ mod compact_driver {
                     waiters: BudgetedWaiterSink::new(&waiter_governor, "go:")?,
 
                 };
-                let mut next = resolve_go_file_with_waiters(
+                let next = resolve_go_file_with_waiters(
                     &parsed, &driver.exports, &catalog, model, &mut resolver,
                 )?;
                 let shared = new_id(idx);
@@ -8036,8 +8397,7 @@ mod compact_driver {
                 {
                     approximate.insert(shared);
                 }
-                add_go_cache_relationships(&parsed, &resolver.waiters, &mut next)?;
-                *row = encode_cache_row(&parsed, &next)?.into_hydrated_admitted(gov, None, None, None)?;
+                *row = encode_cache_row_admitted(&parsed, &next, &resolver.waiters, gov)?.into_hydrated(gov)?;
             }
             resolved.extend(wave);
             if !approximate.is_empty() {
@@ -8119,7 +8479,7 @@ mod compact_driver {
 
                 };
                 let model = &self.workspace.as_ref().expect("Go topology loaded").0;
-                let mut resolved = resolve_go_file_with_waiters(&parsed, &exports, &catalog, model, &mut resolver)?;
+                let resolved = resolve_go_file_with_waiters(&parsed, &exports, &catalog, model, &mut resolver)?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 for edge in resolved.edges.iter() {
                     sink.emit_partition_edge(edge, gov).map_err(compact_error)?;
@@ -8137,8 +8497,8 @@ mod compact_driver {
                     deps.emit_prefixed_waiter(sink, file, key, gov)?;
                 }
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    add_go_cache_relationships(&parsed, &resolver.waiters, &mut resolved)?;
-                    if !capture(encode_cache_row(&parsed, &resolved)) {
+                    let row = encode_cache_row_admitted(&parsed, &resolved, &resolver.waiters, gov);
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }
@@ -8436,7 +8796,7 @@ fn s3b_grouped_projection_preserves_roles_waiters_and_fingerprints() {
     let mut rows = Vec::new();
     let with_cache = WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &inventory, options.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
     assert_eq!(&with_cache.to_legacy_graph_ir_for_test().unwrap(), legacy.graph());

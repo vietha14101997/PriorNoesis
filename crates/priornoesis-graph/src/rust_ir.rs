@@ -3272,6 +3272,41 @@ fn rust_cache_declarations<'a>(
         })
 }
 
+/// Budgeted twin of `rust_cache_declarations`: every node allocation, and the
+/// key and fingerprint temporaries, are admitted before they are made.
+fn rust_cache_declarations_admitted(
+    rel: &str,
+    parsed: &ParsedRustFile,
+    effective_manifest_fp: &str,
+    gov: &mut ResourceGovernor,
+) -> Result<(Vec<crate::ir_cache::IrNodeDto>, crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    let mut hasher = blake3::Hasher::new();
+    crate::ir::hash_frame(&mut hasher, b"FRFP", parsed.file_resolution_fp.as_bytes());
+    crate::ir::hash_frame(&mut hasher, b"EMFP", effective_manifest_fp.as_bytes());
+    let mut fp_buf = [0u8; 32];
+    hex::encode_to_slice(&hasher.finalize().as_bytes()[..16], &mut fp_buf).expect("16 bytes encode to 32 hex digits");
+    let resolution_fp = std::str::from_utf8(&fp_buf).expect("ASCII hex");
+    let mut budget = crate::ir_cache::CacheEncodeBudget::new(gov, "rust-cache-nodes")?;
+    let sources = std::iter::once(None).chain(parsed.extraction.symbols.iter().map(Some));
+    let nodes = budget.vec_counted(parsed.extraction.symbols.len() + 1, sources, |b, symbol| {
+        let key = match symbol {
+            Some(symbol) => b.concat(&symbol.key.canonical_parts())?,
+            None => b.concat(&[rel, "::<module>#module"])?,
+        };
+        let fingerprint = symbol
+            .and_then(|symbol| symbol.fingerprint.as_ref())
+            .map(|value| b.fingerprint_storage(value))
+            .transpose()?;
+        let node = b.node_fields(rel, declaration_fields(parsed, resolution_fp, &key, symbol, fingerprint.as_deref()))?;
+        let temporaries = key.len() + fingerprint.as_ref().map_or(0, String::len);
+        drop(key);
+        drop(fingerprint);
+        b.release(temporaries);
+        Ok(node)
+    })?;
+    Ok((nodes, budget.into_guard()))
+}
+
 fn resolve_rust_file(
     rel: &str,
     pf: &ParsedRustFile,
@@ -3337,7 +3372,9 @@ where
 {
     let resolution_fp = framed_blake3_128_pair(&pf.file_resolution_fp, effective_manifest_fp);
     let mod_ck = format!("{rel}::<module>#module");
-    let nodes = if emit_cache_rows {
+    // Governed callers build cache declaration nodes under the cache encode
+    // budget (`rust_cache_declarations_admitted`) instead of here.
+    let nodes = if emit_cache_rows && output.is_none() {
         rust_cache_declarations(rel, pf, &resolution_fp).collect()
     } else {
         Vec::new()
@@ -7497,10 +7534,12 @@ mod compact_driver {
                 (1, lookup.bytes()), (parsed.uses.len(), tree_row::<String, (String, bool)>()),
             ])?;
             let mut output = ResolverOutputAdmission::new(gov)?;
-            let resolved = resolve_rust_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
+            let mut resolved = resolve_rust_file_with_output::<CompactResolverRows<_>, CompactResolverRows<_>, CompactResolverRows<_>>(
                 &row.rel_path, &parsed, &exports, &inputs.paths, &topology,
                 &inputs.fingerprint, true, Some(&mut output),
             )?;
+            let (nodes, _nodes_guard) = rust_cache_declarations_admitted(&row.rel_path, &parsed, &inputs.fingerprint, gov)?;
+            resolved.nodes = nodes;
             let parsed_wire_lb = rust_parsed_wire_lower_bound(&parsed)?;
             let parsed_spine = rust_parsed_dto_spine_bytes(&parsed)?;
             let resolved_wire_lb = rust_resolved_wire_lower_bound(&resolved)?;
@@ -7529,24 +7568,29 @@ mod compact_driver {
                 resolved, resolved_wire_lb, resolved_spine, max_blob, gov,
             )?;
             drop(output);
-            crate::ir_cache::ExportedPartitionFile {
-                rel_path,
-                partition: "rust",
-                content_blake3,
-                body_fp,
-                file_resolution_fp,
-                resolution_fp,
-                resolution_completeness,
-                parse_status,
-                parse_error_count,
-                has_wildcard_import,
-                parsed_payload,
-                resolved_payload,
-                forward_file_deps,
-                dep_group: None,
-                unresolved_waiter_keys,
-            }
-            .into_hydrated_admitted(gov, Some(p_guard), Some(r_guard), Some(_meta_guard))
+            crate::ir_cache::AdmittedCacheRow::new(
+                crate::ir_cache::ExportedPartitionFile {
+                    rel_path,
+                    partition: "rust",
+                    content_blake3,
+                    body_fp,
+                    file_resolution_fp,
+                    resolution_fp,
+                    resolution_completeness,
+                    parse_status,
+                    parse_error_count,
+                    has_wildcard_import,
+                    parsed_payload,
+                    resolved_payload,
+                    forward_file_deps,
+                    dep_group: None,
+                    unresolved_waiter_keys,
+                },
+                p_guard,
+                r_guard,
+                _meta_guard,
+            )?
+            .into_hydrated(gov)
         })?;
         Ok((parsed_count, resolved, inputs.fingerprint))
     }
@@ -7637,6 +7681,19 @@ mod compact_driver {
                 deps.emit(sink, kind, path, resolved.forward_file_deps.iter_rows().map(String::as_str),
                     resolved.unresolved_waiters.iter_rows().map(String::as_str), true, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
+                    let (nodes, _nodes_guard) = match rust_cache_declarations_admitted(path, &parsed, &inputs.fingerprint, gov) {
+                        Ok(admitted) => admitted,
+                        Err(crate::ir_cache::CompactCacheLoadError::Cache(error)) => {
+                            if !capture(Err(error)) {
+                                cache_rows = None;
+                            }
+                            return Ok(());
+                        }
+                        Err(crate::ir_cache::CompactCacheLoadError::Resource(error)) => return Err(error.into()),
+                        Err(crate::ir_cache::CompactCacheLoadError::Scan(error)) => return Err(error.into()),
+                    };
+                    let mut resolved = resolved;
+                    resolved.nodes = nodes;
                     let parsed_wire_lb = rust_parsed_wire_lower_bound(&parsed)?;
                     let resolved_wire_lb = rust_resolved_wire_lower_bound(&resolved)?;
                     let parsed_spine = rust_parsed_dto_spine_bytes(&parsed)?;
@@ -7655,7 +7712,7 @@ mod compact_driver {
                                 ))
                             }
                             Err(error) => return Err(PublishError::ResourceBudget(error)),
-                            Ok(_meta_guard) => {
+                            Ok(meta_guard) => {
                                 let rel_path = parsed.extraction.rel_path.clone();
                                 let content_blake3 = parsed.content_blake3.clone();
                                 let body_fp = parsed.body_fp.clone();
@@ -7680,7 +7737,7 @@ mod compact_driver {
                                     gov,
                                 ) {
                                     Err(err) => Err(err),
-                                    Ok((parsed_payload, _p_guard)) => {
+                                    Ok((parsed_payload, p_guard)) => {
                                         drop(scratch);
                                         match cache_codec::encode_resolved_owned(
                                             resolved,
@@ -7690,9 +7747,9 @@ mod compact_driver {
                                             gov,
                                         ) {
                                             Err(err) => Err(err),
-                                            Ok((resolved_payload, _r_guard)) => {
+                                            Ok((resolved_payload, r_guard)) => {
                                                 drop(output);
-                                                let keep = capture(Ok(
+                                                let row = crate::ir_cache::AdmittedCacheRow::new(
                                                     crate::ir_cache::ExportedPartitionFile {
                                                         rel_path,
                                                         partition: "rust",
@@ -7710,8 +7767,11 @@ mod compact_driver {
                                                         dep_group: None,
                                                         unresolved_waiter_keys,
                                                     },
-                                                ));
-                                                if !keep {
+                                                    p_guard,
+                                                    r_guard,
+                                                    meta_guard,
+                                                );
+                                                if !crate::ir_cache::deliver_cache_row(capture, row)? {
                                                     cache_rows = None;
                                                 }
                                                 return Ok(());
@@ -7772,7 +7832,7 @@ fn s3d_rust_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &inventory, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

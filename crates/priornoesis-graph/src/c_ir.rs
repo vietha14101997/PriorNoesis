@@ -25,7 +25,7 @@ use crate::ir::{
     ReverseDependencyIndex, UnresolvedRefKind, UnresolvedRefReason, UnresolvedReference,
 };
 use crate::ir_cache::{
-    decode_rkyv, encode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
+    decode_rkyv, ExportedPartitionFile, HydratedPartitionFile, IrCacheError,
 };
 use crate::export_index::SummaryLookup;
 use crate::partition_driver::{DependencyKeyRows, DependencyKeySet, ResolverOutputAdmission, ResolverVec};
@@ -580,7 +580,7 @@ impl CGraphBuilder {
 
     #[cfg(test)]
     pub(crate) fn encode_c_parsed_dto_for_test(dto: &CFileExtractDto) -> Vec<u8> {
-        let body = encode_rkyv(dto).unwrap();
+        let body = crate::ir_cache::encode_rkyv(dto).unwrap();
         let mut out = Vec::with_capacity(C_IR_CACHE_HEADER_LEN + body.len());
         out.extend_from_slice(C_IR_CACHE_MAGIC);
         out.extend_from_slice(&C_IR_CACHE_FORMAT_VER.to_le_bytes());
@@ -2150,6 +2150,7 @@ pub(crate) struct CFileExtractDto {
 }
 
 impl CFileExtractDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_extraction(ext: &CFileExtraction) -> Self {
         Self {
             rel_path: ext.rel_path.clone(),
@@ -2380,6 +2381,332 @@ fn validate_c_header(bytes: &[u8]) -> Result<&[u8], IrCacheError> {
     Ok(body)
 }
 
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+use crate::ir_cache::BudgetClone;
+use crate::c_lang::CIncludeSite;
+
+crate::ir_cache::budget_clone_copy!(CStorageSpec, CSimpleBaseType);
+crate::ir_cache::budget_clone_struct!(CSimpleType { base, base_const, base_volatile, ptr_quals });
+crate::ir_cache::budget_clone_struct!(CFuncDefInfo {
+    symbol_idx, name, storage, sig, has_unsupported_attr, start_byte, end_byte, line, is_conditional,
+    has_parse_error, has_body_preproc_hazard,
+});
+crate::ir_cache::budget_clone_struct!(CFuncDeclInfo {
+    name, storage, sig, has_unsupported_attr, line, start_byte, is_conditional, has_parse_error,
+});
+crate::ir_cache::budget_clone_struct!(CIncludeSite { kind, line, start_byte, is_conditional });
+crate::ir_cache::budget_clone_struct!(CCallSite {
+    func_def_idx, enclosing_symbol_idx, kind, raw_target, arg_count, args, line, byte_offset,
+    shadowed_by_local, shadowed_by_block_func_decl, has_prior_body_preproc_hazard, has_generic_in_expr,
+    has_parse_error, enclosing_call_targets,
+});
+
+impl BudgetClone for CSigStatus {
+    fn budget_clone(&self, b: &mut CacheBudget<'_>) -> CacheBudgetResult<Self> {
+        Ok(match self {
+            Self::Supported { ret, params, is_variadic } => Self::Supported {
+                ret: ret.budget_clone(b)?,
+                params: params.budget_clone(b)?,
+                is_variadic: *is_variadic,
+            },
+            Self::Unsupported { reason } => Self::Unsupported { reason: reason.budget_clone(b)? },
+        })
+    }
+}
+
+impl BudgetClone for CIncludeKind {
+    fn budget_clone(&self, b: &mut CacheBudget<'_>) -> CacheBudgetResult<Self> {
+        Ok(match self {
+            Self::Quoted { raw, resolved_rel } => Self::Quoted {
+                raw: raw.budget_clone(b)?,
+                resolved_rel: resolved_rel.budget_clone(b)?,
+            },
+            Self::AngleBracket { raw } => Self::AngleBracket { raw: raw.budget_clone(b)? },
+            Self::MacroGenerated { raw } => Self::MacroGenerated { raw: raw.budget_clone(b)? },
+        })
+    }
+}
+
+impl BudgetClone for CTopLevelItem {
+    fn budget_clone(&self, b: &mut CacheBudget<'_>) -> CacheBudgetResult<Self> {
+        Ok(match self {
+            Self::Include(site) => Self::Include(site.budget_clone(b)?),
+            Self::NonGuardMacroDef { name, is_function_like, line, start_byte } => Self::NonGuardMacroDef {
+                name: name.budget_clone(b)?,
+                is_function_like: *is_function_like,
+                line: *line,
+                start_byte: *start_byte,
+            },
+            Self::Undef { name, line, start_byte } => Self::Undef {
+                name: name.budget_clone(b)?,
+                line: *line,
+                start_byte: *start_byte,
+            },
+            Self::UnknownDirective { raw, line, start_byte } => Self::UnknownDirective {
+                raw: raw.budget_clone(b)?,
+                line: *line,
+                start_byte: *start_byte,
+            },
+            Self::NonGuardConditional { start_byte, end_byte, line, macro_names, decl_names } => {
+                Self::NonGuardConditional {
+                    start_byte: *start_byte,
+                    end_byte: *end_byte,
+                    line: *line,
+                    macro_names: macro_names.budget_clone(b)?,
+                    decl_names: decl_names.budget_clone(b)?,
+                }
+            }
+            Self::FuncDecl(info) => Self::FuncDecl(info.budget_clone(b)?),
+            Self::FuncDef(index) => Self::FuncDef(*index),
+            Self::OrdinaryShadow { name, start_byte } => Self::OrdinaryShadow {
+                name: name.budget_clone(b)?,
+                start_byte: *start_byte,
+            },
+            Self::UnsupportedTopLevel { line, start_byte } => Self::UnsupportedTopLevel {
+                line: *line,
+                start_byte: *start_byte,
+            },
+        })
+    }
+}
+
+impl BudgetClone for CCallKind {
+    fn budget_clone(&self, b: &mut CacheBudget<'_>) -> CacheBudgetResult<Self> {
+        Ok(match self {
+            Self::DirectIdent(s) => Self::DirectIdent(s.budget_clone(b)?),
+            Self::DynamicIndirect(s) => Self::DynamicIndirect(s.budget_clone(b)?),
+        })
+    }
+}
+
+impl BudgetClone for CCallArg {
+    fn budget_clone(&self, b: &mut CacheBudget<'_>) -> CacheBudgetResult<Self> {
+        Ok(match self {
+            Self::ExactScalarType(t) => Self::ExactScalarType(t.budget_clone(b)?),
+            Self::OrdinaryStringLiteral => Self::OrdinaryStringLiteral,
+            Self::Unsupported => Self::Unsupported,
+        })
+    }
+}
+
+fn c_header() -> [u8; C_IR_CACHE_HEADER_LEN] {
+    let mut header = [0u8; C_IR_CACHE_HEADER_LEN];
+    header[..8].copy_from_slice(C_IR_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&C_IR_CACHE_FORMAT_VER.to_le_bytes());
+    header
+}
+
+impl CFileExtractDto {
+    /// Budgeted twin of `from_extraction`: each owned allocation is admitted first.
+    fn from_extraction_budgeted(b: &mut CacheBudget<'_>, ext: &CFileExtraction) -> CacheBudgetResult<Self> {
+        Ok(Self {
+            rel_path: b.string(&ext.rel_path)?,
+            module_name: b.string(&ext.module_name)?,
+            admission_rule_ver: ext.admission_rule_ver,
+            is_header: ext.is_header,
+            is_admitted: ext.is_admitted,
+            parse_status: ext.parse_status as u8,
+            parse_error_count: ext.parse_error_count,
+            has_top_level_parse_error: ext.has_top_level_parse_error,
+            has_unsupported_lexing: ext.has_unsupported_lexing,
+            has_pragma_once: ext.has_pragma_once,
+            canonical_include_guard: ext.canonical_include_guard.budget_clone(b)?,
+            symbols: b.vec(ext.symbols.iter(), |b, s| Ok(CSymbolDto {
+                canonical_key: b.concat(&s.key.canonical_parts())?,
+                name: b.string(&s.name)?,
+                qualified_name: b.string(&s.qualified_name)?,
+                kind: b.string(&s.kind)?,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                header_start_byte: s.header_start_byte,
+                decl_start_byte: s.decl_start_byte,
+                decl_end_byte: s.decl_end_byte,
+                stmt_end_byte: s.stmt_end_byte,
+                name_start_byte: s.name_start_byte,
+                name_end_byte: s.name_end_byte,
+                is_durable: s.identity_stability == IrIdentityStability::DurableCanonical,
+                has_parse_error: s.has_parse_error,
+                fingerprint_str: s.fingerprint.as_ref().map(|f| b.fingerprint_storage(f)).transpose()?,
+                is_conditional: s.is_conditional,
+            }))?,
+            func_defs: ext.func_defs.budget_clone(b)?,
+            top_level_items: ext.top_level_items.budget_clone(b)?,
+            call_sites: ext.call_sites.budget_clone(b)?,
+            referenced_idents: ext.referenced_idents.budget_clone(b)?,
+            body_fp: b.string(&ext.body_fp)?,
+            provider_fp: b.string(&ext.provider_fp)?,
+            resolution_fp: b.string(&ext.resolution_fp)?,
+        })
+    }
+}
+
+fn encode_c_parsed_admitted(
+    ext: &CFileExtraction,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut b = CacheBudget::new(gov, "c-cache-parsed-dto")?;
+    let dto = CFileExtractDto::from_extraction_budgeted(&mut b, ext)?;
+    let encoded = b.encode(&dto, &c_header());
+    drop(dto);
+    drop(b);
+    encoded
+}
+
+/// Budgeted twin of `c_declaration_nodes` (last row for a key wins, as in
+/// `BTreeMap::from_iter`).
+fn c_declaration_nodes_budgeted(
+    b: &mut CacheBudget<'_>,
+    ext: &CFileExtraction,
+) -> CacheBudgetResult<BTreeMap<String, CNodeDto>> {
+    let path = &ext.rel_path;
+    let sources = std::iter::once(None).chain(ext.symbols.iter().map(Some));
+    b.tree_map(sources, |b, symbol| {
+        let key = match symbol {
+            Some(symbol) => b.concat(&symbol.key.canonical_parts())?,
+            None => b.concat(&[path, "::<module>#module"])?,
+        };
+        let fingerprint = symbol
+            .and_then(|symbol| symbol.fingerprint.as_ref())
+            .map(|value| b.fingerprint_storage(value))
+            .transpose()?;
+        let fields = c_node_fields(ext, &key, symbol, fingerprint.as_deref());
+        let node = CNodeDto {
+            file_path: b.string(path)?,
+            module_name: b.string(fields.module_name)?,
+            name: b.string(fields.name)?,
+            qualified_name: b.string(fields.qualified_name)?,
+            kind: b.string(fields.kind)?,
+            start_line: fields.start_line,
+            end_line: fields.end_line,
+            is_module: fields.identity_kind == NodeIdentityKind::Module,
+            is_durable: fields.identity_stability == IrIdentityStability::DurableCanonical,
+            has_parse_error: fields.has_parse_error,
+            resolution_fp: b.string(fields.resolution_fp)?,
+            ast_v2_fp: fingerprint,
+            canonical_key: b.string(&key)?,
+        };
+        Ok((key, node))
+    })
+}
+
+fn c_unresolved_dto(b: &mut CacheBudget<'_>, u: &UnresolvedReference) -> CacheBudgetResult<CUnresDto> {
+    let (reason_tag, reason_text, candidates) = match &u.reason {
+        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+        UnresolvedRefReason::DynamicCallee => (3, String::new(), Vec::new()),
+        UnresolvedRefReason::AmbiguousTarget { candidates } => (4, String::new(), b.strings(candidates)?),
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => (5, String::new(), b.strings(candidates)?),
+        UnresolvedRefReason::ParseErrorInSite => (6, String::new(), Vec::new()),
+        UnresolvedRefReason::ReExportCycle => (7, String::new(), Vec::new()),
+        UnresolvedRefReason::UnsupportedBuildConfig { detail } => (8, b.string(detail)?, Vec::new()),
+        UnresolvedRefReason::MacroOrCfgUnsupported => (9, String::new(), Vec::new()),
+        _ => (10, String::new(), Vec::new()),
+    };
+    Ok(CUnresDto {
+        file: b.string(&u.file)?,
+        enclosing_symbol: b.opt_string(u.enclosing_symbol.as_deref())?,
+        line: u.line,
+        kind: match u.kind {
+            UnresolvedRefKind::Import => 0,
+            UnresolvedRefKind::Call => 1,
+            _ => 2,
+        },
+        raw_target: b.string(&u.raw_target)?,
+        reason_tag,
+        reason_text,
+        candidates,
+    })
+}
+
+/// Governed C cache row. Metadata, the parsed payload, declaration nodes and
+/// the resolved payload are each admitted before allocation.
+fn encode_cache_row_admitted(
+    rel_path: &str, ext: &CFileExtraction,
+    res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    rejected: &BTreeSet<String>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let summary = res.file_summary.as_ref().ok_or_else(|| {
+        IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
+    })?;
+    let mut meta = CacheBudget::new(gov, "c-cache-row-meta")?;
+    let row_path = meta.string(rel_path)?;
+    let content_blake3 = meta.string(&summary.content_blake3)?;
+    let body_fp = meta.string(&ext.body_fp)?;
+    let file_resolution_fp = meta.string(&ext.provider_fp)?;
+    let resolution_fp = meta.string(&ext.resolution_fp)?;
+    let parse_status = meta.string(&summary.capability.parse_status)?;
+    let forward_file_deps = meta.tree_set(res.deps.keys().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(res.waiters.keys().map(String::as_str))?;
+    let meta_guard = meta.into_guard();
+    let (parsed_payload, parsed_guard) = encode_c_parsed_admitted(ext, gov)?;
+    let mut b = CacheBudget::new(gov, "c-cache-resolved-dto")?;
+    let nodes = c_declaration_nodes_budgeted(&mut b, ext)?;
+    let dto = CFileResolvedDto {
+        nodes: b.vec(nodes.into_values(), |_, node| Ok(node))?,
+        edges: b.vec(res.edges.as_ref().iter(), |b, e| Ok(CEdgeDto {
+            src: b.string(&e.src)?,
+            dst: b.string(&e.dst)?,
+            relation: e.fields().relation as u8,
+            confidence: e.fields().confidence as u8,
+            prov_kind: match e.fields().kind {
+                EdgeProvenanceKind::RelativeImportModule => 0,
+                EdgeProvenanceKind::LexicalDirectCall => 1,
+                EdgeProvenanceKind::ImportedDirectCall => 2,
+                _ => 255,
+            },
+            site_file: b.string(&e.site_file)?,
+            site_line: e.site_line,
+            evidence: b.strings(&e.evidence)?,
+        }))?,
+        unresolved: b.vec(res.unresolved.as_ref().iter(), c_unresolved_dto)?,
+        rel_path: b.string(&summary.rel_path)?,
+        module_name: b.string(&summary.module_name)?,
+        content_blake3: b.string(&summary.content_blake3)?,
+        body_fp: b.string(&summary.body_fp)?,
+        resolution_fp: b.string(&summary.resolution_fp)?,
+        complete: summary.resolution_completeness == IrResolutionCompleteness::Complete,
+        parse_status: b.string(&summary.capability.parse_status)?,
+        parse_error_count: summary.parse_error_count,
+        unresolved_count: summary.capability.unresolved_references,
+        module_deps: b.vec_counted(res.deps.keys().count(), res.deps.keys(), |b, d| b.string(d))?,
+        waiters: b.vec_counted(res.waiters.keys().count(), res.waiters.keys(), |b, w| b.string(w))?,
+        known_rejected_headers: b.vec(rejected.iter(), |b, h| b.string(h))?,
+    };
+    let encoded = b.encode(&dto, &c_header());
+    drop(dto);
+    drop(b);
+    let (resolved_payload, resolved_guard) = encoded?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            rel_path: row_path,
+            partition: "c",
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            resolution_completeness: match summary.resolution_completeness {
+                IrResolutionCompleteness::Complete => "complete",
+                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+            },
+            parse_status,
+            parse_error_count: summary.parse_error_count,
+            has_wildcard_import: summary.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: None,
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     rel_path: &str, ext: &CFileExtraction, res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     rejected: &BTreeSet<String>,
@@ -2411,9 +2738,10 @@ fn encode_cache_row(
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_c_parsed_v2(ext: &CFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = CFileExtractDto::from_extraction(ext);
-    let body = encode_rkyv(&dto)?;
+    let body = crate::ir_cache::encode_rkyv(&dto)?;
     let mut out = Vec::with_capacity(C_IR_CACHE_HEADER_LEN + body.len());
     out.extend_from_slice(C_IR_CACHE_MAGIC);
     out.extend_from_slice(&C_IR_CACHE_FORMAT_VER.to_le_bytes());
@@ -2432,6 +2760,7 @@ fn decode_c_parsed_v2(
     dto.into_extraction()
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_c_resolved_v2(
     res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     known_rejected_headers: &BTreeSet<String>,
@@ -2514,7 +2843,7 @@ fn encode_c_resolved_v2(
         waiters: res.waiters.keys().cloned().collect(),
         known_rejected_headers: known_rejected_headers.iter().cloned().collect(),
     };
-    let body = encode_rkyv(&dto)?;
+    let body = crate::ir_cache::encode_rkyv(&dto)?;
     let mut out = Vec::with_capacity(C_IR_CACHE_HEADER_LEN + body.len());
     out.extend_from_slice(C_IR_CACHE_MAGIC);
     out.extend_from_slice(&C_IR_CACHE_FORMAT_VER.to_le_bytes());
@@ -3273,8 +3602,7 @@ mod compact_driver {
                 let ext = driver.parse(&batch, &mut scratch)?;
                 full |= ext.is_header || previous_row.is_none_or(|row| row.file_resolution_fp != ext.provider_fp)
                     || previous.iter().any(|row| row.expected_file_deps.contains(&entry.rel_path));
-                let payload = encode_c_parsed_v2(&ext)?;
-                let held = admit_working_set(gov, "c-cached-edited-payload", &[(1, payload.capacity())])?;
+                let (payload, held) = encode_c_parsed_admitted(&ext, gov)?;
                 parsed.push((entry.rel_path.as_str(), Some((payload, held))));
                 insert_c_summary(&mut driver, ext, gov)?;
                 edits += 1;
@@ -3325,8 +3653,8 @@ mod compact_driver {
                 ((ext, decode), len)
             };
             let _ = held_len;
-            ctx.with_resolution(&ext, true, gov, |result, gov| {
-                rows.push(encode_cache_row(&ext.rel_path, &ext, &result, rejected)?.into_hydrated_admitted(gov, None, None, None)?);
+            ctx.with_resolution(&ext, false, gov, |result, gov| {
+                rows.push(encode_cache_row_admitted(&ext.rel_path, &ext, &result, rejected, gov)?.into_hydrated(gov)?);
                 Ok::<_, crate::ir_cache::CompactCacheLoadError>(())
             })?;
             resolved += 1;
@@ -3376,7 +3704,7 @@ mod compact_driver {
                 }
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.parse(batch, &mut scratch)?;
-                ctx.with_resolution(&ext, cache_rows.is_some(), gov, |resolved, gov| {
+                ctx.with_resolution(&ext, false, gov, |resolved, gov| {
                     let summary = resolved.file_summary.as_ref().expect("C file summary");
                     sink.update_file(summary, gov).map_err(compact_error)?;
                     for edge in resolved.edges.iter() {
@@ -3388,7 +3716,8 @@ mod compact_driver {
                     deps.emit(sink, kind, &ext.rel_path, resolved.deps.keys().map(String::as_str),
                         resolved.waiters.keys().map(String::as_str), false, gov)?;
                     if let Some(capture) = cache_rows.as_deref_mut() {
-                        if !capture(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)) {
+                        let row = encode_cache_row_admitted(&ext.rel_path, &ext, &resolved, rejected, gov);
+                        if !crate::ir_cache::deliver_cache_row(capture, row)? {
                             cache_rows = None;
                         }
                     }
@@ -3704,7 +4033,7 @@ fn s3c_c_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &scan, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

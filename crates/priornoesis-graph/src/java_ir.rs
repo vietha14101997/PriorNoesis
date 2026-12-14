@@ -142,6 +142,7 @@ struct JavaResolvedFile {
 
 struct JavaFileResolution<E, U> {
     summary: FileIrSummary,
+    #[cfg_attr(not(any(test, feature = "compact-test-support")), allow(dead_code))]
     nodes: BTreeMap<String, JavaIrNodeDto>,
     edges: E,
     unresolved: U,
@@ -5596,6 +5597,7 @@ fn decode_prov_kind(v: u8) -> Result<EdgeProvenanceKind, IrCacheError> {
 }
 
 impl JavaResolvedFileDto {
+#[cfg(any(test, feature = "compact-test-support"))]
     fn from_rows<'a>(
         summary: &FileIrSummary,
         nodes: impl Iterator<Item = &'a JavaIrNodeDto>,
@@ -5796,10 +5798,512 @@ impl TryFrom<JavaResolvedFileDto> for JavaResolvedFile {
 }
 
 
+use crate::ir_cache::BudgetClone;
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+
+impl crate::ir_cache::BudgetFrom<JavaTypeSpec> for JavaTypeSpecDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, t: &JavaTypeSpec) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            normalized_source: t.normalized_source.budget_clone(bg)?,
+            base_raw_type: t.base_raw_type.budget_clone(bg)?,
+            is_primitive: t.is_primitive,
+            array_dims: t.array_dims,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaParamSpec> for JavaParamSpecDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, p: &JavaParamSpec) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            name: p.name.budget_clone(bg)?,
+            ty: JavaTypeSpecDto::from(&p.ty),
+            is_varargs: p.is_varargs,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaCallReceiver> for JavaCallReceiverDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, r: &JavaCallReceiver) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        match r {
+            JavaCallReceiver::Implicit => Self::Implicit,
+            JavaCallReceiver::This => Self::This,
+            JavaCallReceiver::Super => Self::Super,
+            JavaCallReceiver::ExprName(s) => Self::ExprName(s.budget_clone(bg)?),
+            JavaCallReceiver::FieldAccess { base, field } => Self::FieldAccess {
+                base: base.budget_clone(bg)?,
+                field: field.budget_clone(bg)?,
+            },
+            JavaCallReceiver::ConstructorOf(s) => Self::ConstructorOf(s.budget_clone(bg)?),
+            JavaCallReceiver::Dynamic => Self::Dynamic,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaArgExpr> for JavaArgExprDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, a: &JavaArgExpr) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        match a {
+            JavaArgExpr::IntLit => Self::IntLit,
+            JavaArgExpr::LongLit => Self::LongLit,
+            JavaArgExpr::FloatLit => Self::FloatLit,
+            JavaArgExpr::DoubleLit => Self::DoubleLit,
+            JavaArgExpr::BoolLit => Self::BoolLit,
+            JavaArgExpr::CharLit => Self::CharLit,
+            JavaArgExpr::StringLit => Self::StringLit,
+            JavaArgExpr::NullLit => Self::NullLit,
+            JavaArgExpr::ArrayCreation { elem_type, dims } => Self::ArrayCreation {
+                elem_type: elem_type.budget_clone(bg)?,
+                dims: *dims,
+            },
+            JavaArgExpr::Ident(s) => Self::Ident(s.budget_clone(bg)?),
+            JavaArgExpr::Unknown => Self::Unknown,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaBodyEvent> for JavaBodyEventDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, e: &JavaBodyEvent) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        match e {
+            JavaBodyEvent::ScopeEnter => Self::ScopeEnter,
+            JavaBodyEvent::ScopeExit => Self::ScopeExit,
+            JavaBodyEvent::LocalBind { name, type_expr } => Self::LocalBind {
+                name: name.budget_clone(bg)?,
+                type_expr: type_expr.budget_clone(bg)?,
+            },
+            JavaBodyEvent::MethodCall {
+                receiver,
+                method_name,
+                args,
+                line,
+            } => Self::MethodCall {
+                receiver: JavaCallReceiverDto::from(receiver),
+                method_name: method_name.budget_clone(bg)?,
+                args: bg.vec(args.iter(), |bg, v| <JavaArgExprDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+                line: *line,
+            },
+            JavaBodyEvent::ConstructorCall {
+                target_type,
+                is_anonymous,
+                args,
+                line,
+            } => Self::ConstructorCall {
+                target_type: target_type.budget_clone(bg)?,
+                is_anonymous: *is_anonymous,
+                args: bg.vec(args.iter(), |bg, v| <JavaArgExprDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+                line: *line,
+            },
+            JavaBodyEvent::MethodRef {
+                target,
+                method_name,
+                line,
+            } => Self::MethodRef {
+                target: target.budget_clone(bg)?,
+                method_name: method_name.budget_clone(bg)?,
+                line: *line,
+            },
+            JavaBodyEvent::FieldRef {
+                receiver,
+                field_name,
+                line,
+            } => Self::FieldRef {
+                receiver: JavaCallReceiverDto::from(receiver),
+                field_name: field_name.budget_clone(bg)?,
+                line: *line,
+            },
+            JavaBodyEvent::TypeRef { type_expr, line } => Self::TypeRef {
+                type_expr: type_expr.budget_clone(bg)?,
+                line: *line,
+            },
+            JavaBodyEvent::UnsupportedScopeBarrier { kind, line } => {
+                Self::UnsupportedScopeBarrier {
+                    kind: kind.budget_clone(bg)?,
+                    line: *line,
+                }
+            }
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaSymbol> for JavaSymbolDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, s: &JavaSymbol) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            key_canonical: bg.concat(&s.key.canonical_parts())?,
+            name: s.name.budget_clone(bg)?,
+            container: s.container.budget_clone(bg)?,
+            qualified_name: s.qualified_name.budget_clone(bg)?,
+            kind: s.kind.budget_clone(bg)?,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            header_start_byte: s.header_start_byte as u64,
+            decl_start_byte: s.decl_start_byte as u64,
+            decl_end_byte: s.decl_end_byte as u64,
+            stmt_end_byte: s.stmt_end_byte as u64,
+            name_start_byte: s.name_start_byte as u64,
+            name_end_byte: s.name_end_byte as u64,
+            stability: if s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly { 1 } else { 0 },
+            has_parse_error: s.has_parse_error,
+            fingerprint_raw: s.fingerprint.as_ref().map(|f| bg.fingerprint_storage(f)).transpose()?,
+            docstring: s.docstring.budget_clone(bg)?,
+            visibility: match s.modifiers.visibility {
+                JavaVisibility::Public => 0,
+                JavaVisibility::Protected => 1,
+                JavaVisibility::PackagePrivate => 2,
+                JavaVisibility::Private => 3,
+            },
+            is_static: s.modifiers.is_static,
+            is_final: s.modifiers.is_final,
+            is_abstract: s.modifiers.is_abstract,
+            is_default: s.modifiers.is_default,
+            is_sealed: s.modifiers.is_sealed,
+            is_non_sealed: s.modifiers.is_non_sealed,
+            annotations: s.modifiers.annotations.budget_clone(bg)?,
+            type_params: bg.vec(s.type_params.iter(), |bg, tp| Ok((tp.name.budget_clone(bg)?, tp.bounds.budget_clone(bg)?)))?,
+            callable_params: s.callable.as_ref().map(|c| -> CacheBudgetResult<_> { Ok({
+                (
+                    bg.vec(c.params.iter(), |bg, v| <JavaParamSpecDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+                    c.is_varargs,
+                    c.is_compact_record_constructor,
+                    c.return_type.as_ref().map(|v| <JavaTypeSpecDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v)).transpose()?,
+                    c.normalized_full_sig.budget_clone(bg)?,
+                )
+            }) }).transpose()?,
+            field_type: s.field_type.as_ref().map(|v| <JavaTypeSpecDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v)).transpose()?,
+            record_components: bg.vec(s.record_components.iter(), |bg, v| <JavaParamSpecDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+            erased_collision_detected: s.erased_collision_detected,
+        }
+    })
+    }
+}
+
+impl crate::ir_cache::BudgetFrom<JavaParsedFile> for JavaParsedFileDto {
+    fn budget_from(bg: &mut crate::ir_cache::CacheEncodeBudget<'_>, p: &JavaParsedFile) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+        Ok({
+        Self {
+            rel_path: p.rel_path.budget_clone(bg)?,
+            content_blake3: p.content_blake3.budget_clone(bg)?,
+            package_name: p.ext.package_name.budget_clone(bg)?,
+            is_module_info: p.ext.is_module_info,
+            is_package_info: p.ext.is_package_info,
+            jpms_module: p.ext.jpms_module.as_ref().map(|jm| -> CacheBudgetResult<_> { Ok(JavaJpmsModuleDto {
+                module_name: jm.module_name.budget_clone(bg)?,
+                is_open: jm.is_open,
+                requires: bg.vec(jm.requires.iter(), |bg, r| Ok(JavaJpmsRequiresDto {
+                        module_name: r.module_name.budget_clone(bg)?,
+                        is_transitive: r.is_transitive,
+                        is_static: r.is_static,
+                        line: r.line,
+                    }))?,
+                exports: bg.vec(jm.exports.iter(), |bg, e| Ok(JavaJpmsExportsDto {
+                        package_name: e.package_name.budget_clone(bg)?,
+                        to_modules: e.to_modules.budget_clone(bg)?,
+                        line: e.line,
+                    }))?,
+                opens: bg.vec(jm.opens.iter(), |bg, o| Ok(JavaJpmsExportsDto {
+                        package_name: o.package_name.budget_clone(bg)?,
+                        to_modules: o.to_modules.budget_clone(bg)?,
+                        line: o.line,
+                    }))?,
+                uses: jm.uses.budget_clone(bg)?,
+                provides: jm.provides.budget_clone(bg)?,
+            }) }).transpose()?,
+            imports: bg.vec(p.ext.imports.iter(), |bg, i| Ok((i.raw_path.budget_clone(bg)?, i.is_static, i.is_wildcard, i.line)))?,
+            symbols: bg.vec(p.ext.symbols.iter(), |bg, v| <JavaSymbolDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+            heritage: bg.vec(p.ext.heritage.iter(), |bg, h| Ok({
+                    (
+                        h.owner_qualified_name.budget_clone(bg)?,
+                        match h.kind {
+                            JavaHeritageKind::ExtendsClass => 0,
+                            JavaHeritageKind::ImplementsInterface => 1,
+                            JavaHeritageKind::ExtendsInterface => 2,
+                            JavaHeritageKind::Permits => 3,
+                        },
+                        h.target_type.budget_clone(bg)?,
+                        h.line,
+                    )
+                }))?,
+            type_refs: bg.vec(p.ext.type_refs.iter(), |bg, tr| Ok((tr.enclosing_symbol.budget_clone(bg)?, tr.type_expr.budget_clone(bg)?, tr.is_annotation, tr.line)))?,
+            body_events: bg.vec(p.ext.body_events.iter(), |bg, be| Ok(JavaCallableBodyEventsDto {
+                    enclosing_key: be.enclosing_key.budget_clone(bg)?,
+                    owner_type_qname: be.owner_type_qname.budget_clone(bg)?,
+                    is_static: be.is_static,
+                    events: bg.vec(be.events.iter(), |bg, v| <JavaBodyEventDto as crate::ir_cache::BudgetFrom<_>>::budget_from(bg, v))?,
+                }))?,
+            parse_status: match p.ext.parse_status {
+                JavaParseStatus::Ok => 0,
+                JavaParseStatus::PartialError => 1,
+                JavaParseStatus::Failed => 2,
+            },
+            parse_error_count: p.ext.parse_error_count,
+            has_wildcard_import: p.ext.has_wildcard_import,
+            body_fp: p.ext.body_fp.budget_clone(bg)?,
+            resolution_fp: p.ext.resolution_fp.budget_clone(bg)?,
+            root_id: p.root.root_id.budget_clone(bg)?,
+            module_root: p.root.module_root.budget_clone(bg)?,
+            root_kind: match p.root.kind {
+                JavaSourceRootKind::Main => 0,
+                JavaSourceRootKind::Test => 1,
+            },
+        }
+    })
+    }
+}
+
+fn java_cache_prefix() -> [u8; JAVA_IR_HEADER_LEN] {
+    let mut prefix = [0u8; JAVA_IR_HEADER_LEN];
+    prefix[..8].copy_from_slice(JAVA_IR_BLOB_MAGIC);
+    prefix[8..12].copy_from_slice(&JAVA_IR_CACHE_FORMAT_VER.to_le_bytes());
+    prefix
+}
+
+/// Governed Java parsed payload; every DTO allocation is admitted first.
+fn encode_java_parsed_admitted(
+    parsed: &JavaParsedFile,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "java-cache-parsed-dto")?;
+    let dto: JavaParsedFileDto = crate::ir_cache::BudgetFrom::budget_from(&mut bg, parsed)?;
+    let encoded = bg.encode(&dto, &java_cache_prefix());
+    drop(dto);
+    drop(bg);
+    encoded
+}
+
+/// `java_declaration_metadata`'s effective resolution fingerprint, hashed
+/// through a streaming writer so the JPMS signature is never materialized.
+fn java_eff_resolution_fp_hex(model: &JavaWorkspaceModel, parsed: &JavaParsedFile) -> [u8; 32] {
+    struct HashWriter<'h>(&'h mut blake3::Hasher);
+    impl std::fmt::Write for HashWriter<'_> {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0.update(s.as_bytes());
+            Ok(())
+        }
+    }
+    let mut h = blake3::Hasher::new();
+    h.update(parsed.ext.resolution_fp.as_bytes());
+    h.update(b"\x00");
+    h.update(parsed.root.root_id.as_bytes());
+    h.update(b"\x00");
+    h.update(parsed.root.module_root.as_bytes());
+    h.update(&[match parsed.root.kind {
+        JavaSourceRootKind::Main => 0,
+        JavaSourceRootKind::Test => 1,
+    }]);
+    if let Some(mod_name) = model.jpms_by_root_id.get(&parsed.root.root_id) {
+        match model.jpms_by_module_name.get(mod_name) {
+            None => {
+                h.update(mod_name.as_bytes());
+            }
+            Some(jm) => {
+                std::fmt::write(&mut HashWriter(&mut h), format_args!("{mod_name}:{:?}", jm.readable_modules))
+                    .expect("hash writer is infallible");
+            }
+        }
+    }
+    let mut out = [0u8; 32];
+    hex::encode_to_slice(&h.finalize().as_bytes()[..16], &mut out).expect("16 bytes encode to 32 hex digits");
+    out
+}
+
+/// Budgeted twin of the `emit_declarations` node map built during resolution.
+fn java_declaration_nodes_budgeted(
+    bg: &mut CacheBudget<'_>,
+    model: &JavaWorkspaceModel,
+    parsed: &JavaParsedFile,
+) -> CacheBudgetResult<BTreeMap<String, JavaIrNodeDto>> {
+    let pkg_name = parsed.ext.package_name.as_deref().unwrap_or("");
+    let module_node_key = bg.concat(&[&parsed.rel_path, "::<module>#module"])?;
+    let mod_display = if parsed.ext.is_module_info {
+        parsed.ext.jpms_module.as_ref().map_or("module-info", |m| m.module_name.as_str())
+    } else if !pkg_name.is_empty() {
+        pkg_name
+    } else {
+        parsed.rel_path.as_str()
+    };
+    let eff_fp_hex = java_eff_resolution_fp_hex(model, parsed);
+    let eff_resolution_fp = std::str::from_utf8(&eff_fp_hex).expect("ASCII hex");
+    let sources = std::iter::once(None).chain(parsed.ext.symbols.iter().map(Some));
+    let nodes = bg.tree_map(sources, |bg, symbol| {
+        let symbol_key = symbol.map(|symbol| bg.concat(&symbol.key.canonical_parts())).transpose()?;
+        let key = symbol_key.as_deref().unwrap_or(&module_node_key);
+        let fingerprint = symbol
+            .and_then(|symbol| symbol.fingerprint.as_ref())
+            .map(|value| bg.fingerprint_storage(value))
+            .transpose()?;
+        let node = java_node_fields(parsed, key, mod_display, eff_resolution_fp, symbol, fingerprint.as_deref());
+        let dto = JavaIrNodeDto {
+            canonical_key: bg.string(node.canonical_key)?,
+            file_path: bg.string(&parsed.rel_path)?,
+            module_name: bg.string(node.module_name)?,
+            container: bg.opt_string(node.container)?,
+            name: bg.string(node.name)?,
+            qualified_name: bg.string(node.qualified_name)?,
+            kind: bg.string(node.kind)?,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            is_mod: node.identity_kind == NodeIdentityKind::Module,
+            is_ord: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+            has_parse_error: node.has_parse_error,
+            resolution_fp: bg.string(node.resolution_fp)?,
+            docstring: bg.opt_string(node.docstring)?,
+            ast_v2_fp: fingerprint,
+        };
+        let map_key = bg.string(&dto.canonical_key)?;
+        let temporary = symbol_key.as_ref().map_or(0, String::len);
+        drop(symbol_key);
+        bg.release(temporary);
+        Ok((map_key, dto))
+    })?;
+    let temporary = module_node_key.len();
+    drop(module_node_key);
+    bg.release(temporary);
+    Ok(nodes)
+}
+
+fn java_unresolved_dto(bg: &mut CacheBudget<'_>, u: &UnresolvedReference) -> CacheBudgetResult<UnresolvedRefDto> {
+    let kind = match u.kind {
+        UnresolvedRefKind::Import => 0,
+        UnresolvedRefKind::Call => 1,
+        UnresolvedRefKind::Inheritance => 2,
+        UnresolvedRefKind::Reference => 3,
+    };
+    let (rk, detail, cands) = match &u.reason {
+        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+        UnresolvedRefReason::AmbiguousTarget { candidates } => (3, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => (4, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::WildcardSourceUnavailable => (5, String::new(), Vec::new()),
+        UnresolvedRefReason::UnsupportedBuildConfig { detail } => (6, bg.string(detail)?, Vec::new()),
+        UnresolvedRefReason::DynamicCallee => (7, String::new(), Vec::new()),
+        UnresolvedRefReason::DynamicReceiver => (8, String::new(), Vec::new()),
+        UnresolvedRefReason::ParseErrorInSite => (9, String::new(), Vec::new()),
+        UnresolvedRefReason::ReExportCycle => (10, String::new(), Vec::new()),
+        UnresolvedRefReason::DynamicImportOrRequire => (11, String::new(), Vec::new()),
+        UnresolvedRefReason::MacroOrCfgUnsupported => (12, String::new(), Vec::new()),
+        UnresolvedRefReason::UnrepresentableSymbolName => (13, String::new(), Vec::new()),
+    };
+    Ok((
+        bg.string(&u.file)?,
+        bg.opt_string(u.enclosing_symbol.as_deref())?,
+        u.line,
+        kind,
+        bg.string(&u.raw_target)?,
+        rk,
+        detail,
+        cands,
+    ))
+}
+
+/// Governed Java cache row: metadata (including the package dependency
+/// group), parsed payload, declaration nodes and resolved payload are each
+/// admitted before allocation.
+fn encode_cache_row_admitted(
+    model: &JavaWorkspaceModel,
+    parsed: &JavaParsedFile,
+    resolved: &JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let summary = &resolved.summary;
+    let mut meta = CacheBudget::new(gov, "java-cache-row-meta")?;
+    let rel_path = meta.string(&parsed.rel_path)?;
+    let content_blake3 = meta.string(&parsed.content_blake3)?;
+    let body_fp = meta.string(&parsed.ext.body_fp)?;
+    let file_resolution_fp = meta.string(&parsed.ext.resolution_fp)?;
+    let resolution_fp = meta.string(&summary.resolution_fp)?;
+    let parse_status = meta.string(&summary.capability.parse_status)?;
+    let forward_file_deps = meta.tree_set(resolved.forward_file_deps.keys().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(resolved.unresolved_waiters.keys().map(String::as_str))?;
+    let pkg = parsed.ext.package_name.as_deref().unwrap_or("");
+    let role = if parsed.ext.symbols.iter().any(|s| is_package_provider(&s.kind)) { "provider" } else { "consumer" };
+    meta.admit(std::mem::size_of::<priornoesis_storage::CachedDepGroupRow>())?;
+    let dep_group = priornoesis_storage::CachedDepGroupRow {
+        rel_path: meta.string(&parsed.rel_path)?,
+        group_kind: meta.string("java_pkg")?,
+        group_key: meta.concat(&[&parsed.root.module_root, "\0", pkg])?,
+        role: meta.string(role)?,
+    };
+    let meta_guard = meta.into_guard();
+    let (parsed_payload, parsed_guard) = encode_java_parsed_admitted(parsed, gov)?;
+    let mut bg = CacheBudget::new(gov, "java-cache-resolved-dto")?;
+    let nodes = java_declaration_nodes_budgeted(&mut bg, model, parsed)?;
+    let dto = JavaResolvedFileDto {
+        rel_path: bg.string(&summary.rel_path)?,
+        module_name: bg.string(&summary.module_name)?,
+        content_blake3: bg.string(&summary.content_blake3)?,
+        body_fp: bg.string(&summary.body_fp)?,
+        resolution_fp: bg.string(&summary.resolution_fp)?,
+        completeness: if summary.resolution_completeness == IrResolutionCompleteness::Complete { 0 } else { 1 },
+        has_wildcard_import: summary.has_wildcard_import,
+        parse_error_count: summary.parse_error_count,
+        cap_language: bg.string(&summary.capability.language)?,
+        cap_tier: summary.capability.analysis_tier,
+        cap_parse_status: bg.string(&summary.capability.parse_status)?,
+        cap_sym_res: bg.string(&summary.capability.symbol_resolution)?,
+        cap_call_graph: bg.string(&summary.capability.call_graph)?,
+        cap_unresolved: summary.capability.unresolved_references,
+        nodes: bg.vec(nodes.into_values(), |_, node| Ok(node))?,
+        edges: bg.vec(resolved.edges.iter_rows(), |bg, e| Ok((
+            bg.string(&e.src)?,
+            bg.string(&e.dst)?,
+            e.fields().relation as u8,
+            if e.fields().confidence == Confidence::Extracted { 0 } else { 1 },
+            encode_prov_kind(e.fields().kind)?,
+            bg.string(&e.site_file)?,
+            e.site_line,
+            bg.strings(&e.evidence)?,
+        )))?,
+        unresolved: bg.vec(resolved.unresolved.iter_rows(), java_unresolved_dto)?,
+        forward_file_deps: bg.vec_counted(resolved.forward_file_deps.keys().count(), resolved.forward_file_deps.keys(), |bg, d| bg.string(d))?,
+        unresolved_waiters: bg.vec_counted(resolved.unresolved_waiters.keys().count(), resolved.unresolved_waiters.keys(), |bg, w| bg.string(w))?,
+    };
+    let encoded = bg.encode(&dto, &java_cache_prefix());
+    drop(dto);
+    drop(bg);
+    let (resolved_payload, resolved_guard) = encoded?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            rel_path,
+            partition: "java",
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            resolution_completeness: match summary.resolution_completeness {
+                IrResolutionCompleteness::Complete => "complete",
+                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+            },
+            parse_status,
+            parse_error_count: parsed.ext.parse_error_count,
+            has_wildcard_import: parsed.ext.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: Some(dep_group),
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn java_min_str_heap(s: &str) -> usize {
     if s.is_empty() { 0 } else { s.len().max(16) }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn java_parsed_wire_and_working_bytes(parsed: &JavaParsedFile) -> Result<(usize, usize), IrCacheError> {
     use crate::partition_driver::{add_work, mul_work, rkyv_str_wire_lower_bound};
     const RES: &str = "java-cache-encode";
@@ -5859,6 +6363,7 @@ fn java_parsed_wire_and_working_bytes(parsed: &JavaParsedFile) -> Result<(usize,
     Ok((wire, dto_bytes))
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 #[allow(dead_code)]
 fn encode_java_parsed_payload(
     parsed: &JavaParsedFile,
@@ -5867,6 +6372,7 @@ fn encode_java_parsed_payload(
     encode_java_parsed_payload_guarded(parsed, gov).map(|(bytes, _)| bytes)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_java_parsed_payload_guarded(
     parsed: &JavaParsedFile,
     gov: Option<&mut crate::resource::ResourceGovernor>,
@@ -5908,6 +6414,7 @@ fn encode_java_parsed_payload_guarded(
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     parsed: &JavaParsedFile,
     resolved: &JavaResolvedFile,
@@ -5934,6 +6441,7 @@ fn encode_cache_row(
     Ok(row)
 }
 
+#[cfg(test)]
 fn encode_compact_cache_row(
     parsed: &JavaParsedFile, resolved: &JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
     gov: Option<&mut crate::resource::ResourceGovernor>,
@@ -5942,6 +6450,7 @@ fn encode_compact_cache_row(
     Ok(row)
 }
 
+#[cfg(test)]
 fn encode_compact_cache_row_guarded(
     parsed: &JavaParsedFile, resolved: &JavaFileResolution<impl ResolverRows<PartitionEdge>, impl ResolverRows<UnresolvedReference>>,
     mut gov: Option<&mut crate::resource::ResourceGovernor>,
@@ -5954,6 +6463,7 @@ fn encode_compact_cache_row_guarded(
     encode_cache_row_dto_guarded(parsed, &resolved.summary, resolved.forward_file_deps.keys(), resolved.unresolved_waiters.keys(), dto, gov.as_deref_mut())
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row_dto_guarded<'a>(
     parsed: &JavaParsedFile,
     summary: &FileIrSummary,
@@ -6432,8 +6942,8 @@ mod compact_driver {
                 changed.insert(entry.rel_path.clone());
             }
             module_info_changed |= entry.rel_path.ends_with("module-info.java");
-            let (payload, hold) = encode_java_parsed_payload_guarded(&parsed, Some(gov))?;
-            let (payload, hold) = crate::ir_cache::compress_admitted_cache_blob(payload, hold, gov)?;
+            let (payload, hold) = encode_java_parsed_admitted(&parsed, gov)?;
+            let (payload, hold) = crate::ir_cache::compress_admitted_cache_blob(payload, Some(hold), gov)?;
             edits.insert(idx, (payload, hold));
             dirty.insert(idx);
             insert_java_summary(&mut driver.exports, parsed, gov)?;
@@ -6570,10 +7080,9 @@ mod compact_driver {
             let _query = driver.admit_resolution(&parsed, payload_len, gov)?;
             let mut output = ResolverOutputAdmission::new(gov)?;
             let result = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
-                &driver.model, &parsed, true, true, Some(&mut output),
+                &driver.model, &parsed, true, false, Some(&mut output),
             )?;
-            let (exported, p_guard, r_guard) = encode_compact_cache_row_guarded(&parsed, &result, Some(gov))?;
-            rows.push(exported.into_hydrated_admitted(gov, p_guard, r_guard, None)?);
+            rows.push(encode_cache_row_admitted(&driver.model, &parsed, &result, gov)?.into_hydrated(gov)?);
         }
 
         if !approximate.is_empty() {
@@ -6659,7 +7168,7 @@ mod compact_driver {
                 let _resolution = self.admit_resolution(&parsed, batch.bytes().len(), gov)?;
                 let mut output = ResolverOutputAdmission::new(gov)?;
                 let resolved = resolve_java_file_with_groups::<CompactResolverRows<_>, CompactResolverRows<_>>(
-                    &self.model, &parsed, true, cache_rows.is_some(), Some(&mut output),
+                    &self.model, &parsed, true, false, Some(&mut output),
                 )?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 for edge in resolved.edges.iter_rows() {
@@ -6673,7 +7182,8 @@ mod compact_driver {
                     resolved.unresolved_waiters.keys().map(String::as_str), false, gov,
                 )?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(encode_compact_cache_row(&parsed, &resolved, Some(gov))) {
+                    let row = encode_cache_row_admitted(&self.model, &parsed, &resolved, gov);
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }

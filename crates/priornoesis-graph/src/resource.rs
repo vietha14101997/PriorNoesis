@@ -362,6 +362,8 @@ impl ResourceGovernor {
         }
         inner.managed_total_bytes = new_total;
         inner.peak_managed_total_bytes = inner.peak_managed_total_bytes.max(new_total);
+        #[cfg(feature = "compact-test-support")]
+        GLOBAL_MANAGED_FOR_TEST.fetch_add(bytes as i64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -392,6 +394,8 @@ impl ResourceGovernor {
                 max: inner.managed_total_bytes,
             },
         )?;
+        #[cfg(feature = "compact-test-support")]
+        GLOBAL_MANAGED_FOR_TEST.fetch_sub(bytes as i64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -543,6 +547,18 @@ pub(crate) fn with_test_denial<T>(
     run()
 }
 
+/// Process-wide sum of managed bytes across every ledger, for allocator-level
+/// accounting probes that compare live heap with admitted bytes at the same
+/// instant. Test-support builds only.
+#[cfg(feature = "compact-test-support")]
+static GLOBAL_MANAGED_FOR_TEST: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[cfg(feature = "compact-test-support")]
+#[doc(hidden)]
+pub fn global_managed_bytes_for_test() -> i64 {
+    GLOBAL_MANAGED_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Owns a charge on a ledger until it is dropped or transferred to another owner.
 pub(crate) struct AdmissionGuard {
     ledger: Arc<Mutex<LedgerInner>>,
@@ -592,6 +608,17 @@ impl AdmissionGuard {
             .bytes
             .checked_add(bytes)
             .expect("reservation guard ownership arithmetic overflow");
+    }
+    /// Transfers `bytes` of this reservation to a new guard without touching
+    /// the ledger, so a moved allocation keeps exactly one live reservation.
+    #[allow(dead_code)]
+    pub(crate) fn split_off(&mut self, bytes: u64) -> AdmissionGuard {
+        assert!(self.armed);
+        self.bytes = self
+            .bytes
+            .checked_sub(bytes)
+            .expect("reservation guard split exceeds owned bytes");
+        AdmissionGuard::new(Arc::clone(&self.ledger), self.class, bytes)
     }
     pub(crate) fn release_part(&mut self, bytes: u64) {
         assert!(self.armed);

@@ -2510,6 +2510,7 @@ struct SwResolvedDto {
     rejected_swift_paths: Vec<String>,
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn frame_sw_blob(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(SW_HEADER_LEN + payload.len());
     out.extend_from_slice(SW_IR_CACHE_MAGIC);
@@ -2532,6 +2533,359 @@ fn inspect_sw_header(bytes: &[u8]) -> Result<(u32, u32, u32, u32), IrCacheError>
     Ok((fmt, sem, epoch, adm))
 }
 
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+use crate::ir_cache::BudgetClone;
+
+crate::ir_cache::budget_clone_struct!(SwIrNodeDto {
+    canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line,
+    is_module, is_ordinal, has_parse_error, ast_v2_fp, resolution_fp,
+});
+
+fn sw_header() -> [u8; SW_HEADER_LEN] {
+    let mut header = [0u8; SW_HEADER_LEN];
+    header[..8].copy_from_slice(SW_IR_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&SW_IR_CACHE_FORMAT_VER.to_le_bytes());
+    header[12..16].copy_from_slice(&SWIFT_SEMANTICS_COMPAT_VER.to_le_bytes());
+    header[16..20].copy_from_slice(&SWIFT_GRAMMAR_EPOCH.to_le_bytes());
+    header[20..24].copy_from_slice(&SW_ADMISSION_POLICY_VER.to_le_bytes());
+    header
+}
+
+fn ext_to_dto_budgeted(bg: &mut CacheBudget<'_>, ext: &SwiftFileExtraction) -> CacheBudgetResult<SwParsedDto> {
+    Ok(SwParsedDto {
+        rel_path: ext.rel_path.budget_clone(bg)?,
+        module_name: ext.module_name.budget_clone(bg)?,
+        is_admitted: ext.is_admitted,
+        body_fp: ext.body_fp.budget_clone(bg)?,
+        ast_v2_fp: ext.ast_v2_fp.budget_clone(bg)?,
+        parse_status_tag: match ext.parse_status {
+            SwiftParseStatus::Ok => 0,
+            SwiftParseStatus::PartialError => 1,
+            SwiftParseStatus::Failed => 2,
+        },
+        parse_error_count: ext.parse_error_count,
+        has_wildcard_import: ext.has_wildcard_import,
+        file_has_unclosed_cfg: ext.file_has_unclosed_cfg,
+        imports: bg.vec(ext.imports.iter(), |bg, i| Ok(SwImportDto {
+                raw_module: i.raw_module.budget_clone(bg)?,
+                line: i.line,
+            }))?,
+        local_extension_targets: bg.vec(ext.local_extension_targets.iter(), |bg, v| v.budget_clone(bg))?,
+        typealias_names: bg.vec(ext.typealias_names.iter(), |bg, v| v.budget_clone(bg))?,
+        nested_type_names: bg.vec(ext.nested_type_names.iter(), |bg, v| v.budget_clone(bg))?,
+        inheritance_entries: bg.vec(ext.inheritance_entries.iter(), |bg, e| Ok(SwInheritDto {
+                owner_key: e.owner_key.budget_clone(bg)?,
+                owner_kind: e.owner_kind.budget_clone(bg)?,
+                raw_target: e.raw_target.budget_clone(bg)?,
+                line: e.line,
+                cfg_guarded: e.cfg_guarded,
+            }))?,
+        symbols: bg.vec(ext.symbols.iter(), |bg, s| Ok(SwSymbolDto {
+                key: s.key.budget_clone(bg)?,
+                container: s.container.budget_clone(bg)?,
+                name: s.name.budget_clone(bg)?,
+                qualified_name: s.qualified_name.budget_clone(bg)?,
+                kind: s.kind.budget_clone(bg)?,
+                start_line: s.start_line,
+                end_line: s.end_line,
+                header_start_byte: s.header_start_byte as u64,
+                decl_end_byte: s.decl_end_byte as u64,
+                stmt_end_byte: s.stmt_end_byte as u64,
+                name_start_byte: s.name_start_byte as u64,
+                name_end_byte: s.name_end_byte as u64,
+                body_start_byte: s.body_start_byte as u64,
+                body_end_byte: s.body_end_byte as u64,
+                visibility_tag: match s.visibility {
+                    SwiftVisibility::DefaultInternal => 0,
+                    SwiftVisibility::Private => 1,
+                    SwiftVisibility::Fileprivate => 2,
+                    SwiftVisibility::Public => 3,
+                    SwiftVisibility::Open => 4,
+                },
+                effective_file_local: s.effective_file_local,
+                is_final_type: s.is_final_type,
+                is_generic: s.is_generic,
+                generic_param_names: s.generic_param_names.budget_clone(bg)?,
+                enclosing_is_generic: s.enclosing_is_generic,
+                has_unparsed_or_pack_params: s.has_unparsed_or_pack_params,
+                dispatch_tag: match s.dispatch {
+                    None => 0,
+                    Some(SwiftCallableDispatch::NormalMethod) => 1,
+                    Some(SwiftCallableDispatch::FinalMethod) => 2,
+                    Some(SwiftCallableDispatch::StaticMethod) => 3,
+                    Some(SwiftCallableDispatch::ClassMethod) => 4,
+                    Some(SwiftCallableDispatch::FinalClassMethod) => 5,
+                    Some(SwiftCallableDispatch::FreeFunction) => 6,
+                    Some(SwiftCallableDispatch::Constructor) => 7,
+                },
+                params: bg.vec(s.params.iter(), |bg, p| Ok(SwParamDto {
+                        external_label: p.external_label.budget_clone(bg)?,
+                        internal_name: p.internal_name.budget_clone(bg)?,
+                        norm_type: p.norm_type.budget_clone(bg)?,
+                        is_variadic: p.is_variadic,
+                        has_default: p.has_default,
+                        has_unsupported_modifier: p.has_unsupported_modifier,
+                    }))?,
+                full_sig: s.full_sig.budget_clone(bg)?,
+                sig_hash: s.sig_hash.budget_clone(bg)?,
+                is_ordinal: s.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+                has_parse_error: s.has_parse_error,
+                cfg_guarded: s.cfg_guarded,
+                enclosing_block_id: s.enclosing_block_id as u64,
+                owner_type_key: s.owner_type_key.budget_clone(bg)?,
+                fingerprint: s.fingerprint.as_ref().map(|v| bg.fingerprint_storage(v)).transpose()?,
+            }))?,
+        blocks: bg.vec(ext.blocks.iter(), |bg, b| Ok(SwBlockDto {
+                id: b.id as u64,
+                parent_id: b.parent_id.map(|v| v as u64),
+                owner_callable_key: b.owner_callable_key.budget_clone(bg)?,
+                owner_type_key: b.owner_type_key.budget_clone(bg)?,
+                start_byte: b.start_byte as u64,
+                end_byte: b.end_byte as u64,
+                in_callable_scope: b.in_callable_scope,
+                unmodeled_binding_after_byte: b.unmodeled_binding_after_byte.map(|v| v as u64),
+            }))?,
+        local_bindings: bg.vec(ext.local_bindings.iter(), |bg, lb| Ok(SwLocalBindingDto {
+                block_id: lb.block_id as u64,
+                name: lb.name.budget_clone(bg)?,
+                decl_start_byte: lb.decl_start_byte as u64,
+            }))?,
+        call_sites: bg.vec(ext.call_sites.iter(), |bg, c| Ok({
+                let (form_tag, a, b) = match &c.form {
+                    SwiftCallForm::DirectUnqualified { callee_name } => {
+                        (0, callee_name.budget_clone(bg)?, String::new())
+                    }
+                    SwiftCallForm::TypeOrModuleQualified {
+                        qualifier,
+                        member_name,
+                    } => (1, qualifier.budget_clone(bg)?, member_name.budget_clone(bg)?),
+                    SwiftCallForm::SelfMethod { member_name } => {
+                        (2, member_name.budget_clone(bg)?, String::new())
+                    }
+                    SwiftCallForm::SuperMethod { member_name } => {
+                        (3, member_name.budget_clone(bg)?, String::new())
+                    }
+                    SwiftCallForm::SelfInit => (4, String::new(), String::new()),
+                    SwiftCallForm::SuperInit => (5, String::new(), String::new()),
+                    SwiftCallForm::DynamicMember { raw_target } => {
+                        (6, raw_target.budget_clone(bg)?, String::new())
+                    }
+                };
+                SwCallSiteDto {
+                    form_tag,
+                    a,
+                    b,
+                    raw_target: c.raw_target.budget_clone(bg)?,
+                    enclosing_symbol: c.enclosing_symbol.budget_clone(bg)?,
+                    enclosing_type_key: c.enclosing_type_key.budget_clone(bg)?,
+                    block_id: c.block_id as u64,
+                    byte_offset: c.byte_offset as u64,
+                    line: c.line,
+                    args: bg.vec(c.args.iter(), |bg, ar| Ok({
+                            let (kind_tag, ident) = match &ar.kind {
+                                SwiftArgKind::IntLiteral => (0, String::new()),
+                                SwiftArgKind::FloatLiteral => (1, String::new()),
+                                SwiftArgKind::StringLiteral => (2, String::new()),
+                                SwiftArgKind::BoolLiteral => (3, String::new()),
+                                SwiftArgKind::NilLiteral => (4, String::new()),
+                                SwiftArgKind::IdentExpr(id) => (5, id.budget_clone(bg)?),
+                                SwiftArgKind::UnknownExpr => (6, String::new()),
+                            };
+                            SwCallArgDto {
+                                label: ar.label.budget_clone(bg)?,
+                                kind_tag,
+                                ident,
+                            }
+                        }))?,
+                    cfg_guarded: c.cfg_guarded,
+                    has_trailing_closure: c.has_trailing_closure,
+                    has_unsupported_args: c.has_unsupported_args,
+                }
+            }))?,
+    })
+}
+
+fn res_to_dto_budgeted(
+    bg: &mut CacheBudget<'_>,
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>,
+    nodes: Vec<SwIrNodeDto>,
+    inv: &SwiftPhysicalInventory,
+) -> CacheBudgetResult<SwResolvedDto> {
+    Ok(SwResolvedDto {
+        nodes,
+        edges: bg.vec(res.edges.as_ref().iter(), |bg, e| Ok(SwIrEdgeDto {
+                src: e.src.budget_clone(bg)?,
+                dst: e.dst.budget_clone(bg)?,
+                rel_tag: if e.fields().relation == RelationKind::Calls { 0 } else { 1 },
+                prov_tag: match e.fields().kind {
+                    EdgeProvenanceKind::LexicalDirectCall => 0,
+                    EdgeProvenanceKind::ModuleQualifiedCall => 1,
+                    EdgeProvenanceKind::SelfDirectMethodCall => 2,
+                    EdgeProvenanceKind::SuperMethodDispatch => 3,
+                    EdgeProvenanceKind::ExplicitClassBase => 4,
+                    EdgeProvenanceKind::InterfaceExtends => 5,
+                    EdgeProvenanceKind::ImplementsInterface => 6,
+                    _ => 0,
+                },
+                site_file: e.site_file.budget_clone(bg)?,
+                site_line: e.site_line,
+                evidence: e.evidence.budget_clone(bg)?,
+            }))?,
+        unresolved: bg.vec(res.unresolved.as_ref().iter(), |bg, u| Ok({
+                let kind_tag = match u.kind {
+                    UnresolvedRefKind::Import => 0,
+                    UnresolvedRefKind::Call => 1,
+                    _ => 2,
+                };
+                let (reason_tag, detail, candidates) = match &u.reason {
+                    UnresolvedRefReason::UnboundName => (0, String::new(), Vec::new()),
+                    UnresolvedRefReason::ExternalOrMissingModule => {
+                        (1, String::new(), Vec::new())
+                    }
+                    UnresolvedRefReason::DynamicCallee => (2, String::new(), Vec::new()),
+                    UnresolvedRefReason::DynamicReceiver => (3, String::new(), Vec::new()),
+                    UnresolvedRefReason::MacroOrCfgUnsupported => (4, String::new(), Vec::new()),
+                    UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                        (5, detail.budget_clone(bg)?, Vec::new())
+                    }
+                    UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                        (6, String::new(), candidates.budget_clone(bg)?)
+                    }
+                    UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                        (7, String::new(), candidates.budget_clone(bg)?)
+                    }
+                    _ => (0, String::new(), Vec::new()),
+                };
+                SwUnresDto {
+                    file: u.file.budget_clone(bg)?,
+                    enclosing_symbol: u.enclosing_symbol.budget_clone(bg)?,
+                    line: u.line,
+                    kind_tag,
+                    raw_target: u.raw_target.budget_clone(bg)?,
+                    reason_tag,
+                    detail,
+                    candidates,
+                }
+            }))?,
+        summary_module_name: res.summary.module_name.budget_clone(bg)?,
+        summary_body_fp: res.summary.body_fp.budget_clone(bg)?,
+        summary_completeness_tag: if res.summary.resolution_completeness
+            == IrResolutionCompleteness::Complete
+        {
+            0
+        } else {
+            1
+        },
+        summary_has_wildcard: res.summary.has_wildcard_import,
+        summary_parse_err_cnt: res.summary.parse_error_count,
+        summary_parse_status: res.summary.capability.parse_status.budget_clone(bg)?,
+        summary_sym_res: res.summary.capability.symbol_resolution.budget_clone(bg)?,
+        summary_call_graph: res.summary.capability.call_graph.budget_clone(bg)?,
+        file_resolution_fp: res.file_resolution_fp.budget_clone(bg)?,
+        resolution_fp: res.resolution_fp.budget_clone(bg)?,
+        rejected_swift_paths: bg.vec(inv.rejected_swift_paths.iter(), |bg, v| v.budget_clone(bg))?,
+    })
+}
+
+/// Budgeted twin of `declaration_nodes`.
+fn declaration_nodes_budgeted(bg: &mut CacheBudget<'_>, ext: &SwiftFileExtraction) -> CacheBudgetResult<Vec<SwIrNodeDto>> {
+    bg.vec(ext.symbols.iter(), |bg, symbol| {
+        let fingerprint = symbol.fingerprint.as_ref().map(|f| bg.fingerprint_storage(f)).transpose()?;
+        let node = source_node_fields(ext, symbol, fingerprint.as_deref());
+        Ok(SwIrNodeDto {
+            canonical_key: bg.string(node.canonical_key)?,
+            file_path: bg.string(&ext.rel_path)?,
+            module_name: bg.string(node.module_name)?,
+            container: bg.opt_string(node.container)?,
+            name: bg.string(node.name)?,
+            qualified_name: bg.string(node.qualified_name)?,
+            kind: bg.string(node.kind)?,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            is_module: node.identity_kind == NodeIdentityKind::Module,
+            is_ordinal: node.identity_stability == IrIdentityStability::SnapshotOrdinalOnly,
+            has_parse_error: node.has_parse_error,
+            resolution_fp: bg.string(node.resolution_fp)?,
+            ast_v2_fp: fingerprint,
+        })
+    })
+}
+
+/// Governed resolved payload. Declaration nodes come from `ext` when the file
+/// was just resolved, or are cloned from the decoded resolution otherwise.
+fn encode_sw_resolved_admitted(
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>,
+    ext: Option<&SwiftFileExtraction>,
+    inv: &SwiftPhysicalInventory,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "swift-cache-resolved-dto")?;
+    let nodes = match ext {
+        Some(ext) => declaration_nodes_budgeted(&mut bg, ext)?,
+        None => res.nodes.budget_clone(&mut bg)?,
+    };
+    let dto = res_to_dto_budgeted(&mut bg, res, nodes, inv)?;
+    let encoded = bg.encode(&dto, &sw_header());
+    drop(dto);
+    drop(bg);
+    encoded
+}
+
+/// Governed Swift cache row: metadata, parsed payload, declaration nodes and
+/// resolved payload are each admitted before allocation.
+fn encode_cache_row_admitted(
+    rel: &str, ext: &SwiftFileExtraction,
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>,
+    inventory: &SwiftPhysicalInventory,
+    gov: &mut crate::resource::ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let mut meta = CacheBudget::new(gov, "swift-cache-row-meta")?;
+    let rel_path = meta.string(rel)?;
+    let content_blake3 = meta.string(&ext.body_fp)?;
+    let body_fp = meta.string(&ext.body_fp)?;
+    let file_resolution_fp = meta.string(&res.file_resolution_fp)?;
+    let resolution_fp = meta.string(&res.resolution_fp)?;
+    let parse_status = meta.string(ext.parse_status.as_str())?;
+    let forward_file_deps = meta.tree_set(res.file_deps.iter().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(res.waiter_keys.iter().map(String::as_str))?;
+    let meta_guard = meta.into_guard();
+    let mut bg = CacheBudget::new(gov, "swift-cache-parsed-dto")?;
+    let parsed_dto = ext_to_dto_budgeted(&mut bg, ext)?;
+    let parsed = bg.encode(&parsed_dto, &sw_header());
+    drop(parsed_dto);
+    drop(bg);
+    let (parsed_payload, parsed_guard) = parsed?;
+    let (resolved_payload, resolved_guard) = encode_sw_resolved_admitted(res, Some(ext), inventory, gov)?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            partition: "swift",
+            rel_path,
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            parse_status,
+            resolution_completeness: if res.summary.resolution_completeness == IrResolutionCompleteness::Complete {
+                "complete"
+            } else {
+                "conservative_approximate"
+            },
+            parse_error_count: ext.parse_error_count,
+            has_wildcard_import: ext.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: None,
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     rel: &str, ext: &SwiftFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>, inventory: &SwiftPhysicalInventory,
 ) -> Result<ExportedPartitionFile, IrCacheError> {
@@ -2562,6 +2916,7 @@ fn encode_cache_row(
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_sw_parsed_v1(ext: &SwiftFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = ext_to_dto(ext);
     let raw = rkyv::to_bytes::<rancor::Error>(&dto)
@@ -2600,6 +2955,7 @@ fn decode_sw_parsed_v1(
     dto_to_ext(dto)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_sw_resolved_v1(
     res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>,
     inv: &SwiftPhysicalInventory,
@@ -2645,6 +3001,7 @@ fn decode_sw_resolved_v1(
     dto_to_res(dto)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn ext_to_dto(ext: &SwiftFileExtraction) -> SwParsedDto {
     SwParsedDto {
         rel_path: ext.rel_path.clone(),
@@ -3029,6 +3386,7 @@ fn dto_to_ext(d: SwParsedDto) -> Result<SwiftFileExtraction, IrCacheError> {
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn res_to_dto(res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>>, inv: &SwiftPhysicalInventory) -> SwResolvedDto {
     SwResolvedDto {
         nodes: res.nodes.clone(),
@@ -3356,12 +3714,13 @@ mod compact_driver {
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.0.extract_with_scratch(&batch.entry.rel_path, batch.bytes(), &mut scratch)?;
                 let _resolution = admit_swift_resolution(&ext, batch.bytes().len(), gov)?;
-                let mut resolved = resolve_file_with_admission(&ext, cache_rows.is_some(), Some(gov))?;
+                let mut resolved = resolve_file_with_admission(&ext, false, Some(gov))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(encode_cache_row(
-                        &ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory,
-                    )) {
+                    let row = encode_cache_row_admitted(
+                        &ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory, gov,
+                    );
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }
@@ -3547,7 +3906,9 @@ pub(crate) fn resolve_cached_swift_edits(
                 (res, inventory, scratch)
             };
             if inventory != batches.inventory.swift_inventory {
-                row.resolved_payload = encode_sw_resolved_v1(&res, &batches.inventory.swift_inventory)?;
+                let (payload, guard) =
+                    encode_sw_resolved_admitted(&res, None, &batches.inventory.swift_inventory, gov)?;
+                row.refresh_resolved_payload_admitted(payload, Some(guard), gov)?;
             }
             rows.push(row);
         } else {
@@ -3555,8 +3916,8 @@ pub(crate) fn resolve_cached_swift_edits(
             let mut scratch = batch.rust_scratch(gov)?;
             let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
             let _resolution = admit_swift_resolution(&ext, batch.bytes().len(), gov)?;
-            let resolved = resolve_file_with_admission(&ext, true, Some(gov))?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory)?.into_hydrated_admitted(gov, None, None, None)?);
+            let resolved = resolve_file_with_admission(&ext, false, Some(gov))?;
+            rows.push(encode_cache_row_admitted(&ext.rel_path, &ext, &resolved, &batches.inventory.swift_inventory, gov)?.into_hydrated(gov)?);
             parser.reset();
             changed += 1;
         }
@@ -3587,7 +3948,7 @@ fn s3d_swift_cache_rows_from_compact_resolution() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &scan, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

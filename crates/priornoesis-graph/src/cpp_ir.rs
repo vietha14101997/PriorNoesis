@@ -4880,6 +4880,7 @@ fn decode_cpp_type(bytes: &[u8], pos: &mut usize) -> Result<CppType, IrCacheErro
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_type_vec(ty: &CppType) -> Vec<u8> {
     let mut v = Vec::new();
     encode_cpp_type(ty, &mut v);
@@ -4895,6 +4896,7 @@ fn decode_type_vec(v: &[u8]) -> Result<CppType, IrCacheError> {
     Ok(ty)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_sig(sig: &CppSigStatus) -> CppSigDto {
     match sig {
         CppSigStatus::Supported {
@@ -4965,6 +4967,7 @@ fn decode_sig(dto: CppSigDto) -> Result<CppSigStatus, IrCacheError> {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_rkyv<T>(val: &T) -> Result<Vec<u8>, IrCacheError>
 where
     T: for<'a> rkyv::Serialize<
@@ -5001,6 +5004,646 @@ fn inspect_cpp_header(bytes: &[u8]) -> Result<(u32, &[u8]), IrCacheError> {
     Ok((ver, &bytes[CPP_IR_CACHE_HEADER_LEN..]))
 }
 
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+use crate::ir_cache::BudgetClone;
+
+/// Exact byte length written by `encode_cpp_type`.
+fn cpp_type_encoded_len(ty: &CppType) -> usize {
+    match ty {
+        CppType::Void | CppType::Unsupported => 1,
+        CppType::Scalar { .. } => 3,
+        CppType::Pointer { pointee, .. } => 2 + cpp_type_encoded_len(pointee),
+        CppType::LValueRef { target } | CppType::RValueRef { target } => 1 + cpp_type_encoded_len(target),
+        CppType::Named { raw_qualified, .. } => 6 + raw_qualified.len(),
+    }
+}
+
+fn encode_type_vec_budgeted(bg: &mut CacheBudget<'_>, ty: &CppType) -> CacheBudgetResult<Vec<u8>> {
+    let len = cpp_type_encoded_len(ty);
+    bg.admit(len)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| IrCacheError::CapExceeded("C++ type encoding reserve failed".into()))?;
+    encode_cpp_type(ty, &mut out);
+    debug_assert_eq!(out.len(), len);
+    Ok(out)
+}
+
+fn encode_sig_budgeted(bg: &mut CacheBudget<'_>, sig: &CppSigStatus) -> CacheBudgetResult<CppSigDto> {
+    Ok(match sig {
+        CppSigStatus::Supported {
+            return_type, params, is_variadic, has_default_arg, is_const_method, is_volatile_method, ref_qualifier,
+        } => CppSigDto {
+            supported: true,
+            return_type: encode_type_vec_budgeted(bg, return_type)?,
+            params: bg.vec(params.iter(), encode_type_vec_budgeted)?,
+            is_variadic: *is_variadic,
+            has_default_arg: *has_default_arg,
+            is_const_method: *is_const_method,
+            is_volatile_method: *is_volatile_method,
+            ref_qualifier: ref_qualifier.budget_clone(bg)?,
+            reason: String::new(),
+        },
+        CppSigStatus::Unsupported {
+            is_variadic, has_default_arg, is_const_method, is_volatile_method, ref_qualifier, reason,
+        } => CppSigDto {
+            supported: false,
+            return_type: Vec::new(),
+            params: Vec::new(),
+            is_variadic: *is_variadic,
+            has_default_arg: *has_default_arg,
+            is_const_method: *is_const_method,
+            is_volatile_method: *is_volatile_method,
+            ref_qualifier: ref_qualifier.budget_clone(bg)?,
+            reason: reason.budget_clone(bg)?,
+        },
+    })
+}
+
+fn encode_item_dto_budgeted(bg: &mut CacheBudget<'_>, it: &CppTopLevelItem) -> CacheBudgetResult<CppItemDto> {
+    match it {
+        CppTopLevelItem::Include(inc) => Ok(CppItemDto {
+            tag: 0,
+            ns_scope: Vec::new(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: inc.raw_text.budget_clone(bg)?,
+            flags: u32::from(inc.is_conditional) | ((inc.kind as u32) << 1),
+            access: 0,
+            start_byte: inc.start_byte as u64,
+            end_byte: 0,
+            line: inc.line,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::Class(c) => Ok(CppItemDto {
+            tag: 1,
+            ns_scope: c.ns_scope.budget_clone(bg)?,
+            class_chain: c.owner_class_chain.budget_clone(bg)?,
+            name: c.name.budget_clone(bg)?,
+            container_str: c.container_str.budget_clone(bg)?,
+            canonical_key: Some(c.canonical_key.budget_clone(bg)?),
+            str_a: String::new(),
+            flags: u32::from(c.is_struct)
+                | (u32::from(c.is_union) << 1)
+                | (u32::from(c.has_body) << 2)
+                | (u32::from(c.is_template) << 3)
+                | (u32::from(c.is_internal_linkage) << 4)
+                | (u32::from(c.is_conditional) << 5)
+                | (u32::from(c.has_parse_error) << 6)
+                | (u32::from(c.has_unsupported_base) << 7)
+                | (u32::from(c.has_friend_decl) << 8)
+                | (u32::from(c.has_using_member_decl) << 9),
+            access: 0,
+            start_byte: c.start_byte as u64,
+            end_byte: 0,
+            line: c.line,
+            sig: None,
+            bases: bg.vec(c.bases.iter(), |bg, b| Ok(CppBaseDto {
+                raw_name: b.raw_name.budget_clone(bg)?,
+                access: b.access as u8,
+                is_virtual: b.is_virtual,
+            }))?,
+            names_a: bg.vec(c.data_member_names.iter(), |bg, s| bg.string(s))?,
+            names_b: bg.vec(c.nested_type_names.iter(), |bg, s| bg.string(s))?,
+            names_c: bg.vec(c.operator_names.iter(), |bg, s| bg.string(s))?,
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::TypeAlias(a) => Ok(CppItemDto {
+            tag: 2,
+            ns_scope: a.ns_scope.budget_clone(bg)?,
+            class_chain: a.owner_class_chain.budget_clone(bg)?,
+            name: a.name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: a.canonical_key.budget_clone(bg)?,
+            str_a: a.target_raw.budget_clone(bg)?,
+            flags: u32::from(a.is_template)
+                | (u32::from(a.is_conditional) << 1)
+                | (u32::from(a.has_parse_error) << 2),
+            access: 0,
+            start_byte: a.start_byte as u64,
+            end_byte: 0,
+            line: a.line,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::FuncDecl(d) => Ok(CppItemDto {
+            tag: 3,
+            ns_scope: d.ns_scope.budget_clone(bg)?,
+            class_chain: d.owner_class_chain.budget_clone(bg)?,
+            name: d.name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(d.is_method)
+                | (u32::from(d.is_static) << 1)
+                | (u32::from(d.is_inline) << 2)
+                | (u32::from(d.is_extern_c) << 3)
+                | (u32::from(d.is_virtual) << 4)
+                | (u32::from(d.is_override) << 5)
+                | (u32::from(d.is_final) << 6)
+                | (u32::from(d.is_pure_virtual) << 7)
+                | (u32::from(d.is_defaulted) << 8)
+                | (u32::from(d.is_deleted) << 9)
+                | (u32::from(d.is_template) << 10)
+                | (u32::from(d.is_internal_linkage) << 11)
+                | (u32::from(d.is_operator_or_special) << 12)
+                | (u32::from(d.has_unsupported_attr) << 13)
+                | (u32::from(d.is_conditional) << 14)
+                | (u32::from(d.has_parse_error) << 15),
+            access: d.access as u8,
+            start_byte: d.start_byte as u64,
+            end_byte: 0,
+            line: d.line,
+            sig: Some(encode_sig_budgeted(bg, &d.sig)?),
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::FuncDef(d) => Ok(CppItemDto {
+            tag: 4,
+            ns_scope: d.ns_scope.budget_clone(bg)?,
+            class_chain: d.owner_class_chain.budget_clone(bg)?,
+            name: d.name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: d.canonical_key.budget_clone(bg)?,
+            str_a: String::new(),
+            flags: u32::from(d.is_method)
+                | (u32::from(d.is_out_of_class_def) << 1)
+                | (u32::from(d.is_static) << 2)
+                | (u32::from(d.is_inline) << 3)
+                | (u32::from(d.is_extern_c) << 4)
+                | (u32::from(d.is_virtual) << 5)
+                | (u32::from(d.is_override) << 6)
+                | (u32::from(d.is_final) << 7)
+                | (u32::from(d.is_template) << 8)
+                | (u32::from(d.is_internal_linkage) << 9)
+                | (u32::from(d.is_operator_or_special) << 10)
+                | (u32::from(d.has_unsupported_attr) << 11)
+                | (u32::from(d.is_conditional) << 12)
+                | (u32::from(d.has_parse_error) << 13)
+                | (u32::from(d.is_duplicate_in_file) << 14),
+            access: d.access as u8,
+            start_byte: d.start_byte as u64,
+            end_byte: d.end_byte as u64,
+            line: d.line,
+            sig: Some(encode_sig_budgeted(bg, &d.sig)?),
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::UsingDirective(u) => Ok(CppItemDto {
+            tag: 5,
+            ns_scope: u.enclosing_ns.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: u.target_ns.budget_clone(bg)?,
+            flags: u32::from(u.is_conditional),
+            access: 0,
+            start_byte: u.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::UsingDecl(u) => Ok(CppItemDto {
+            tag: 6,
+            ns_scope: u.enclosing_ns.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: u.local_name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: None,
+            str_a: u.target_qualified.budget_clone(bg)?,
+            flags: u32::from(u.is_conditional),
+            access: 0,
+            start_byte: u.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::NsAlias(a) => Ok(CppItemDto {
+            tag: 7,
+            ns_scope: a.enclosing_ns.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: a.alias_name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: None,
+            str_a: a.target_ns.budget_clone(bg)?,
+            flags: u32::from(a.is_conditional),
+            access: 0,
+            start_byte: a.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::NonFuncDecl(v) => Ok(CppItemDto {
+            tag: 8,
+            ns_scope: v.ns_scope.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: v.name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(v.is_conditional),
+            access: 0,
+            start_byte: v.start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: encode_type_vec_budgeted(bg, &v.var_type)?,
+        }),
+        CppTopLevelItem::InlineNamespace { ns_scope, start_byte } => Ok(CppItemDto {
+            tag: 9,
+            ns_scope: ns_scope.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: 0,
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::UnsupportedPreprocOrStmt { start_byte, kind } => Ok(CppItemDto {
+            tag: 10,
+            ns_scope: Vec::new(),
+            class_chain: Vec::new(),
+            name: String::new(),
+            container_str: None,
+            canonical_key: None,
+            str_a: kind.budget_clone(bg)?,
+            flags: 0,
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+        CppTopLevelItem::NamespaceDecl {
+            ns_scope,
+            name,
+            start_byte,
+            is_conditional,
+        } => Ok(CppItemDto {
+            tag: 11,
+            ns_scope: ns_scope.budget_clone(bg)?,
+            class_chain: Vec::new(),
+            name: name.budget_clone(bg)?,
+            container_str: None,
+            canonical_key: None,
+            str_a: String::new(),
+            flags: u32::from(*is_conditional),
+            access: 0,
+            start_byte: *start_byte as u64,
+            end_byte: 0,
+            line: 0,
+            sig: None,
+            bases: Vec::new(),
+            names_a: Vec::new(),
+            names_b: Vec::new(),
+            names_c: Vec::new(),
+            ty: Vec::new(),
+        }),
+    }
+}
+
+fn cpp_header() -> [u8; CPP_IR_CACHE_HEADER_LEN] {
+    let mut header = [0u8; CPP_IR_CACHE_HEADER_LEN];
+    header[..8].copy_from_slice(CPP_IR_CACHE_MAGIC);
+    header[8..12].copy_from_slice(&CPP_IR_CACHE_FORMAT_VER.to_le_bytes());
+    header
+}
+
+/// Budgeted `cpp_module_canonical_key`: the normalization temporaries are
+/// admitted before they are made and released after they are dropped.
+fn cpp_module_key_budgeted(bg: &mut CacheBudget<'_>, rel_path: &str) -> CacheBudgetResult<String> {
+    const SUFFIX: &str = "::<module>#module";
+    if rel_path.trim() == rel_path && !rel_path.contains('\\') && !rel_path.starts_with("./") {
+        return bg.concat(&[rel_path, SUFFIX]);
+    }
+    let temporaries = rel_path.len().saturating_mul(2);
+    bg.admit(temporaries)?;
+    let normalized = crate::cc_preproc::normalize_cc_rel_path(rel_path);
+    let key = bg.concat(&[&normalized, SUFFIX]);
+    drop(normalized);
+    bg.release(temporaries);
+    key
+}
+
+fn cpp_parsed_dto_budgeted(bg: &mut CacheBudget<'_>, ext: &CppFileExtraction) -> CacheBudgetResult<CppFileExtractDto> {
+    Ok(CppFileExtractDto {
+        rel_path: bg.string(&ext.rel_path)?,
+        module_name: bg.string(&ext.module_name)?,
+        admission_rule_ver: ext.admission_rule_ver,
+        is_admitted: ext.is_admitted,
+        is_header: ext.is_header,
+        content_blake3: bg.string(&ext.content_blake3)?,
+        body_fp: bg.string(&ext.body_fp)?,
+        provider_fp: bg.string(&ext.provider_fp)?,
+        resolution_fp: bg.string(&ext.resolution_fp)?,
+        parse_status: match ext.parse_status {
+            CppParseStatus::Ok => 0,
+            CppParseStatus::PartialError => 1,
+            CppParseStatus::Error => 2,
+            CppParseStatus::Unavailable => 3,
+        },
+        parse_error_count: ext.parse_error_count,
+        has_parse_errors: ext.has_parse_errors,
+        canonical_guard_macro: ext.canonical_guard_macro.budget_clone(bg)?,
+        has_pragma_once: ext.has_pragma_once,
+        has_unsupported_preproc: ext.has_unsupported_preproc,
+        defined_macros: bg.vec(ext.defined_macros.iter(), |bg, s| bg.string(s))?,
+        undefd_macros: bg.vec(ext.undefd_macros.iter(), |bg, s| bg.string(s))?,
+        referenced_idents: bg.vec(ext.referenced_idents.iter(), |bg, s| bg.string(s))?,
+        conditional_idents: bg.vec(ext.conditional_idents.iter(), |bg, s| bg.string(s))?,
+        includes: bg.vec(ext.includes.iter(), |bg, i| Ok(CppIncludeDto {
+            kind: i.kind as u8,
+            raw_text: bg.string(&i.raw_text)?,
+            line: i.line,
+            start_byte: i.start_byte as u64,
+            is_conditional: i.is_conditional,
+        }))?,
+        items: bg.vec(ext.items.iter(), encode_item_dto_budgeted)?,
+        calls: bg.vec(ext.calls.iter(), |bg, c| {
+            let flags = u16::from(c.enclosing_is_const_method)
+                | (u16::from(c.enclosing_is_static_method) << 1)
+                | (u16::from(c.enclosing_is_internal_linkage) << 2)
+                | (u16::from(c.enclosing_has_parse_error) << 3)
+                | (u16::from(c.enclosing_is_conditional) << 4)
+                | (u16::from(c.is_global_qualified) << 5)
+                | (u16::from(c.shadowed_by_local) << 6)
+                | (u16::from(c.shadowed_by_param) << 7)
+                | (u16::from(c.shadowed_as_non_func_local) << 8)
+                | (u16::from(c.in_conditional) << 9)
+                | (u16::from(c.has_parse_error) << 10);
+            Ok(CppCallDto {
+                enclosing_func_ck: c.enclosing_func_ck.budget_clone(bg)?,
+                enclosing_ns: c.enclosing_ns.budget_clone(bg)?,
+                enclosing_class_chain: c.enclosing_class_chain.budget_clone(bg)?,
+                flags,
+                kind: c.kind as u8,
+                raw_callee: c.raw_callee.budget_clone(bg)?,
+                scope_segments: c.scope_segments.budget_clone(bg)?,
+                callee_name: c.callee_name.budget_clone(bg)?,
+                args: bg.vec(c.args.iter(), |bg, a| Ok(match a {
+                    CppCallArg::ScalarLiteral(s) => CppCallArgDto {
+                        tag: 0, scalar: encode_scalar(*s), name: String::new(), ty: Vec::new(),
+                    },
+                    CppCallArg::ScalarIdent { name, ty } => CppCallArgDto {
+                        tag: 1, scalar: 0, name: name.budget_clone(bg)?, ty: encode_type_vec_budgeted(bg, ty)?,
+                    },
+                    CppCallArg::NonScalarIdent { name, ty } => CppCallArgDto {
+                        tag: 2, scalar: 0, name: name.budget_clone(bg)?, ty: encode_type_vec_budgeted(bg, ty)?,
+                    },
+                    CppCallArg::Unsupported => CppCallArgDto {
+                        tag: 3, scalar: 0, name: String::new(), ty: Vec::new(),
+                    },
+                }))?,
+                line: c.line,
+                start_byte: c.start_byte as u64,
+                enclosing_call_targets: c.enclosing_call_targets.budget_clone(bg)?,
+            })
+        })?,
+        symbols: bg.vec(ext.symbols.iter(), |bg, s| Ok(CppSymDto {
+            canonical_key: bg.concat(&s.key.canonical_parts())?,
+            name: bg.string(&s.name)?,
+            container: bg.opt_string(s.container.as_deref())?,
+            qualified_name: bg.string(&s.qualified_name)?,
+            kind: bg.string(&s.kind)?,
+            start_line: s.start_line,
+            end_line: s.end_line,
+            is_module: s.identity_kind == NodeIdentityKind::Module,
+            is_type: false,
+            is_durable: s.identity_stability == IrIdentityStability::DurableCanonical,
+            has_parse_error: s.has_parse_error,
+            ast_v2_fp: s.fingerprint.as_ref().map(|f| bg.fingerprint_storage(f)).transpose()?,
+        }))?,
+    })
+}
+
+fn encode_cpp_parsed_admitted(
+    ext: &CppFileExtraction,
+    gov: &mut ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "cpp-cache-parsed-dto")?;
+    let dto = cpp_parsed_dto_budgeted(&mut bg, ext)?;
+    let encoded = bg.encode(&dto, &cpp_header());
+    drop(dto);
+    drop(bg);
+    encoded
+}
+
+/// Budgeted twin of `cpp_declaration_nodes`.
+fn cpp_declaration_nodes_budgeted(
+    bg: &mut CacheBudget<'_>,
+    rel_path: &str,
+    ext: &CppFileExtraction,
+) -> CacheBudgetResult<Vec<CppNodeDto>> {
+    let sources = std::iter::once(None).chain(ext.symbols.iter().map(Some));
+    bg.vec_counted(ext.symbols.len() + 1, sources, |bg, symbol| {
+        let key = match symbol {
+            Some(symbol) => bg.concat(&symbol.key.canonical_parts())?,
+            None => cpp_module_key_budgeted(bg, rel_path)?,
+        };
+        let fingerprint = symbol
+            .and_then(|symbol| symbol.fingerprint.as_ref())
+            .map(|value| bg.fingerprint_storage(value))
+            .transpose()?;
+        let fields = cpp_node_fields(ext, &key, symbol, fingerprint.as_deref());
+        let node = CppNodeDto {
+            file_path: bg.string(rel_path)?,
+            module_name: bg.string(fields.module_name)?,
+            container: bg.opt_string(fields.container)?,
+            name: bg.string(fields.name)?,
+            qualified_name: bg.string(fields.qualified_name)?,
+            kind: bg.string(fields.kind)?,
+            start_line: fields.start_line,
+            end_line: fields.end_line,
+            is_module: fields.identity_kind == NodeIdentityKind::Module,
+            is_type: false,
+            is_durable: fields.identity_stability == IrIdentityStability::DurableCanonical,
+            has_parse_error: fields.has_parse_error,
+            resolution_fp: bg.string(fields.resolution_fp)?,
+            ast_v2_fp: None,
+            canonical_key: String::new(),
+        };
+        Ok(CppNodeDto { ast_v2_fp: fingerprint, canonical_key: key, ..node })
+    })
+}
+
+fn cpp_unresolved_dto(bg: &mut CacheBudget<'_>, u: &UnresolvedReference) -> CacheBudgetResult<CppUnresDto> {
+    let (reason_tag, reason_text, candidates) = match &u.reason {
+        UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+        UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+        UnresolvedRefReason::UnboundName => (2, String::new(), Vec::new()),
+        UnresolvedRefReason::DynamicCallee => (3, String::new(), Vec::new()),
+        UnresolvedRefReason::AmbiguousTarget { candidates } => (4, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => (5, String::new(), bg.strings(candidates)?),
+        UnresolvedRefReason::ParseErrorInSite => (6, String::new(), Vec::new()),
+        UnresolvedRefReason::ReExportCycle => (7, String::new(), Vec::new()),
+        UnresolvedRefReason::UnsupportedBuildConfig { detail } => (8, bg.string(detail)?, Vec::new()),
+        UnresolvedRefReason::MacroOrCfgUnsupported => (9, String::new(), Vec::new()),
+        UnresolvedRefReason::DynamicReceiver => (10, String::new(), Vec::new()),
+        _ => (11, String::new(), Vec::new()),
+    };
+    Ok(CppUnresDto {
+        file: bg.string(&u.file)?,
+        enclosing_symbol: bg.opt_string(u.enclosing_symbol.as_deref())?,
+        line: u.line,
+        kind: match u.kind {
+            UnresolvedRefKind::Import => 0,
+            UnresolvedRefKind::Call => 1,
+            UnresolvedRefKind::Inheritance => 2,
+            UnresolvedRefKind::Reference => 3,
+        },
+        raw_target: bg.string(&u.raw_target)?,
+        reason_tag,
+        reason_text,
+        candidates,
+    })
+}
+
+/// Governed C++ cache row. Metadata, the parsed payload, declaration nodes and
+/// the resolved payload are each admitted before allocation.
+fn encode_cache_row_admitted(
+    rel_path: &str, ext: &CppFileExtraction,
+    res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    rejected: &BTreeSet<String>,
+    gov: &mut ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let summary = res.file_summary.as_ref().ok_or_else(|| {
+        IrCacheError::Integrity(format!("missing FileIrSummary for '{rel_path}'"))
+    })?;
+    let mut meta = CacheBudget::new(gov, "cpp-cache-row-meta")?;
+    let row_path = meta.string(rel_path)?;
+    let content_blake3 = meta.string(&summary.content_blake3)?;
+    let body_fp = meta.string(&ext.body_fp)?;
+    let file_resolution_fp = meta.string(&ext.provider_fp)?;
+    let resolution_fp = meta.string(&ext.resolution_fp)?;
+    let parse_status = meta.string(&summary.capability.parse_status)?;
+    let forward_file_deps = meta.tree_set(res.deps.keys().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(res.waiters.keys().map(String::as_str))?;
+    let meta_guard = meta.into_guard();
+    let (parsed_payload, parsed_guard) = encode_cpp_parsed_admitted(ext, gov)?;
+    let mut bg = CacheBudget::new(gov, "cpp-cache-resolved-dto")?;
+    let dto = CppResolvedDto {
+        nodes: cpp_declaration_nodes_budgeted(&mut bg, rel_path, ext)?,
+        edges: bg.vec(res.edges.as_ref().iter(), |bg, e| Ok(CppEdgeDto {
+            src: bg.string(&e.src)?,
+            dst: bg.string(&e.dst)?,
+            relation: match e.fields().relation {
+                RelationKind::Calls => 0,
+                RelationKind::ImportsFrom => 1,
+                RelationKind::Inherits => 2,
+                _ => 255,
+            },
+            confidence: e.fields().confidence as u8,
+            prov_kind: match e.fields().kind {
+                EdgeProvenanceKind::RelativeImportModule => 0,
+                EdgeProvenanceKind::LexicalDirectCall => 1,
+                EdgeProvenanceKind::ImportedDirectCall => 2,
+                EdgeProvenanceKind::ModuleQualifiedCall => 3,
+                EdgeProvenanceKind::SelfDirectMethodCall => 4,
+                EdgeProvenanceKind::ExplicitClassBase => 5,
+                _ => 255,
+            },
+            site_file: bg.string(&e.site_file)?,
+            site_line: e.site_line,
+            evidence: bg.strings(&e.evidence)?,
+        }))?,
+        unresolved: bg.vec(res.unresolved.as_ref().iter(), cpp_unresolved_dto)?,
+        rel_path: bg.string(&summary.rel_path)?,
+        module_name: bg.string(&summary.module_name)?,
+        content_blake3: bg.string(&summary.content_blake3)?,
+        body_fp: bg.string(&summary.body_fp)?,
+        resolution_fp: bg.string(&summary.resolution_fp)?,
+        complete: summary.resolution_completeness == IrResolutionCompleteness::Complete,
+        parse_status: bg.string(&summary.capability.parse_status)?,
+        parse_error_count: summary.parse_error_count,
+        unresolved_count: summary.capability.unresolved_references,
+        module_deps: bg.vec_counted(res.deps.keys().count(), res.deps.keys(), |bg, d| bg.string(d))?,
+        waiters: bg.vec_counted(res.waiters.keys().count(), res.waiters.keys(), |bg, w| bg.string(w))?,
+        known_rejected_headers: bg.vec(rejected.iter(), |bg, h| bg.string(h))?,
+    };
+    let encoded = bg.encode(&dto, &cpp_header());
+    drop(dto);
+    drop(bg);
+    let (resolved_payload, resolved_guard) = encoded?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            rel_path: row_path,
+            partition: "cpp",
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            resolution_completeness: match summary.resolution_completeness {
+                IrResolutionCompleteness::Complete => "complete",
+                IrResolutionCompleteness::ConservativeApproximate => "conservative_approximate",
+            },
+            parse_status,
+            parse_error_count: summary.parse_error_count,
+            has_wildcard_import: summary.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: None,
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     rel_path: &str, ext: &CppFileExtraction, res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     rejected: &BTreeSet<String>,
@@ -5032,6 +5675,7 @@ fn encode_cache_row(
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cpp_parsed_v1(ext: &CppFileExtraction) -> Result<Vec<u8>, IrCacheError> {
     let dto = CppFileExtractDto {
         rel_path: ext.rel_path.clone(),
@@ -5157,6 +5801,7 @@ fn encode_cpp_parsed_v1(ext: &CppFileExtraction) -> Result<Vec<u8>, IrCacheError
     Ok(out)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_item_dto(it: &CppTopLevelItem) -> CppItemDto {
     match it {
         CppTopLevelItem::Include(inc) => CppItemDto {
@@ -5792,6 +6437,7 @@ fn decode_cpp_parsed_v1(
     })
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cpp_resolved_v1(
     res: &PerFileResolution<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     known_rejected_headers: &BTreeSet<String>,
@@ -6588,8 +7234,7 @@ mod compact_driver {
                 let batch = batches.read_batch(entry, gov)?;
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = parser.parse(&batch, &mut scratch)?;
-                let payload = encode_cpp_parsed_v1(&ext)?;
-                let held = admit_working_set(gov, "cpp-cached-edited-payload", &[(1, payload.capacity())])?;
+                let (payload, held) = encode_cpp_parsed_admitted(&ext, gov)?;
                 parsed.push((None, Some((payload, held))));
                 insert_cpp_summary(&mut parser, ext, gov)?;
                 edits += 1;
@@ -6632,8 +7277,8 @@ mod compact_driver {
             };
             let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
             let _ = payload_len;
-            let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, true, gov)?;
-            rows.push(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)?.into_hydrated_admitted(gov, None, None, None)?);
+            let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, false, gov)?;
+            rows.push(encode_cache_row_admitted(&ext.rel_path, &ext, &resolved, rejected, gov)?.into_hydrated(gov)?);
         }
         Ok((edits, rows.len()))
     }
@@ -6682,7 +7327,7 @@ mod compact_driver {
                 let mut scratch = batch.rust_scratch(gov)?;
                 let ext = self.parse(batch, &mut scratch)?;
                 let _working = admit_tu(&ext.rel_path, ctx.extractions, &ctx.admitted_headers, rejected, gov)?;
-                let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, cache_rows.is_some(), gov)?;
+                let (resolved, _output, _filter) = resolve_cpp_with_includers(&ext, &ctx, &includers, false, gov)?;
                 let summary = resolved.file_summary.as_ref().expect("C++ file summary");
                 sink.update_file(summary, gov).map_err(compact_error)?;
                 for edge in resolved.edges.iter() {
@@ -6694,7 +7339,8 @@ mod compact_driver {
                 deps.emit(sink, kind, &ext.rel_path, resolved.deps.keys().map(String::as_str),
                     resolved.waiters.keys().map(String::as_str), false, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(encode_cache_row(&ext.rel_path, &ext, &resolved, rejected)) {
+                    let row = encode_cache_row_admitted(&ext.rel_path, &ext, &resolved, rejected, gov);
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }
@@ -7022,7 +7668,7 @@ fn s3c_cpp_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &scan, opts.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());

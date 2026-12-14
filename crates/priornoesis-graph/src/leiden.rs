@@ -2921,6 +2921,22 @@ pub fn decide_or_recompute_compact_with_projection(
     cfg: &LeidenConfig,
     projection: &CompactLeidenProjection,
 ) -> Result<CompactCommunityDecision, CompactLeidenError> {
+    decide_or_recompute_compact_cached(
+        store, gov, cached.map(|state| (std::borrow::Cow::Borrowed(state), None)), policy, cfg, projection,
+    )
+}
+
+/// As [`decide_or_recompute_compact_with_projection`], but an owned cached
+/// state with its hydration admission moves into a reusing decision instead
+/// of being cloned under a second admission.
+pub(crate) fn decide_or_recompute_compact_cached(
+    store: &CompactGraphStore,
+    gov: &mut ResourceGovernor,
+    cached: Option<(std::borrow::Cow<'_, CommunityCacheState>, Option<AdmissionGuard>)>,
+    policy: CommunityPolicy,
+    cfg: &LeidenConfig,
+    projection: &CompactLeidenProjection,
+) -> Result<CompactCommunityDecision, CompactLeidenError> {
     projection.verify_generation(store)?;
     let has_go = store
         .files
@@ -2929,8 +2945,9 @@ pub fn decide_or_recompute_compact_with_projection(
         .any(|f| store.interner_str(f.cap_language) == Some("go"))
         || !store.go_ownership.is_empty();
 
-    if let (CommunityPolicy::IncrementalHysteresis { threshold_bps }, Some(prev)) =
-        (policy, cached)
+    let mut cached = cached;
+    if let (CommunityPolicy::IncrementalHysteresis { threshold_bps }, Some((prev, _))) =
+        (policy, cached.as_ref())
     {
         let keys_equal = projection.matches_node_keys(store, &prev.baseline_node_keys);
         if keys_equal
@@ -2986,15 +3003,19 @@ pub fn decide_or_recompute_compact_with_projection(
                                 resource: "community-cache-state",
                             },
                         ))?;
-                    let cache_guard = gov.try_admit_guard(
-                        CapacityClass::TransientWorking,
-                        "compact-leiden",
-                        "community-cache-state",
-                        cache_bytes,
-                    )?;
+                    let (prev, prev_guard) = cached.take().expect("reused community state is present");
+                    let cache_guard = match prev_guard {
+                        Some(guard) if matches!(prev, std::borrow::Cow::Owned(_)) && guard.bytes() >= cache_bytes => guard,
+                        _ => gov.try_admit_guard(
+                            CapacityClass::TransientWorking,
+                            "compact-leiden",
+                            "community-cache-state",
+                            cache_bytes,
+                        )?,
+                    };
                     return Ok(CompactCommunityDecision {
                         assignment,
-                        cache_state: prev.clone(),
+                        cache_state: prev.into_owned(),
                         recomputed: false,
                         edge_delta: delta,
                         baseline_edges,
@@ -3004,6 +3025,15 @@ pub fn decide_or_recompute_compact_with_projection(
             }
         }
     }
+
+    // Recomputation only needs the edge delta against the previous state; the
+    // new state's edges are a copy of the projection's semantic edges. The
+    // delta is taken first so the cached state and its reservation are
+    // released before the new state is built.
+    let previous_delta = cached
+        .as_ref()
+        .map(|(prev, _)| symmetric_edge_delta(&prev.baseline_semantic_edges, &projection.semantic_edges));
+    drop(cached);
 
     let raw_part = run_leiden_core(&projection.graph, cfg)?;
     let assignment = materialize_compact_assignment(
@@ -3070,14 +3100,7 @@ pub fn decide_or_recompute_compact_with_projection(
         baseline_struct_edges_blake3: projection.struct_edges_blake3,
     };
     let baseline_edges = cache_state.baseline_semantic_edges.len() as u64;
-    let delta = cached
-        .map(|prev| {
-            symmetric_edge_delta(
-                &prev.baseline_semantic_edges,
-                &cache_state.baseline_semantic_edges,
-            )
-        })
-        .unwrap_or(baseline_edges);
+    let delta = previous_delta.unwrap_or(baseline_edges);
 
     Ok(CompactCommunityDecision {
         assignment,

@@ -3720,6 +3720,448 @@ fn inspect_kt_header(bytes: &[u8]) -> Result<(u32, u32, u32, u32), IrCacheError>
     Ok((fmt, sem, epoch, adm))
 }
 
+type CacheBudget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+type CacheBudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+use crate::ir_cache::BudgetClone;
+
+crate::ir_cache::budget_clone_struct!(IrNodeDto {
+    canonical_key, file_path, module_name, container, name, qualified_name, kind, start_line, end_line,
+    is_module, stability, has_parse_error, ast_v2_fp, resolution_fp,
+});
+
+fn kt_header() -> [u8; KT_HEADER_LEN] {
+    let mut out = [0u8; KT_HEADER_LEN];
+    out[..8].copy_from_slice(KT_IR_CACHE_MAGIC);
+    out[8..12].copy_from_slice(&KT_IR_CACHE_FORMAT_VER.to_le_bytes());
+    out[12..16].copy_from_slice(&KOTLIN_SEMANTICS_COMPAT_VER.to_le_bytes());
+    out[16..20].copy_from_slice(&KOTLIN_GRAMMAR_EPOCH.to_le_bytes());
+    out[20..24].copy_from_slice(&KT_ADMISSION_POLICY_VER.to_le_bytes());
+    out
+}
+
+fn arg_to_dto_budgeted(bg: &mut CacheBudget<'_>, a: &KotlinCallArg) -> CacheBudgetResult<KtArgDto> {
+    let (kind, int_val_str, str_a, flag_a) = match &a.kind {
+        KotlinArgKind::IntLiteral(v) => (0, bg.debug_string(v)?, String::new(), false),
+        KotlinArgKind::LongLiteral => (1, String::new(), String::new(), false),
+        KotlinArgKind::UnsignedLiteral => (2, String::new(), String::new(), false),
+        KotlinArgKind::StringLiteral => (3, String::new(), String::new(), false),
+        KotlinArgKind::NullLiteral => (4, String::new(), String::new(), false),
+        KotlinArgKind::BooleanLiteral => (5, String::new(), String::new(), false),
+        KotlinArgKind::CharLiteral => (6, String::new(), String::new(), false),
+        KotlinArgKind::FloatLiteral => (7, String::new(), String::new(), false),
+        KotlinArgKind::TypedVar { base_type, nullable } => (8, String::new(), bg.string(base_type.as_ref())?, *nullable),
+        KotlinArgKind::ParenthesizedLiteral => (9, String::new(), String::new(), false),
+        KotlinArgKind::NamedArg => (10, String::new(), String::new(), false),
+        KotlinArgKind::ComplexExpr => (11, String::new(), String::new(), false),
+    };
+    Ok(KtArgDto { kind, int_val_str, str_a, flag_a, is_named: a.is_named, smart_cast_failed: a.smart_cast_failed })
+}
+
+fn ext_to_dto_budgeted(bg: &mut CacheBudget<'_>, e: &KotlinFileExtraction) -> CacheBudgetResult<KtParsedDto> {
+    let (sr_k, sr_m, sr_s) = match &e.source_root {
+        KotlinSourceRoot::Clean {
+            module_prefix,
+            source_set,
+        } => (0, module_prefix.budget_clone(bg)?, source_set.budget_clone(bg)?),
+        KotlinSourceRoot::Kmp {
+            module_prefix,
+            source_set,
+        } => (1, module_prefix.budget_clone(bg)?, source_set.budget_clone(bg)?),
+        KotlinSourceRoot::Unclassified => (2, String::new(), String::new()),
+    };
+    let ps = match e.parse_status {
+        KotlinParseStatus::Ok => 0,
+        KotlinParseStatus::PartialError => 1,
+        KotlinParseStatus::Failed => 2,
+    };
+    Ok(KtParsedDto {
+        rel_path: e.rel_path.budget_clone(bg)?,
+        body_fp: e.body_fp.budget_clone(bg)?,
+        is_admitted: e.is_admitted,
+        source_root_kind: sr_k,
+        source_root_mod: sr_m,
+        source_root_set: sr_s,
+        package_name: e.package_name.budget_clone(bg)?,
+        poisoned_header: e.poisoned_header,
+        parse_status: ps,
+        parse_error_count: e.parse_error_count,
+        has_wildcard_import: e.has_wildcard_import,
+        has_kmp_expect_actual: e.has_kmp_expect_actual,
+        module_key: e.module_key.budget_clone(bg)?,
+        imports: bg.vec(e.imports.iter(), |bg, imp| Ok(match &imp.kind {
+                KotlinImportKind::Explicit { fq_path, alias } => {
+                    (0, fq_path.budget_clone(bg)?, alias.budget_clone(bg)?, imp.line)
+                }
+                KotlinImportKind::Wildcard { package_prefix } => {
+                    (1, package_prefix.budget_clone(bg)?, None, imp.line)
+                }
+            }))?,
+        symbols: bg.vec(e.symbols.iter(), |bg, s| Ok({
+                let vis = match s.visibility {
+                    KotlinVisibility::Public => 0,
+                    KotlinVisibility::Internal => 1,
+                    KotlinVisibility::Protected => 2,
+                    KotlinVisibility::Private => 3,
+                };
+                let mod_ = match s.modality {
+                    KotlinModality::Final => 0,
+                    KotlinModality::Open => 1,
+                    KotlinModality::Abstract => 2,
+                    KotlinModality::Sealed => 3,
+                };
+                let flags = (u16::from(s.is_interface))
+                    | (u16::from(s.is_object) << 1)
+                    | (u16::from(s.is_companion) << 2)
+                    | (u16::from(s.is_data) << 3)
+                    | (u16::from(s.is_enum) << 4)
+                    | (u16::from(s.is_inner) << 5)
+                    | (u16::from(s.is_expect) << 6)
+                    | (u16::from(s.is_actual) << 7)
+                    | (u16::from(s.is_override) << 8)
+                    | (u16::from(s.has_explicit_visibility) << 9);
+                KtSymbolDto {
+                    key: s.key.budget_clone(bg)?,
+                    container: s.container.budget_clone(bg)?,
+                    name: s.name.budget_clone(bg)?,
+                    qualified_name: s.qualified_name.budget_clone(bg)?,
+                    kind: s.kind.budget_clone(bg)?,
+                    full_sig: s.full_sig.budget_clone(bg)?,
+                    sig_hash: s.sig_hash.budget_clone(bg)?,
+                    visibility: vis,
+                    modality: mod_,
+                    flags,
+                    type_params: s.type_params.budget_clone(bg)?,
+                    params: bg.vec(s.params.iter(), |bg, p| Ok({
+                            (
+                                p.name.budget_clone(bg)?,
+                                p.type_raw.budget_clone(bg)?,
+                                p.base_type.budget_clone(bg)?,
+                                p.nullable,
+                                p.has_default,
+                                p.is_vararg,
+                                p.is_val_or_var,
+                            )
+                        }))?,
+                    return_type: s.return_type.budget_clone(bg)?,
+                    spans: [
+                        s.start_line,
+                        s.end_line,
+                        s.header_start_byte as u32,
+                        s.decl_end_byte as u32,
+                        s.stmt_end_byte as u32,
+                        s.name_start_byte as u32,
+                        s.name_end_byte as u32,
+                    ],
+                    identity_stability: if s.identity_stability == IrIdentityStability::DurableCanonical {
+                        0
+                    } else {
+                        1
+                    },
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref().map(|v| bg.fingerprint_storage(v)).transpose()?,
+                }
+            }))?,
+        supertypes: bg.vec(e.supertypes.iter(), |bg, sup| Ok(KtSupertypeDto {
+                owner_class_key: sup.owner_class_key.budget_clone(bg)?,
+                owner_ctor_key: sup.owner_ctor_key.budget_clone(bg)?,
+                raw_type_name: sup.raw_type_name.budget_clone(bg)?,
+                simple_name: sup.simple_name.budget_clone(bg)?,
+                is_delegated_by: sup.is_delegated_by,
+                has_ctor_args: sup.has_ctor_args,
+                ctor_args: bg.vec(sup.ctor_args.iter(), |bg, v| arg_to_dto_budgeted(bg, v))?,
+                line: sup.line,
+            }))?,
+        ctor_delegations: bg.vec(e.ctor_delegations.iter(), |bg, cd| Ok(KtCtorDelegDto {
+                owner_class_key: cd.owner_class_key.budget_clone(bg)?,
+                ctor_key: cd.ctor_key.budget_clone(bg)?,
+                is_this: cd.is_this,
+                args: bg.vec(cd.args.iter(), |bg, v| arg_to_dto_budgeted(bg, v))?,
+                line: cd.line,
+            }))?,
+        call_sites: bg.vec(e.call_sites.iter(), |bg, cs| Ok({
+                let mut flags = (u8::from(cs.enclosing_is_companion))
+                    | (u8::from(cs.enclosing_is_interface) << 1)
+                    | (u8::from(cs.enclosing_is_inner) << 2);
+                let (form_kind, str_a, str_b, super_qualifier, recv_binding) = match &cs.form {
+                    KotlinCallForm::Direct {
+                        callee_name,
+                        has_type_args,
+                    } => {
+                        if *has_type_args {
+                            flags |= 1 << 3;
+                        }
+                        (0, callee_name.budget_clone(bg)?, String::new(), None, None)
+                    }
+                    KotlinCallForm::Qualified {
+                        receiver_expr,
+                        callee_name,
+                        is_safe_call,
+                        receiver_is_this,
+                        receiver_is_super,
+                        super_qualifier,
+                        receiver_binding,
+                    } => {
+                        if *is_safe_call {
+                            flags |= 1 << 4;
+                        }
+                        if *receiver_is_this {
+                            flags |= 1 << 5;
+                        }
+                        if *receiver_is_super {
+                            flags |= 1 << 6;
+                        }
+                        (
+                            1,
+                            receiver_expr.budget_clone(bg)?,
+                            callee_name.budget_clone(bg)?,
+                            super_qualifier.budget_clone(bg)?,
+                            receiver_binding.as_ref().map(|rb| -> CacheBudgetResult<_> { Ok({
+                                (
+                                    bg.string(rb.var_name.as_ref())?,
+                                    bg.string(rb.base_type.as_ref())?,
+                                    rb.nullable,
+                                    rb.smart_cast_eligible,
+                                )
+                            }) }).transpose()?,
+                        )
+                    }
+                    KotlinCallForm::Dynamic {
+                        raw_target,
+                        is_receiver_dynamic,
+                    } => {
+                        if *is_receiver_dynamic {
+                            flags |= 1 << 7;
+                        }
+                        (2, raw_target.budget_clone(bg)?, String::new(), None, None)
+                    }
+                };
+                let encode_sh = |sh: &Option<KotlinLocalShadow>| -> Option<u8> {
+                    sh.as_ref().map(|x| match x {
+                        KotlinLocalShadow::LocalFunction => 0,
+                        KotlinLocalShadow::LocalProperty => 1,
+                        KotlinLocalShadow::Parameter => 2,
+                        KotlinLocalShadow::LambdaParameter => 3,
+                    })
+                };
+                KtCallSiteDto {
+                    enclosing_symbol: bg.string(cs.enclosing_symbol.as_ref())?,
+                    enclosing_class_key: bg.opt_string(cs.enclosing_class_key.as_deref())?,
+                    flags,
+                    form_kind,
+                    str_a,
+                    str_b,
+                    super_qualifier,
+                    recv_binding,
+                    args: bg.vec(cs.args.iter(), |bg, v| arg_to_dto_budgeted(bg, v))?,
+                    local_shadow: encode_sh(&cs.local_shadow),
+                    receiver_shadow: encode_sh(&cs.receiver_shadow),
+                    line: cs.line,
+                }
+            }))?,
+    })
+}
+
+fn res_to_dto_budgeted(
+    bg: &mut CacheBudget<'_>,
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    nodes: Vec<IrNodeDto>,
+    inv: &KotlinPhysicalInventory,
+) -> CacheBudgetResult<KtResolvedDto> {
+    Ok(KtResolvedDto {
+        nodes,
+        edges: bg.vec(res.edges.as_ref().iter(), |bg, e| Ok(IrEdgeDto {
+                src: e.src.budget_clone(bg)?,
+                dst: e.dst.budget_clone(bg)?,
+                rel: if e.fields().relation == RelationKind::Calls {
+                    0
+                } else {
+                    1
+                },
+                conf: if e.fields().confidence == Confidence::Extracted {
+                    0
+                } else {
+                    1
+                },
+                prov: match e.fields().kind {
+                    EdgeProvenanceKind::LexicalDirectCall => 0,
+                    EdgeProvenanceKind::ImportedDirectCall => 1,
+                    EdgeProvenanceKind::ModuleQualifiedCall => 2,
+                    EdgeProvenanceKind::WildcardImportResolution => 3,
+                    EdgeProvenanceKind::SelfDirectMethodCall => 4,
+                    EdgeProvenanceKind::SuperMethodDispatch => 5,
+                    EdgeProvenanceKind::TypeAnnotationMethodDispatch => 6,
+                    EdgeProvenanceKind::ExplicitClassBase => 7,
+                    EdgeProvenanceKind::ImplementsInterface => 8,
+                    EdgeProvenanceKind::InterfaceExtends => 9,
+                    _ => 0,
+                },
+                site_file: e.site_file.budget_clone(bg)?,
+                site_line: e.site_line,
+            }))?,
+        unresolved: bg.vec(res.unresolved.as_ref().iter(), |bg, u| Ok({
+                let (rk, detail, cands) = match &u.reason {
+                    UnresolvedRefReason::ExternalOrMissingModule => (0, String::new(), Vec::new()),
+                    UnresolvedRefReason::SymbolNotFoundInModule => (1, String::new(), Vec::new()),
+                    UnresolvedRefReason::DynamicReceiver => (2, String::new(), Vec::new()),
+                    UnresolvedRefReason::DynamicCallee => (3, String::new(), Vec::new()),
+                    UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                        (4, String::new(), candidates.budget_clone(bg)?)
+                    }
+                    UnresolvedRefReason::WildcardSourceUnavailable => {
+                        (5, String::new(), Vec::new())
+                    }
+                    UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                        (6, detail.budget_clone(bg)?, Vec::new())
+                    }
+                    _ => (0, String::new(), Vec::new()),
+                };
+                UnresolvedDto {
+                    file: u.file.budget_clone(bg)?,
+                    enclosing_symbol: u.enclosing_symbol.budget_clone(bg)?,
+                    line: u.line,
+                    kind: if u.kind == UnresolvedRefKind::Call {
+                        0
+                    } else {
+                        1
+                    },
+                    raw_target: u.raw_target.budget_clone(bg)?,
+                    reason_kind: rk,
+                    detail,
+                    candidates: cands,
+                }
+            }))?,
+        file_deps: bg.vec_counted(res.file_deps.keys().count(), res.file_deps.keys(), |bg, d| bg.string(d))?,
+        waiter_keys: bg.vec_counted(res.waiter_keys.keys().count(), res.waiter_keys.keys(), |bg, w| bg.string(w))?,
+        summary_rel_path: res.summary.rel_path.budget_clone(bg)?,
+        summary_module_name: res.summary.module_name.budget_clone(bg)?,
+        summary_content_blake3: res.summary.content_blake3.budget_clone(bg)?,
+        summary_body_fp: res.summary.body_fp.budget_clone(bg)?,
+        summary_resolution_fp: res.summary.resolution_fp.budget_clone(bg)?,
+        summary_completeness: if res.summary.resolution_completeness
+            == IrResolutionCompleteness::Complete
+        {
+            0
+        } else {
+            1
+        },
+        summary_has_wildcard: res.summary.has_wildcard_import,
+        summary_parse_err_cnt: res.summary.parse_error_count,
+        file_resolution_fp: res.file_resolution_fp.budget_clone(bg)?,
+        resolution_fp: res.resolution_fp.budget_clone(bg)?,
+        rejected_kt_paths: bg.vec(inv.rejected_kt_paths.iter(), |bg, v| v.budget_clone(bg))?,
+        colocated_java_paths: bg.vec(inv.colocated_java_paths.iter(), |bg, v| v.budget_clone(bg))?,
+    })
+}
+
+/// Budgeted twin of `declaration_nodes`.
+fn declaration_nodes_budgeted(bg: &mut CacheBudget<'_>, ext: &KotlinFileExtraction) -> CacheBudgetResult<Vec<IrNodeDto>> {
+    bg.vec(ext.symbols.iter(), |bg, symbol| {
+        let fingerprint = symbol.fingerprint.as_ref().map(|f| bg.fingerprint_storage(f)).transpose()?;
+        let node = source_node_fields(ext, symbol, fingerprint.as_deref());
+        Ok(IrNodeDto {
+            canonical_key: bg.string(node.canonical_key)?,
+            file_path: bg.string(&ext.rel_path)?,
+            module_name: bg.string(node.module_name)?,
+            container: bg.opt_string(node.container)?,
+            name: bg.string(node.name)?,
+            qualified_name: bg.string(node.qualified_name)?,
+            kind: bg.string(node.kind)?,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            is_module: node.identity_kind == NodeIdentityKind::Module,
+            stability: u8::from(node.identity_stability != IrIdentityStability::DurableCanonical),
+            has_parse_error: node.has_parse_error,
+            resolution_fp: bg.string(node.resolution_fp)?,
+            ast_v2_fp: fingerprint,
+        })
+    })
+}
+
+fn encode_kt_parsed_admitted(
+    ext: &KotlinFileExtraction,
+    gov: &mut ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "kotlin-cache-parsed-dto")?;
+    let dto = ext_to_dto_budgeted(&mut bg, ext)?;
+    let encoded = bg.encode(&dto, &kt_header());
+    drop(dto);
+    drop(bg);
+    encoded
+}
+
+/// Governed resolved payload. Declaration nodes come from `ext` for a freshly
+/// resolved file, or are cloned from the decoded resolution otherwise.
+fn encode_kt_resolved_admitted(
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    ext: Option<&KotlinFileExtraction>,
+    inv: &KotlinPhysicalInventory,
+    gov: &mut ResourceGovernor,
+) -> CacheBudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+    let mut bg = CacheBudget::new(gov, "kotlin-cache-resolved-dto")?;
+    let nodes = match ext {
+        Some(ext) => declaration_nodes_budgeted(&mut bg, ext)?,
+        None => res.nodes.budget_clone(&mut bg)?,
+    };
+    let dto = res_to_dto_budgeted(&mut bg, res, nodes, inv)?;
+    let encoded = bg.encode(&dto, &kt_header());
+    drop(dto);
+    drop(bg);
+    encoded
+}
+
+/// Governed Kotlin cache row. `parsed` carries an already admitted parsed
+/// payload (cold replay); otherwise the payload is encoded under admission.
+fn encode_cache_row_admitted(
+    rel: &str, ext: &KotlinFileExtraction,
+    res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
+    inventory: &KotlinPhysicalInventory,
+    parsed: Option<(Vec<u8>, crate::resource::AdmissionGuard)>,
+    gov: &mut ResourceGovernor,
+) -> CacheBudgetResult<crate::ir_cache::AdmittedCacheRow> {
+    let mut meta = CacheBudget::new(gov, "kotlin-cache-row-meta")?;
+    let rel_path = meta.string(rel)?;
+    let content_blake3 = meta.string(&ext.body_fp)?;
+    let body_fp = meta.string(&ext.body_fp)?;
+    let file_resolution_fp = meta.string(&res.file_resolution_fp)?;
+    let resolution_fp = meta.string(&res.resolution_fp)?;
+    let parse_status = meta.string(ext.parse_status.as_str())?;
+    let forward_file_deps = meta.tree_set(res.file_deps.keys().map(String::as_str))?;
+    let unresolved_waiter_keys = meta.tree_set(res.waiter_keys.keys().map(String::as_str))?;
+    let meta_guard = meta.into_guard();
+    let (parsed_payload, parsed_guard) = match parsed {
+        Some(parsed) => parsed,
+        None => encode_kt_parsed_admitted(ext, gov)?,
+    };
+    let (resolved_payload, resolved_guard) = encode_kt_resolved_admitted(res, Some(ext), inventory, gov)?;
+    crate::ir_cache::AdmittedCacheRow::new(
+        ExportedPartitionFile {
+            partition: "kotlin",
+            rel_path,
+            content_blake3,
+            body_fp,
+            file_resolution_fp,
+            resolution_fp,
+            parse_status,
+            resolution_completeness: if res.summary.resolution_completeness == IrResolutionCompleteness::Complete {
+                "complete"
+            } else {
+                "conservative_approximate"
+            },
+            parse_error_count: ext.parse_error_count,
+            has_wildcard_import: ext.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            forward_file_deps,
+            dep_group: None,
+            unresolved_waiter_keys,
+        },
+        parsed_guard,
+        resolved_guard,
+        meta_guard,
+    )
+}
+
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory,
@@ -3729,6 +4171,7 @@ fn encode_cache_row(
     Ok(row)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row_guarded(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory,
@@ -3740,6 +4183,7 @@ fn encode_cache_row_guarded(
     Ok((row, p_guard, r_guard))
 }
 
+#[cfg(test)]
 fn encode_cache_row_with_parsed(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory, parsed_payload: Vec<u8>,
@@ -3750,6 +4194,7 @@ fn encode_cache_row_with_parsed(
     Ok(row)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_cache_row_with_parsed_guarded(
     rel: &str, ext: &KotlinFileExtraction, res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inventory: &KotlinPhysicalInventory, parsed_payload: Vec<u8>,
@@ -3785,6 +4230,7 @@ fn kt_min_str_heap(s: &str) -> usize {
     if s.is_empty() { 0 } else { s.len().max(16) }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn kt_args_wire_lower_bound(args: &[KotlinCallArg], resource: &'static str) -> Result<usize, ResourceBudgetError> {
     use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
     let mut wire = crate::partition_driver::mul_work(args.len(), 20, resource)?;
@@ -3802,6 +4248,7 @@ fn kt_args_wire_lower_bound(args: &[KotlinCallArg], resource: &'static str) -> R
     Ok(wire)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn kt_parsed_wire_lower_bound(ext: &KotlinFileExtraction) -> Result<usize, ResourceBudgetError> {
     use crate::partition_driver::{add_work, rkyv_str_wire_lower_bound};
     const RES: &str = "kotlin-cache-encode";
@@ -3911,6 +4358,7 @@ fn kt_parsed_wire_lower_bound(ext: &KotlinFileExtraction) -> Result<usize, Resou
     Ok(wire)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn kt_resolved_wire_and_working_bytes(
     res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inv: &KotlinPhysicalInventory,
@@ -3983,6 +4431,7 @@ fn kt_resolved_wire_and_working_bytes(
 }
 
 #[allow(dead_code)]
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_kt_parsed_v1(
     ext: &KotlinFileExtraction,
     gov: Option<&mut ResourceGovernor>,
@@ -3990,6 +4439,7 @@ fn encode_kt_parsed_v1(
     encode_kt_parsed_v1_guarded(ext, gov).map(|(bytes, _)| bytes)
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_kt_parsed_v1_guarded(
     ext: &KotlinFileExtraction,
     gov: Option<&mut ResourceGovernor>,
@@ -4064,6 +4514,7 @@ fn decode_kt_parsed_v1(
     Ok(dto_to_ext(dto))
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn encode_kt_resolved_v1_guarded(
     res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>,
     inv: &KotlinPhysicalInventory,
@@ -4142,6 +4593,7 @@ fn decode_kt_resolved_v1(
 // DTO Conversions
 // ---------------------------------------------------------------------------
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn arg_to_dto(a: &KotlinCallArg) -> KtArgDto {
     let (kind, int_val_str, str_a, flag_a) = match &a.kind {
         KotlinArgKind::IntLiteral(v) => (0, v.to_string(), String::new(), false),
@@ -4195,6 +4647,7 @@ fn dto_to_arg(d: KtArgDto) -> KotlinCallArg {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn ext_to_dto(e: &KotlinFileExtraction) -> KtParsedDto {
     let (sr_k, sr_m, sr_s) = match &e.source_root {
         KotlinSourceRoot::Clean {
@@ -4632,6 +5085,7 @@ fn dto_to_ext(d: KtParsedDto) -> KotlinFileExtraction {
     }
 }
 
+#[cfg(any(test, feature = "compact-test-support"))]
 fn res_to_dto(res: &FileResolutionOutput<impl AsRef<[PartitionEdge]>, impl AsRef<[UnresolvedReference]>, impl DependencyKeyRows>, inv: &KotlinPhysicalInventory) -> KtResolvedDto {
     KtResolvedDto {
         nodes: res.nodes.clone(),
@@ -5184,44 +5638,12 @@ mod compact_driver {
 
     struct ColdParsedFile {
         payload: Vec<u8>,
-        _admission: AdmissionGuard,
+        admission: AdmissionGuard,
     }
 
     struct ColdParsedReplay {
         files: BudgetedVec<Option<ColdParsedFile>>,
         remaining_bytes: usize,
-    }
-
-    enum ReplayArchiveWriter {
-        Count { length: usize, limit: usize },
-        Bytes(Vec<u8>),
-    }
-
-    impl rkyv::ser::Positional for ReplayArchiveWriter {
-        fn pos(&self) -> usize {
-            match self {
-                Self::Count { length, .. } => *length,
-                Self::Bytes(bytes) => bytes.len() - KT_HEADER_LEN,
-            }
-        }
-    }
-
-    impl rkyv::ser::Writer<rancor::Failure> for ReplayArchiveWriter {
-        fn write(&mut self, bytes: &[u8]) -> Result<(), rancor::Failure> {
-            match self {
-                Self::Count { length, limit } => {
-                    *length = length.checked_add(bytes.len())
-                        .filter(|end| end <= limit).ok_or(rancor::Failure)?;
-                }
-                Self::Bytes(buffer) => {
-                    if bytes.len() > buffer.capacity() - buffer.len() {
-                        return Err(rancor::Failure);
-                    }
-                    buffer.extend_from_slice(bytes);
-                }
-            }
-            Ok(())
-        }
     }
 
     impl ColdParsedReplay {
@@ -5256,29 +5678,26 @@ mod compact_driver {
                 // Select the existing source batch route for a large file before serializing it.
                 return Ok(None);
             }
-            let _codec = match admit_working_set(gov, "kotlin-cold-cache-codec", &[(1, capacity.bytes())]) {
-                Ok(guard) => guard,
-                Err(ResourceBudgetError::WorkingBudgetExceeded { .. }) => return Ok(None),
-                Err(error) => return Err(error.into()),
+            // The DTO and the governed rkyv writer admit every allocation before
+            // it is made; a cache-only working-budget denial skips the replay.
+            let encoded = match encode_kt_parsed_admitted(ext, gov) {
+                Ok(encoded) => encoded,
+                Err(crate::ir_cache::CompactCacheLoadError::Resource(error)) => return Err(error.into()),
+                Err(_) => return Ok(None),
             };
-            let dto = ext_to_dto(ext);
-            let writer = ReplayArchiveWriter::Count { length: 0, limit };
-            let counted = rkyv::api::high::to_bytes_in::<_, rancor::Failure>(&dto, writer);
-            let Ok(ReplayArchiveWriter::Count { length, .. }) = counted else { return Ok(None) };
-            let bytes = add_work(KT_HEADER_LEN, length, Self::RESOURCE)?;
+            let (encoded, _encoded_guard) = encoded;
+            let bytes = encoded.len();
+            if bytes > limit.saturating_add(KT_HEADER_LEN) {
+                return Ok(None);
+            }
             let admission = gov.try_admit_guard(
                 CapacityClass::PersistentGraph, Self::PHASE, Self::RESOURCE, bytes as u64,
             )?;
-            let mut output = crate::resource::allocate_admitted_vec(bytes, Self::PHASE, Self::RESOURCE)?;
-            write_kt_header(&mut output);
-            let writer = rkyv::api::high::to_bytes_in::<_, rancor::Failure>(&dto, ReplayArchiveWriter::Bytes(output))
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "Kotlin cache replay size changed during serialization"))?;
-            let ReplayArchiveWriter::Bytes(payload) = writer else { unreachable!("archive writer preserves its variant") };
-            if payload.len() != bytes {
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Kotlin cache replay length changed during serialization").into());
-            }
+            let mut payload = crate::resource::allocate_admitted_vec(bytes, Self::PHASE, Self::RESOURCE)?;
+            payload.extend_from_slice(&encoded);
+            drop(encoded);
             self.remaining_bytes -= bytes;
-            Ok(Some(ColdParsedFile { payload, _admission: admission }))
+            Ok(Some(ColdParsedFile { payload, admission }))
         }
     }
 
@@ -5581,8 +6000,8 @@ mod compact_driver {
             let mut scratch = batch.rust_scratch(gov)?;
             let ext = parser.extract_with_scratch(&entry.rel_path, batch.bytes(), &mut scratch)?;
             parser.reset();
-            let (payload, held) = encode_kt_parsed_v1_guarded(&ext, Some(gov))?;
-            let (payload, held) = crate::ir_cache::compress_admitted_cache_blob(payload, held, gov)?;
+            let (payload, held) = encode_kt_parsed_admitted(&ext, gov)?;
+            let (payload, held) = crate::ir_cache::compress_admitted_cache_blob(payload, Some(held), gov)?;
             edits.insert(index, (payload, held));
             changed.insert(entry.rel_path.clone());
             add_kotlin_summary(&mut exports, ext, gov)?;
@@ -5649,8 +6068,8 @@ mod compact_driver {
                     drop(resolved_bytes);
                     drop(_scratch);
                     let (new_resolved, new_r_guard) =
-                        encode_kt_resolved_v1_guarded(&resolved, &next_inventory, Some(gov))?;
-                    old.refresh_resolved_payload_admitted(new_resolved, new_r_guard, gov)?;
+                        encode_kt_resolved_admitted(&resolved, None, &next_inventory, gov)?;
+                    old.refresh_resolved_payload_admitted(new_resolved, Some(new_r_guard), gov)?;
                 }
                 rows.push(old);
                 continue;
@@ -5700,10 +6119,8 @@ mod compact_driver {
                 (ext.symbols.len(), RESOLVER_ROW_WIDTH), (4, payload_len), (4, key_bytes), (4, path_bytes),
             ])?;
 
-            let resolved = resolve_file_with_admission(&ext, &ctx, true, Some(gov))?;
-            let (exported, p_guard, r_guard) =
-                encode_cache_row_guarded(&ext.rel_path, &ext, &resolved, &next_inventory, Some(gov))?;
-            rows.push(exported.into_hydrated_admitted(gov, p_guard, r_guard, None)?);
+            let resolved = resolve_file_with_admission(&ext, &ctx, false, Some(gov))?;
+            rows.push(encode_cache_row_admitted(&ext.rel_path, &ext, &resolved, &next_inventory, None, gov)?.into_hydrated(gov)?);
             resolved_count += 1;
         }
         Ok((parsed_count, resolved_count))
@@ -5791,18 +6208,15 @@ mod compact_driver {
                     (4, key_bytes), (4, path_bytes),
                 ])?;
 
-                let mut resolved = resolve_file_with_admission(&ext, &ctx, cache_rows.is_some(), Some(gov))?;
+                let mut resolved = resolve_file_with_admission(&ext, &ctx, false, Some(gov))?;
                 sink.update_file(&resolved.summary, gov).map_err(compact_error)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    let row = if let Some(cached) = cached.as_mut() {
-                        encode_cache_row_with_parsed(
-                            &ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory,
-                            std::mem::take(&mut cached.payload), Some(gov),
-                        )
-                    } else {
-                        encode_cache_row(&ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory, Some(gov))
-                    };
-                    if !capture(row) {
+                    // A replayed parse payload moves into the row with its admission.
+                    let replayed = cached.take().map(|cached| (cached.payload, cached.admission));
+                    let row = encode_cache_row_admitted(
+                        &ext.rel_path, &ext, &resolved, &batches.inventory.kotlin_inventory, replayed, gov,
+                    );
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }

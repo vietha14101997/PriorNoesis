@@ -317,6 +317,7 @@ impl<'a> std::ops::Deref for AdmittedPayload<'a> {
     feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
 ))]
 impl<'a> AdmittedPayload<'a> {
+    #[allow(dead_code)]
     pub(crate) fn as_slice(&self) -> &[u8] {
         self.bytes.as_ref()
     }
@@ -1233,13 +1234,25 @@ fn lz4_block_decompress_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>
 pub(crate) fn maybe_compress_cache_blob(
     raw: Vec<u8>,
     min_threshold: usize,
-    mut gov: Option<&mut crate::resource::ResourceGovernor>,
+    gov: Option<&mut crate::resource::ResourceGovernor>,
 ) -> Result<Vec<u8>, IrCacheError> {
+    maybe_compress_cache_blob_guarded(raw, min_threshold, gov).map(|(out, _guard)| out)
+}
+
+/// Like [`maybe_compress_cache_blob`], but returns the guard that admitted the
+/// compressed output so the caller can keep it until a new owner holds its own
+/// reservation. `None` means `raw` was returned unchanged under its existing
+/// reservation (or no governor was supplied).
+pub(crate) fn maybe_compress_cache_blob_guarded(
+    raw: Vec<u8>,
+    min_threshold: usize,
+    mut gov: Option<&mut crate::resource::ResourceGovernor>,
+) -> Result<(Vec<u8>, Option<crate::resource::AdmissionGuard>), IrCacheError> {
     if raw.starts_with(IR_CACHE_LZ4_MAGIC)
         || raw.len() < min_threshold
         || raw.len() > u32::MAX as usize
     {
-        return Ok(raw);
+        return Ok((raw, None));
     }
     let _scratch_guard = if let Some(g) = gov.as_deref_mut() {
         Some(
@@ -1272,12 +1285,12 @@ pub(crate) fn maybe_compress_cache_blob(
     scratch.extend_from_slice(&0u32.to_le_bytes());
     let compressed = lz4_block_compress_into(&raw, &mut scratch, raw.len());
     if !compressed || scratch.len() >= raw.len() {
-        return Ok(raw);
+        return Ok((raw, None));
     }
     let comp_len = (scratch.len() - IR_CACHE_LZ4_HEADER_LEN) as u32;
     scratch[12..16].copy_from_slice(&comp_len.to_le_bytes());
     let out_len = scratch.len();
-    let _out_guard = if let Some(g) = gov.as_deref_mut() {
+    let out_guard = if let Some(g) = gov.as_deref_mut() {
         Some(
             g.try_admit_guard(
                 crate::resource::CapacityClass::TransientWorking,
@@ -1301,7 +1314,7 @@ pub(crate) fn maybe_compress_cache_blob(
         IrCacheError::CapExceeded(format!("LZ4 exact output reserve failed ({out_len} bytes)"))
     })?;
     out.extend_from_slice(&scratch);
-    Ok(out)
+    Ok((out, out_guard))
 }
 
 #[allow(dead_code)]
@@ -2458,7 +2471,9 @@ pub(crate) struct ExportedPartitionFile {
 }
 
 #[cfg(any(feature = "lang-python", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-rust", feature = "lang-bash", feature = "lang-swift", feature = "lang-c", feature = "lang-cpp", feature = "lang-csharp", feature = "lang-java", feature = "lang-kotlin", feature = "lang-go"))]
-pub(crate) type CacheRowVisitor<'a> = &'a mut dyn FnMut(Result<ExportedPartitionFile, IrCacheError>) -> bool;
+/// Cold capture callback. Rows arrive with the guards that admitted their
+/// allocations; the receiver drops those guards only after it holds its own.
+pub(crate) type CacheRowVisitor<'a> = &'a mut dyn FnMut(Result<AdmittedCacheRow, IrCacheError>) -> bool;
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -2569,10 +2584,9 @@ pub(crate) fn compress_admitted_cache_blob(
         let guard = ensure_guard_covers(raw_guard, cap, gov, "hydrated-cache-blob")?;
         return Ok((raw, guard));
     }
-    let out = maybe_compress_cache_blob(raw, IR_CACHE_LZ4_FILE_MIN_BYTES, Some(gov))
+    let (out, out_guard) = maybe_compress_cache_blob_guarded(raw, IR_CACHE_LZ4_FILE_MIN_BYTES, Some(gov))
         .map_err(CompactCacheLoadError::Cache)?;
-    if out.starts_with(IR_CACHE_LZ4_MAGIC) {
-        let out_guard = admit_cache_working_set(gov, "hydrated-cache-blob", &[(1, out.capacity())])?;
+    if let Some(out_guard) = out_guard {
         drop(raw_guard);
         Ok((out, out_guard))
     } else {
@@ -2580,6 +2594,786 @@ pub(crate) fn compress_admitted_cache_blob(
         let guard = ensure_guard_covers(raw_guard, cap, gov, "hydrated-cache-blob")?;
         Ok((out, guard))
     }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) const CACHE_ENCODE_PHASE: &str = "ir-cache-encode";
+
+/// Bytes charged for one B-tree entry built during cache encoding: a full node
+/// of keys, values and child slots plus node header slack per inserted entry.
+/// This also covers the temporary sorted buffer used by bulk construction.
+#[allow(dead_code)]
+pub(crate) const fn cache_tree_row<K, V>() -> usize {
+    12 * (std::mem::size_of::<(K, V)>() + std::mem::size_of::<usize>()) + 128
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+fn cache_budget_error(error: crate::resource::ResourceBudgetError) -> CompactCacheLoadError {
+    match error {
+        crate::resource::ResourceBudgetError::WorkingBudgetExceeded { .. } => {
+            CompactCacheLoadError::Cache(IrCacheError::CapExceeded(error.to_string()))
+        }
+        other => CompactCacheLoadError::Resource(other),
+    }
+}
+
+/// Shared pre-admission ledger for building one cache-row payload or its row
+/// metadata.
+///
+/// Invariant: every owned allocation made while building cache DTOs, row
+/// metadata and encoded payloads is admitted through this budget (or through
+/// the budgeted rkyv writer it delegates to) *before* the allocation is made.
+/// The accumulated guard is returned to the caller and must outlive the
+/// allocations it covers; a post-allocation top-up never satisfies admission.
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+pub(crate) struct CacheEncodeBudget<'g> {
+    gov: &'g mut crate::resource::ResourceGovernor,
+    guard: crate::resource::AdmissionGuard,
+    resource: &'static str,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+#[allow(dead_code)]
+impl<'g> CacheEncodeBudget<'g> {
+    pub(crate) fn new(
+        gov: &'g mut crate::resource::ResourceGovernor,
+        resource: &'static str,
+    ) -> Result<Self, CompactCacheLoadError> {
+        let guard = gov
+            .try_admit_guard(crate::resource::CapacityClass::TransientWorking, CACHE_ENCODE_PHASE, resource, 0)
+            .map_err(cache_budget_error)?;
+        Ok(Self { gov, guard, resource })
+    }
+
+    pub(crate) fn admit(&mut self, bytes: usize) -> Result<(), CompactCacheLoadError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let more = self
+            .gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                CACHE_ENCODE_PHASE,
+                self.resource,
+                bytes as u64,
+            )
+            .map_err(cache_budget_error)?;
+        self.guard.absorb(more);
+        Ok(())
+    }
+
+    fn checked(&self, left: usize, right: usize) -> Result<usize, CompactCacheLoadError> {
+        left.checked_mul(right).ok_or(CompactCacheLoadError::Resource(
+            crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: CACHE_ENCODE_PHASE,
+                resource: self.resource,
+            },
+        ))
+    }
+
+    /// `str::to_owned` allocates exactly `len` bytes.
+    pub(crate) fn string(&mut self, text: &str) -> Result<String, CompactCacheLoadError> {
+        self.admit(text.len())?;
+        Ok(text.to_owned())
+    }
+
+    pub(crate) fn opt_string(&mut self, text: Option<&str>) -> Result<Option<String>, CompactCacheLoadError> {
+        text.map(|text| self.string(text)).transpose()
+    }
+
+    /// `[&str]::concat` sizes its single allocation to the exact total length.
+    pub(crate) fn concat(&mut self, parts: &[&str]) -> Result<String, CompactCacheLoadError> {
+        let len = parts.iter().try_fold(0usize, |acc, part| acc.checked_add(part.len())).ok_or(
+            CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::CapacityArithmeticOverflow {
+                phase: CACHE_ENCODE_PHASE,
+                resource: self.resource,
+            }),
+        )?;
+        self.admit(len)?;
+        Ok(parts.concat())
+    }
+
+    pub(crate) fn strings<S: AsRef<str>>(&mut self, items: &[S]) -> Result<Vec<String>, CompactCacheLoadError> {
+        self.vec(items.iter(), |budget, item| budget.string(item.as_ref()))
+    }
+
+    /// Admits the exact spine (`len * size_of::<U>()`) before reserving it, then
+    /// lets `map` admit each element's owned heap before building the element.
+    pub(crate) fn vec<I: ExactSizeIterator, U>(
+        &mut self,
+        iter: I,
+        mut map: impl FnMut(&mut Self, I::Item) -> Result<U, CompactCacheLoadError>,
+    ) -> Result<Vec<U>, CompactCacheLoadError> {
+        let len = iter.len();
+        let spine = self.checked(len, std::mem::size_of::<U>())?;
+        self.admit(spine)?;
+        let mut out = Vec::new();
+        if len > 0 {
+            out.try_reserve_exact(len).map_err(|_| {
+                CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::AllocatorReserveFailed {
+                    phase: CACHE_ENCODE_PHASE,
+                    resource: self.resource,
+                    requested_bytes: spine as u64,
+                })
+            })?;
+        }
+        for item in iter {
+            out.push(map(self, item)?);
+        }
+        Ok(out)
+    }
+
+    /// `vec` for iterators that only expose their length through a separate
+    /// count; the iterator must yield exactly `len` items.
+    pub(crate) fn vec_counted<I: Iterator, U>(
+        &mut self,
+        len: usize,
+        iter: I,
+        map: impl FnMut(&mut Self, I::Item) -> Result<U, CompactCacheLoadError>,
+    ) -> Result<Vec<U>, CompactCacheLoadError> {
+        struct Exact<I>(I, usize);
+        impl<I: Iterator> Iterator for Exact<I> {
+            type Item = I::Item;
+            fn next(&mut self) -> Option<I::Item> {
+                if self.1 == 0 {
+                    return None;
+                }
+                self.1 -= 1;
+                self.0.next()
+            }
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (self.1, Some(self.1))
+            }
+        }
+        impl<I: Iterator> ExactSizeIterator for Exact<I> {}
+        let mut iter = iter;
+        let out = self.vec(Exact(&mut iter, len), map)?;
+        if out.len() != len || iter.next().is_some() {
+            return Err(IrCacheError::Integrity("cache encode row count changed during encoding".into()).into());
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn tree_set<'s>(
+        &mut self,
+        items: impl Iterator<Item = &'s str>,
+    ) -> Result<BTreeSet<String>, CompactCacheLoadError> {
+        let mut out = BTreeSet::new();
+        for item in items {
+            self.admit(cache_tree_row::<String, ()>())?;
+            out.insert(self.string(item)?);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn tree_map<T, K: Ord, V>(
+        &mut self,
+        items: impl Iterator<Item = T>,
+        mut map: impl FnMut(&mut Self, T) -> Result<(K, V), CompactCacheLoadError>,
+    ) -> Result<BTreeMap<K, V>, CompactCacheLoadError> {
+        let mut out = BTreeMap::new();
+        for item in items {
+            self.admit(cache_tree_row::<K, V>())?;
+            let (key, value) = map(self, item)?;
+            out.insert(key, value);
+        }
+        Ok(out)
+    }
+
+    /// Serializes through the governed rkyv writer. The writer admits its
+    /// buffer, growth overlap and scratch before allocating and returns the
+    /// encoded payload with the guard that covers its capacity.
+    pub(crate) fn encode<T>(
+        &mut self,
+        value: &T,
+        prefix: &[u8],
+    ) -> Result<(Vec<u8>, crate::resource::AdmissionGuard), CompactCacheLoadError>
+    where
+        T: for<'a, 'w> rkyv::Serialize<
+            rkyv::rancor::Strategy<
+                rkyv::ser::Serializer<
+                    BudgetedRkyvWriter<'w>,
+                    rkyv::ser::allocator::SubAllocator<'a>,
+                    rkyv::ser::sharing::Unshare,
+                >,
+                rancor::Error,
+            >,
+        >,
+    {
+        let (grown, grown_guard) = encode_rkyv_admitted_with_prefix_guarded(
+            value,
+            prefix,
+            priornoesis_storage::MAX_BLOB_BYTES,
+            0,
+            64 * 1024,
+            self.gov,
+        )
+        .map_err(CompactCacheLoadError::Cache)?;
+        if grown.capacity() == grown.len() {
+            return Ok((grown, grown_guard));
+        }
+        // The writer grows geometrically; retained payloads are copied into an
+        // exact buffer whose admission precedes it, then the grown buffer and
+        // its admission are released together.
+        let exact_guard = self
+            .gov
+            .try_admit_guard(
+                crate::resource::CapacityClass::TransientWorking,
+                CACHE_ENCODE_PHASE,
+                "rkyv-exact-payload",
+                grown.len() as u64,
+            )
+            .map_err(cache_budget_error)?;
+        let mut exact = Vec::new();
+        exact.try_reserve_exact(grown.len()).map_err(|_| {
+            CompactCacheLoadError::Resource(crate::resource::ResourceBudgetError::AllocatorReserveFailed {
+                phase: CACHE_ENCODE_PHASE,
+                resource: "rkyv-exact-payload",
+                requested_bytes: grown.len() as u64,
+            })
+        })?;
+        exact.extend_from_slice(&grown);
+        drop(grown);
+        drop(grown_guard);
+        Ok((exact, exact_guard))
+    }
+
+    /// `Debug` text built in one exact allocation: its length is measured with
+    /// a non-allocating writer and admitted before the string is reserved.
+    pub(crate) fn debug_string(&mut self, value: &dyn std::fmt::Debug) -> Result<String, CompactCacheLoadError> {
+        struct Count(usize);
+        impl std::fmt::Write for Count {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                self.0 += s.len();
+                Ok(())
+            }
+        }
+        let mut count = Count(0);
+        std::fmt::write(&mut count, format_args!("{value:?}")).expect("Debug formatting is infallible");
+        self.admit(count.0)?;
+        let mut text = String::new();
+        text.try_reserve_exact(count.0)
+            .map_err(|_| IrCacheError::CapExceeded("cache encode text reserve failed".into()))?;
+        std::fmt::write(&mut text, format_args!("{value:?}")).expect("Debug formatting is infallible");
+        Ok(text)
+    }
+
+    /// Releases admission for a temporary that has already been dropped.
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let bytes = (bytes as u64).min(self.guard.bytes());
+        if bytes > 0 {
+            self.guard.release_part(bytes);
+        }
+    }
+
+    /// Storage spelling of a fingerprint, built without formatting buffers:
+    /// the digits and hex are written to stack arrays and joined by `concat`.
+    pub(crate) fn fingerprint_storage(&mut self, fp: &Fingerprint) -> Result<String, CompactCacheLoadError> {
+        use std::io::Write;
+        match fp {
+            Fingerprint::LegacyV1(s) => self.string(s),
+            Fingerprint::AstV2 { lang, normalizer_ver, grammar_epoch, blake3_128 } => {
+                let mut digits = [0u8; 32];
+                let mut cursor = std::io::Cursor::new(&mut digits[..]);
+                write!(cursor, ":{normalizer_ver}:{grammar_epoch}:").expect("u16/u32 digits fit");
+                let used = cursor.position() as usize;
+                let mut hex_buf = [0u8; 32];
+                hex::encode_to_slice(blake3_128, &mut hex_buf).expect("16 bytes encode to 32 hex digits");
+                let digits = std::str::from_utf8(&digits[..used]).expect("ASCII digits");
+                let hex_text = std::str::from_utf8(&hex_buf).expect("ASCII hex");
+                self.concat(&["ast-v2:", lang, digits, hex_text])
+            }
+        }
+    }
+
+    pub(crate) fn governor(&mut self) -> &mut crate::resource::ResourceGovernor {
+        self.gov
+    }
+
+    pub(crate) fn admitted_bytes(&self) -> u64 {
+        self.guard.bytes()
+    }
+
+    pub(crate) fn into_guard(self) -> crate::resource::AdmissionGuard {
+        self.guard
+    }
+}
+
+/// A cache row whose payload and metadata allocations were admitted before
+/// they were made. Guards travel with the row until a retained owner
+/// (`HydratedPartitionFile::row_guard` or staged persistent rows) takes over.
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+#[derive(Debug)]
+pub(crate) struct AdmittedCacheRow {
+    row: ExportedPartitionFile,
+    parsed_guard: crate::resource::AdmissionGuard,
+    resolved_guard: crate::resource::AdmissionGuard,
+    meta_guard: crate::resource::AdmissionGuard,
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl AdmittedCacheRow {
+    /// Binds the guards to the row and verifies that each guard covers the
+    /// capacity it owns. Coverage that is missing here was never admitted
+    /// before allocation, so it is rejected rather than topped up.
+    pub(crate) fn new(
+        row: ExportedPartitionFile,
+        parsed_guard: crate::resource::AdmissionGuard,
+        resolved_guard: crate::resource::AdmissionGuard,
+        meta_guard: crate::resource::AdmissionGuard,
+    ) -> Result<Self, CompactCacheLoadError> {
+        let uncovered = [
+            ("parsed payload", row.parsed_payload.capacity() as u64, parsed_guard.bytes()),
+            ("resolved payload", row.resolved_payload.capacity() as u64, resolved_guard.bytes()),
+            ("row metadata", exported_metadata_allocated_bytes(&row) as u64, meta_guard.bytes()),
+        ]
+        .into_iter()
+        .find(|(_, owned, admitted)| owned > admitted);
+        if let Some((what, owned, admitted)) = uncovered {
+            return Err(IrCacheError::Integrity(format!(
+                "{} cache row {what} owns {owned} bytes but only {admitted} bytes were admitted before allocation",
+                row.rel_path
+            ))
+            .into());
+        }
+        Ok(Self { row, parsed_guard, resolved_guard, meta_guard })
+    }
+
+    /// Hands the row to a new owner. The returned guards must be dropped only
+    /// after that owner holds its own reservation for the row's allocations.
+    pub(crate) fn into_parts(self) -> (ExportedPartitionFile, [crate::resource::AdmissionGuard; 3]) {
+        let Self { row, parsed_guard, resolved_guard, meta_guard } = self;
+        (row, [parsed_guard, resolved_guard, meta_guard])
+    }
+
+    /// Converts into a retained row. Payloads at or above the LZ4 threshold are
+    /// compressed under governed admission; the compressed buffer's guard
+    /// replaces the raw guard only after the compressed buffer exists.
+    pub(crate) fn into_hydrated(
+        self,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<HydratedPartitionFile, CompactCacheLoadError> {
+        let Self { row, parsed_guard, resolved_guard, meta_guard } = self;
+        // Admits the owned partition/completeness strings before `into()` makes them.
+        let mut row_guard = ensure_guard_covers(
+            Some(meta_guard),
+            exported_metadata_owned_bytes(&row),
+            gov,
+            "hydrated-cache-row-meta",
+        )?;
+        let (parsed_payload, p_guard) = compress_admitted_cache_blob(row.parsed_payload, Some(parsed_guard), gov)?;
+        row_guard.absorb(p_guard);
+        let (resolved_payload, r_guard) =
+            compress_admitted_cache_blob(row.resolved_payload, Some(resolved_guard), gov)?;
+        row_guard.absorb(r_guard);
+        Ok(HydratedPartitionFile {
+            rel_path: row.rel_path,
+            partition: row.partition.into(),
+            content_blake3: row.content_blake3,
+            body_fp: row.body_fp,
+            file_resolution_fp: row.file_resolution_fp,
+            resolution_fp: row.resolution_fp,
+            resolution_completeness: row.resolution_completeness.into(),
+            parse_status: row.parse_status,
+            parse_error_count: row.parse_error_count,
+            has_wildcard_import: row.has_wildcard_import,
+            parsed_payload,
+            resolved_payload,
+            expected_file_deps: row.forward_file_deps,
+            expected_dep_group: row.dep_group,
+            expected_waiter_keys: row.unresolved_waiter_keys,
+            row_guard: Some(row_guard),
+        })
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+#[allow(dead_code)]
+impl CacheEncodeBudget<'_> {
+    pub(crate) fn symbol_key(&mut self, k: &SymbolKey) -> Result<SymbolKeyDto, CompactCacheLoadError> {
+        Ok(SymbolKeyDto {
+            rel_path: self.string(&k.rel_path)?,
+            container: self.opt_string(k.container.as_deref())?,
+            name: self.string(&k.name)?,
+            kind: self.string(&k.kind)?,
+            sig_hash: self.opt_string(k.sig_hash.as_deref())?,
+        })
+    }
+
+    pub(crate) fn fingerprint(&mut self, fp: &Fingerprint) -> Result<FingerprintDto, CompactCacheLoadError> {
+        Ok(match fp {
+            Fingerprint::LegacyV1(s) => FingerprintDto::LegacyV1(self.string(s)?),
+            Fingerprint::AstV2 { lang, normalizer_ver, grammar_epoch, blake3_128 } => FingerprintDto::AstV2 {
+                lang: self.string(lang)?,
+                normalizer_ver: *normalizer_ver,
+                grammar_epoch: *grammar_epoch,
+                blake3_128: *blake3_128,
+            },
+        })
+    }
+
+    pub(crate) fn capability(&mut self, c: &FileCapability) -> Result<FileCapabilityDto, CompactCacheLoadError> {
+        Ok(FileCapabilityDto {
+            language: self.string(&c.language)?,
+            analysis_tier: c.analysis_tier,
+            parse_status: self.string(&c.parse_status)?,
+            symbol_resolution: self.string(&c.symbol_resolution)?,
+            call_graph: self.string(&c.call_graph)?,
+            unresolved_references: c.unresolved_references,
+        })
+    }
+
+    pub(crate) fn summary(&mut self, s: &FileIrSummary) -> Result<FileIrSummaryDto, CompactCacheLoadError> {
+        Ok(FileIrSummaryDto {
+            rel_path: self.string(&s.rel_path)?,
+            module_name: self.string(&s.module_name)?,
+            content_blake3: self.string(&s.content_blake3)?,
+            body_fp: self.string(&s.body_fp)?,
+            resolution_fp: self.string(&s.resolution_fp)?,
+            resolution_completeness: s.resolution_completeness.into(),
+            has_wildcard_import: s.has_wildcard_import,
+            parse_error_count: s.parse_error_count,
+            capability: self.capability(&s.capability)?,
+        })
+    }
+
+    pub(crate) fn node_fields(
+        &mut self,
+        file: &str,
+        node: crate::compact_ir::CompactNodeFields<'_>,
+    ) -> Result<IrNodeDto, CompactCacheLoadError> {
+        Ok(IrNodeDto {
+            canonical_key: self.string(node.canonical_key)?,
+            file_path: self.string(file)?,
+            module_name: self.string(node.module_name)?,
+            container: self.opt_string(node.container)?,
+            name: self.string(node.name)?,
+            qualified_name: self.string(node.qualified_name)?,
+            kind: self.string(node.kind)?,
+            start_line: node.start_line,
+            end_line: node.end_line,
+            identity_kind: node.identity_kind.into(),
+            identity_stability: node.identity_stability.into(),
+            has_parse_error: node.has_parse_error,
+            ast_v2_fp: self.opt_string(node.ast_v2_fp)?,
+            resolution_fp: self.string(node.resolution_fp)?,
+            docstring: self.opt_string(node.docstring)?,
+        })
+    }
+
+    pub(crate) fn edge(&mut self, edge: &crate::compact_ir::PartitionEdge) -> Result<IrEdgeDto, CompactCacheLoadError> {
+        let fields = edge.fields();
+        Ok(IrEdgeDto {
+            src: self.string(fields.src)?,
+            dst: self.string(fields.dst)?,
+            relation: fields.relation,
+            confidence: fields.confidence,
+            prov_kind: fields.kind.into(),
+            prov_site_file: self.string(fields.site_file)?,
+            prov_site_line: fields.site_line,
+            prov_evidence: self.strings(fields.evidence)?,
+        })
+    }
+
+    pub(crate) fn unresolved_reason(
+        &mut self,
+        r: &UnresolvedRefReason,
+    ) -> Result<UnresolvedRefReasonDto, CompactCacheLoadError> {
+        Ok(match r {
+            UnresolvedRefReason::AmbiguousTarget { candidates } => {
+                UnresolvedRefReasonDto::AmbiguousTarget { candidates: self.strings(candidates)? }
+            }
+            UnresolvedRefReason::SnapshotOrdinalOnlyTarget { candidates } => {
+                UnresolvedRefReasonDto::SnapshotOrdinalOnlyTarget { candidates: self.strings(candidates)? }
+            }
+            UnresolvedRefReason::UnsupportedBuildConfig { detail } => {
+                UnresolvedRefReasonDto::UnsupportedBuildConfig { detail: self.string(detail)? }
+            }
+            // The remaining variants carry no owned data.
+            other => other.into(),
+        })
+    }
+
+    pub(crate) fn unresolved(
+        &mut self,
+        u: &UnresolvedReference,
+    ) -> Result<UnresolvedReferenceDto, CompactCacheLoadError> {
+        Ok(UnresolvedReferenceDto {
+            file: self.string(&u.file)?,
+            enclosing_symbol: self.opt_string(u.enclosing_symbol.as_deref())?,
+            line: u.line,
+            kind: u.kind.into(),
+            raw_target: self.string(&u.raw_target)?,
+            reason: self.unresolved_reason(&u.reason)?,
+        })
+    }
+
+    pub(crate) fn probed_target(&mut self, p: &ProbedTarget) -> Result<ProbedTargetDto, CompactCacheLoadError> {
+        Ok(ProbedTargetDto {
+            specifier: self.string(&p.specifier)?,
+            probed_rel_path: self.string(&p.probed_rel_path)?,
+            outcome: p.outcome.into(),
+        })
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Deep clone whose every owned allocation is admitted through the budget
+/// before it is made. `Vec` clones reserve exactly `len` elements and `String`
+/// clones exactly `len` bytes, matching the admitted amounts.
+pub(crate) trait BudgetClone: Sized {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError>;
+}
+
+/// Implements [`BudgetClone`] for types without owned heap data.
+#[allow(unused_macros)]
+macro_rules! budget_clone_copy {
+    ($($ty:ty),* $(,)?) => {
+        $(impl crate::ir_cache::BudgetClone for $ty {
+            fn budget_clone(
+                &self,
+                _: &mut crate::ir_cache::CacheEncodeBudget<'_>,
+            ) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+                Ok(*self)
+            }
+        })*
+    };
+}
+
+/// Implements [`BudgetClone`] for a struct by cloning every named field; a
+/// field missing from the list is a compile error, so the clone cannot drift.
+#[allow(unused_macros)]
+macro_rules! budget_clone_struct {
+    ($ty:ident { $($field:ident),* $(,)? }) => {
+        impl crate::ir_cache::BudgetClone for $ty {
+            fn budget_clone(
+                &self,
+                b: &mut crate::ir_cache::CacheEncodeBudget<'_>,
+            ) -> Result<Self, crate::ir_cache::CompactCacheLoadError> {
+                Ok(Self { $($field: crate::ir_cache::BudgetClone::budget_clone(&self.$field, b)?),* })
+            }
+        }
+    };
+}
+
+#[allow(unused_imports)]
+pub(crate) use {budget_clone_copy, budget_clone_struct};
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+budget_clone_copy!(bool, u8, u16, u32, u64, usize, i32, i64);
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl BudgetClone for String {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        b.string(self)
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: BudgetClone> BudgetClone for Option<T> {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        self.as_ref().map(|value| value.budget_clone(b)).transpose()
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: BudgetClone> BudgetClone for Vec<T> {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        b.vec(self.iter(), |b, value| value.budget_clone(b))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<A: BudgetClone, B: BudgetClone> BudgetClone for (A, B) {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        Ok((self.0.budget_clone(b)?, self.1.budget_clone(b)?))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<A: BudgetClone, B: BudgetClone, C: BudgetClone> BudgetClone for (A, B, C) {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        Ok((self.0.budget_clone(b)?, self.1.budget_clone(b)?, self.2.budget_clone(b)?))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<A: BudgetClone, B: BudgetClone, C: BudgetClone, D: BudgetClone> BudgetClone for (A, B, C, D) {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        Ok((self.0.budget_clone(b)?, self.1.budget_clone(b)?, self.2.budget_clone(b)?, self.3.budget_clone(b)?))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: BudgetClone> BudgetClone for Box<T> {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        let inner = (**self).budget_clone(b)?;
+        b.admit(std::mem::size_of::<T>())?;
+        Ok(Box::new(inner))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<K: BudgetClone + Ord, V: BudgetClone> BudgetClone for BTreeMap<K, V> {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        b.tree_map(self.iter(), |b, (k, v)| Ok((k.budget_clone(b)?, v.budget_clone(b)?)))
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+impl<T: BudgetClone + Ord> BudgetClone for BTreeSet<T> {
+    fn budget_clone(&self, b: &mut CacheEncodeBudget<'_>) -> Result<Self, CompactCacheLoadError> {
+        let mut out = BTreeSet::new();
+        for value in self {
+            b.admit(cache_tree_row::<T, ()>())?;
+            out.insert(value.budget_clone(b)?);
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Budgeted counterpart of `From<&T>` for cache DTOs: the conversion admits
+/// each owned allocation before making it.
+pub(crate) trait BudgetFrom<T: ?Sized>: Sized {
+    fn budget_from(b: &mut CacheEncodeBudget<'_>, value: &T) -> Result<Self, CompactCacheLoadError>;
+}
+
+macro_rules! budget_from_method {
+    ($($dto:ty => $src:ty, $method:ident;)*) => {
+        $(
+            #[cfg(any(
+                feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+                feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+                feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+            ))]
+            impl BudgetFrom<$src> for $dto {
+                fn budget_from(b: &mut CacheEncodeBudget<'_>, value: &$src) -> Result<Self, CompactCacheLoadError> {
+                    b.$method(value)
+                }
+            }
+        )*
+    };
+}
+
+budget_from_method! {
+    SymbolKeyDto => SymbolKey, symbol_key;
+    FingerprintDto => Fingerprint, fingerprint;
+    FileCapabilityDto => FileCapability, capability;
+    FileIrSummaryDto => FileIrSummary, summary;
+    IrEdgeDto => crate::compact_ir::PartitionEdge, edge;
+    UnresolvedReferenceDto => UnresolvedReference, unresolved;
+    ProbedTargetDto => ProbedTarget, probed_target;
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Delivers one cold-path encoding result to the capture callback. Cache
+/// admission or codec failures only stop cache capture; non-cache resource
+/// failures remain fail-closed for the source build. Returns whether capture
+/// should continue.
+pub(crate) fn deliver_cache_row(
+    capture: &mut dyn FnMut(Result<AdmittedCacheRow, IrCacheError>) -> bool,
+    row: Result<AdmittedCacheRow, CompactCacheLoadError>,
+) -> Result<bool, crate::publish::PublishError> {
+    match row {
+        Ok(row) => Ok(capture(Ok(row))),
+        Err(CompactCacheLoadError::Cache(error)) => Ok(capture(Err(error))),
+        Err(CompactCacheLoadError::Resource(error)) => Err(error.into()),
+        Err(CompactCacheLoadError::Scan(error)) => Err(error.into()),
+    }
+}
+
+#[cfg(any(
+    feature = "lang-python", feature = "lang-swift", feature = "lang-rust",
+    feature = "lang-bash", feature = "lang-java", feature = "lang-csharp",
+    feature = "lang-typescript", feature = "lang-javascript", feature = "lang-c", feature = "lang-cpp", feature = "lang-kotlin", feature = "lang-go",
+))]
+/// Metadata already allocated by an exported row; the static partition and
+/// completeness names are only materialized when the row is retained.
+fn exported_metadata_allocated_bytes(e: &ExportedPartitionFile) -> usize {
+    exported_metadata_owned_bytes(e)
+        .saturating_sub(e.partition.len())
+        .saturating_sub(e.resolution_completeness.len())
 }
 
 #[cfg(any(
@@ -2642,46 +3436,6 @@ impl ExportedPartitionFile {
             row_guard: None,
         }
     }
-
-    pub(crate) fn into_hydrated_admitted(
-        self,
-        gov: &mut crate::resource::ResourceGovernor,
-        parsed_guard: Option<crate::resource::AdmissionGuard>,
-        resolved_guard: Option<crate::resource::AdmissionGuard>,
-        meta_guard: Option<crate::resource::AdmissionGuard>,
-    ) -> Result<HydratedPartitionFile, CompactCacheLoadError> {
-        let meta_bytes = exported_metadata_owned_bytes(&self);
-        let mut row_guard = ensure_guard_covers(
-            meta_guard,
-            meta_bytes,
-            gov,
-            "hydrated-cache-row-meta",
-        )?;
-        let (parsed_payload, p_guard) =
-            compress_admitted_cache_blob(self.parsed_payload, parsed_guard, gov)?;
-        row_guard.absorb(p_guard);
-        let (resolved_payload, r_guard) =
-            compress_admitted_cache_blob(self.resolved_payload, resolved_guard, gov)?;
-        row_guard.absorb(r_guard);
-        Ok(HydratedPartitionFile {
-            rel_path: self.rel_path,
-            partition: self.partition.into(),
-            content_blake3: self.content_blake3,
-            body_fp: self.body_fp,
-            file_resolution_fp: self.file_resolution_fp,
-            resolution_fp: self.resolution_fp,
-            resolution_completeness: self.resolution_completeness.into(),
-            parse_status: self.parse_status,
-            parse_error_count: self.parse_error_count,
-            has_wildcard_import: self.has_wildcard_import,
-            parsed_payload,
-            resolved_payload,
-            expected_file_deps: self.forward_file_deps,
-            expected_dep_group: self.dep_group,
-            expected_waiter_keys: self.unresolved_waiter_keys,
-            row_guard: Some(row_guard),
-        })
-    }
 }
 
 #[cfg(any(
@@ -2691,6 +3445,22 @@ impl ExportedPartitionFile {
     feature = "lang-swift"
 ))]
 impl HydratedPartitionFile {
+    /// Moves the stored parsed payload out of this row together with the part
+    /// of the row reservation that covers its capacity. A row without a
+    /// retained reservation admits the existing buffer before handing it on.
+    #[allow(dead_code)]
+    pub(crate) fn take_parsed_payload_admitted(
+        &mut self,
+        gov: &mut crate::resource::ResourceGovernor,
+    ) -> Result<(Vec<u8>, crate::resource::AdmissionGuard), CompactCacheLoadError> {
+        let capacity = self.parsed_payload.capacity();
+        let guard = match self.row_guard.as_mut() {
+            Some(guard) if guard.bytes() >= capacity as u64 => guard.split_off(capacity as u64),
+            _ => admit_cache_working_set(gov, "hydrated-cache-blob", &[(1, capacity)])?,
+        };
+        Ok((std::mem::take(&mut self.parsed_payload), guard))
+    }
+
     pub(crate) fn parsed_payload_admitted(
         &self,
         limits: IrCacheLimits,
@@ -2707,7 +3477,7 @@ impl HydratedPartitionFile {
         admit_stored_payload(&self.resolved_payload, limits, gov)
     }
 
-    #[cfg(feature = "lang-kotlin")]
+    #[cfg(any(feature = "lang-kotlin", feature = "lang-swift"))]
     pub(crate) fn refresh_resolved_payload_admitted(
         &mut self,
         new_resolved: Vec<u8>,
@@ -2814,7 +3584,7 @@ impl VerifiedV2Cache {
         limits: IrCacheLimits,
         gov: Option<&mut crate::resource::ResourceGovernor>,
         bind_legacy: impl FnOnce(&[String]) -> Option<[u8; 32]>,
-    ) -> Option<crate::leiden::CommunityCacheState> {
+    ) -> Option<(crate::leiden::CommunityCacheState, Option<crate::resource::AdmissionGuard>)> {
         IrCache::decode_cached_communities(
             &self.metadata.worktree_id, &self.metadata.community_state_blake3,
             self.metadata.community_state_blob.as_deref(), limits, gov,
@@ -3070,7 +3840,7 @@ impl IrCache {
                             (baseline_keys == keys).then_some(fingerprint)
                         })
                     },
-                );
+                ).map(|(state, _)| state);
                 Ok((Some(builder), cached_comm, CacheLoadOutcome::Hit, 0))
             }
             Err(IrCacheError::CapExceeded(_)) => {
@@ -3099,7 +3869,7 @@ impl IrCache {
         limits: IrCacheLimits,
         mut gov: Option<&mut crate::resource::ResourceGovernor>,
         legacy_state: impl FnOnce(&[u8]) -> Option<crate::leiden::CommunityCacheState>,
-    ) -> Option<crate::leiden::CommunityCacheState> {
+    ) -> Option<(crate::leiden::CommunityCacheState, Option<crate::resource::AdmissionGuard>)> {
         let blob = blob?;
         if digest.is_empty() || compute_community_state_blake3(worktree_id, blob) != digest {
             return None;
@@ -3146,13 +3916,46 @@ impl IrCache {
                 return None;
             }
             let mut decoded = header.len();
-            let state = decode_rkyv::<crate::leiden::CommunityCacheState>(
-                body, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
-            ).ok()?;
+            let (state, guard) = match gov {
+                // The aligned archive copy is admitted by the checked-archive
+                // helper; the owned state is admitted from the validated
+                // archive before deserialization and its guard is retained
+                // with the state.
+                Some(gov) => {
+                    if body.len() > limits.max_blob_bytes
+                        || header.len().saturating_add(body.len()) > limits.max_total_hydrated_bytes
+                    {
+                        return None;
+                    }
+                    with_checked_cache_archive_gov::<crate::leiden::CommunityCacheState, _>(
+                        body, gov, "community-state-archive", |archived, gov| {
+                            let keys = archived.baseline_node_keys.len() as u64;
+                            let mut bytes: u64 = 96;
+                            for key in archived.baseline_node_keys.iter() {
+                                bytes = bytes.saturating_add(key.len() as u64 + 24);
+                            }
+                            bytes = bytes
+                                .saturating_add(archived.baseline_semantic_edges.len() as u64 * 8)
+                                .saturating_add(archived.baseline_node_communities.len() as u64 * 4);
+                            let guard = admit_cache_working_set(gov, "community-cache-state", &[(1, bytes as usize)])?;
+                            let state = rkyv::deserialize::<crate::leiden::CommunityCacheState, rancor::Error>(archived)
+                                .map_err(|error| IrCacheError::Codec(error.to_string()))?;
+                            debug_assert_eq!(state.baseline_node_keys.len() as u64, keys);
+                            Ok((state, Some(guard)))
+                        },
+                    ).ok()?
+                }
+                None => (
+                    decode_rkyv::<crate::leiden::CommunityCacheState>(
+                        body, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut decoded,
+                    ).ok()?,
+                    None,
+                ),
+            };
             return (state.baseline_node_keys.len() == state.baseline_node_communities.len())
-                .then_some(state);
+                .then_some((state, guard));
         }
-        legacy_state(&unwrapped)
+        legacy_state(&unwrapped).map(|state| (state, None))
     }
 
     fn decode_legacy_communities(
@@ -11407,3 +12210,133 @@ mod s4_cache_pipeline_unit_tests {
     }
 }
 
+
+#[cfg(all(test, feature = "lang-python"))]
+mod s4_cross_partition_admission_tests {
+    use super::*;
+    use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+
+    fn governor(limit: u64) -> ResourceGovernor {
+        ResourceGovernor::new(ResourceBudgetConfig { max_working_buffer_bytes: limit, ..ResourceBudgetConfig::default() })
+    }
+
+    fn row(parsed: Vec<u8>, resolved: Vec<u8>) -> ExportedPartitionFile {
+        ExportedPartitionFile {
+            rel_path: "pkg/a.py".into(),
+            partition: "python",
+            content_blake3: "c".into(),
+            body_fp: "b".into(),
+            file_resolution_fp: "f".into(),
+            resolution_fp: "r".into(),
+            resolution_completeness: "complete",
+            parse_status: "ok".into(),
+            parse_error_count: 0,
+            has_wildcard_import: false,
+            parsed_payload: parsed,
+            resolved_payload: resolved,
+            forward_file_deps: BTreeSet::new(),
+            dep_group: None,
+            unresolved_waiter_keys: BTreeSet::new(),
+        }
+    }
+
+    #[test]
+    fn s4_xp_budget_denies_before_allocation_and_releases_on_drop() {
+        let mut gov = governor(1_000);
+        {
+            let mut budget = CacheEncodeBudget::new(&mut gov, "xp-test").unwrap();
+            let first = budget.string(&"a".repeat(600)).unwrap();
+            assert_eq!(first.capacity(), 600);
+            assert_eq!(budget.admitted_bytes(), 600);
+            let denied = budget.string(&"b".repeat(600));
+            assert!(matches!(denied, Err(CompactCacheLoadError::Cache(IrCacheError::CapExceeded(_)))));
+            assert_eq!(budget.admitted_bytes(), 600, "a denied request admits nothing");
+            drop(first);
+        }
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+    }
+
+    #[test]
+    fn s4_xp_budget_admissions_cover_exact_capacities() {
+        let mut gov = governor(1 << 20);
+        let mut budget = CacheEncodeBudget::new(&mut gov, "xp-test").unwrap();
+        let source = vec!["alpha".to_owned(), String::new(), "omega-long-name".to_owned()];
+        let cloned = source.budget_clone(&mut budget).unwrap();
+        let heap = cloned.capacity() * std::mem::size_of::<String>()
+            + cloned.iter().map(String::capacity).sum::<usize>();
+        assert_eq!(budget.admitted_bytes() as usize, heap);
+        let key = budget.concat(&["pkg/a.py", "::", "A", "#", "class"]).unwrap();
+        assert_eq!(key.capacity(), key.len());
+        assert_eq!(budget.admitted_bytes() as usize, heap + key.len());
+        let fp = Fingerprint::AstV2 { lang: "python".into(), normalizer_ver: 2, grammar_epoch: 7, blake3_128: [0xab; 16] };
+        let before = budget.admitted_bytes() as usize;
+        let storage = budget.fingerprint_storage(&fp).unwrap();
+        assert_eq!(storage, fp.as_storage_string());
+        assert_eq!(storage.capacity(), storage.len());
+        assert_eq!(budget.admitted_bytes() as usize, before + storage.len());
+    }
+
+    #[test]
+    fn s4_xp_encode_returns_exact_payload_under_its_guard() {
+        let mut gov = governor(1 << 24);
+        let value: Vec<String> = (0..2_000).map(|i| format!("symbol-{i:05}-{}", "x".repeat(40))).collect();
+        let (payload, guard) = {
+            let mut budget = CacheEncodeBudget::new(&mut gov, "xp-test").unwrap();
+            budget.encode(&value, b"PREFIX__").unwrap()
+        };
+        assert_eq!(payload.capacity(), payload.len());
+        assert_eq!(guard.bytes() as usize, payload.len());
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, guard.bytes(), "writer scratch and growth are released");
+        let mut plain = b"PREFIX__".to_vec();
+        plain.extend_from_slice(&encode_rkyv(&value).unwrap());
+        assert_eq!(payload, plain, "governed encoding is byte-identical to the ungoverned encoder");
+        drop(payload);
+        drop(guard);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+    }
+
+    #[test]
+    fn s4_xp_admitted_row_rejects_uncovered_allocations_and_transfers_guards() {
+        let mut gov = governor(1 << 24);
+        let small = |gov: &mut ResourceGovernor, bytes| admit_cache_working_set(gov, "xp-test", &[(1, bytes)]).unwrap();
+        let (p, r, m) = (small(&mut gov, 4), small(&mut gov, 4), small(&mut gov, 1_000));
+        let uncovered = AdmittedCacheRow::new(row(vec![1; 100], vec![2; 4]), p, r, m);
+        assert!(matches!(uncovered, Err(CompactCacheLoadError::Cache(IrCacheError::Integrity(_)))));
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0, "rejected guards are released");
+
+        let (p, r, m) = (small(&mut gov, 100), small(&mut gov, 4), small(&mut gov, 4));
+        let meta_short = AdmittedCacheRow::new(row(vec![1; 100], vec![2; 4]), p, r, m);
+        assert!(matches!(meta_short, Err(CompactCacheLoadError::Cache(IrCacheError::Integrity(_)))));
+
+        let (p, r, m) = (small(&mut gov, 100), small(&mut gov, 4), small(&mut gov, 1_000));
+        let admitted = AdmittedCacheRow::new(row(vec![1; 100], vec![2; 4]), p, r, m).unwrap();
+        let held = gov.ledger_snapshot().transient_working_bytes;
+        let hydrated = admitted.into_hydrated(&mut gov).unwrap();
+        let retained = hydrated.row_guard.as_ref().unwrap().bytes();
+        assert!(retained >= 104);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, retained);
+        assert!(retained <= held + (hydrated.partition.len() + hydrated.resolution_completeness.len()) as u64);
+        drop(hydrated);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+    }
+
+    #[test]
+    fn s4_xp_taken_stored_payload_moves_with_its_reservation() {
+        let mut gov = governor(1 << 24);
+        let (p, r, m) = (
+            admit_cache_working_set(&mut gov, "xp-test", &[(1, 64)]).unwrap(),
+            admit_cache_working_set(&mut gov, "xp-test", &[(1, 8)]).unwrap(),
+            admit_cache_working_set(&mut gov, "xp-test", &[(1, 1_000)]).unwrap(),
+        );
+        let mut hydrated = AdmittedCacheRow::new(row(vec![7; 64], vec![8; 8]), p, r, m).unwrap().into_hydrated(&mut gov).unwrap();
+        let total = gov.ledger_snapshot().transient_working_bytes;
+        let (payload, guard) = hydrated.take_parsed_payload_admitted(&mut gov).unwrap();
+        assert_eq!(payload, vec![7; 64]);
+        assert_eq!(guard.bytes(), 64);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, total, "ownership transfer does not double-charge");
+        drop(hydrated);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 64);
+        drop((payload, guard));
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+    }
+}

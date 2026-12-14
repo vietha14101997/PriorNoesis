@@ -6712,7 +6712,7 @@ fn collect_recursive(root: &Path, cur: &Path, out: &mut BTreeMap<String, Vec<u8>
 mod cache_codec {
     use super::*;
     use crate::ir_cache::{
-        completeness_str, decode_rkyv, encode_rkyv, ExportedPartitionFile, FileCapabilityDto,
+        completeness_str, decode_rkyv, ExportedPartitionFile, FileCapabilityDto,
         FileIrSummaryDto, FingerprintDto, HydratedPartitionFile, IrCacheError, IrEdgeDto,
         IrNodeDto, ProbedTargetDto, SymbolKeyDto, UnresolvedReferenceDto,
     };
@@ -7050,7 +7050,322 @@ mod cache_codec {
         probed_targets: Vec<ProbedTargetDto>,
     }
 
+    type Budget<'g> = crate::ir_cache::CacheEncodeBudget<'g>;
+    type BudgetResult<T> = Result<T, crate::ir_cache::CompactCacheLoadError>;
+
+    fn name_expr_dto(b: &mut Budget<'_>, v: &RawNameExpr) -> BudgetResult<RawNameExprDto> {
+        Ok(match v {
+            RawNameExpr::Simple(s) => RawNameExprDto::Simple(b.string(s)?),
+            RawNameExpr::Attribute { receiver_chain, attr } => RawNameExprDto::Attribute {
+                receiver_chain: b.strings(receiver_chain)?,
+                attr: b.string(attr)?,
+            },
+            RawNameExpr::Dynamic(s) => RawNameExprDto::Dynamic(b.string(s)?),
+        })
+    }
+
+    fn callee_expr_dto(b: &mut Budget<'_>, v: &RawCalleeExpr) -> BudgetResult<RawCalleeExprDto> {
+        Ok(match v {
+            RawCalleeExpr::Simple(s) => RawCalleeExprDto::Simple(b.string(s)?),
+            RawCalleeExpr::Attribute { receiver_chain, attr } => RawCalleeExprDto::Attribute {
+                receiver_chain: b.strings(receiver_chain)?,
+                attr: b.string(attr)?,
+            },
+            RawCalleeExpr::SuperAttribute { attr } => RawCalleeExprDto::SuperAttribute { attr: b.string(attr)? },
+            RawCalleeExpr::Dynamic(s) => RawCalleeExprDto::Dynamic(b.string(s)?),
+        })
+    }
+
+    fn import_names(b: &mut Budget<'_>, names: &[(String, Option<String>)]) -> BudgetResult<Vec<(String, Option<String>)>> {
+        b.vec(names.iter(), |b, (name, alias)| Ok((b.string(name)?, b.opt_string(alias.as_deref())?)))
+    }
+
+    /// Builds the parsed DTO with every owned allocation admitted first.
+    fn parsed_dto(b: &mut Budget<'_>, p: &ParsedPythonFileIr) -> BudgetResult<ParsedPythonFileDto> {
+        Ok(ParsedPythonFileDto {
+            rel_path: b.string(&p.rel_path)?,
+            module_name: b.string(&p.module_name)?,
+            content_blake3: b.string(&p.content_blake3)?,
+            body_fp: b.string(&p.body_fp)?,
+            resolution_fp: b.string(&p.resolution_fp)?,
+            resolution_completeness: p.resolution_completeness.into(),
+            extraction: PythonFileExtractionDto {
+                rel_path: b.string(&p.extraction.rel_path)?,
+                parse_status: match p.extraction.parse_status {
+                    ParseStatus::Ok => ParseStatusDto::Ok,
+                    ParseStatus::PartialError => ParseStatusDto::PartialError,
+                    ParseStatus::Failed => ParseStatusDto::Failed,
+                },
+                symbols: b.vec(p.extraction.symbols.iter(), |b, s| Ok(PythonSymbolDto {
+                    key: b.symbol_key(&s.key)?,
+                    qualified_name: b.string(&s.qualified_name)?,
+                    name: b.string(&s.name)?,
+                    kind: b.string(&s.kind)?,
+                    container: b.opt_string(s.container.as_deref())?,
+                    is_async: s.is_async,
+                    decorators: b.strings(&s.decorators)?,
+                    parameters: b.strings(&s.parameters)?,
+                    param_specs: b.vec(s.param_specs.iter(), |b, ps| Ok(PythonParamDto {
+                        name: b.string(&ps.name)?,
+                        kind: match ps.kind {
+                            PythonParamKind::PositionalOnly => PythonParamKindDto::PositionalOnly,
+                            PythonParamKind::PositionalOrKeyword => PythonParamKindDto::PositionalOrKeyword,
+                            PythonParamKind::VarPositional => PythonParamKindDto::VarPositional,
+                            PythonParamKind::KeywordOnly => PythonParamKindDto::KeywordOnly,
+                            PythonParamKind::VarKeyword => PythonParamKindDto::VarKeyword,
+                        },
+                        annotation: b.opt_string(ps.annotation.as_deref())?,
+                        has_default: ps.has_default,
+                        annotation_canonical_hash: b.opt_string(ps.annotation_canonical_hash.as_deref())?,
+                    }))?,
+                    return_annotation: b.opt_string(s.return_annotation.as_deref())?,
+                    base_classes: b.strings(&s.base_classes)?,
+                    docstring: b.opt_string(s.docstring.as_deref())?,
+                    start_line: s.start_line,
+                    def_line: s.def_line,
+                    end_line: s.end_line,
+                    start_byte: s.start_byte as u64,
+                    end_byte: s.end_byte as u64,
+                    has_parse_error: s.has_parse_error,
+                    fingerprint: s.fingerprint.as_ref().map(|fp| b.fingerprint(fp)).transpose()?,
+                    resolution_fp: b.string(&s.resolution_fp)?,
+                    resolution_metadata: match s.resolution_metadata {
+                        ResolutionMetadataCompleteness::ConservativeApproximate => {
+                            ResolutionMetadataCompletenessDto::ConservativeApproximate
+                        }
+                        ResolutionMetadataCompleteness::Complete => ResolutionMetadataCompletenessDto::Complete,
+                    },
+                    identity_stability: match s.identity_stability {
+                        IdentityStability::DurableCanonical => IdentityStabilityDto::DurableCanonical,
+                        IdentityStability::SnapshotOrdinalOnly => IdentityStabilityDto::SnapshotOrdinalOnly,
+                    },
+                }))?,
+                imports: b.vec(p.extraction.imports.iter(), |b, i| Ok(PythonImportDto {
+                    module: b.opt_string(i.module.as_deref())?,
+                    names: import_names(b, &i.names)?,
+                    relative_level: i.relative_level as u64,
+                    line: i.line,
+                }))?,
+                scopes: b.vec(p.extraction.scopes.iter(), |b, sc| Ok(PythonScopeDto {
+                    id: sc.id as u64,
+                    parent: sc.parent.map(|x| x as u64),
+                    kind: match sc.kind {
+                        ScopeKind::Module => ScopeKindDto::Module,
+                        ScopeKind::Class => ScopeKindDto::Class,
+                        ScopeKind::Function => ScopeKindDto::Function,
+                    },
+                    name: b.string(&sc.name)?,
+                    start_line: sc.start_line,
+                    end_line: sc.end_line,
+                    start_byte: sc.start_byte as u64,
+                    end_byte: sc.end_byte as u64,
+                    bindings: b.vec(sc.bindings.iter(), |b, lb| Ok(LocalBindingDto {
+                        name: b.string(&lb.name)?,
+                        kind: match lb.kind {
+                            BindingKind::Parameter => BindingKindDto::Parameter,
+                            BindingKind::LocalVar => BindingKindDto::LocalVar,
+                            BindingKind::AnnotatedVar => BindingKindDto::AnnotatedVar,
+                            BindingKind::Import => BindingKindDto::Import,
+                            BindingKind::Function => BindingKindDto::Function,
+                            BindingKind::Class => BindingKindDto::Class,
+                        },
+                        type_hint: b.opt_string(lb.type_hint.as_deref())?,
+                        inferred_call: b.opt_string(lb.inferred_call.as_deref())?,
+                        defined_line: lb.defined_line,
+                        defined_byte: lb.defined_byte as u64,
+                        is_conditional: lb.is_conditional,
+                        is_overload: lb.is_overload,
+                        symbol_key: b.opt_string(lb.symbol_key.as_deref())?,
+                    }))?,
+                    global_names: b.strings(&sc.global_names)?,
+                    nonlocal_names: b.strings(&sc.nonlocal_names)?,
+                }))?,
+                capability: b.capability(&p.extraction.capability)?,
+                parse_error_count: p.extraction.parse_error_count,
+            },
+            scoped_imports: b.vec(p.scoped_imports.iter(), |b, si| Ok(RawScopedImportDto {
+                scope_id: si.scope_id as u64,
+                enclosing_symbol: b.string(&si.enclosing_symbol)?,
+                byte_offset: si.byte_offset as u64,
+                line: si.line,
+                is_conditional: si.is_conditional,
+                module: b.opt_string(si.module.as_deref())?,
+                names: import_names(b, &si.names)?,
+                relative_level: si.relative_level as u64,
+            }))?,
+            call_sites: b.vec(p.call_sites.iter(), |b, c| Ok(RawCallSiteDto {
+                enclosing_symbol: b.string(&c.enclosing_symbol)?,
+                scope_id: c.scope_id as u64,
+                callee: callee_expr_dto(b, &c.callee)?,
+                raw_text: b.string(&c.raw_text)?,
+                line: c.line,
+                byte_offset: c.byte_offset as u64,
+                has_parse_error: c.has_parse_error,
+            }))?,
+            ref_sites: b.vec(p.ref_sites.iter(), |b, r| Ok(RawReferenceSiteDto {
+                enclosing_symbol: b.string(&r.enclosing_symbol)?,
+                scope_id: r.scope_id as u64,
+                target: name_expr_dto(b, &r.target)?,
+                raw_text: b.string(&r.raw_text)?,
+                line: r.line,
+                byte_offset: r.byte_offset as u64,
+                kind: match r.kind {
+                    RawRefKind::Decorator => RawRefKindDto::Decorator,
+                    RawRefKind::TypeAnnotation => RawRefKindDto::TypeAnnotation,
+                    RawRefKind::ValueAlias => RawRefKindDto::ValueAlias,
+                },
+                alias_lhs_name: b.opt_string(r.alias_lhs_name.as_deref())?,
+                has_parse_error: r.has_parse_error,
+            }))?,
+            base_sites: b.vec(p.base_sites.iter(), |b, bs| Ok(RawBaseSiteDto {
+                class_key: b.string(&bs.class_key)?,
+                enclosing_scope_id: bs.enclosing_scope_id as u64,
+                raw_base: b.string(&bs.raw_base)?,
+                base_expr: name_expr_dto(b, &bs.base_expr)?,
+                generic_arg_exprs: b.vec(bs.generic_arg_exprs.iter(), name_expr_dto)?,
+                line: bs.line,
+                byte_offset: bs.byte_offset as u64,
+                has_parse_error: bs.has_parse_error,
+            }))?,
+            return_exprs: b.tree_map(p.return_exprs.iter(), |b, (k, vs)| Ok((
+                b.string(k)?,
+                b.vec(vs.iter(), |b, re| Ok(match re {
+                    RawReturnExpr::Call(c) => RawReturnExprDto::Call(callee_expr_dto(b, c)?),
+                    RawReturnExpr::Name(n) => RawReturnExprDto::Name(b.string(n)?),
+                    RawReturnExpr::NoneLiteral => RawReturnExprDto::NoneLiteral,
+                    RawReturnExpr::Other => RawReturnExprDto::Other,
+                }))?,
+            )))?,
+            self_attr_bindings: b.tree_map(p.self_attr_bindings.iter(), |b, (k, vs)| Ok((
+                b.string(k)?,
+                b.vec(vs.iter(), |b, sa| Ok(SelfAttrBindingDto {
+                    attr_name: b.string(&sa.attr_name)?,
+                    scope_id: sa.scope_id as u64,
+                    byte_offset: sa.byte_offset as u64,
+                    type_hint: sa.type_hint.as_ref().map(|t| name_expr_dto(b, t)).transpose()?,
+                    inferred_call: sa.inferred_call.as_ref().map(|c| callee_expr_dto(b, c)).transpose()?,
+                    inferred_name: b.opt_string(sa.inferred_name.as_deref())?,
+                }))?,
+            )))?,
+            module_aliases: b.tree_map(p.module_aliases.iter(), |b, (k, vs)| Ok((
+                b.string(k)?,
+                b.vec(vs.iter(), |b, a| Ok(RawAliasDefDto {
+                    target: name_expr_dto(b, &a.target)?,
+                    byte_offset: a.byte_offset as u64,
+                    is_conditional: a.is_conditional,
+                }))?,
+            )))?,
+            static_all_exports: p.static_all_exports.as_ref().map(|names| b.strings(names)).transpose()?,
+            has_wildcard_import: p.has_wildcard_import,
+        })
+    }
+
+    /// Governed parsed payload: DTO allocations are admitted as they are made,
+    /// the payload is written by the budgeted rkyv writer, and the DTO's
+    /// admission is released only after the DTO is dropped.
+    pub(super) fn encode_parsed_admitted(
+        p: &ParsedPythonFileIr,
+        gov: &mut ResourceGovernor,
+    ) -> BudgetResult<(Vec<u8>, crate::resource::AdmissionGuard)> {
+        let mut b = Budget::new(gov, "python-cache-parsed-dto")?;
+        let dto = parsed_dto(&mut b, p)?;
+        let encoded = b.encode(&dto, &[]);
+        drop(dto);
+        drop(b);
+        encoded
+    }
+
+    fn resolved_dto<'a, E, U, D: PythonDependencyRows>(
+        b: &mut Budget<'_>,
+        parsed: &ParsedPythonFileIr,
+        r: &ResolvedFileIr<E, U, D>,
+        edges: impl ExactSizeIterator<Item = &'a PartitionEdge>,
+        unresolved: impl ExactSizeIterator<Item = &'a UnresolvedReference>,
+    ) -> BudgetResult<ResolvedPythonFileDto> {
+        let node_count = parsed.extraction.symbols.len() + 1;
+        let node_sources = std::iter::once(None).chain(parsed.extraction.symbols.iter().map(Some));
+        let nodes = b.vec_counted(node_count, node_sources, |b, symbol| {
+            let key = match symbol {
+                Some(symbol) => b.concat(&symbol.key.canonical_parts())?,
+                None => b.concat(&[&parsed.rel_path, "::<module>#module"])?,
+            };
+            let fingerprint = symbol
+                .and_then(|symbol| symbol.fingerprint.as_ref())
+                .map(|fingerprint| b.fingerprint_storage(fingerprint))
+                .transpose()?;
+            let node = b.node_fields(&parsed.rel_path, python_node_fields(parsed, &key, symbol, fingerprint.as_deref()))?;
+            let temporaries = key.len() + fingerprint.as_ref().map_or(0, String::len);
+            drop(key);
+            drop(fingerprint);
+            b.release(temporaries);
+            Ok(node)
+        })?;
+        let deps = r.forward_file_deps.iter_keys().count();
+        let waiters = r.unresolved_module_deps.iter_keys().count();
+        Ok(ResolvedPythonFileDto {
+            summary: b.summary(&r.summary)?,
+            nodes,
+            edges: b.vec(edges, |b, e| b.edge(e))?,
+            unresolved_references: b.vec(unresolved, |b, u| b.unresolved(u))?,
+            forward_file_deps: b.vec_counted(deps, r.forward_file_deps.iter_keys(), |b, d| b.string(d))?,
+            unresolved_module_deps: b.vec_counted(waiters, r.unresolved_module_deps.iter_keys(), |b, d| b.string(d))?,
+            probed_targets: b.vec(r.probed_targets.iter(), |b, t| b.probed_target(t))?,
+        })
+    }
+
+    /// Governed cold/warm cache row: metadata, parsed payload and resolved
+    /// payload are each admitted before allocation and returned with guards.
+    pub(super) fn encode_cache_row_admitted<'a, E, U, D: PythonDependencyRows>(
+        parsed: &ParsedPythonFileIr,
+        resolved: &ResolvedFileIr<E, U, D>,
+        edges: impl ExactSizeIterator<Item = &'a PartitionEdge>,
+        unresolved: impl ExactSizeIterator<Item = &'a UnresolvedReference>,
+        gov: &mut ResourceGovernor,
+    ) -> BudgetResult<crate::ir_cache::AdmittedCacheRow> {
+        let mut meta = Budget::new(gov, "python-cache-row-meta")?;
+        let rel_path = meta.string(&parsed.rel_path)?;
+        let content_blake3 = meta.string(&parsed.content_blake3)?;
+        let body_fp = meta.string(&parsed.body_fp)?;
+        let file_resolution_fp = meta.string(&parsed.resolution_fp)?;
+        let resolution_fp = meta.string(&resolved.summary.resolution_fp)?;
+        let parse_status = meta.string(parsed.extraction.parse_status.as_str())?;
+        let forward_file_deps = meta.tree_set(resolved.forward_file_deps.iter_keys().map(String::as_str))?;
+        let unresolved_waiter_keys = meta.tree_set(resolved.unresolved_module_deps.iter_keys().map(String::as_str))?;
+        let meta_guard = meta.into_guard();
+        let (parsed_payload, parsed_guard) = encode_parsed_admitted(parsed, gov)?;
+        let mut b = Budget::new(gov, "python-cache-resolved-dto")?;
+        let dto = resolved_dto(&mut b, parsed, resolved, edges, unresolved)?;
+        let encoded = b.encode(&dto, &[]);
+        drop(dto);
+        drop(b);
+        let (resolved_payload, resolved_guard) = encoded?;
+        crate::ir_cache::AdmittedCacheRow::new(
+            ExportedPartitionFile {
+                rel_path,
+                partition: "python",
+                content_blake3,
+                body_fp,
+                file_resolution_fp,
+                resolution_fp,
+                resolution_completeness: completeness_str(resolved.summary.resolution_completeness),
+                parse_status,
+                parse_error_count: parsed.extraction.parse_error_count,
+                has_wildcard_import: parsed.has_wildcard_import,
+                parsed_payload,
+                resolved_payload,
+                forward_file_deps,
+                dep_group: None,
+                unresolved_waiter_keys,
+            },
+            parsed_guard,
+            resolved_guard,
+            meta_guard,
+        )
+    }
+
+    #[cfg(any(test, feature = "compact-test-support"))]
     fn encode_parsed(p: &ParsedPythonFileIr) -> Result<Vec<u8>, IrCacheError> {
+        use crate::ir_cache::encode_rkyv;
         let dto = ParsedPythonFileDto {
             rel_path: p.rel_path.clone(),
             module_name: p.module_name.clone(),
@@ -7576,6 +7891,7 @@ mod cache_codec {
         })
     }
 
+    #[cfg(any(test, feature = "compact-test-support"))]
     fn encode_resolved<'a, E, U, D: PythonDependencyRows>(
         r: &ResolvedFileIr<E, U, D>,
         nodes: Vec<IrNodeDto>,
@@ -7591,9 +7907,10 @@ mod cache_codec {
             unresolved_module_deps: r.unresolved_module_deps.iter_keys().cloned().collect(),
             probed_targets: r.probed_targets.iter().map(Into::into).collect(),
         };
-        encode_rkyv(&dto)
+        crate::ir_cache::encode_rkyv(&dto)
     }
 
+    #[cfg(test)]
     pub(super) fn encode_cache_row<'a, E, U, D: PythonDependencyRows>(
         parsed: &ParsedPythonFileIr,
         resolved: &ResolvedFileIr<E, U, D>,
@@ -7615,6 +7932,7 @@ mod cache_codec {
         encode_cache_row_with_nodes(parsed, resolved, nodes, edges, unresolved)
     }
 
+    #[cfg(any(test, feature = "compact-test-support"))]
     fn encode_cache_row_with_nodes<'a, E, U, D: PythonDependencyRows>(
         parsed: &ParsedPythonFileIr,
         resolved: &ResolvedFileIr<E, U, D>,
@@ -8182,8 +8500,7 @@ mod cache_codec {
                 }
             }
             scheduled.insert(index);
-            let payload = encode_parsed(&parsed)?;
-            let hold = admit_working_set(gov, "python-cache-edited-payload", &[(1, payload.capacity())])?;
+            let (payload, hold) = encode_parsed_admitted(&parsed, gov)?;
             staged_parsed.insert(index, (payload, hold));
             rows.push(old_row.unwrap_or_else(|| HydratedPartitionFile {
                 rel_path: parsed.rel_path.clone(), partition: "python".into(),
@@ -8199,10 +8516,12 @@ mod cache_codec {
                 expected_waiter_keys: BTreeSet::new(),
                 row_guard: None,
             }));
-            parsed.call_sites.clear();
-            parsed.ref_sites.clear();
+            // Release (not just clear) resolver-only collections: the summary
+            // admission covers only the retained provider fields.
+            drop(std::mem::take(&mut parsed.call_sites));
+            drop(std::mem::take(&mut parsed.ref_sites));
             parsed.self_attr_bindings.clear();
-            parsed.extraction.imports.clear();
+            drop(std::mem::take(&mut parsed.extraction.imports));
             for symbol in &mut parsed.extraction.symbols {
                 symbol.docstring = None;
             }
@@ -8256,9 +8575,8 @@ mod cache_codec {
                 let edges = gov.budgeted_vec(CapacityClass::TransientWorking, "python-overlay-output", "resolved-edge-rows")?;
                 let unresolved = gov.budgeted_vec(CapacityClass::TransientWorking, "python-overlay-output", "unresolved-rows")?;
                 let resolved: ResolvedFileIr<_, _, ExportVec<String>> = resolve_file_with_admission(&parsed, &exports, &modules, (edges, unresolved), true)?;
-                let exported = encode_cache_row(&parsed, &resolved, resolved.edges.as_slice().iter(),
-                    resolved.unresolved_references.as_slice().iter())?;
-                *row = exported.into_hydrated_admitted(gov, None, None, None)?;
+                *row = encode_cache_row_admitted(&parsed, &resolved, resolved.edges.as_slice().iter(),
+                    resolved.unresolved_references.as_slice().iter(), gov)?.into_hydrated(gov)?;
                 drop(resolved);
                 drop(_parsed_guard);
                 modules.output_admission = None;
@@ -8807,10 +9125,11 @@ mod compact_driver {
                     resolved.forward_file_deps.iter().map(String::as_str),
                     resolved.unresolved_module_deps.iter().map(String::as_str), false, gov)?;
                 if let Some(capture) = cache_rows.as_deref_mut() {
-                    if !capture(cache_codec::encode_cache_row(
+                    let row = cache_codec::encode_cache_row_admitted(
                         &parsed, &resolved, resolved.edges.as_slice().iter(),
-                        resolved.unresolved_references.as_slice().iter(),
-                    )) {
+                        resolved.unresolved_references.as_slice().iter(), gov,
+                    );
+                    if !crate::ir_cache::deliver_cache_row(capture, row)? {
                         cache_rows = None;
                     }
                 }
@@ -8861,7 +9180,7 @@ fn s3d_python_streaming_projection() {
     let mut rows = Vec::new();
     let graph = crate::workspace_ir::WorkspaceGraphBuilder::build_compact_for_publish_with_cache(
         root.path(), &inventory, options.enabled_langs_mask, &mut governor,
-        Some(&mut |row| { rows.push(row.unwrap()); true }),
+        Some(&mut |row| { rows.push(row.unwrap().into_parts().0); true }),
     ).unwrap();
     rows.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
     assert_eq!(rows, legacy.export_cache_snapshot().unwrap());
