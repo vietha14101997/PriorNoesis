@@ -4557,6 +4557,109 @@ fn encode_kt_resolved_v1_guarded(
     }
 }
 
+/// Owned bytes that deserializing `archived` and converting it with
+/// `dto_to_res` can hold at once: every deserialized string and vector
+/// (exact capacities), the converted edge/unresolved vectors and the stable
+/// sort scratch, the capability labels, and the dependency, waiter and
+/// inventory sets with their transient collection vectors.
+fn kt_resolved_decode_bytes(archived: &ArchivedKtResolvedDto) -> Result<usize, ResourceBudgetError> {
+    use std::mem::size_of;
+    const RESOURCE: &str = "kotlin-cached-resolution";
+    let mut bytes = crate::export_index::SummaryCapacity::default();
+    let text = |bytes: &mut crate::export_index::SummaryCapacity, s: &rkyv::string::ArchivedString| bytes.add(s.len());
+    let opt = |bytes: &mut crate::export_index::SummaryCapacity, s: &rkyv::option::ArchivedOption<rkyv::string::ArchivedString>| {
+        s.as_ref().map_or(Ok(()), |s| bytes.add(s.len()))
+    };
+    let set = |bytes: &mut crate::export_index::SummaryCapacity, items: &rkyv::vec::ArchivedVec<rkyv::string::ArchivedString>| -> Result<(), ResourceBudgetError> {
+        bytes.add(crate::partition_driver::mul_work(items.len(), size_of::<String>(), RESOURCE)?)?;
+        bytes.add(crate::partition_driver::mul_work(items.len(), size_of::<String>(), RESOURCE)?)?;
+        bytes.add(crate::partition_driver::mul_work(items.len(), crate::ir_cache::cache_tree_row::<String, ()>(), RESOURCE)?)?;
+        for item in items.iter() {
+            bytes.add(item.len())?;
+        }
+        Ok(())
+    };
+    bytes.add(crate::partition_driver::mul_work(archived.nodes.len(), size_of::<IrNodeDto>(), RESOURCE)?)?;
+    for node in archived.nodes.iter() {
+        for s in [&node.canonical_key, &node.file_path, &node.module_name, &node.name, &node.qualified_name, &node.kind, &node.resolution_fp] {
+            text(&mut bytes, s)?;
+        }
+        opt(&mut bytes, &node.container)?;
+        opt(&mut bytes, &node.ast_v2_fp)?;
+    }
+    let edges = archived.edges.len();
+    bytes.add(crate::partition_driver::mul_work(edges, size_of::<IrEdgeDto>() + size_of::<PartitionEdge>(), RESOURCE)?)?;
+    for edge in archived.edges.iter() {
+        for s in [&edge.src, &edge.dst, &edge.site_file] {
+            text(&mut bytes, s)?;
+        }
+    }
+    let unresolved = archived.unresolved.len();
+    bytes.add(crate::partition_driver::mul_work(
+        unresolved, size_of::<UnresolvedDto>() + 2 * size_of::<UnresolvedReference>(), RESOURCE,
+    )?)?;
+    for reference in archived.unresolved.iter() {
+        for s in [&reference.file, &reference.raw_target, &reference.detail] {
+            text(&mut bytes, s)?;
+        }
+        opt(&mut bytes, &reference.enclosing_symbol)?;
+        bytes.add(crate::partition_driver::mul_work(reference.candidates.len(), size_of::<String>(), RESOURCE)?)?;
+        for candidate in reference.candidates.iter() {
+            text(&mut bytes, candidate)?;
+        }
+    }
+    for s in [&archived.summary_rel_path, &archived.summary_module_name, &archived.summary_content_blake3,
+        &archived.summary_body_fp, &archived.summary_resolution_fp, &archived.file_resolution_fp, &archived.resolution_fp]
+    {
+        text(&mut bytes, s)?;
+    }
+    // "kotlin" + parse status + symbol-resolution + call-graph labels.
+    bytes.add(64)?;
+    set(&mut bytes, &archived.file_deps)?;
+    set(&mut bytes, &archived.waiter_keys)?;
+    set(&mut bytes, &archived.rejected_kt_paths)?;
+    set(&mut bytes, &archived.colocated_java_paths)?;
+    Ok(bytes.bytes())
+}
+
+/// Decodes a stored Kotlin resolved payload under a reservation computed
+/// from the validated archive before any owned state is materialized. The
+/// returned guard covers the decoded state and must outlive it.
+fn decode_kt_resolved_admitted(
+    bytes: &[u8],
+    limits: priornoesis_storage::IrCacheLimits,
+    decoded_acc: &mut usize,
+    parse_status: KotlinParseStatus,
+    gov: &mut ResourceGovernor,
+) -> Result<((FileResolutionOutput, KotlinPhysicalInventory), crate::resource::AdmissionGuard), crate::ir_cache::CompactCacheLoadError> {
+    if bytes.len() > limits.max_blob_bytes {
+        return Err(IrCacheError::CapExceeded("KTIRV resolved blob exceeds max_blob_bytes".to_string()).into());
+    }
+    *decoded_acc = decoded_acc.saturating_add(bytes.len());
+    if *decoded_acc > limits.max_total_hydrated_bytes {
+        return Err(IrCacheError::CapExceeded("KTIRV total bytes exceed max_total_bytes".to_string()).into());
+    }
+    let (fmt, sem, epoch, adm) = inspect_kt_header(bytes)?;
+    if fmt != KT_IR_CACHE_FORMAT_VER
+        || sem != KOTLIN_SEMANTICS_COMPAT_VER
+        || epoch != KOTLIN_GRAMMAR_EPOCH
+        || adm != KT_ADMISSION_POLICY_VER
+    {
+        return Err(IrCacheError::IncompatiblePartition(format!(
+            "KTIRV resolved header mismatch ({fmt},{sem},{epoch},{adm})"
+        )).into());
+    }
+    crate::ir_cache::with_checked_cache_archive_gov::<KtResolvedDto, _>(
+        &bytes[KT_HEADER_LEN..], gov, "kotlin-cached-resolution", |archived, gov| {
+            let owned = kt_resolved_decode_bytes(archived)?;
+            let guard = crate::ir_cache::admit_cache_working_set(gov, "kotlin-cached-resolution", &[(1, owned)])?;
+            let dto = rkyv::deserialize::<KtResolvedDto, rancor::Error>(archived)
+                .map_err(|e| IrCacheError::Codec(format!("KTIRV resolved decode failed: {e}")))?;
+            Ok((dto_to_res(dto, parse_status), guard))
+        },
+    )
+}
+
 fn decode_kt_resolved_v1(
     bytes: &[u8],
     max_blob_bytes: usize,
@@ -5312,6 +5415,85 @@ mod tests {
     use super::*;
     use crate::workspace_ir::WorkspaceGraphBuilder;
 
+    fn s4_refresh_payload(unresolved: usize) -> Vec<u8> {
+        let s = |v: &str| v.to_owned();
+        let dto = KtResolvedDto {
+            nodes: vec![IrNodeDto {
+                canonical_key: s("src/heavy/Heavy.kt::heavyEntry#function"), file_path: s("src/heavy/Heavy.kt"),
+                module_name: s("heavy"), container: None, name: s("heavyEntry"), qualified_name: s("heavy.heavyEntry"),
+                kind: s("function"), start_line: 3, end_line: 9, is_module: false, stability: 0, has_parse_error: false,
+                ast_v2_fp: Some(s("ast-v2:kotlin:1:2:0123456789abcdef0123456789abcdef")), resolution_fp: s("ff00"),
+            }],
+            edges: vec![IrEdgeDto { src: s("a"), dst: s("b"), rel: 0, conf: 0, prov: 0, site_file: s("src/heavy/Heavy.kt"), site_line: 4 }],
+            unresolved: (0..unresolved).map(|i| UnresolvedDto {
+                file: s("src/heavy/Heavy.kt"), enclosing_symbol: Some(s("src/heavy/Heavy.kt::heavyEntry#function")),
+                line: i as u32, kind: 0, raw_target: format!("missingTarget{i:05}"), reason_kind: if i % 3 == 0 { 4 } else { 0 },
+                detail: String::new(), candidates: if i % 3 == 0 { vec![s("x.One"), s("y.Two")] } else { Vec::new() },
+            }).collect(),
+            file_deps: vec![s("src/tiny/Tiny.kt")],
+            waiter_keys: vec![s("kotlin:pkg:tiny")],
+            summary_rel_path: s("src/heavy/Heavy.kt"), summary_module_name: s("heavy"), summary_content_blake3: s("c0"),
+            summary_body_fp: s("b0"), summary_resolution_fp: s("r0"), summary_completeness: 0, summary_has_wildcard: false,
+            summary_parse_err_cnt: 0, file_resolution_fp: s("f0"), resolution_fp: s("r1"),
+            rejected_kt_paths: vec![s("src/rejected/Bad.kt")], colocated_java_paths: vec![s("src/trigger/Trigger.java")],
+        };
+        let mut out = Vec::new();
+        write_kt_header(&mut out);
+        out.extend_from_slice(&rkyv::to_bytes::<rancor::Error>(&dto).unwrap());
+        out
+    }
+
+    fn s4_decoded_heap(res: &FileResolutionOutput, inv: &KotlinPhysicalInventory) -> usize {
+        use std::mem::size_of;
+        let st = |v: &String| v.capacity();
+        let ost = |v: &Option<String>| v.as_ref().map_or(0, String::capacity);
+        let mut n = res.nodes.capacity() * size_of::<IrNodeDto>() + res.edges.capacity() * size_of::<PartitionEdge>()
+            + res.unresolved.capacity() * size_of::<UnresolvedReference>();
+        for node in &res.nodes {
+            n += st(&node.canonical_key) + st(&node.file_path) + st(&node.module_name) + ost(&node.container) + st(&node.name)
+                + st(&node.qualified_name) + st(&node.kind) + ost(&node.ast_v2_fp) + st(&node.resolution_fp);
+        }
+        for edge in &res.edges {
+            n += st(&edge.src) + st(&edge.dst) + st(&edge.site_file) + edge.evidence.capacity() * size_of::<String>();
+        }
+        for u in &res.unresolved {
+            n += st(&u.file) + ost(&u.enclosing_symbol) + st(&u.raw_target);
+            if let UnresolvedRefReason::AmbiguousTarget { candidates } = &u.reason {
+                n += candidates.capacity() * size_of::<String>() + candidates.iter().map(String::capacity).sum::<usize>();
+            }
+        }
+        let summary = &res.summary;
+        n += [&summary.rel_path, &summary.module_name, &summary.content_blake3, &summary.body_fp, &summary.resolution_fp,
+            &summary.capability.language, &summary.capability.parse_status, &summary.capability.symbol_resolution,
+            &summary.capability.call_graph, &res.file_resolution_fp, &res.resolution_fp].iter().map(|v| v.capacity()).sum::<usize>();
+        for set in [&res.file_deps, &res.waiter_keys, &inv.rejected_kt_paths, &inv.colocated_java_paths] {
+            n += set.iter().map(|v| v.capacity() + crate::ir_cache::cache_tree_row::<String, ()>()).sum::<usize>();
+        }
+        n
+    }
+
+    #[test]
+    fn s4_fail7_kotlin_refresh_decode_admission_covers_decoded_state_and_denies_first() {
+        use crate::resource::{ResourceBudgetConfig, ResourceGovernor};
+        let payload = s4_refresh_payload(3_500);
+        let limits = priornoesis_storage::IrCacheLimits::default();
+        let mut gov = ResourceGovernor::new(ResourceBudgetConfig::default());
+        let ((res, inv), guard) = decode_kt_resolved_admitted(&payload, limits, &mut 0, KotlinParseStatus::Ok, &mut gov).unwrap();
+        let heap = s4_decoded_heap(&res, &inv);
+        assert!(guard.bytes() as usize >= heap, "reservation {} must cover decoded heap {heap}", guard.bytes());
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, guard.bytes(), "archive scratch released, decode guard held");
+        let (plain, plain_inv) = decode_kt_resolved_v1(&payload, limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, KotlinParseStatus::Ok).unwrap();
+        assert_eq!((&res.unresolved, &res.edges, &res.file_deps, &inv), (&plain.unresolved, &plain.edges, &plain.file_deps, &plain_inv));
+        drop((res, inv));
+        drop(guard);
+        assert_eq!(gov.ledger_snapshot().transient_working_bytes, 0);
+
+        let mut tight = ResourceGovernor::new(ResourceBudgetConfig { max_working_buffer_bytes: payload.len() as u64 * 2, ..ResourceBudgetConfig::default() });
+        let denied = decode_kt_resolved_admitted(&payload, limits, &mut 0, KotlinParseStatus::Ok, &mut tight);
+        assert!(matches!(denied, Err(crate::ir_cache::CompactCacheLoadError::Cache(IrCacheError::CapExceeded(_)))));
+        assert_eq!(tight.ledger_snapshot().transient_working_bytes, 0, "denial before materialization leaves nothing reserved");
+    }
+
     #[test]
     fn kt_pub_04_ktirv_v1_tamper_matrix_and_unknown_empty_hydration() {
         let mut srcs = BTreeMap::new();
@@ -6057,19 +6239,17 @@ mod compact_driver {
             if let Some(mut old) = old.take_if(|_| !dirty.contains(&entry.rel_path)) {
                 if inventory_changed {
                     let resolved_bytes = old.resolved_payload_admitted(limits, gov)?;
-                    let _scratch = crate::ir_cache::admit_cache_working_set(
-                        gov,
-                        "kotlin-cached-inventory-refresh",
-                        &[(2, resolved_bytes.len())],
-                    )?;
                     let status = exports.get(&entry.rel_path).expect("Kotlin inventory file is retained").parse_status;
-                    let (resolved, _) = decode_kt_resolved_v1(&resolved_bytes,
-                        limits.max_blob_bytes, limits.max_total_hydrated_bytes, &mut 0, status)?;
+                    let ((resolved, _), resolved_guard) = decode_kt_resolved_admitted(&resolved_bytes,
+                        limits, &mut 0, status, gov)?;
                     drop(resolved_bytes);
-                    drop(_scratch);
+                    // The decode reservation covers `resolved` until it is
+                    // destroyed, after the replacement payload is retained.
                     let (new_resolved, new_r_guard) =
                         encode_kt_resolved_admitted(&resolved, None, &next_inventory, gov)?;
                     old.refresh_resolved_payload_admitted(new_resolved, Some(new_r_guard), gov)?;
+                    drop(resolved);
+                    drop(resolved_guard);
                 }
                 rows.push(old);
                 continue;
@@ -6381,6 +6561,18 @@ fn decode_verified_kt_payloads(
         decoded_acc,
         ext.parse_status,
     )?;
+    validate_kt_decoded(entry, &ext, &res, row_inv, expected_inv)?;
+    Ok((ext, res))
+}
+
+/// Metadata and inventory checks shared by governed and ungoverned decoding.
+fn validate_kt_decoded(
+    entry: &HydratedPartitionFile,
+    ext: &KotlinFileExtraction,
+    res: &FileResolutionOutput,
+    row_inv: KotlinPhysicalInventory,
+    expected_inv: &mut Option<KotlinPhysicalInventory>,
+) -> Result<(), IrCacheError> {
     if ext.body_fp != entry.content_blake3
         || ext.body_fp != entry.body_fp
         || res.file_resolution_fp != entry.file_resolution_fp
@@ -6410,7 +6602,7 @@ fn decode_verified_kt_payloads(
     } else {
         *expected_inv = Some(row_inv);
     }
-    Ok((ext, res))
+    Ok(())
 }
 
 pub(crate) fn cached_kotlin_inventory_matches(

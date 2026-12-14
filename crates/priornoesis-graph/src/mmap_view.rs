@@ -362,21 +362,7 @@ impl OwnedCsrView {
     }
 
     /// Descriptor-anchored bounded read & validation reusing an already-verified `AnchoredWorktreeLayout`.
-    #[cfg(any(
-        test,
-        feature = "lang-python",
-        feature = "lang-typescript",
-        feature = "lang-javascript",
-        feature = "lang-rust",
-        feature = "lang-go",
-        feature = "lang-java",
-        feature = "lang-csharp",
-        feature = "lang-c",
-        feature = "lang-cpp",
-        feature = "lang-bash",
-        feature = "lang-kotlin",
-        feature = "lang-swift"
-    ))]
+    #[cfg(test)]
     pub(crate) fn open_for_manifest_anchored(
         anchored: &AnchoredWorktreeLayout,
         manifest: &GraphManifest,
@@ -385,21 +371,7 @@ impl OwnedCsrView {
     }
 
     /// Descriptor-anchored bounded read & validation with an explicit maximum byte budget.
-    #[cfg(any(
-        test,
-        feature = "lang-python",
-        feature = "lang-typescript",
-        feature = "lang-javascript",
-        feature = "lang-rust",
-        feature = "lang-go",
-        feature = "lang-java",
-        feature = "lang-csharp",
-        feature = "lang-c",
-        feature = "lang-cpp",
-        feature = "lang-bash",
-        feature = "lang-kotlin",
-        feature = "lang-swift"
-    ))]
+    #[cfg(test)]
     pub(crate) fn open_for_manifest_anchored_with_max_bytes(
         anchored: &AnchoredWorktreeLayout,
         manifest: &GraphManifest,
@@ -463,6 +435,72 @@ impl OwnedCsrView {
         }
         Ok(Self::from_aligned_bytes(aligned, expectation)?)
     }
+}
+
+/// Runs the full framed `JEVIDX02` validation over a read-only mapping of an
+/// already opened, descriptor-anchored snapshot file. No owned copy of the
+/// snapshot is made: validation reads mapped pages, and the mapping is
+/// released when this returns. The mapped length must equal the descriptor's
+/// length observed by the caller and lie within the snapshot size bounds.
+///
+/// # Safety
+/// The file must not be mutated or truncated while this function runs
+/// (the same immutability posture as [`MmapCsrView`]): publication only
+/// validates `0400` snapshots inside the private managed layout while it holds
+/// the worktree build lock.
+pub(crate) unsafe fn validate_snapshot_file_mapped(
+    file: &std::fs::File,
+    advertised_len: u64,
+    max_bytes: u64,
+    expectation: Option<&ManifestExpectation>,
+) -> Result<IndexHeader, GraphOpenError> {
+    let effective_max = max_bytes.min(MAX_SNAPSHOT_BYTES);
+    let size_error = |actual: u64| GraphOpenError::Validation(SnapshotValidationError::InvalidFileSize {
+        actual,
+        min: PREAMBLE_SIZE as u64,
+        max: effective_max,
+    });
+    if advertised_len < PREAMBLE_SIZE as u64 || advertised_len > effective_max {
+        return Err(size_error(advertised_len));
+    }
+    // SAFETY: guaranteed by the caller (see above).
+    let mmap = unsafe { MmapOptions::new().map(file)? };
+    if mmap.len() as u64 != advertised_len {
+        return Err(size_error(mmap.len() as u64));
+    }
+    let (header, _) = validate_framed_snapshot(&mmap, expectation)?;
+    Ok(header)
+}
+
+/// Descriptor-anchored no-follow open of a manifest's snapshot followed by
+/// mapped validation against the manifest expectation (no owned copy).
+///
+/// # Safety
+/// Same requirement as [`validate_snapshot_file_mapped`].
+#[cfg(any(
+    test,
+    feature = "lang-python",
+    feature = "lang-typescript",
+    feature = "lang-javascript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-java",
+    feature = "lang-csharp",
+    feature = "lang-c",
+    feature = "lang-cpp",
+    feature = "lang-bash",
+    feature = "lang-kotlin",
+    feature = "lang-swift"
+))]
+pub(crate) unsafe fn validate_manifest_snapshot_anchored(
+    anchored: &AnchoredWorktreeLayout,
+    manifest: &GraphManifest,
+) -> Result<IndexHeader, GraphOpenError> {
+    let expectation = manifest_to_expectation(manifest)?;
+    let file = anchored.open_snapshot_nofollow(&manifest.snapshot_file)?;
+    let file_len = file.metadata()?.len();
+    // SAFETY: forwarded to the caller.
+    unsafe { validate_snapshot_file_mapped(&file, file_len, MAX_SNAPSHOT_BYTES, Some(&expectation)) }
 }
 
 impl GraphIndexView for MmapCsrView {

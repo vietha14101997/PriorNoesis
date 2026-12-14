@@ -8578,6 +8578,7 @@ mod cache_codec {
                 *row = encode_cache_row_admitted(&parsed, &resolved, resolved.edges.as_slice().iter(),
                     resolved.unresolved_references.as_slice().iter(), gov)?.into_hydrated(gov)?;
                 drop(resolved);
+                drop(parsed);
                 drop(_parsed_guard);
                 modules.output_admission = None;
             }

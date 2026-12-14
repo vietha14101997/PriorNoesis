@@ -9,6 +9,7 @@ use priornoesis_symbol::{Fingerprint, SymbolKey};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tree_sitter::{Node, Parser, Tree};
 
 static CSHARP_PARSER_INITS: AtomicU64 = AtomicU64::new(0);
@@ -577,19 +578,22 @@ struct UsingAliasEntry<'a> {
     alias_ns_scope: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CsEnclosingTypePrefix {
     /// Candidate qualification shapes ending at this enclosing type, e.g. for `Outer<T>.Inner<U>`:
     /// `[Inner<^T1:0>, Outer<^T0:0>.Inner<^T1:0>]`.
     suffix_shapes: Vec<CsTypeCollisionShape>,
     /// Direct nested type names declared inside this enclosing type's body in this file.
-    declared_nested: BTreeSet<String>,
+    declared_nested: Arc<BTreeSet<String>>,
 }
 
+/// Enclosing-type prefixes are immutable once built for a type declaration;
+/// child scopes and per-symbol collision contexts share them instead of deep
+/// cloning the boxed qualifier chains.
 #[derive(Debug, Clone, Default)]
 struct CsScopeCollisionCtx {
     ns_prefixes: Vec<String>,
-    enclosing_types: Vec<CsEnclosingTypePrefix>,
+    enclosing_types: Vec<Arc<CsEnclosingTypePrefix>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -598,9 +602,9 @@ struct CsLexicalScope<'a> {
     using_namespaces: Vec<String>,
     using_static_types: Vec<String>,
     using_aliases: BTreeMap<String, UsingAliasEntry<'a>>,
-    enclosing_type_names: Vec<String>,
-    enclosing_nested_type_names: Vec<BTreeSet<String>>,
-    enclosing_type_prefixes: Vec<CsEnclosingTypePrefix>,
+    enclosing_type_names: Vec<Arc<str>>,
+    enclosing_nested_type_names: Vec<Arc<BTreeSet<String>>>,
+    enclosing_type_prefixes: Vec<Arc<CsEnclosingTypePrefix>>,
 }
 
 impl<'a> CsLexicalScope<'a> {
@@ -633,7 +637,7 @@ impl<'a> CsLexicalScope<'a> {
     }
 
     fn is_name_shadowed_locally(&self, name: &str, index: &FileLocalTypeIndex) -> bool {
-        self.enclosing_type_names.iter().any(|t| t == name)
+        self.enclosing_type_names.iter().any(|t| &**t == name)
             || self
                 .enclosing_nested_type_names
                 .iter()
@@ -688,7 +692,7 @@ impl<'a> CsLexicalScope<'a> {
         source: &[u8],
     ) -> Self {
         let mut next = self.clone();
-        next.enclosing_type_names.push(type_name.to_string());
+        next.enclosing_type_names.push(Arc::from(type_name));
         let mut nested = BTreeSet::new();
         if let Some(body) = type_body {
             let mut cur = body.walk();
@@ -728,17 +732,20 @@ impl<'a> CsLexicalScope<'a> {
                 args,
             }
         };
-        let mut suffix_shapes = vec![self_shape.clone()];
+        let parent_shapes = self.enclosing_type_prefixes.last().map_or(0, |parent| parent.suffix_shapes.len());
+        let mut suffix_shapes = Vec::with_capacity(1 + parent_shapes);
+        suffix_shapes.push(self_shape.clone());
         if let Some(parent) = self.enclosing_type_prefixes.last() {
             for p_shape in &parent.suffix_shapes {
                 suffix_shapes.push(attach_qualifier_to_shape(p_shape.clone(), self_shape.clone()));
             }
         }
-        next.enclosing_nested_type_names.push(nested.clone());
-        next.enclosing_type_prefixes.push(CsEnclosingTypePrefix {
+        let nested = Arc::new(nested);
+        next.enclosing_nested_type_names.push(Arc::clone(&nested));
+        next.enclosing_type_prefixes.push(Arc::new(CsEnclosingTypePrefix {
             suffix_shapes,
             declared_nested: nested,
-        });
+        }));
         next
     }
 }
@@ -4501,6 +4508,164 @@ pub(crate) fn extract_csharp_file_from_tree(
         .unwrap_or_else(|never| unreachable!("ordinary C# extraction has no governor: {never}"))
 }
 
+/// One enclosing type level on the call stack of `collision_storage_bytes`;
+/// `shape_bytes` is the heap owned by one copy of that level's own shape.
+struct CollisionLevel<'p> {
+    shape_bytes: usize,
+    parent: Option<&'p CollisionLevel<'p>>,
+}
+
+/// Upper bound on the collision-context storage owned while extracting one
+/// file, computed from the syntax tree before extraction allocates it:
+/// per type declaration the shared enclosing prefix (suffix shapes with their
+/// boxed qualifier chains, the nested-name set and their `Arc`s), the child
+/// lexical scope clone, and one collision context per declared symbol
+/// (namespace prefixes plus shared prefix handles). Lexical-scope text is
+/// bounded by the file's using-directive and namespace text.
+fn collision_storage_bytes(root: Node<'_>, source: &[u8]) -> Result<usize, ResourceBudgetError> {
+    use crate::partition_driver::{add_work, mul_work};
+    use std::mem::size_of;
+    const RESOURCE: &str = "csharp-scope-collision-context";
+    let shape = size_of::<CsTypeCollisionShape>();
+    let handle = size_of::<Arc<CsEnclosingTypePrefix>>();
+
+    let (mut using_count, mut using_bytes, mut ns_segments, mut ns_text) = (0usize, 0usize, 0usize, 0usize);
+    let mut cursor = root.walk();
+    loop {
+        let node = cursor.node();
+        match node.kind() {
+            "using_directive" => {
+                using_count = add_work(using_count, 1, RESOURCE)?;
+                using_bytes = add_work(using_bytes, node.end_byte() - node.start_byte(), RESOURCE)?;
+            }
+            "namespace_declaration" | "file_scoped_namespace_declaration" => {
+                if let Some(name) = node.child_by_field_name("name") {
+                    let text = &source[name.start_byte()..name.end_byte()];
+                    ns_text = add_work(ns_text, text.len(), RESOURCE)?;
+                    ns_segments = add_work(ns_segments, 1 + text.iter().filter(|&&b| b == b'.').count(), RESOURCE)?;
+                }
+            }
+            _ => {}
+        }
+        if cursor.goto_first_child() {
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                break;
+            }
+        }
+        if cursor.node() == root {
+            break;
+        }
+    }
+    // One lexical scope clone without its enclosing-type vectors: namespace
+    // path, using namespace/static lists and the alias map (alias, raw target
+    // and alias namespace strings plus tree rows).
+    let scope_text = add_work(
+        add_work(mul_work(3, using_bytes, RESOURCE)?, mul_work(2, ns_text, RESOURCE)?, RESOURCE)?,
+        mul_work(using_count, 2 * size_of::<String>() + crate::ir_cache::cache_tree_row::<String, UsingAliasEntry<'_>>(), RESOURCE)?,
+        RESOURCE,
+    )?;
+    // Namespace prefixes of one collision context, with push growth.
+    let path_len = add_work(ns_text, ns_segments, RESOURCE)?;
+    let ns_prefixes = add_work(
+        add_work(using_bytes, mul_work(ns_segments, path_len, RESOURCE)?, RESOURCE)?,
+        mul_work(add_work(using_count, ns_segments, RESOURCE)?, 2 * size_of::<String>(), RESOURCE)?,
+        RESOURCE,
+    )?;
+
+    fn context(ns_prefixes: usize, depth: usize, handle: usize) -> Result<usize, ResourceBudgetError> {
+        add_work(ns_prefixes, mul_work(depth, handle, RESOURCE)?, RESOURCE)
+    }
+
+    fn visit(
+        node: Node<'_>, source: &[u8], level: Option<&CollisionLevel<'_>>, depth: usize,
+        sizes: (usize, usize, usize, usize), total: &mut usize,
+    ) -> Result<(), ResourceBudgetError> {
+        let (shape, handle, scope_text, ns_prefixes) = sizes;
+        let kind = node.kind();
+        let is_type = matches!(kind, "class_declaration" | "struct_declaration" | "interface_declaration"
+            | "enum_declaration" | "record_declaration" | "delegate_declaration");
+        let is_symbol = matches!(kind, "method_declaration" | "constructor_declaration" | "property_declaration"
+            | "event_declaration" | "enum_member_declaration")
+            || (kind == "variable_declarator" && node.parent().and_then(|p| p.parent())
+                .is_some_and(|p| matches!(p.kind(), "field_declaration" | "event_field_declaration")));
+        if kind == "namespace_declaration" {
+            *total = add_work(*total, scope_text, RESOURCE)?;
+        }
+        if is_symbol {
+            *total = add_work(*total, context(ns_prefixes, depth, handle)?, RESOURCE)?;
+        }
+        if is_type {
+            let name_len = node.child_by_field_name("name").map_or(0, |n| n.end_byte() - n.start_byte());
+            let arity = find_type_parameter_list(node).map_or(0, |list| {
+                let mut cur = list.walk();
+                list.children(&mut cur).filter(|c| c.kind() == "type_parameter").count()
+            });
+            // `^T{depth}:{idx}` binder labels of a generic self shape.
+            let mut binders = 0usize;
+            for idx in 0..arity {
+                binders = add_work(binders, 3 + decimal_len(depth) + decimal_len(idx), RESOURCE)?;
+            }
+            let own = add_work(add_work(name_len, mul_work(arity, shape, RESOURCE)?, RESOURCE)?, binders, RESOURCE)?;
+            let this = CollisionLevel { shape_bytes: own, parent: level };
+            let k = depth + 1;
+            // Shape j at this level owns its own copy plus j boxed ancestors.
+            let (mut chain, mut cur, mut i) = (0usize, Some(&this), 0usize);
+            while let Some(l) = cur {
+                chain = add_work(chain, mul_work(k - i, l.shape_bytes, RESOURCE)?, RESOURCE)?;
+                cur = l.parent;
+                i += 1;
+            }
+            chain = add_work(chain, mul_work(shape, k * (k - 1) / 2, RESOURCE)?, RESOURCE)?;
+            let mut nested = 16 + size_of::<BTreeSet<String>>();
+            if let Some(body) = node.child_by_field_name("body") {
+                let mut cur = body.walk();
+                for ch in body.children(&mut cur) {
+                    if matches!(ch.kind(), "class_declaration" | "struct_declaration" | "interface_declaration"
+                        | "enum_declaration" | "record_declaration" | "delegate_declaration")
+                    {
+                        let len = ch.child_by_field_name("name").map_or(0, |n| n.end_byte() - n.start_byte());
+                        nested = add_work(nested, len + crate::ir_cache::cache_tree_row::<String, ()>(), RESOURCE)?;
+                    }
+                }
+            }
+            let prefix = add_work(add_work(16 + size_of::<CsEnclosingTypePrefix>(), mul_work(k, shape, RESOURCE)?, RESOURCE)?,
+                add_work(chain, nested, RESOURCE)?, RESOURCE)?;
+            // Child scope clone: lexical text plus the three enclosing vectors
+            // after one push (capacity growth) and the new type-name `Arc<str>`.
+            let scope = add_work(add_work(scope_text, mul_work(2 * k, size_of::<Arc<str>>() + 2 * handle, RESOURCE)?, RESOURCE)?,
+                16 + name_len, RESOURCE)?;
+            *total = add_work(add_work(*total, prefix, RESOURCE)?, add_work(scope, context(ns_prefixes, k, handle)?, RESOURCE)?, RESOURCE)?;
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                visit(ch, source, Some(&this), k, sizes, total)?;
+            }
+            return Ok(());
+        }
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            visit(ch, source, level, depth, sizes, total)?;
+        }
+        Ok(())
+    }
+
+    fn decimal_len(mut value: usize) -> usize {
+        let mut digits = 1;
+        while value >= 10 {
+            value /= 10;
+            digits += 1;
+        }
+        digits
+    }
+
+    let mut total = mul_work(2, scope_text, RESOURCE)?;
+    visit(root, source, None, 0, (shape, handle, scope_text, ns_prefixes), &mut total)?;
+    // Pairwise collision checks merge two contexts transiently.
+    add_work(total, mul_work(2, ns_prefixes, RESOURCE)?, RESOURCE)
+}
+
 pub(crate) fn extract_csharp_file_from_tree_admitted(
     rel_path: &str,
     source_bytes: &[u8],
@@ -4544,6 +4709,12 @@ pub(crate) fn extract_csharp_file_from_tree_admitted(
     } else {
         (0, 0)
     };
+    if let Some(scratch) = scratch.as_deref_mut() {
+        // Collision contexts share enclosing prefixes; their remaining owned
+        // storage is admitted before extraction builds it.
+        let bytes = collision_storage_bytes(root, source_bytes)?;
+        scratch.admit_extraction_payload("csharp-scope-collision-context", &[(1, bytes)])?;
+    }
     let type_index = FileLocalTypeIndex::from_root(root, source_bytes);
 
     let mut ctx = ExtractCtx {

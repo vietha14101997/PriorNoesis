@@ -87,7 +87,7 @@ impl RustBatchScratch {
         Ok(rows)
     }
 
-    #[cfg(any(feature = "lang-go", feature = "lang-swift", feature = "lang-typescript", feature = "lang-javascript"))]
+    #[cfg(any(feature = "lang-go", feature = "lang-swift", feature = "lang-typescript", feature = "lang-javascript", feature = "lang-csharp"))]
     pub(crate) fn admit_extraction_payload(
         &mut self, resource: &'static str, terms: &[(usize, usize)],
     ) -> Result<(), ResourceBudgetError> {

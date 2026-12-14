@@ -1,6 +1,6 @@
 use crate::csr::{
     serialize_framed_snapshot_to_seekable_writer, CsrBuildError,
-    CsrHeaderMetadata, OwnedCsrView, SnapshotValidationError, CURRENT_ABI_FLAGS,
+    CsrHeaderMetadata, SnapshotValidationError, CURRENT_ABI_FLAGS,
     CURRENT_BUILDER_SEMANTICS_VER, JEVIDX_FORMAT_VERSION, MAX_SNAPSHOT_BYTES,
 };
 use crate::ir::IrInvariantError;
@@ -347,6 +347,8 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static HARD_FOOTPRINT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
         const { std::cell::Cell::new(None) };
+    static WORKING_LIMIT_OVERRIDE_FOR_TEST: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
 }
 
 fn publication_budget_config() -> crate::resource::ResourceBudgetConfig {
@@ -357,7 +359,30 @@ fn publication_budget_config() -> crate::resource::ResourceBudgetConfig {
             cfg.hard_process_footprint_bytes = limit;
         }
     });
+    #[cfg(feature = "compact-test-support")]
+    WORKING_LIMIT_OVERRIDE_FOR_TEST.with(|override_bytes| {
+        if let Some(limit) = override_bytes.get() {
+            cfg.max_working_buffer_bytes = limit;
+        }
+    });
     cfg
+}
+
+/// Runs `run` with a lowered transient working limit for publication
+/// governors, so insufficient-budget controls can be exercised on small
+/// fixtures. Test-support builds only.
+#[cfg(feature = "compact-test-support")]
+#[doc(hidden)]
+pub fn run_with_working_limit_for_test<T>(working_limit_bytes: u64, run: impl FnOnce() -> T) -> T {
+    struct ResetWorking(Option<u64>);
+    impl Drop for ResetWorking {
+        fn drop(&mut self) {
+            WORKING_LIMIT_OVERRIDE_FOR_TEST.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = WORKING_LIMIT_OVERRIDE_FOR_TEST.with(|cell| cell.replace(Some(working_limit_bytes)));
+    let _reset = ResetWorking(prev);
+    run()
 }
 
 #[cfg(feature = "compact-test-support")]
@@ -1132,7 +1157,10 @@ impl GraphPublisher {
                 if attempts == 1 && community_policy != CommunityPolicy::ForceRecompute {
                     if let Some(ref em) = existing_manifest {
                         if manifest_matches_for_reuse(em, &inventory.digest)
-                            && OwnedCsrView::open_for_manifest_anchored(&anchored, em).is_ok()
+                            // SAFETY: published snapshots are immutable `0400` files in the
+                            // private managed layout and the build lock is held; the mapping
+                            // lives only for the duration of validation.
+                            && unsafe { crate::mmap_view::validate_manifest_snapshot_anchored(&anchored, em) }.is_ok()
                         {
                             return Ok(PublishResult {
                                 outcome: PublishOutcome::ReusedExisting {
@@ -1285,12 +1313,15 @@ impl GraphPublisher {
                         ))));
                     }
                 }
-                if let Err(e) = OwnedCsrView::from_reader_bounded(
-                    read_file,
-                    Some(read_meta.len()),
-                    MAX_SNAPSHOT_BYTES,
-                    None,
-                ) {
+                // Mapped validation of the anchored descriptor: no owned snapshot copy.
+                // SAFETY: the `.tmp` was written by this publisher, is `0400`, its inode was
+                // re-verified above, it lives in the private managed layout, and the worktree
+                // build lock is held until rename; the mapping ends with this call.
+                let validated = unsafe {
+                    crate::mmap_view::validate_snapshot_file_mapped(&read_file, read_meta.len(), MAX_SNAPSHOT_BYTES, None)
+                };
+                drop(read_file);
+                if let Err(e) = validated {
                     let _ = fs::remove_file(&tmp_path);
                     return Err(match e {
                         GraphOpenError::Validation(ve) => PublishError::SelfValidation(ve),
@@ -1507,6 +1538,7 @@ fn manifest_matches_for_reuse(m: &GraphManifest, digest: &WorktreeSnapshotDigest
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::csr::OwnedCsrView;
     use crate::csr::CsrGraphSnapshot;
     #[cfg(feature = "lang-rust")]
     use crate::GraphIndexView;
@@ -2188,6 +2220,94 @@ answer
             &PublishOptions::default(),
         );
         assert!(matches!(r4, Err(PublishError::Storage(StorageError::UnsafePath(_)))));
+    }
+
+    #[cfg(all(unix, feature = "lang-rust"))]
+    fn s4_validation_fixture() -> (tempfile::TempDir, tempfile::TempDir, priornoesis_storage::GraphWorktreeLayout) {
+        let wt = tempfile::tempdir().unwrap();
+        let graphs = tempfile::tempdir().unwrap();
+        fs::create_dir_all(wt.path().join("src")).unwrap();
+        fs::write(wt.path().join("src/lib.rs"), "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { alpha() }\n").unwrap();
+        let r1 = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(r1.outcome, PublishOutcome::Published { generation_id: 1, .. }));
+        let layout = GraphPublisher::layout_for_worktree(wt.path(), graphs.path()).unwrap();
+        (wt, graphs, layout)
+    }
+
+    /// Rewrites a `0400` snapshot in place (same inode) and restores the mode.
+    #[cfg(all(unix, feature = "lang-rust"))]
+    fn s4_mutate_in_place(path: &Path, mutate: impl FnOnce(&mut Vec<u8>)) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut bytes = fs::read(path).unwrap();
+        mutate(&mut bytes);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(bytes.len() as u64).unwrap();
+        std::io::Write::write_all(&mut &file, &bytes).unwrap();
+        drop(file);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    #[cfg(all(unix, feature = "lang-rust"))]
+    #[test]
+    fn s4_mapped_tmp_validation_rejects_corrupt_and_truncated_tmp_and_preserves_prior() {
+        let (wt, graphs, layout) = s4_validation_fixture();
+        let before = fs::read(&layout.manifest_file).unwrap();
+        for (label, mutate) in [
+            ("payload-checksum", Box::new(|b: &mut Vec<u8>| { let i = b.len() / 2; b[i] ^= 0x5a; }) as Box<dyn Fn(&mut Vec<u8>)>),
+            ("truncated", Box::new(|b: &mut Vec<u8>| { b.truncate(b.len() - 97); })),
+            ("preamble-magic", Box::new(|b: &mut Vec<u8>| { b[0] ^= 0xff; })),
+        ] {
+            fs::write(wt.path().join("src/lib.rs"), format!("pub fn alpha() -> i32 {{ 1 }}\npub fn {}() {{}}\n", label.replace('-', "_"))).unwrap();
+            let tmp = layout.snapshot_tmp_path(2);
+            let mut hook = |stage: PublishStageHook| {
+                if stage == PublishStageHook::AfterTmpWriteBeforeRename {
+                    s4_mutate_in_place(&tmp, |bytes| mutate(bytes));
+                }
+                Ok(())
+            };
+            let mut hooks = PublishHooks { on_stage: Some(&mut hook), ..PublishHooks::default() };
+            let err = GraphPublisher::publish_worktree_with_hooks(wt.path(), graphs.path(), &PublishOptions::default(), &mut hooks)
+                .unwrap_err();
+            assert!(matches!(err, PublishError::SelfValidation(_)), "{label}: {err:?}");
+            assert!(!layout.snapshot_tmp_path(2).exists(), "{label}: .tmp removed");
+            assert!(!layout.snapshot_path(2).exists(), "{label}: no partial generation");
+            assert_eq!(fs::read(&layout.manifest_file).unwrap(), before, "{label}: prior manifest preserved");
+        }
+        let recovered = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(recovered.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+    }
+
+    #[cfg(all(unix, feature = "lang-rust"))]
+    #[test]
+    fn s4_mapped_reuse_validation_rejects_tamper_truncation_and_manifest_mismatch() {
+        // Tampered published snapshot bytes: reuse is refused and a new generation is published.
+        let (wt, graphs, layout) = s4_validation_fixture();
+        s4_mutate_in_place(&layout.snapshot_path(1), |b| { let i = b.len() / 2; b[i] ^= 0x33; });
+        let r = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(r.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+
+        // Truncated published snapshot.
+        let (wt, graphs, layout) = s4_validation_fixture();
+        s4_mutate_in_place(&layout.snapshot_path(1), |b| b.truncate(b.len() / 2));
+        let r = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(r.outcome, PublishOutcome::Published { generation_id: 2, .. }));
+
+        // Manifest/snapshot identity mismatch (node count) with a valid snapshot.
+        let (wt, graphs, layout) = s4_validation_fixture();
+        let manifest = fs::read_to_string(&layout.manifest_file).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+        let nodes = json["node_count"].as_u64().unwrap();
+        json["node_count"] = serde_json::json!(nodes + 1);
+        fs::write(&layout.manifest_file, serde_json::to_vec(&json).unwrap()).unwrap();
+        let r = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(r.outcome, PublishOutcome::Published { .. }), "{:?}", r.outcome);
+
+        // Untouched: reuse validates through the mapped descriptor and the query-side Owned view still opens.
+        let (wt, graphs, layout) = s4_validation_fixture();
+        let r = GraphPublisher::publish_worktree(wt.path(), graphs.path(), &PublishOptions::default()).unwrap();
+        assert!(matches!(r.outcome, PublishOutcome::ReusedExisting { generation_id: 1, .. }));
+        assert_eq!(OwnedCsrView::open_latest(&layout).unwrap().generation_id(), "gen-000001");
     }
 
     #[cfg(feature = "lang-rust")]
