@@ -815,7 +815,7 @@ fn l3_er01_structural_harvest_authority_and_tamper_controls() {
         );
         ir.nodes.insert(
             "a.py::<module>#module".to_string(),
-            priornoesis_graph::IrNode {
+            std::sync::Arc::new(priornoesis_graph::IrNode {
                 canonical_key: "a.py::<module>#module".to_string(),
                 file_path: "a.py".to_string(),
                 module_name: "a".to_string(),
@@ -831,7 +831,7 @@ fn l3_er01_structural_harvest_authority_and_tamper_controls() {
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            })
         );
         let snap = priornoesis_graph::compile_graph_ir_to_csr(
             &ir,

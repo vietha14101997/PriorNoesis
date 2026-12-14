@@ -305,8 +305,8 @@ fn compile_owned_from_ir(
     oid.fill(payload_seed);
     let ir = GraphIr {
         files: files.into_iter().map(|f| (f.rel_path.clone(), f)).collect(),
-        nodes: nodes.into_iter().map(|n| (n.canonical_key.clone(), n)).collect(),
-        edges: edges.into_iter().collect(),
+        nodes: nodes.into_iter().map(|n| (n.canonical_key.clone(), std::sync::Arc::new(n))).collect(),
+        edges: edges.into_iter().map(std::sync::Arc::new).collect(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),
         go_file_ownership_meta: BTreeMap::new(),
@@ -1793,11 +1793,11 @@ fn l2_succ_adj02_s02_provenance_authority_separation_and_external_rejection() {
         nodes: [
             (
                 "src/a.py::<module>#module".to_string(),
-                make_ir_node("src/a.py::<module>#module", "src/a.py", "src.a", "<module>", "module", 1, 5, NodeIdentityKind::Module),
+                std::sync::Arc::new(make_ir_node("src/a.py::<module>#module", "src/a.py", "src.a", "<module>", "module", 1, 5, NodeIdentityKind::Module)),
             ),
             (
                 "src/a.py::fn_a#function".to_string(),
-                make_ir_node("src/a.py::fn_a#function", "src/a.py", "src.a", "fn_a", "function", 1, 3, NodeIdentityKind::Symbol),
+                std::sync::Arc::new(make_ir_node("src/a.py::fn_a#function", "src/a.py", "src.a", "fn_a", "function", 1, 3, NodeIdentityKind::Symbol)),
             ),
         ]
         .into_iter()
@@ -2521,7 +2521,7 @@ fn l2_final_rc01_bounded_file_navigation_harvest_owned_mmap_and_no_full_scan() {
 
     let ir = GraphIr {
         files: base_files.into_iter().map(|f| (f.rel_path.clone(), f)).collect(),
-        nodes: base_nodes.into_iter().map(|n| (n.canonical_key.clone(), n)).collect(),
+        nodes: base_nodes.into_iter().map(|n| (n.canonical_key.clone(), std::sync::Arc::new(n))).collect(),
         edges: BTreeSet::new(),
         unresolved_references: BTreeSet::new(),
         dependencies: Default::default(),

@@ -71,7 +71,7 @@ fn add_file(ir: &mut GraphIr, rel_path: &str, module_name: &str, unresolved: u32
     );
     ir.nodes.insert(
         format!("{rel_path}::<module>#module"),
-        IrNode {
+        std::sync::Arc::new(IrNode {
             canonical_key: format!("{rel_path}::<module>#module"),
             file_path: rel_path.to_string(),
             module_name: module_name.to_string(),
@@ -87,17 +87,17 @@ fn add_file(ir: &mut GraphIr, rel_path: &str, module_name: &str, unresolved: u32
             ast_v2_fp: None,
             resolution_fp: "r".to_string(),
             docstring: None,
-        },
+        })
     );
     for idx in 0..unresolved {
-        ir.unresolved_references.insert(UnresolvedReference {
+        ir.unresolved_references.insert(std::sync::Arc::new(UnresolvedReference {
             file: rel_path.to_string(),
             enclosing_symbol: None,
             line: idx + 1,
             kind: UnresolvedRefKind::Call,
             raw_target: format!("dyn_call_{idx}"),
             reason: UnresolvedRefReason::DynamicCallee,
-        });
+        }));
     }
 }
 
@@ -113,7 +113,7 @@ fn add_fn_node_with_fp(
     let ck = format!("{rel_path}::{fn_name}#function");
     ir.nodes.insert(
         ck.clone(),
-        IrNode {
+        std::sync::Arc::new(IrNode {
             canonical_key: ck.clone(),
             file_path: rel_path.to_string(),
             module_name: module_name.to_string(),
@@ -129,7 +129,7 @@ fn add_fn_node_with_fp(
             ast_v2_fp,
             resolution_fp: "r".to_string(),
             docstring: None,
-        },
+        })
     );
     ck
 }
@@ -149,7 +149,7 @@ fn add_edge(
         (_, Confidence::Inferred) => EdgeProvenanceKind::ReExportChainImport,
     };
     let site_file = src_ck.split_once("::").map(|(f, _)| f).unwrap_or("src/a.py");
-    ir.edges.insert(IrEdge::new(
+    ir.edges.insert(std::sync::Arc::new(IrEdge::new(
         src_ck,
         dst_ck,
         relation,
@@ -157,7 +157,7 @@ fn add_edge(
         site_file,
         source_line,
         Vec::new(),
-    ));
+    )));
 }
 
 fn build_owned_view(ir: GraphIr, generation_id: u64) -> OwnedCsrView {
@@ -3685,7 +3685,7 @@ fn memory_03a_locate_multi_anchor_target_removed_ambiguous_legacy_and_parse_erro
     let qual_ck = "src/clean.py::Svc.handle#method".to_string();
     ir.nodes.insert(
         qual_ck.clone(),
-        IrNode {
+        std::sync::Arc::new(IrNode {
             canonical_key: qual_ck,
             file_path: "src/clean.py".into(),
             module_name: "clean".into(),
@@ -3701,13 +3701,13 @@ fn memory_03a_locate_multi_anchor_target_removed_ambiguous_legacy_and_parse_erro
             ast_v2_fp: None,
             resolution_fp: "r".into(),
             docstring: None,
-        },
+        })
     );
     // Add `ambig` symbol node so view_sym_present is true and resolver returns AmbiguousTarget
     let ambig_ck = "src/clean.py::ambig#function".to_string();
     ir.nodes.insert(
         ambig_ck.clone(),
-        IrNode {
+        std::sync::Arc::new(IrNode {
             canonical_key: ambig_ck,
             file_path: "src/clean.py".into(),
             module_name: "clean".into(),
@@ -3723,7 +3723,7 @@ fn memory_03a_locate_multi_anchor_target_removed_ambiguous_legacy_and_parse_erro
             ast_v2_fp: None,
             resolution_fp: "r".into(),
             docstring: None,
-        },
+        })
     );
     // Add broken file with module node (Tier 1A requires >=1 module node) and parse_status = "partial_error"
     add_file(&mut ir, "src/broken.py", "broken", 0);

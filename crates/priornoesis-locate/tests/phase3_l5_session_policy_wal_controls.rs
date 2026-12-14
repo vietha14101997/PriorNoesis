@@ -196,7 +196,7 @@ fn minimal_owned_view() -> OwnedCsrView {
     );
     ir.nodes.insert(
         format!("{rel_path}::<module>#module"),
-        IrNode {
+        std::sync::Arc::new(IrNode {
             canonical_key: format!("{rel_path}::<module>#module"),
             file_path: rel_path.to_string(),
             module_name: "src.retry_policy".to_string(),
@@ -212,7 +212,7 @@ fn minimal_owned_view() -> OwnedCsrView {
             ast_v2_fp: None,
             resolution_fp: "r".to_string(),
             docstring: None,
-        },
+        })
     );
     let csr = compile_graph_ir_to_csr(
         &ir,

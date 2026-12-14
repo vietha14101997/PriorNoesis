@@ -160,7 +160,7 @@ fn build_synthetic_community_view(
         let mod_ck = format!("{rel_path}::<module>#module");
         ir.nodes.insert(
             mod_ck.clone(),
-            IrNode {
+            std::sync::Arc::new(IrNode {
                 canonical_key: mod_ck.clone(),
                 file_path: (*rel_path).to_string(),
                 module_name: module_name.clone(),
@@ -176,13 +176,13 @@ fn build_synthetic_community_view(
                 ast_v2_fp: None,
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            })
         );
         let fn_name = format!("sym_{idx:05}");
         let fn_ck = format!("{rel_path}::{fn_name}#function");
         ir.nodes.insert(
             fn_ck.clone(),
-            IrNode {
+            std::sync::Arc::new(IrNode {
                 canonical_key: fn_ck.clone(),
                 file_path: (*rel_path).to_string(),
                 module_name: module_name.clone(),
@@ -198,9 +198,9 @@ fn build_synthetic_community_view(
                 ast_v2_fp: Some(format!("fp_{idx:05}")),
                 resolution_fp: "r".to_string(),
                 docstring: None,
-            },
+            })
         );
-        ir.edges.insert(IrEdge::new(
+        ir.edges.insert(std::sync::Arc::new(IrEdge::new(
             mod_ck.as_str(),
             fn_ck.as_str(),
             RelationKind::References,
@@ -208,14 +208,14 @@ fn build_synthetic_community_view(
             *rel_path,
             1,
             Vec::new(),
-        ));
+        )));
         if *cid > 0 {
             node_communities.insert(mod_ck, *cid);
             node_communities.insert(fn_ck.clone(), *cid);
             file_communities.insert((*rel_path).to_string(), *cid);
             if let Some(prev) = prev_fn_by_comm.insert(*cid, fn_ck.clone()) {
                 let src_site = prev.split_once("::").map(|(f, _)| f).unwrap_or(*rel_path);
-                ir.edges.insert(IrEdge::new(
+                ir.edges.insert(std::sync::Arc::new(IrEdge::new(
                     prev.as_str(),
                     fn_ck.as_str(),
                     RelationKind::Calls,
@@ -223,7 +223,7 @@ fn build_synthetic_community_view(
                     src_site,
                     2,
                     Vec::new(),
-                ));
+                )));
             }
         }
     }
