@@ -3851,7 +3851,6 @@ pub(crate) fn emit_cached_swift_nodes(
     sink: &mut crate::compact_ir::CompactGraphSink,
     gov: &mut crate::resource::ResourceGovernor,
 ) -> Result<(), crate::ir_cache::CompactCacheLoadError> {
-    use crate::ir_cache::with_checked_cache_archive;
     use crate::partition_driver::{compact_error, visit_borrowed_declarations};
     let current_header = (SW_IR_CACHE_FORMAT_VER, SWIFT_SEMANTICS_COMPAT_VER,
         SWIFT_GRAMMAR_EPOCH, SW_ADMISSION_POLICY_VER);
@@ -3884,15 +3883,19 @@ pub(crate) fn emit_cached_swift_nodes(
             decoded = decoded.checked_add(bytes.len()).filter(|&total| {
                 bytes.len() <= limits.max_blob_bytes && total <= limits.max_total_hydrated_bytes
             }).ok_or_else(|| IrCacheError::CapExceeded("Swift parsed cache exceeds byte cap".into()))?;
-            with_checked_cache_archive::<SwParsedDto, _>(&bytes[SW_HEADER_LEN..], gov, "swift-cache-archive", |parsed| {
+            crate::ir_cache::with_checked_cache_archive_gov::<SwParsedDto, _>(&bytes[SW_HEADER_LEN..], gov, "swift-cache-archive", |parsed, gov| {
                 if parsed.rel_path.as_str() != row.rel_path || !parsed.is_admitted
                     || parsed.body_fp.as_str() != row.content_blake3 || parsed.body_fp.as_str() != row.body_fp
                 {
-                    return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift admission metadata for '{}'", row.rel_path)));
+                    return Err(IrCacheError::IncompatiblePartition(format!("invalid Swift admission metadata for '{}'", row.rel_path)).into());
                 }
+                // Each key check parses one key at a time into owned parts no
+                // longer than the key itself.
+                let longest = parsed.symbols.iter().map(|symbol| symbol.key.len()).max().unwrap_or(0);
+                let _key_check = crate::ir_cache::admit_cache_working_set(gov, "swift-cached-key-check", &[(1, longest)])?;
                 for symbol in parsed.symbols.iter() {
                     if SymbolKey::from_canonical_string(symbol.key.as_str()).is_none() {
-                        return Err(IrCacheError::Codec(format!("invalid cached Swift SymbolKey '{}'", symbol.key.as_str())));
+                        return Err(IrCacheError::Codec(format!("invalid cached Swift SymbolKey '{}'", symbol.key.as_str())).into());
                     }
                 }
                 Ok(())
