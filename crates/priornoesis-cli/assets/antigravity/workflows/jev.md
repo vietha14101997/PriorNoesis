@@ -1,18 +1,12 @@
 ---
 name: jev
-description: Design and execute selective atomic JEV System One judgments (bulk pipelines or interactive adaptive protocol)
+description: Run JEV decision checkpoints through the jev skill (direct evidence first, an authorized judgment only when it can change the next action, then verify)
 ---
 
 # Workflow: jev
 
-Follow the `jev` skill (`{{SKILL_ROOT}}/jev/SKILL.md`):
+Read and follow the `jev` skill: `{{SKILL_ROOT}}/jev/SKILL.md`. It is the authoritative source for the checkpoint procedure, evidence-boundary checks, use and non-use decisions, question construction, runtime readiness, authorization and confidentiality, guarded strict offline lint, `decide` and `batch` execution, response interpretation, verification and stopping. Open its references only when it says to.
 
-1. **Counterfactual Flip Check:** Confirm the uncertainty is non-deterministic and that a plausible response would materially change your next probe, verification, or decision (skip deterministic checks, `EXPLORE`, or post-hoc confirmation).
-2. **Offline/Outbound, Privacy & Key Check:** Check policy (`{{JEV_CMD}} policy show`) and local key readiness (`{{JEV_CMD}} key status` — never read `~/.config/jev/api_key`); confirm outbound authorization before any networked `{{JEV_CMD}} verify` or live provider call.
-3. **Structure & Lint Offline:** Separate `verified_facts`, `hard_constraints`, `hypotheses`, `unknowns_and_conflicts`, and balanced candidates; pair any `choice` with a genuine semantic fit/sufficiency `noul` and validate first:
-   ```bash
-   {{JEV_CMD}} lint --input questions.json --strict
-   ```
-4. **Execute & Verify Proportionately:** Run `{{JEV_CMD}} decide --compact` or `{{JEV_CMD}} batch --compact` and verify live code/tests authoritatively.
+Running this workflow does not require a live JEV consultation and sets no call quota. When direct evidence or a binding rule settles the decision, record that route and continue without a call. If anything here differs from the skill, follow the skill.
 
 <!-- jev-suite-managed -->
