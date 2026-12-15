@@ -49,30 +49,182 @@ A fresh installation without configured credentials defaults to Offline mode. Yo
 
 ## One runtime, five cognitive skills
 
-```mermaid
-flowchart TD
-    U[User task] --> A[Main LLM in agent host]
-    A -->|Eligible task opening| P[Prepare]
-    G[(Native graph index)] --> P
-    M[(Durable Memory)] --> P
-    W[(Scoped Anchor context)] --> P
-    P -->|Advisory frame or no frame| A
-    A -->|Structural discovery needed| L[Locate]
-    G --> L
-    M --> L
-    L -->|Ranked evidence and result ID| A
-    A -->|Read, test, edit under authority| R[Repository]
-    A -->|Decision checkpoints| J[JEV skill]
-    J -. Authorized semantic request .-> S[TypeSafe or OpenRouter]
-    S -. Structured judgment .-> J
-    J --> A
-    H[Supported host lifecycle hooks] --> W
-    H -->|Eligible knowledge recall| M
-    W -->|Checkpoint and restoration| A
-    A -->|Explicit knowledge admission| M
-```
+PriorNoesis exposes five complementary cognitive capabilities through one native runtime. The Main LLM is the orchestrator: it chooses which capability is useful, interprets the result, reads live evidence and performs the authorized work.
 
-This diagram shows information flow, not a mandatory sequence of tool calls. The agent should use the lowest-cost source of reliable evidence for each decision.
+### Capability map and support relationships
+
+~~~mermaid
+flowchart TB
+    U[User task] --> A[Main LLM in agent host]
+
+    subgraph Skills["Five cognitive skills"]
+        P[Prepare]
+        L[Locate]
+        M[(Memory)]
+        AN[Anchor]
+        J[JEV checkpoint skill]
+    end
+
+    G[(Native graph index)]
+    SH[(Session-private Anchor shadow)]
+    H[Supported host lifecycle hooks]
+    JC[JEV client for optional semantic operations]
+    POL[Effective outbound policy]
+    API[TypeSafe / OpenRouter]
+
+    A -->|Eligible new repository task| P
+    G --> P
+    M -->|Bounded eligible knowledge| P
+    SH -.->|Association only| P
+    P -->|Advisory frame or No Frame| A
+
+    A -->|Structural discovery is useful| L
+    G --> L
+    M -->|Bounded advisory| L
+    L -->|Candidates, impact and result ID| A
+    L -.->|Optional reranking| JC
+
+    A -->|Explicit knowledge admission| M
+    H -->|Eligible recall| M
+    H <-->|Session lifecycle / restore| AN
+    A -->|Save, clear or targeted handoff| AN
+    AN -->|Scoped working context| A
+
+    A -->|Decision checkpoint| J
+    J -->|Route and judgment interpretation| A
+
+    M -.->|Optional semantic distillation| JC
+    AN -.->|Optional quality audit| JC
+    JC --> POL --> API
+~~~
+
+The arrows are capability relationships, not a mandatory call sequence. In particular:
+
+- **Prepare is local in Alpha 3.1.** It consumes bounded graph/Memory evidence and, in a bound session, a narrowly scoped Anchor shadow association. It does not call JEV.
+- **Locate is graph-led.** Memory can enrich the result; JEV reranking is optional and policy-gated.
+- **Memory is a shared knowledge store.** It can be surfaced through Prepare, Locate and supported hooks, but each channel has its own eligibility and limits.
+- **Anchor is working-state continuity.** Host hooks restore scoped checkpoints; Prepare does not read the full capsule.
+- **JEV has two related surfaces:** the JEV skill guides Main LLM decision checkpoints, while the runtime JEV client serves authorized semantic operations, including optional internal consumers.
+
+### What each skill contributes
+
+| Skill | Primary question | Main contribution | Important boundary |
+| --- | --- | --- | --- |
+| **Prepare** | What should I pay attention to before exploring? | A bounded attention frame from the request and eligible local evidence. | No JEV call; no frame is not a negative finding. |
+| **Locate** | Where should I inspect, and what may be affected? | Ranked structural candidates, relationships, tests and progressive disclosure. | Index coverage is incomplete; live source remains authoritative. |
+| **Memory** | What durable engineering knowledge should I not rediscover? | Small code-anchored knowledge shards with scope, trust and applicability checks. | Stored statements are not automatically true or authoritative. |
+| **Anchor** | What unfinished work must survive a context/session boundary? | A compact, scoped working capsule and lifecycle restoration. | Historical state grants no fresh permission; completed tasks must not be resurrected. |
+| **JEV** | Which uncertainty or next action deserves a deliberate check? | Evidence-boundary checkpoints and optional structured judgments. | Judgment is not proof, approval or permission to act. |
+
+### Typical task lifecycle
+
+~~~mermaid
+sequenceDiagram
+    autonumber
+    actor User
+    participant Host as Agent host
+    participant LLM as Main LLM
+    participant Prep as Prepare
+    participant Graph as Graph
+    participant Mem as Memory
+    participant Loc as Locate
+    participant JEV as JEV skill / client
+    participant Repo as Repository
+    participant Anc as Anchor
+
+    User->>Host: New repository task
+    Host->>LLM: User request and host context
+    Note over LLM,Prep: For an eligible new task, normalize faithfully and call Prepare once, alone.
+    LLM->>Prep: Normalized request on stdin
+    Prep->>Graph: Bounded structural association
+    Prep->>Mem: Eligible bounded recall
+    Prep-->>LLM: Advisory frame or No Frame
+
+    opt Structural discovery would help
+        LLM->>Loc: Goal and grounded terms
+        Loc->>Graph: Candidate discovery and impact
+        Loc->>Mem: Memory enrichment
+        opt Policy permits optional reranking
+            Loc->>JEV: Semantic rerank request
+            JEV-->>Loc: Valid judgment or safe fallback
+        end
+        Loc-->>LLM: Ranked evidence and result ID
+    end
+
+    LLM->>Repo: Read source, edit, test and verify
+    opt A consequential checkpoint needs judgment
+        LLM->>JEV: State, question and authorized request
+        JEV-->>LLM: Structured judgment / refusal
+        LLM->>Repo: Discriminating local check
+    end
+    opt Useful unresolved work remains
+        LLM->>Anc: Save scoped Anchor capsule
+        Host->>Anc: Compaction / resume lifecycle event
+        Anc-->>LLM: Eligible scoped restoration
+    end
+    opt Reusable knowledge is established
+        LLM->>Mem: Explicit Memory admission
+    end
+~~~
+
+### How the skills share evidence without merging their responsibilities
+
+| Producer / store | Consumer | What crosses the boundary |
+| --- | --- | --- |
+| Graph | Prepare | Current extracted symbols and a bounded set of eligible one-hop relations. |
+| Graph | Locate | Lexical candidates, structural ranking signals, callers/dependencies, linked tests and capability metadata. |
+| Memory | Prepare | Eligible bounded shards associated with admitted files/symbols; OWNER_PREFERENCE is excluded from this channel. |
+| Memory | Locate | Bounded advisory shards associated with shortlisted files and graph neighbors. |
+| Memory | Host hooks | Session/epoch-scoped preference and file-anchored recall when eligible. |
+| Anchor | Prepare | Only a read-only session-private shadow working set for narrowing an ambiguous name or suppressing a redundant file cue. |
+| Anchor | Main LLM | Scoped capsule restoration after supported lifecycle events or explicit handoff. |
+| JEV | Main LLM | A structured judgment for a well-formed, authorized question; the model still verifies locally. |
+
+The design deliberately keeps the lifecycles separate: **Anchor is temporary working state; Memory is durable reusable knowledge.** Clearing a completed Anchor does not automatically create Memory. Reusable knowledge requires a separate admission decision.
+
+### Structural evidence pipeline
+
+~~~mermaid
+flowchart LR
+    S[Repository source files] --> T[Tree-sitter parsing]
+    T --> IR[Graph IR: symbols and references]
+    IR --> R[Cross-file resolution]
+    R --> CSR[CSR adjacency]
+    R --> IX[Lexical postings]
+    R --> CM[Communities]
+    CSR --> SNAP[Validated immutable generation]
+    IX --> SNAP
+    CM --> SNAP
+    SNAP --> P[Prepare]
+    SNAP --> L[Locate]
+    L --> EXP[Cached result artifact]
+    EXP --> X[Locate Expand]
+~~~
+
+Graph indexing is shared infrastructure, not a sixth skill. It represents extracted structure and known limitations; it does not prove complete runtime behavior.
+
+### JEV checkpoint path
+
+~~~mermaid
+flowchart TD
+    E[PLAN / FORK / COMMIT / SURPRISE / STALL / CLOSE] --> B[Check evidence boundary]
+    B --> D{Which route is justified?}
+    D -->|DIRECT| DI[Run a discriminating local check]
+    D -->|RESOLVED| RE[Name the evidence or binding rule]
+    D -->|ASK| A[Form a minimal state and question]
+    D -->|BLOCKED| BL[Gather facts or record the concrete blocker]
+    A --> AU[Check authorization, policy, data class and credential]
+    AU --> LI[Strict lint the exact payload]
+    LI -->|Pass| API[Dispatch authorized judgment]
+    LI -->|Fail| BL
+    API --> V[Read full response and validation status]
+    V --> DI
+    DI --> C[Act only within authority; verify]
+    RE --> C
+    BL --> C
+~~~
+
+A checkpoint is a required consideration at the relevant event, not a quota for API calls. DIRECT or RESOLVED may be the right route; zero API calls is valid. A JEV response can guide the next probe, but a source read, measurement, test or required approval establishes the corresponding fact.
 
 ### 1. Prepare — attention before exploration
 
@@ -84,7 +236,7 @@ Investigate how failed retries affect the job scheduler.
 REQUEST
 ```
 
-Prepare extracts explicit paths, identifiers and lexical terms; associates existing scoped working context and Memory anchors; and queries usable graph evidence. Named or qualifying lexical symbols can seed bounded, one-hop extracted relationships. Independently eligible recorded knowledge may be included.
+Prepare extracts explicit paths, identifiers and lexical terms; queries usable graph evidence; and performs bounded Memory association/recall. Named or qualifying lexical symbols can seed bounded, one-hop extracted relationships. Independently eligible recorded knowledge may be included. In a bound session it may read only the session-private Anchor shadow working set to narrow an ambiguous name or suppress a redundant file-only cue. It does **not** read the Anchor capsule, goal or shadow text into the frame. `OWNER_PREFERENCE` is excluded from Prepare's knowledge-activation channel.
 
 The output is an advisory frame of at most **4,096 UTF-8 bytes**, containing some combination of recorded knowledge, entry points, relationships and related cues. A route diagnostic records degraded or unavailable inputs. When evidence is insufficient, Prepare returns **no frame**; this is not a finding that relevant code or knowledge does not exist.
 
@@ -145,7 +297,7 @@ priornoesis memory list --repo .
 
 Explicit admission checks content, scope and anchors. A commit touching a file does not prove the statement is technically correct; current ordinary writes remain tentative. Retrieval checks live symbol fingerprints, applicability, trust, conflicts and decay. Conflicting or changed records are not silently treated as established facts.
 
-Memory is available through explicit recall, eligible Locate/Prepare results and supported host lifecycle recall. Session/epoch-bound delivery receipts suppress redundant automatic delivery; they do not make a statement true.
+Memory is available through explicit recall, eligible Locate/Prepare results and supported host lifecycle recall. These are separate bounded channels: Prepare excludes `OWNER_PREFERENCE`, while supported session hooks can surface eligible preferences and file-anchored shards. Session/epoch-bound delivery receipts suppress redundant automatic delivery; they confirm successful local emission, not host/model uptake, and they do not make a statement true.
 
 `remember` records an explicitly selected item. `distill` extracts candidates from an explicit capsule using semantic selection and withholds admission when the required judgment is unavailable. `export`/`import` support portable knowledge exchange, not full database restoration. `forget` retires a record; `purge` requires an explicit destructive scope. Secure deletion options cannot guarantee forensic erasure from SSDs or backups.
 
@@ -168,7 +320,7 @@ priornoesis anchor status --repo .
 priornoesis anchor show --repo .
 ```
 
-Manual checkpoints are durable. Supported lifecycle hooks can reinject historical context after compaction or resume. A best-effort auto-shadow may provide a labeled fallback when no qualifying manual checkpoint exists. The adaptive meter uses host usage, configured context-window information or transcript-based estimates as available; unknown capacity is not invented.
+Manual checkpoints are durable. Supported lifecycle hooks can reinject historical context after compaction or resume. A best-effort auto-shadow is a separately stored ephemeral fallback, admitted only under its explicit session/state conditions; it is not used as a fallback when durable-state availability is ambiguous or unreadable. Prepare may consult a bound session-private shadow working set for limited association, but it does not read the capsule or shadow text. The adaptive meter uses host usage, configured context-window information or transcript-based estimates as available; unknown capacity is not invented.
 
 Checkpoints are scoped by repository/worktree, branch and session identity, with explicit targeted handoff where appropriate. A handoff is bound to a source revision and nonce. Historical instructions do not grant new permission. Clear finished working state independently of Memory admission.
 
@@ -264,15 +416,15 @@ Both release packages include **11 language extractors**: Python, JavaScript, Ty
 
 ### Where data lives
 
-On macOS, default resolved locations retain the earlier JEV Suite persistent identity:
+PriorNoesis separates three roots using the platform's standard directories and configurable overrides:
 
-| Layer | Default | Contents |
+| Layer | Resolution | Contents |
 | --- | --- | --- |
-| Configuration | `~/.config/jev/` | Private API key, policy, runtime-mode preference. |
-| Durable state | `~/Library/Application Support/ai.typesafe.jev-suite/` | `state.sqlite`, knowledge, manual checkpoints, installation records and backups. |
-| Cache/session state | `~/Library/Caches/ai.typesafe.jev-suite/` | `cache.sqlite`, external graph snapshots, incremental IR cache, result artifacts, receipts and ephemeral session state. |
+| Configuration | OS/config root, with PRIORNOESIS_CONFIG_DIR / legacy override support | Private API key, policy, runtime-mode preference. |
+| Durable state | OS application-data root, with PRIORNOESIS_DATA_DIR / legacy override support | state.sqlite, knowledge, manual checkpoints, installation records and backups. |
+| Cache/session state | OS cache root, with PRIORNOESIS_CACHE_DIR / legacy override support | cache.sqlite, external graph snapshots, incremental IR cache, result artifacts, receipts and ephemeral session state. |
 
-Check actual resolved paths with `priornoesis doctor`. Cache loss does not erase durable Memory or manual Anchor records, but can remove indexes, cached results, delivery history and best-effort session continuity. The runtime accepts modern `PRIORNOESIS_*` variables and legacy `JEV_*` aliases; conflicting identity bindings fail closed. Do not delete stores or manually edit installation manifests as routine maintenance.
+The exact resolved paths depend on platform and environment. Check them with priornoesis doctor; do not infer or hard-code a path from another installation. Cache loss does not erase durable Memory or manual Anchor records, but can remove indexes, cached results, delivery history and best-effort session continuity. The runtime accepts modern PRIORNOESIS_* variables and legacy JEV_* aliases; conflicting identity bindings fail closed. Do not delete stores or manually edit installation manifests as routine maintenance.
 
 ## Local-first operation and network authority
 
