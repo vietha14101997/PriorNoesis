@@ -1,7 +1,6 @@
 interface:
   display_name: "JEV System One"
-  short_description: "Decompose complex judgments into atomic single-request JEV fan-outs"
-  default_prompt: "Use $jev to de-contextualize project rules into atomic questions, lint with `priornoesis lint --strict`, fan out in one `priornoesis decide` or `priornoesis batch` request, and compose decisions deterministically."
-
+  short_description: "Check consequential decisions, ask a useful question, then verify"
+  default_prompt: "Use $jev at required decision checkpoints; test the evidence boundary, choose a concrete local check or an authorized useful judgment, then verify."
 policy:
   allow_implicit_invocation: true

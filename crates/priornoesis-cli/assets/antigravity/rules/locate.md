@@ -29,8 +29,8 @@ Choose the right tool for the task; **do not require `priornoesis locate` for ev
 
 ## 2. Selective Semantic Judgment (`/jev`)
 
-- **When to Consider:** Bulk semantic triage, or interactive decision-changing uncertainty (ranking genuinely competing probes, verified/provisionally plausible mechanisms, or targeted single-mechanism hazards/preconditions) **before** resolving that uncertainty—only when a plausible response would materially change your next probe, verification, or decision.
-- **When to Skip & Safety:** Skip deterministic checks, open-ended `EXPLORE`, or post-hoc confirmation (`SKIPPED_NO_DECISION_VALUE`). Load `{{SKILL_ROOT}}/jev/SKILL.md` for craft, check `{{JEV_CMD}} policy show` and `{{JEV_CMD}} key status` (never read `~/.config/jev/api_key`), confirm outbound authorization for proprietary context, and lint offline first via `{{JEV_CMD}} lint --input <file> --strict`.
+- **Checkpoints:** On nontrivial work, run the JEV checkpoint procedure in `{{SKILL_ROOT}}/jev/SKILL.md`: when planning the approach, when competing actions fork, before a consequential commitment, after a surprise or stall, and before a consequential completion claim or handoff. Prefer direct evidence; ask JEV only when a judgment could change a useful next action. Zero calls is valid and there is no quota; the skill governs question formation, routes and operation (including bulk semantic routing).
+- **Safety:** Never read or print `~/.config/jev/api_key`; send only authorized, sanitized facts and confirm outbound authorization for proprietary context; dispatch only a request whose exact file passes `{{JEV_CMD}} --offline lint --input <file> --strict` with zero errors and warnings. JEV never replaces tests, evidence or approval.
 
 ## 3. Plan-Bound Context Anchoring & Memory (`/anchor` + `/memory`)
 
